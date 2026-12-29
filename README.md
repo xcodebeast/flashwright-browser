@@ -9,6 +9,8 @@ You don't install it yourself: `npx flashwright install` downloads the right bui
 ## What differs from Blood Browser
 
 - Clearing a site's storage also clears the copies of its IndexedDB databases that new pages start from, so a test never sees another test's data.
+- Tests can change how fast animations run, or hold them still, with `Animation.setPlaybackRate`. Flashwright's `instantAnimations` option uses it.
+- A blocked request fails with the same error text as in Chromium.
 - Releases are made for Flashwright. The website and the npm, Docker and MCP packages aren't part of the fork.
 
 [packaging/flashwright](packaging/flashwright/README.md) explains how the fork is merged, built and released.
