@@ -1,0 +1,21 @@
+# Maintaining the fork
+
+## Merge the original's changes
+
+```sh
+packaging/flashwright/merge-upstream.sh
+```
+
+It merges `main` of [Blood Browser](https://github.com/context-dot-dev/blood-browser) and keeps the fork's own decisions: the parts listed in `removed.txt` stay out and `README.md` stays ours. It stops when another file conflicts. Changes of ours are small and carry a `Flashwright:` comment, so they're easy to find: `git grep Flashwright: pkg`.
+
+The website's brand pictures aren't covered by the MIT licence, which is why they must stay out.
+
+## Release
+
+Releases are numbered 1, 2, 3 and so on. Pushing the tag `r<number>` builds and tests all three systems and creates the GitHub release:
+
+```sh
+git tag r2 && git push origin r2
+```
+
+Then set the revision of `flashwright-browser` in Flashwright's `packages/playwright-core/browsers.json` to the same number. Never move a tag: Flashwright versions already published download from it.

@@ -1,0 +1,110 @@
+name: Build
+# Builds and tests the browser for the systems Flashwright downloads it for. A tag r<number> also makes the release.
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['r[0-9]+']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type == 'branch' }}
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: linux-x64
+            runner: ubuntu-24.04
+          - system: linux-arm64
+            runner: ubuntu-24.04-arm
+          - system: macos-arm64
+            runner: macos-15
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    env:
+      SYSTEM: ${{ matrix.system }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Memory for the compiler
+        if: runner.os == 'Linux'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift
+          packaging/ci/provision-compiler-memory.sh
+      - name: Tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld fonts-liberation binutils zip >/dev/null
+          echo "BLOOD_SYSROOT=$(packaging/glibc/sysroot.sh "${SYSTEM#linux-}" "$RUNNER_TEMP/sysroot")" >>"$GITHUB_ENV"
+          echo "BLOOD_CC=$PWD/packaging/glibc/clang" >>"$GITHUB_ENV"
+      - name: Build
+        timeout-minutes: 60
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          ./install.sh build --prefix "$RUNNER_TEMP/stage"
+          echo "PROGRAM=$RUNNER_TEMP/stage/bin/blood-browser" >>"$GITHUB_ENV"
+      - name: Ad-hoc signature (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          codesign --force --sign - --identifier dev.flashwright.browser "$PROGRAM"
+          codesign --verify --strict "$PROGRAM"
+      - name: Check the program
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$PROGRAM" version
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            newest=$(objdump -T "$PROGRAM" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
+            echo "Newest glibc symbol: $newest"
+            test "$(printf '%s\nGLIBC_2.28\n' "$newest" | sort -V | tail -1)" = GLIBC_2.28
+          fi
+          node tests/smoke/smoke.mjs "$PROGRAM" --js
+          node packaging/font-smoke.mjs "$PROGRAM"
+      - name: Unit tests
+        # The other systems build the same sources; their unit tests take up to half an hour.
+        if: matrix.system == 'linux-x64'
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood check
+          blood test --all-reaching --slowest 30
+      - run: packaging/flashwright/package.sh "$PROGRAM" "$SYSTEM" out
+      - uses: actions/upload-artifact@v7
+        with:
+          name: flashwright-browser-${{ matrix.system }}
+          path: out/
+          retention-days: 7
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: flashwright-browser-*
+          merge-multiple: true
+          path: out
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd out && sha256sum *.zip | tee SHA256SUMS)
+          gh release create "$GITHUB_REF_NAME" out/* --title "Flashwright Browser ${GITHUB_REF_NAME#r}" --verify-tag --generate-notes
