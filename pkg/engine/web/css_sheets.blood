@@ -36,8 +36,10 @@ pub struct RuleNode {
     pub version: u64 = 1
     pub obj: Handle = NO_HANDLE
 }
-/// The array scripts see and the sheets it holds.
-pub struct Adopted { pub root: js.Root, pub sheets: Vec<u32> = [] }
+/// Flashwright: the sheets that are adopted, and the array each world's scripts see them in.
+pub struct Adopted { pub sheets: Vec<u32> = [], pub lists: Vec<AdoptedList> = [] }
+/// `target` is what the proxy stands for, and `shown` the sheets it was last filled with.
+pub struct AdoptedList { pub world: u32, pub root: js.Root, pub target: js.Root, pub shown: Vec<u32> = [] }
 
 pub struct StyleSheet { pub id: u32 = NO_SLOT }
 /// `None` for the sheets of a document or shadow root, else a rule or a sheet with rules in it.
@@ -653,9 +655,22 @@ pub fn LinkStyle_sheet(mut rt: js.Runtime, this: base.NodeId) -> Handle {
 }
 
 /// `adoptedStyleSheets` is an array whose writes are checked and noticed: a proxy with two traps.
+/// Flashwright: each world has its own, because a script can't use an object of another world.
 pub fn DocumentOrShadowRoot_adopted_style_sheets(mut rt: js.Runtime, this: base.NodeId) -> js.Value fails { js.Throw } {
     let key = (rt.host.at, this.ix)
-    if rt.host.cssom.adopted.get_view(key) is .Some(a) { return rt.rooted(a.root) }
+    let world = world_number(rt)
+    let sheets: Vec<u32> = []
+    if rt.host.cssom.adopted.get_view(key) is .Some(a) {
+        sheets = a.sheets.clone()
+        for l in a.lists {
+            if l.world != world { continue }
+            let list = rt.rooted(l.root)
+            if l.shown == sheets { return list }
+            let target = rt.rooted(l.target)
+            show_adopted(mut rt, key, world, target, move sheets)?
+            return list
+        }
+    }
     let m = rt.add_mod(js.NativeMod { f: adopted_call })
     let target = rt.new_array([])
     let node = js.Value.raw(this.ix.to_u64())
@@ -668,9 +683,31 @@ pub fn DocumentOrShadowRoot_adopted_style_sheets(mut rt: js.Runtime, this: base.
     rt.define(handler, k2, drop)
     let make = rt.get_str(rt.global(), "Proxy")?
     let p = rt.construct(make, [target, handler])?
-    let root = rt.root(p)
-    rt.host.cssom.adopted.insert(key, Adopted { root })
+    let made = AdoptedList { world, root: rt.root(p), target: rt.root(target) }
+    let all = if rt.host.cssom.adopted.remove(key) is .Some(old) { old } else { Adopted {} }
+    all.lists.push(move made)
+    rt.host.cssom.adopted.insert(key, move all)
+    if !sheets.is_empty() { show_adopted(mut rt, key, world, target, move sheets)? }
     p
+}
+/// Flashwright: fill a world's array with what another world adopted.
+priv fn show_adopted(mut rt: js.Runtime, key: (u32, u32), world: u32, target: js.Value, move sheets: Vec<u32>) fails { js.Throw } {
+    rt.set_str(target, "length", js.Value.int(0))?
+    for i in 0..sheets.len() {
+        let h = sheet_handle(mut rt, sheets[i])
+        let v = wrap_style_sheet(mut rt, h)
+        rt.set(target, js.Key.index(i.to_u32()), v)?
+    }
+    adopt(mut rt, key, world, move sheets)
+}
+/// Flashwright: `sheets` are the adopted ones, and what this world's array holds.
+priv fn adopt(mut rt: js.Runtime, key: (u32, u32), world: u32, move sheets: Vec<u32>) {
+    let .Some(all) = rt.host.cssom.adopted.remove(key) else { return }
+    for i in 0..all.lists.len() {
+        if all.lists[i].world == world { all.lists[i].shown = sheets.clone() }
+    }
+    all.sheets = move sheets
+    rt.host.cssom.adopted.insert(key, move all)
 }
 pub fn DocumentOrShadowRoot_set_adopted_style_sheets(mut rt: js.Runtime, this: base.NodeId, v: js.Value) fails { js.Throw } {
     if !v.is_object() { fail rt.type_error("adoptedStyleSheets takes a sequence of CSSStyleSheet") }
@@ -711,10 +748,9 @@ priv fn adopted_trap(mut rt: js.Runtime, id: u32, a: js.Args) -> js.Value fails 
         let x = rt.get(target, js.Key.index(i))?
         if x.is_object() { sheets.push(adoptable(mut rt, x)?) }
     }
-    let doc = rt.host.at
-    if rt.host.cssom.adopted.remove((doc, node)) is .Some(old) {
-        rt.host.cssom.adopted.insert((doc, node), Adopted { root: old.root, sheets: move sheets })
-    }
+    let key = (rt.host.at, node)
+    let world = world_number(rt)
+    adopt(mut rt, key, world, move sheets)
     rt.host.view.sheets_dirty = true
     js.TRUE
 }
