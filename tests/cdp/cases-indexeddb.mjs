@@ -18,6 +18,32 @@ const put = (page, key) => page.evaluate(key => new Promise((resolve, reject) =>
   tx.onabort = () => reject(tx.error);
 }), key);
 
+for (const [method, extra] of [['Storage.clearDataForOrigin', { storageTypes: 'all' }], ['IndexedDB.deleteDatabase', { databaseName: 'shared' }]]) {
+  for (const from of ['the same tab', 'another tab']) {
+    cases.push({
+      name: `${method} from ${from} also clears databases for tabs opened later`,
+      fn: async ({ context, page, base, eq }) => {
+        await open(page, base);
+        await put(page, 'first');
+        await page.evaluate(() => db.close());
+        let tab = page;
+        if (from === 'another tab') {
+          tab = await context.newPage();
+          await page.close();
+        }
+        const cdp = await context.newCDPSession(tab);
+        const origin = new URL(base).origin;
+        await cdp.send(method, method.startsWith('Storage') ? { origin, ...extra } : { securityOrigin: origin, ...extra });
+        const fresh = await context.newPage();
+        for (const target of [tab, fresh]) {
+          await target.goto(base + '/');
+          eq(await target.evaluate(async () => (await indexedDB.databases()).map(d => d.name)), []);
+        }
+      },
+    });
+  }
+}
+
 for (const kind of ['empty', 'read', 'failed write']) {
   cases.push({
     name: `IndexedDB ${kind} readwrite transaction preserves another tab's commit`,
