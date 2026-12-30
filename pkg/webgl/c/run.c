@@ -163,7 +163,7 @@ typedef struct Session {
     vf order[2][K_FIXED]; Program *programs; Texture *textures; uint32_t ntextures, ctextures; Buffer *buffers; uint32_t nbuffers, cbuffers;
     struct { uint32_t id; Surface s; } *plain; uint32_t nplain, cplain; /* Renderbuffers, and 0 for the page's own. */
     Thread threads[MOST_THREADS]; int nthreads, started; Arena arena; Batch batch; uint64_t *samples;
-    pthread_t ids[MOST_THREADS]; pthread_mutex_t lock; pthread_cond_t wake, idle; uint64_t job; int busy; bool quit;
+    pthread_t ids[MOST_THREADS]; pthread_mutex_t lock; pthread_cond_t wake, idle; uint64_t job; int busy; bool quit; uint64_t from, spent;
     void (*work)(struct Session *, Thread *, uint32_t); atomic_uint next; uint32_t todo;
 } Session;
 
@@ -709,11 +709,14 @@ void fwgl_surface(uint64_t session, uint32_t plain, uint32_t id, const uint32_t 
     if (!s->ntextures) return;
     Texture *t = &s->textures[s->ntextures - 1]; if (t->nlevels < t->target) t->levels[t->nlevels++] = f;
 }
-static void batch_begin(Session *s, uint64_t limit) { Batch *b = &s->batch; b->until = now() + limit; atomic_store(&b->late, false); atomic_store(&b->stuck, false); atomic_store(&b->failed, false); b->nchunks = b->npieces = 0; b->weight = 0; b->target = NULL; }
+static uint64_t used(void) { struct timespec t; clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t); return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec; }
+static void batch_begin(Session *s, uint64_t limit) { Batch *b = &s->batch; s->from = used(); b->until = now() + limit; atomic_store(&b->late, false); atomic_store(&b->stuck, false); atomic_store(&b->failed, false); b->nchunks = b->npieces = 0; b->weight = 0; b->target = NULL; }
 static uint32_t batch_end(Session *s) {
-    Batch *b = &s->batch; arena_free(&s->arena, 16 << 20); for (int k = 0; k < s->nthreads; k++) arena_free(&s->threads[k].arena, 4 << 20);
+    Batch *b = &s->batch; s->spent += used() - s->from; arena_free(&s->arena, 16 << 20); for (int k = 0; k < s->nthreads; k++) arena_free(&s->threads[k].arena, 4 << 20);
     return (atomic_load(&b->stuck) ? 1u : 0) | (atomic_load(&b->late) ? 2u : 0) | (atomic_load(&b->failed) ? 4u : 0);
 }
+/* Nanoseconds of processor time since the last call. The page waits meanwhile. */
+uint64_t fwgl_spent(uint64_t session) { Session *s = (Session *)(uintptr_t)session; uint64_t x = s->spent; s->spent = 0; return x; }
 enum { F_FLOATS = 1 };
 /* Commands are an operation, how many words follow, and those. `limit` in nanoseconds. `counts`: samples that passed, by query. */
 uint32_t fwgl_run(uint64_t session, const uint32_t *w, uint64_t n, uint32_t flags, uint64_t limit, uint32_t *counts, uint64_t ncounts) {

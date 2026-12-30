@@ -27,7 +27,7 @@ The website's landing page is built from the two lists below, so keep each item 
 - **Audio and video.** Media is neither fetched nor decoded; pages show their player and its cover.
 - **Stealth.** Pages that block automated browsers will block this one.
 - **An audit.** Blood is pre-alpha and its TLS code hasn't been audited, so don't rely on it for secrets.
-- **Long WebGL draws.** What a page draws waits until something looks at it (a paint, `readPixels`, a query) and is then drawn together by compiled shaders on up to four threads (`pkg/webgl/c`). One such batch may take **10 seconds**; one that takes longer reports `OUT_OF_MEMORY` and one console warning per context, because its framebuffer may contain partial geometry. In web workers, on the command line and on x64 processors without AVX2, shaders are interpreted, and each draw is limited to **1.2 seconds** while a context has used less than **2.4 seconds** drawing time, then to **350 ms**, plus an instruction budget.
+- **Long WebGL draws.** What a page draws waits until something looks at it (a paint, `readPixels`, a query) and is then drawn together by compiled shaders on up to four threads (`pkg/webgl/c`). One such batch may take **10 seconds**; one that takes longer reports `OUT_OF_MEMORY` and one console warning per context, because its framebuffer may contain partial geometry. On the command line and on x64 processors without AVX2, shaders are interpreted, and each draw is limited to **1.2 seconds** while a context has used less than **2.4 seconds** drawing time, then to **350 ms**, plus an instruction budget.
 - **WebGL antialiasing.** There is none, as `getContextAttributes()` tells: edges are not smoothed as they are in Chrome.
 
 ## Details

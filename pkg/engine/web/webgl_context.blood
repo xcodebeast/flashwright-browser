@@ -138,11 +138,19 @@ priv fn gl_apply(mut c: Drawing, name: str, args: webgl.Args, deadline: u64, poo
         else { webgl.execute(mut c.gl[0].state,name,args) }
     move result
 }
+/// Flashwright: draws wait, so their time is known only after a later call or `gl_show`.
+priv fn gl_spent(mut s: Slots, r: Ref) -> u64 {
+    if r.cls == CLS_CANVAS_RENDERING_CONTEXT2_D { s.canvas_rendering_context2_d.at[r.ix].ctx.gl[0].state.take_spent() }
+    else { s.offscreen_canvas_rendering_context2_d.at[r.ix].ctx.gl[0].state.take_spent() }
+}
 /// Flashwright: a WebGL canvas gets its pixels only when something looks at them: a paint, an export, or a draw of it on another canvas.
-priv fn gl_show(mut s: Slots, r: Ref, deadline: u64, pool: Option<webgl.Pool>) {
-    if !(r.cls is CLS_CANVAS_RENDERING_CONTEXT2_D | CLS_OFFSCREEN_CANVAS_RENDERING_CONTEXT2_D) { return }
+/// Gives the time that drawing took.
+priv fn gl_show(mut s: Slots, r: Ref, deadline: u64, pool: Option<webgl.Pool>) -> u64 {
+    if !(r.cls is CLS_CANVAS_RENDERING_CONTEXT2_D | CLS_OFFSCREEN_CANVAS_RENDERING_CONTEXT2_D) { return 0 }
+    let drawn = false
     edit_cv(mut s,r) { mut c =>
         if !c.gl.is_empty() {
+            drawn = true
             c.gl[0].state.deadline_ns = deadline
             if pool is .Some(p) { webgl.flush(mut c.gl[0].state,p) }
             if c.gl[0].state.dirty() {
@@ -152,6 +160,7 @@ priv fn gl_show(mut s: Slots, r: Ref, deadline: u64, pool: Option<webgl.Pool>) {
             }
         }
     }
+    if drawn { gl_spent(mut s,r) } else { 0 }
 }
 priv fn gl_run(mut rt: js.Runtime, r: Ref, name: str, args: webgl.Args) -> webgl.Reply {
     let drawing = name.starts_with("draw") || name == "clear"
@@ -163,7 +172,8 @@ priv fn gl_run(mut rt: js.Runtime, r: Ref, name: str, args: webgl.Args) -> webgl
     } else {
         gl_apply(mut rt.host.slots.offscreen_canvas_rendering_context2_d.at[r.ix].ctx,name,args,rt.deadline_ns,rt.host.gl_pool)
     }
-    if start != 0 { rt.host.tools.drawing_ns += now().saturating_sub(start) }
+    let spent = gl_spent(mut rt.host.slots,r)
+    rt.host.tools.drawing_ns += if start != 0 && !gl_of(rt,r).state.native() { now().saturating_sub(start) } else { spent }
     if gl_of(rt,r).state.draw_cut_off && !gl_of(rt,r).state.warned_draw_cut_off {
         let limit = if gl_of(rt,r).state.native() { "10 s" } else if gl_of(rt,r).state.generous_draw_limit { "1.2 s" } else { "350 ms" }
         let text = "WebGL draw was cut off by the $limit renderer safety limit; partial output may be visible"
