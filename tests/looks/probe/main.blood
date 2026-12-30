@@ -1,0 +1,56 @@
+/// probe LIST: each line of the file LIST is a page, tab separated: HTML file, PNG file, width, height, scale, and `mobile`, `dark` or nothing.
+/// Styles come from `<style>` elements only. Pictures and web fonts are left out.
+namespace looks.probe
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.is_empty() { return 2 }
+    let list = std.sys.Fs.read_text(args[0]) catch { _ => return 3 }
+    let setup = net.font_setup()
+    let db = fonts.FontDb.new()
+    for f in setup.0 {
+        let bytes = std.sys.Fs.read(f.path) catch { _ => continue }
+        db.index_file(f.path,f.size,f.mtime,bytes)
+    }
+    db.set_rules(move setup.1)
+    for line in list.lines() {
+        let c = line.split("\t")
+        if c.len() < 6 { continue }
+        let bytes = std.sys.Fs.read(c[0]) catch { _ => return 4 }
+        let bm = draw(mut db,bytes,number(c[2]),number(c[3]),number(c[4]),c[5] == "mobile",c[5] == "dark")
+        let png = paint.png_encode(move bm) ?? return 5
+        std.sys.Fs.write(c[1],png) catch { _ => return 6 }
+    }
+    0
+}
+
+priv fn number(s: str) -> f32 { (std.num.parse_f64(s) ?? 0.0).to_f32() }
+
+priv fn draw(mut db: fonts.FontDb, bytes: [u8], w: f32, h: f32, scale: f32, mobile: bool, dark: bool) -> raster.Bitmap needs { std.sys.Fs } {
+    let doc = html.parse(bytes,html.Options { charset: "utf-8" })
+    let engine = css.Engine.new(css.Media { width: w, height: h, resolution: scale, dark })
+    let sheets: Vec<css.Sheet> = []
+    for node in doc.nodes {
+        if node.name == base.atom.STYLE && node.first.is_some() { sheets.push(css.parse_sheet(doc.at(node.first).text,"")) }
+    }
+    engine.set_sheets(move sheets)
+    let styles = engine.style_all(mut doc)
+    db.set_device_scale(scale)
+    let cache = paint.Cache.new()
+    let images = paint.Images.new()
+    let options = paint.Options { clip: base.Rect { x: 0.0,y: 0.0,w,h }, scale, lcd: db.striped(), mobile, dark }
+    let out = raster.Bitmap { w: 0, h: 0, px: [] }
+    for _ in 0..6 {
+        layout.resolve_font_lengths(mut styles,mut db)
+        let tree = layout.run(doc,styles,mut db,Map.new(),layout.Options { viewport: base.Size { w,h }, scale })
+        cache = paint.Cache.new()
+        out = paint.render_with(mut cache,tree,doc,styles,mut db,images,options)
+        let more = db.missing()
+        if more.is_empty() { break }
+        for path in more {
+            let file = std.sys.Fs.read(path) catch { _ => continue }
+            db.add_file(path,move file)
+        }
+    }
+    out
+}

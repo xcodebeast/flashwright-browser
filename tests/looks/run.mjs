@@ -1,11 +1,11 @@
 // Renders the corpus in Chromium and in Flashwright Browser and compares with Playwright's own comparator.
 // node run.mjs OUT FLASHWRIGHT_CHECKOUT [--browsers PLAYWRIGHT_BROWSERS_PATH] [--only REGEX] [--fresh] [--name REPORT]
 // Chromium's pictures are kept in OUT/chromium until --fresh; ours, the diffs and the report go to OUT/REPORT.
-import { createReadStream, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:http';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { extname, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import cases from './cases.mjs';
+import { serve } from './serve.mjs';
 
 const flag = (n, d) => { const i = process.argv.indexOf('--' + n); return i < 0 ? d : process.argv[i + 1]; };
 const has = n => process.argv.includes('--' + n);
@@ -21,18 +21,7 @@ if (has('fresh')) rmSync(refs, { recursive: true, force: true });
 rmSync(dir, { recursive: true, force: true });
 for (const d of [refs, dir]) mkdirSync(d, { recursive: true });
 
-const types = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.webp': 'image/webp', '.woff2': 'font/woff2', '.woff': 'font/woff', '.ttf': 'font/ttf', '.json': 'application/json' };
-const server = createServer((req, res) => {
-  let f = join(out, 'www', decodeURIComponent(new URL(req.url, 'http://x').pathname));
-  if (existsSync(f) && statSync(f).isDirectory()) f = join(f, 'index.html');
-  if (!existsSync(f)) { res.writeHead(404).end(); return; }
-  res.writeHead(200, { 'content-type': types[extname(f)] ?? 'application/octet-stream' });
-  createReadStream(f).pipe(res);
-}).listen(0, '127.0.0.1');
-await new Promise(r => server.on('listening', r));
-const shop = await (await import(join(flashwright, 'bench/apps/shop/server.mjs'))).startShopServer();
-const inventory = await (await import(join(flashwright, 'bench/apps/inventory/server.mjs'))).startInventoryServer();
-const bases = { '': `http://127.0.0.1:${server.address().port}`, shop: shop.url, inventory: inventory.url };
+const { bases, close } = await serve(out, flashwright);
 
 async function shoot(browser, c) {
   const context = await browser.newContext({ viewport: { width: c.size?.[0] ?? 1280, height: c.size?.[1] ?? 720 }, deviceScaleFactor: c.dsf ?? 1, isMobile: !!c.mobile, hasTouch: !!c.mobile, colorScheme: c.dark ? 'dark' : 'light' });
@@ -88,7 +77,7 @@ try {
     } catch (e) { r.pass = false; r.error = String(e.message).split('\n')[0]; if (!browsers.ours.isConnected()) browsers.ours = await chromium.launch({ channel: 'flashwright-browser' }); }
     if (!has('quiet')) console.log(r.pass ? 'ok  ' : 'FAIL', `${c.kind}/${c.name}`, r.pass ? `(${r.any ?? 0} px differ by up to ${r.most ?? 0})` : r.error ?? r.message ?? `${r.pixels} px${r.size ? ' size ' + r.size : ''} of ${r.any}`);
   }
-} finally { for (const b of Object.values(browsers)) await b.close(); await shop.close(); await inventory.close(); server.close(); }
+} finally { for (const b of Object.values(browsers)) await b.close(); await close(); }
 writeFileSync(join(dir, 'report.json'), JSON.stringify(report, null, 1));
 const kinds = [...new Set(report.map(r => r.kind))];
 for (const k of [...kinds, 'all']) { const of = report.filter(r => k === 'all' || r.kind === k); console.log(k.padEnd(10), `${of.filter(r => r.pass).length}/${of.length}`); }
