@@ -153,6 +153,11 @@ void sample_call(vf *area, const Look *l, Thread *t) {
     vf one = l->kind == 5126 ? vset(1) : (vf)viset(1); Color out = {{vset(0), vset(0), vset(0), l->shadow ? vset(0) : one}};
     if (!u || !u->chain) { put(area, out); return; }
     if (u->plain && l->how < 2 && !(l->offset[0] | l->offset[1]) && l->kind == 5126) {
+        const Surface *s = u->levels[0];
+        if (s->w == 1 && s->h == 1 && !l->shadow && !u->shadow) { /* What libraries give shapes without a picture. */
+            for (int j = 0; j < 4; j++) area[RESULT + j] = vset(s->srgb && j < 3 ? linear_of[s->rgba[j]] : (float)s->rgba[j] * (1 / 255.f));
+            return;
+        }
         if (l->shadow ? u->shadow && shadow_plain(area, u) : !u->shadow && sample_plain(area, l, u, ((vi)t->order[K_DX1])[0] == 3)) return;
     }
     if (l->how == 3) {
