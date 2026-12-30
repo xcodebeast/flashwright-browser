@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# compiler.sh [CACHE_DIR]: puts our build of the Blood compiler in ~/.blood. It is the pinned release with compiler.patch.
+#
+# The released compiler refuses every closure over a value behind which it counts more than 4,096 types, and a page's state has
+# reached that: https://github.com/anomalyco/blood/issues/12246. Remove this once the pinned release has it fixed.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/../.." && pwd)
+version=$(sed -n 's/.*toolchain: "\([0-9.]*\)".*/\1/p' "$root/workspace.blood")
+commit=37743b769c9addf5c6ed0357caede6d6e8979992 # The tag v0.0.21. Change it together with the toolchain.
+cache=${1:-$HOME/.blood/patched}
+sum() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi | cut -c1-16; }
+name=$cache/blood-$version-$(uname -s)-$(uname -m)-$(cat "$root/packaging/flashwright/compiler.patch" "$0" | sum)
+(cd "$root" && ./install.sh toolchain)
+installed=$HOME/.blood/toolchains/v$version
+if ! test -x "$name/blood"; then
+    work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
+    git -C "$work" init -q src
+    git -C "$work/src" fetch -q --depth 1 https://github.com/anomalyco/blood "$commit"
+    git -C "$work/src" checkout -q FETCH_HEAD
+    git -C "$work/src" apply "$root/packaging/flashwright/compiler.patch"
+    (cd "$work/src" && sh tools/stage-bootstrap-ws.sh "$work/ws")
+    (cd "$work/ws" && "$installed/blood" build blood.drive.main -o "$work/blood")
+    strip "$work/blood" 2>/dev/null || true
+    test "$(uname -s)" != Darwin || codesign --force --sign - --timestamp=none "$work/blood"
+    # The library that comes with the release can only be read by the release's own compiler.
+    (cd "$work/ws" && BLOOD_STD_STORE=0 "$work/blood" build --std-store "$work/std-store")
+    mkdir -p "$cache"; rm -rf "$name.new"; mkdir "$name.new"
+    mv "$work/blood" "$work/std-store" "$name.new"; mv "$name.new" "$name"
+fi
+rm -rf "$installed/std-store"
+cp -R "$name/std-store" "$installed/std-store"
+cp "$name/blood" "$installed/blood.new" && mv "$installed/blood.new" "$installed/blood"
+"$installed/blood" --version | grep -F "blood $version "

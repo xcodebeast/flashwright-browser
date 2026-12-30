@@ -19,3 +19,7 @@ git tag r2 && git push origin r2
 ```
 
 Then set the revision of `flashwright-browser` in Flashwright's `packages/playwright-core/browsers.json` to the same number. Never move a tag: Flashwright versions already published download from it.
+
+## Compiler
+
+`compiler.sh` builds the pinned release of Blood with `compiler.patch` and installs it. The released compiler refuses the browser's code since the state of a page reaches more than 4,096 types ([anomalyco/blood#12246](https://github.com/anomalyco/blood/issues/12246)). Run it before `./install.sh build`. CI keeps the result in its cache.
