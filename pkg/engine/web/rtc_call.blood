@@ -401,12 +401,12 @@ priv fn line_count(rt: js.Runtime, c: Handle) -> u32 {
     for v in x.lines { if rt.host.slots.rtc_rtp_transceiver.at[value_handle(rt, v).ix].line is .Some(k) && k + 1 > n { n = k + 1 } }
     n
 }
+priv fn mid_taken(d: Option<SetDesc>, mid: str) -> bool { d is .Some(d) && d.desc.sections.any({ s => s.mid == mid }) }
 priv fn next_mid(mut rt: js.Runtime, c: Handle) -> str {
     loop {
         let mid = "${rt.host.slots.rtc_peer_connection.at[c.ix].mids}"
         rt.host.slots.rtc_peer_connection.at[c.ix].mids += 1
-        let taken = rt.host.slots.rtc_peer_connection.at[c.ix].remote_now is .Some(d) && d.desc.sections.any({ s => s.mid == mid })
-        if !taken { return mid }
+        if !mid_taken(rt.host.slots.rtc_peer_connection.at[c.ix].remote_now, mid) { return mid }
     }
 }
 priv fn finish(mut rt: js.Runtime, c: Handle, move sections: Vec<sdp.Section>) -> str {
@@ -515,9 +515,17 @@ priv fn roll_back(mut rt: js.Runtime, c: Handle) {
         kept.push(v)
     }
     if rt.host.slots.rtc_peer_connection.at[c.ix].data_line is .Some(k) && k >= agreed { rt.host.slots.rtc_peer_connection.at[c.ix].data_line = .None }
-    edit_call(mut rt.host, c) { mut c => c.lines = kept.clone(); c.local_next = .None; c.remote_next = .None }
+    rt.host.slots.rtc_peer_connection.at[c.ix].lines = move kept
+    edit_call(mut rt.host, c) { mut c => c.local_next = .None; c.remote_next = .None }
 }
 
+/// What both sides had pending is what they have now.
+priv fn settle_descriptions(mut h: Host, c: Handle) {
+    edit_call(mut h, c) { mut c =>
+        c.local_now = std.mem.replace(mut c.local_next, .None)
+        c.remote_now = std.mem.replace(mut c.remote_next, .None)
+    }
+}
 priv fn set_local(mut rt: js.Runtime, c: Handle, kind: Option<RTCSdpType>, given: str) fails { js.Throw } {
     let what = "setLocalDescription"
     let state = rt.host.slots.rtc_peer_connection.at[c.ix].signaling
@@ -547,10 +555,8 @@ priv fn set_local(mut rt: js.Runtime, c: Handle, kind: Option<RTCSdpType>, given
         }
     }
     let set = SetDesc { kind, text, desc: move desc }
-    if kind is .Answer {
-        edit_call(mut rt.host, c) { mut c => c.local_now = .Some(set.clone()); c.remote_now = c.remote_next.clone(); c.local_next = .None; c.remote_next = .None }
-        agreed(mut rt, c)
-    } else { rt.host.slots.rtc_peer_connection.at[c.ix].local_next = .Some(move set) }
+    rt.host.slots.rtc_peer_connection.at[c.ix].local_next = .Some(move set)
+    if kind is .Answer { settle_descriptions(mut rt.host, c); agreed(mut rt, c) }
     signal(mut rt, c, match kind { .Offer => .HaveLocalOffer, .Pranswer => .HaveLocalPranswer, _ => .Stable })
     if call_closed(rt, c) { return }
     if rt.host.slots.rtc_peer_connection.at[c.ix].gathering is .New && line_count(rt, c) > 0 {
@@ -581,7 +587,8 @@ priv fn set_remote(mut rt: js.Runtime, c: Handle, kind: RTCSdpType, text: str) f
         let s: view sdp.Section = desc.sections[k]
         if s.kind == "application" {
             if s.rejected { continue }
-            edit_call(mut rt.host, c) { mut c => c.data_line = .Some(k); c.data = true; c.sctp_port = s.sctp_port; c.max_message = if s.max_message == 0 { u64.MAX } else { s.max_message } }
+            let (port, most) = (s.sctp_port, if s.max_message == 0 { u64.MAX } else { s.max_message })
+            edit_call(mut rt.host, c) { mut c => c.data_line = .Some(k); c.data = true; c.sctp_port = port; c.max_message = most }
             continue
         }
         if !(s.kind is "audio" | "video") || line_at(rt, c, k) is .Some(_) || s.rejected { continue }
@@ -596,10 +603,8 @@ priv fn set_remote(mut rt: js.Runtime, c: Handle, kind: RTCSdpType, text: str) f
     }
     meet_other(mut rt.host, c, desc, kind is .Offer)
     let set = SetDesc { kind, text: base.own(text), desc: desc.clone() }
-    if kind is .Answer {
-        edit_call(mut rt.host, c) { mut c => c.remote_now = .Some(set.clone()); c.local_now = c.local_next.clone(); c.local_next = .None; c.remote_next = .None }
-        agreed(mut rt, c)
-    } else { rt.host.slots.rtc_peer_connection.at[c.ix].remote_next = .Some(move set) }
+    rt.host.slots.rtc_peer_connection.at[c.ix].remote_next = .Some(move set)
+    if kind is .Answer { settle_descriptions(mut rt.host, c); agreed(mut rt, c) }
     signal(mut rt, c, match kind { .Offer => .HaveRemoteOffer, .Pranswer => .HaveRemotePranswer, _ => .Stable })
     for k in 0u32..desc.sections.len().to_u32() {
         if call_closed(rt, c) { return }
@@ -809,7 +814,10 @@ priv fn call_message(mut rt: js.Runtime, c: Handle, op: u8, mut w: WireIn) {
             let ufrag = w.text()
             let pwd = w.text()
             let print = w.rest()
-            edit_call(mut rt.host, c) { mut c => c.ufrag = ufrag.clone(); c.pwd = pwd.clone(); c.print = print.clone(); c.ready = true }
+            rt.host.slots.rtc_peer_connection.at[c.ix].ufrag = move ufrag
+            rt.host.slots.rtc_peer_connection.at[c.ix].pwd = move pwd
+            rt.host.slots.rtc_peer_connection.at[c.ix].print = move print
+            rt.host.slots.rtc_peer_connection.at[c.ix].ready = true
             if rt.host.slots.rtc_peer_connection.at[c.ix].working { call_run(mut rt, c) }
         }
         FROM_ICE => {
