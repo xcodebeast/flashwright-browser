@@ -147,74 +147,61 @@ priv fn field_frame(mut p: Painter, k: Look, r: base.Rect, scale: f32, filled: b
     p.c.fill_rect(cells(r,scale,w-line,corner,line,h-2.0*corner),edge)
 }
 
-/// The pixels whose middle is inside a line of `width` along the inside of `r`.
+/// A line of `width` along the inside of `r`, without soft edges.
 priv fn hard_rim(mut p: Painter, r: base.Rect, radius: f32, width: f32, dots: f32, color: base.Color) {
     let far = map_rect(p.m,r)
     let near = grow(far,0.0 - width * dots)
-    let outer = (radius + width / 2.0) * dots
-    let inner = max2((radius - width / 2.0) * dots,0.0)
-    let to = std.f32.round(far.bottom()).to_i32()
-    let y = std.f32.round(far.y).to_i32()
-    if to - y > 65_535 { return }
-    while y < to {
-        let mid = y.to_f32() + 0.5
-        let a = row_of(far,outer,mid)
-        let b = row_of(near,inner,mid)
-        let next = y + 1
-        // The rows between the corners are all alike.
-        if mid > far.y + outer && mid > near.y + inner {
-            let same = std.f32.floor(min2(far.bottom() - outer,near.bottom() - inner) - 0.5).to_i32()
-            if same > next { next = same }
+    let q = raster.Path.new()
+    hard_box(mut q,far,(radius + width / 2.0) * dots,false)
+    if !near.is_empty() { hard_box(mut q,near,max2((radius - width / 2.0) * dots,0.0),true) }
+    hard_fill(mut p,q,color)
+}
+
+/// A box with round corners of one or two parabolas each, which is what a line around it becomes (SkStroke.cpp).
+priv fn hard_box(mut q: raster.Path, r: base.Rect, radius: f32, back: bool) {
+    let corners: [(f32, f32, f32, f32); 4] = [(r.x,r.y,1.0,1.0),(r.right(),r.y,-1.0,1.0),(r.right(),r.bottom(),-1.0,-1.0),(r.x,r.bottom(),1.0,-1.0)]
+    let whole = radius * 0.060_66 <= 0.25
+    for i in 0u64..4 {
+        let k = if back { 3 - i } else { i }
+        let (x, y, dx, dy) = corners[k]
+        // Every other corner starts at its upright side.
+        let steep = (k % 2 == 0) != back
+        let at: [(f32, f32); 5] = if whole { [(0.0,1.0),(0.0,0.0),(1.0,0.0),(1.0,0.0),(1.0,0.0)] }
+            else { [(0.0,1.0),(0.0,0.585_786_4),(0.292_893_2,0.292_893_2),(0.585_786_4,0.0),(1.0,0.0)] }
+        let pts: [base.Point; 5] = [base.Point { x,y };5]
+        for j in 0u64..5 {
+            let (u, v) = if steep { at[j] } else { (at[j].1,at[j].0) }
+            pts[j] = base.Point { x: x + dx * radius * u,y: y + dy * radius * v }
         }
-        if b.0 >= b.1 { hard_piece(mut p,a.0,a.1,y,next,color) } else {
-            hard_piece(mut p,a.0,b.0,y,next,color)
-            hard_piece(mut p,b.1,a.1,y,next,color)
-        }
-        y = next
+        if i == 0 { q.move_to(pts[0].x,pts[0].y) } else { q.line_to(pts[0].x,pts[0].y) }
+        if radius <= 0.0 { continue }
+        q.quad_to(pts[1].x,pts[1].y,pts[2].x,pts[2].y)
+        if !whole { q.quad_to(pts[3].x,pts[3].y,pts[4].x,pts[4].y) }
     }
+    q.close()
 }
 
-/// From where to where a row's pixels are in a box with round corners.
-priv fn row_of(r: base.Rect, radius: f32, mid: f32) -> (f32, f32) {
-    if mid < r.y || mid >= r.bottom() { return (0.0,0.0) }
-    let up = max2(r.y + radius - mid,mid - r.bottom() + radius)
-    let cut = if up > 0.0 { radius - std.f32.sqrt(max2(radius * radius - up * up,0.0)) } else { 0.0 }
-    (std.f32.ceil(r.x + cut - 0.5),std.f32.ceil(r.right() - cut - 0.5))
-}
-
-/// A line a pixel wide, short and without soft edges.
+/// A straight line a pixel wide, without soft edges.
 priv fn hard_line(mut p: Painter, x0: f32, y0: f32, x1: f32, y1: f32, color: base.Color) {
-    let a = p.m.apply(x0,y0)
-    let b = p.m.apply(x1,y1)
-    let len = std.f32.sqrt((b.x-a.x)*(b.x-a.x)+(b.y-a.y)*(b.y-a.y))
-    let half = p.m.a/2.0
-    if !(len > 0.0 && len < 4_096.0) { return }
-    let (ux, uy) = ((b.x-a.x)/len,(b.y-a.y)/len)
-    let y = std.f32.floor(min2(a.y,b.y)-half).to_i32()
-    let to = std.f32.ceil(max2(a.y,b.y)+half).to_i32()
-    let left = std.f32.floor(min2(a.x,b.x)-half)
-    let right = std.f32.ceil(max2(a.x,b.x)+half)
-    while y < to {
-        let from = right
-        let end = left
-        let x = left
-        while x < right {
-            let dx = x+0.5-a.x
-            let dy = y.to_f32()+0.5-a.y
-            let along = dx*ux+dy*uy
-            if along >= 0.0 && along < len-0.01 && abs1(dx*uy-dy*ux) <= half { from = min2(from,x); end = x+1.0 }
-            x += 1.0
-        }
-        hard_piece(mut p,from,end,y,y+1,color)
-        y += 1
-    }
+    let len = std.f32.sqrt((x1-x0)*(x1-x0)+(y1-y0)*(y1-y0))
+    if !(len > 0.0) { return }
+    let (nx, ny) = ((y1-y0)/len*0.5,(x0-x1)/len*0.5)
+    let q = raster.Path.new()
+    q.move_to(x0+nx,y0+ny)
+    q.line_to(x1+nx,y1+ny)
+    q.line_to(x1-nx,y1-ny)
+    q.line_to(x0-nx,y0-ny)
+    q.close()
+    hard_fill(mut p,q.transformed(p.m),color)
 }
 
-priv fn hard_piece(mut p: Painter, from: f32, to: f32, top: i32, bottom: i32, color: base.Color) {
-    if to <= from { return }
-    let x = (from - p.m.e) / p.m.a
-    let y = (top.to_f32() - p.m.f) / p.m.d
-    p.c.fill_rect(rect(x,y,(to - from) / p.m.a,(bottom - top).to_f32() / p.m.d),color)
+/// `q` in device pixels. The painter's transform has no turn or slant.
+priv fn hard_fill(mut p: Painter, q: raster.Path, color: base.Color) {
+    for s in q.hard_spans() {
+        let x = (s.from.to_f32() - p.m.e) / p.m.a
+        let y = (s.top.to_f32() - p.m.f) / p.m.d
+        p.c.fill_rect(rect(x,y,(s.to - s.from).to_f32() / p.m.a,(s.bottom - s.top).to_f32() / p.m.d),color)
+    }
 }
 
 /// Whether the line of a field's corner still covers a pixel this far from the corner's centre.

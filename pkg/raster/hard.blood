@@ -1,0 +1,120 @@
+/// Flashwright: filling without soft edges by the rules of SkEdge.cpp, for the few parts of controls that Chrome draws so.
+/// A pixel is in the shape when its middle is, give or take the rounding of fixed point.
+namespace raster
+
+/// Pixels from `from` up to `to`, in the rows from `top` up to `bottom`.
+@derive(Copy)
+pub struct HardSpan { pub from: i32, pub to: i32, pub top: i32, pub bottom: i32 }
+
+@derive(Copy)
+priv struct RowEdge { row: i32, x: i64, turn: i32 }
+
+priv const TALLEST: i64 = 65536
+
+/// The pixels of a closed path of lines and parabolas in device pixels, nonzero. Parabolas may not turn back up or down.
+pub fn Path.hard_spans(p: Path) -> Vec<HardSpan> {
+    let met: Vec<RowEdge> = []
+    let at: u64 = 0
+    let start = base.Point { x: 0.0, y: 0.0 }
+    let pen = start
+    for q in p.pts { if !(q.x.abs() < 1.0e6 && q.y.abs() < 1.0e6) { return [] } }
+    for v in p.verbs {
+        match v {
+            .Move => { hard_line(mut met, dot6(pen), dot6(start)); start = p.pts[at]; pen = start; at += 1 }
+            .Line => { hard_line(mut met, dot6(pen), dot6(p.pts[at])); pen = p.pts[at]; at += 1 }
+            .Quad => { hard_bend(mut met, dot6(pen), dot6(p.pts[at]), dot6(p.pts[at + 1])); pen = p.pts[at + 1]; at += 2 }
+            .Cubic => return []
+            .Close => { hard_line(mut met, dot6(pen), dot6(start)); pen = start }
+        }
+        if met.len() > 1000000 { return [] }
+    }
+    hard_line(mut met, dot6(pen), dot6(start))
+    met.sort_by() { a, b => if a.row != b.row { a.row.cmp(b.row) } else { a.x.cmp(b.x) } }
+    let out: Vec<HardSpan> = []
+    let turns: i32 = 0
+    let from: i32 = 0
+    // The spans that reached the row before this one, for those that go on, and those of this row.
+    let above: Vec<u64> = []
+    let here: Vec<u64> = []
+    for i in 0..met.len() {
+        let c = met[i]
+        if i > 0 && met[i - 1].row != c.row { turns = 0; std.mem.swap(mut above, mut here); here.clear() }
+        let x = ((c.x + 32768) >> 16).to_i32()
+        if turns == 0 { from = x }
+        turns += c.turn
+        if turns != 0 || x <= from { continue }
+        let k = out.len()
+        for j in above { if out[j].bottom == c.row && out[j].from == from && out[j].to == x { k = j; break } }
+        here.push(k)
+        if k < out.len() { out[k].bottom = c.row + 1 } else { out.push(HardSpan { from, to: x, top: c.row, bottom: c.row + 1 }) }
+    }
+    out
+}
+
+@inline
+priv fn dot6(p: base.Point) -> Two { Two { x: (p.x * 64.0).to_i64(), y: (p.y * 64.0).to_i64() } }
+
+@inline
+priv fn whole_row(y: i64) -> i64 { (y + 32) >> 6 }
+
+priv fn hard_line(mut met: Vec<RowEdge>, a: Two, b: Two) {
+    let up = a.y > b.y
+    let (first, last) = if up { (b, a) } else { (a, b) }
+    let top = whole_row(first.y)
+    let bottom = whole_row(last.y)
+    if top == bottom || bottom - top > TALLEST { return }
+    let slope = (last.x - first.x << 16) / (last.y - first.y)
+    let x = first.x + (slope * ((top << 6) + 32 - first.y) >> 16) << 10
+    for row in top..bottom {
+        met.push(RowEdge { row: row.to_i32(), x, turn: if up { -1 } else { 1 } })
+        x += slope
+    }
+}
+
+priv fn hard_bend(mut met: Vec<RowEdge>, a: Two, b: Two, c: Two) {
+    if a.y > c.y {
+        let from = met.len()
+        hard_bend(mut met, c, b, a)
+        for i in from..met.len() { met[i].turn = -met[i].turn }
+        return
+    }
+    if whole_row(a.y) == whole_row(c.y) { return }
+    let dx = i64_abs(2 * b.x - a.x - c.x >> 2)
+    let dy = i64_abs(2 * b.y - a.y - c.y >> 2)
+    let far = i64_max(dx, dy) + (i64_min(dx, dy) >> 1) + 4 >> 3
+    let shift = i64_max(1, i64_min(6, (64 - far.to_u64().leading_zeros().to_i64()) / 2))
+    let ax = a.x - 2 * b.x + c.x << 9
+    let ay = a.y - 2 * b.y + c.y << 9
+    let x = a.x << 10
+    let y = a.y << 10
+    let sx = (b.x - a.x << 10) + (ax >> shift)
+    let sy = (b.y - a.y << 10) + (ay >> shift)
+    let last = a
+    for i in 1..(1i64 << shift) + 1 {
+        let next = c
+        if i < 1i64 << shift {
+            x += sx >> (shift - 1)
+            y += sy >> (shift - 1)
+            sx += ax >> (shift - 1)
+            sy += ay >> (shift - 1)
+            next = Two { x: x >> 10, y: y >> 10 }
+        }
+        if whole_row(last.y) != whole_row(next.y) { hard_line(mut met, last, next) }
+        last = next
+    }
+}
+
+test "a hard edge takes the pixels whose middle is inside" {
+    let p = Path.new()
+    p.rect(base.Rect { x: 1.4, y: 0.6, w: 3.2, h: 9.0 })
+    let s = p.hard_spans()
+    assert s.len() == 1 && s[0].from == 1 && s[0].to == 5 && s[0].top == 1 && s[0].bottom == 10
+    // A ring: its middle rows are two pieces.
+    p.move_to(2.0, 3.0)
+    p.line_to(2.0, 8.0)
+    p.line_to(4.0, 8.0)
+    p.line_to(4.0, 3.0)
+    p.close()
+    let r = p.hard_spans()
+    assert r.len() == 4 && r[0].to == 5 && r[0].bottom == 3 && r[1].from == 1 && r[1].to == 2 && r[1].bottom == 8 && r[2].from == 4 && r[2].to == 5
+}
