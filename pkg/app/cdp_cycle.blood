@@ -218,10 +218,13 @@ priv linear struct Crew {
     /// At most one entry: the beginning of a command (`line_read`).
     rest: std.sync.Channel<Vec<u8>>
     out: std.sync.Channel<Vec<u8>>
+    /// What threads of workers begin with.
+    seats: std.sync.Channel<web.Seat>
 }
 
 priv fn Crew.close(move q: Crew) {
-    let Crew { starts, boots, stopped, sinks, read, rest, out } = move q
+    let Crew { starts, boots, stopped, sinks, read, rest, out, seats } = move q
+    std.sync.Channel.close_drain(move seats, { move s => s.close() })
     std.sync.Channel.close_drain(move starts, { move t => release_turn(move t) })
     std.sync.Channel.close_drain(move boots, { move b => b.release() })
     std.sync.Channel.close_drain(move sinks, { move s => s.release() })
@@ -283,7 +286,7 @@ priv fn serve_assignment(q: Crew, out: std.sync.Sink<Vec<u8>>, mut line: Line, m
     }
     let live = boot.waker.is_some()
     let io = net.Handle.make(move tx, move events, move boot)
-    let (ticket, relayed) = provide { Replies.Wire } { cdp_page(move io, v, config, out, q.sinks, q.rest, mut line, mut seed) }
+    let (ticket, relayed) = provide { Replies.Wire } { cdp_page(move io, v, config, out, q.sinks, q.rest, q.seats, mut line, mut seed) }
     direct = !relayed
     if !live || ticket == 0 { return 0 }
     if relayed && (q.read.recv() ?? 0) != ticket || !(q.stopped.recv() ?? false) { return 0 }
@@ -315,8 +318,9 @@ priv fn page_with_seed(mut seed: web.WindowSeed) -> u8 needs { std.sys.Host, std
     let q = Crew {
         starts: std.sync.Channel.unbounded(), boots: std.sync.Channel.unbounded(), stopped: std.sync.Channel.unbounded()
         sinks: std.sync.Channel.unbounded(), read: std.sync.Channel.unbounded(), rest: std.sync.Channel.unbounded(), out: std.sync.Channel.unbounded()
+        seats: std.sync.Channel.unbounded()
     }
-    run_threads(mut seed, mut line, baseline, q, q.sinks, q.rest, q.read, q.out, q.starts, q.boots, q.stopped)
+    run_threads(mut seed, mut line, baseline, q, q.sinks, q.rest, q.read, q.out, q.seats, q.starts, q.boots, q.stopped)
     q.close()
     line.close()
     0
@@ -324,7 +328,7 @@ priv fn page_with_seed(mut seed: web.WindowSeed) -> u8 needs { std.sys.Host, std
 
 priv fn run_threads(mut seed: web.WindowSeed, mut line: Line, baseline: Vec<str>, q: Crew,
     sinks: std.sync.Channel<std.sync.Sink<net.Event>>, rest: std.sync.Channel<Vec<u8>>, read: std.sync.Channel<u64>,
-    writes: std.sync.Channel<Vec<u8>>, starts: std.sync.Channel<NetworkTurn>,
+    writes: std.sync.Channel<Vec<u8>>, seats: std.sync.Channel<web.Seat>, starts: std.sync.Channel<NetworkTurn>,
     boots: std.sync.Channel<net.Boot>, stopped: std.sync.Channel<bool>)
     needs { std.sys.Host, std.tasks.Tasks, Sys, media.Sys } {
     let out = writes.sink()
@@ -333,7 +337,7 @@ priv fn run_threads(mut seed: web.WindowSeed, mut line: Line, baseline: Vec<str>
     let hold = sinks.sink()
     scope {
         let r = fork { command_thread(sinks, rest, read) }
-        let w = fork { wire_writer(writes) }
+        let w = fork { wire_writer(writes, seats) }
         let net_task = fork { network_thread(starts, boots, stopped) }
         for i in 0..PAGE_TURNS {
             let direct = false

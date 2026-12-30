@@ -1,0 +1,80 @@
+/// Flashwright: a worker runs on a thread of its own (web/worker_desk.blood), but there is one page, and what a page
+/// has is in one `web.Host`. So the worker's heap has that only on loan. It gives it back whenever a script has run
+/// for a while, computes on without it, and asks for it again when the script calls something of the page.
+namespace js
+
+/// `Runtime.loan`: the page's thread runs this heap, or nobody does.
+pub const LOAN_NONE: u8 = 0
+/// The heap's own thread runs it and has the page's state. The page waits for that.
+pub const LOAN_HELD: u8 = 1
+/// The heap's own thread runs it, and `host` holds next to nothing. Whatever needs more calls `at_home` first.
+pub const LOAN_AWAY: u8 = 2
+
+/// How long the page waits for a script that needs nothing of it.
+priv const LOAN_NS: u64 = 1_000_000
+
+/// The heap's thread begins a task, with the page's state.
+pub fn Runtime.begin_loan(mut rt: Runtime) {
+    rt.loan = LOAN_HELD
+    rt.loan_until = std.perf.now_ns() + LOAN_NS
+}
+
+/// The task is over: the page gets the heap back, and its state with it.
+pub fn Runtime.end_loan(mut rt: Runtime) {
+    rt.at_home()
+    rt.loan = LOAN_NONE
+}
+
+/// Have the page's state in `host`. It stays until a script has run for a while.
+@inline
+pub fn Runtime.at_home(mut rt: Runtime) { if rt.loan == LOAN_AWAY { come_home(mut rt) } }
+
+@inline(never)
+priv fn come_home(mut rt: Runtime) {
+    web.borrow_page(mut rt.host)
+    exchange_mods(mut rt)
+    rt.begin_loan()
+}
+
+/// `poll` between two steps of a script. Nowhere else may the page's state go: a native that waits for a script finds
+/// it back when that returns (`run_frames`), but not in the middle of its own work.
+@inline(never)
+pub fn Runtime.step_poll(mut rt: Runtime) fails { Throw } {
+    rt.poll()?
+    if rt.loan != LOAN_NONE { look_up(mut rt)? }
+}
+
+priv fn look_up(mut rt: Runtime) fails { Throw } {
+    if web.desk_stopped(rt.host) {
+        rt.terminated = true
+        fail rt.range_error("Worker terminated")
+    }
+    // Worlds are told apart with what the page has.
+    if rt.loan != LOAN_HELD || rt.worlds || std.perf.now_ns() < rt.loan_until { return }
+    if rt.away_mods.len() != rt.mods.len() {
+        rt.away_mods.clear()
+        for i in 0..rt.mods.len() { rt.away_mods.push(if i < rt.core_mods.to_u64() { rt.mods[i].clone() } else { NativeMod { f: native_from_away } }) }
+    }
+    exchange_mods(mut rt)
+    rt.loan = LOAN_AWAY
+    web.return_page(mut rt.host)
+}
+
+/// Natives of the page are found through these, so while its state is there a call costs nothing more.
+priv fn exchange_mods(mut rt: Runtime) {
+    swap(mut rt.mods, mut rt.away_mods)
+    swap(mut rt.exotic_mod, mut rt.away_exotic)
+}
+
+priv fn native_from_away(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool {
+    let f = rt.stack[base - 2]
+    come_home(mut rt)
+    let dispatch = rt.mods[rt.heap[f.ix() + 2] & 4095].f
+    dispatch(mut rt, id, base, argc)
+}
+
+priv fn exotic_from_away(mut rt: Runtime, op: u32, o: u32, key: Key, v: Value) -> bool {
+    come_home(mut rt)
+    let f = rt.exotic_mod.f
+    f(mut rt, op, o, key, v)
+}

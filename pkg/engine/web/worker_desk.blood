@@ -1,0 +1,175 @@
+/// Flashwright: a worker's own thread. What a page has is in one `Host`, which the threads pass on: whoever has it may
+/// use it, so none of it needs a lock. The page lends it to the worker with a task and waits. A script that has run for
+/// a while returns it and computes on (js/loan.blood), and so does one that waits for a synchronous request. The page
+/// then goes on by itself, until the worker asks for its state again and there is a moment for that.
+/// worker_hand.blood is the page's side.
+namespace web
+
+/// What goes between the two threads. A page sends a heap, with its own state inside, to have its `host.task` done. It
+/// comes back when that is over. A page's state without the heap comes back when the worker can do without.
+priv linear struct Errand {
+    heap: Vec<js.Runtime> = Vec.new_linear<js.Runtime>()
+    state: Vec<Host> = Vec.new_linear<Host>()
+    /// On the way there: the heap is new. On the way back: what the task came to.
+    ok: bool = false
+    /// The worker waits for an answer to this request, until then.
+    wait: u64 = 0
+    until: u64 = 0
+}
+
+priv fn Errand.close(move e: Errand) {
+    let Errand { heap, state, .. } = move e
+    heap.drain_with { move rt => rt.close() }
+    state.drain_with { move h => h.close() }
+}
+
+/// What a new thread gets: `run_worker_thread`.
+pub linear struct Seat { priv tasks: std.sync.Channel<Errand>, priv back: std.sync.Sink<Errand> }
+
+pub fn Seat.close(move s: Seat) {
+    let Seat { tasks, back } = move s
+    std.sync.Channel.close_drain(move tasks, { move e => e.close() })
+    back.release()
+}
+
+/// The worker's end of the lending. It stays with the heap, also while the page's thread runs that.
+pub linear struct Desk {
+    priv loans: std.sync.Channel<Vec<Host>>
+    priv back: std.sync.Sink<Errand>
+    /// The page's events, to say that the worker wants its state, and what wakes the page if it waits for something else.
+    priv events: std.sync.Sink<net.Event>
+    priv bell: net.Bell
+    priv wants: std.sync.Shared<std.sync.Atomic<u32>>
+    priv stop: std.sync.Shared<std.sync.Atomic<u32>>
+    /// Holds next to nothing. What the page has goes back in it.
+    priv carrier: Vec<Host> = Vec.new_linear<Host>()
+    /// The heap's own thread runs it now.
+    priv busy: bool = false
+}
+
+priv fn close_desk(move desk: Vec<Desk>) {
+    desk.drain_with { move d =>
+        let Desk { loans, back, events, bell, wants, stop, carrier, .. } = move d
+        std.sync.Channel.close_drain(move loans, { move list => list.drain_with { move h => h.close() } })
+        back.release()
+        events.release()
+        bell.release()
+        wants.release_atomic()
+        stop.release_atomic()
+        carrier.drain_with { move h => h.close() }
+    }
+}
+
+/// The thread of one worker, until the page lets go of it.
+pub fn run_worker_thread(seats: std.sync.Channel<Seat>) {
+    let seat = match move (try seats.recv()) { .Ok(s) => move s, .Err(_) => return }
+    while move (try seat.tasks.recv()) is .Ok(e) {
+        e.ok = perform(mut e.heap[0], e.ok)
+        send_errand(seat.back, move e)
+    }
+    seat.close()
+}
+
+priv fn send_errand(to: std.sync.Sink<Errand>, move e: Errand) {
+    match move to.send(move e) {
+        .Ok(_) => {}
+        .Err(x) => match move x { .Full { item } => item.close(), .Closed { item } => item.close() }
+    }
+}
+
+priv fn perform(mut rt: js.Runtime, fresh: bool) -> bool {
+    rt.host.desk[0].busy = true
+    rt.begin_loan()
+    let ok = execute_task(mut rt, fresh)
+    rt.end_loan()
+    rt.host.desk[0].busy = false
+    ok
+}
+
+/// Whether this is a worker's heap on its own thread now, so that waiting is no trouble for the page.
+priv fn at_desk(h: Host) -> bool { !h.desk.is_empty_linear() && h.desk[0].busy }
+
+/// The page has no more use for the worker that runs here.
+pub fn desk_stopped(h: Host) -> bool { at_desk(h) && h.desk[0].stop.with({ a => a.load(.Relaxed) }) != 0 }
+
+/// Give the page its state. `h` holds next to nothing from here until `borrow_page`.
+pub fn return_page(mut h: Host) { let _ = give_back(mut h, 0, 0) }
+
+priv fn give_back(mut h: Host, wait: u64, until: u64) {
+    let state = Vec.new_linear<Host>()
+    frame_exchange(mut state, mut h.desk[0].carrier)
+    lend_host(mut state[0], mut h)
+    remember(mut h, state[0])
+    send_errand(h.desk[0].back, Errand { state: move state, wait, until })
+}
+
+/// What the language itself asks a page for: clocks, limits and the client's settings.
+priv fn remember(mut h: Host, page: Host) {
+    if h.io.epoch_ms == 0.0 {
+        h.io.epoch_ms = page.io.epoch_ms
+        h.io.epoch_ns = page.io.epoch_ns
+        h.io.seed = page.io.seed
+        h.o = page.o.clone()
+    }
+    h.at = page.at
+    h.o.memory_limit = page.o.memory_limit
+    h.scheduler.virtual_ns = page.scheduler.virtual_ns
+    h.view.debug_evals = page.view.debug_evals
+    h.tools.recording_coverage = page.tools.recording_coverage
+    h.tools.coverage_epoch = page.tools.coverage_epoch
+    if h.tools.language != page.tools.language { h.tools.language = page.tools.language.clone() }
+    if h.tools.zone_name != page.tools.zone_name { h.tools.zone_name = page.tools.zone_name.clone() }
+}
+
+/// Ask the page for its state, and wait until it can do without.
+pub fn borrow_page(mut h: Host) {
+    h.desk[0].wants.with { a => a.store(1, .SeqCst) }
+    // Only to wake it. What counts is the mark, which goes away when the page has seen it.
+    let _ = h.desk[0].events.send(.WsMessage { id: net.LOAN, text: false, bytes: [] })
+    h.desk[0].bell.ring()
+    receive_page(mut h)
+}
+
+priv fn receive_page(mut h: Host) {
+    // The page keeps its end for as long as a worker is at work.
+    let state = match move (try h.desk[0].loans.recv()) { .Ok(s) => move s, .Err(_) => { assert false; return } }
+    lend_host(mut h, mut state[0])
+    frame_exchange(mut state, mut h.desk[0].carrier)
+    state.drain_with { move x => x.close() }
+}
+
+/// What a worker's script may wait for: far longer than a page that everybody waits for.
+priv const DESK_WAIT_MS: u64 = 300_000
+priv fn sync_wait_ms(h: Host, usual: u64) -> u64 { if at_desk(h) { DESK_WAIT_MS } else { usual } }
+
+/// The next event of request `id`, as `xhr_next` gives it. Meanwhile the page has its state.
+priv fn desk_next(mut h: Host, id: u64, until: u64) -> Option<net.Event> {
+    if !h.platform.waited.contains(id) {
+        h.platform.waited.push(id)
+        // The page's list of requests says whose they are.
+        if !h.loads.contains(id) {
+            h.loads.insert(id, Pending { doc: h.at, what: .Bound { api: 0, token: 0 } })
+            h.active += 1
+        }
+    }
+    loop {
+        for i in 0..h.backlog.len() {
+            if event_id(h.backlog[i]) == id { return heard(mut h, id, (try h.backlog.remove(i)).ok()) }
+        }
+        for i in 0..h.platform.answers.len() {
+            if event_id(h.platform.answers[i]) == id { return heard(mut h, id, (try h.platform.answers.remove(i)).ok()) }
+        }
+        if desk_stopped(h) || now() >= until { return heard(mut h, id, .None) }
+        give_back(mut h, id, until)
+        receive_page(mut h)
+    }
+}
+
+priv fn heard(mut h: Host, id: u64, move ev: Option<net.Event>) -> Option<net.Event> {
+    if ev is .None | .Some(.Done { .. }) | .Some(.Failed { .. }) {
+        h.platform.waited.retain { x => x != id }
+        h.platform.answers.retain { e => event_id(e) != id }
+        let _ = finish_load(mut h, id)
+    }
+    move ev
+}

@@ -2,7 +2,7 @@
 namespace web
 
 /// `top` is the document of the window a client acts on: 0 but for popups in this process.
-pub linear struct Page { priv saved: Vec<Frozen> = Vec.new_linear<Frozen>(), priv frozen: Vec<Frozen> = Vec.new_linear<Frozen>(), pub sync_hook: Option<SyncHook> = .None, pub top: u32 = 0, pub host: Host, pub runtimes: Vec<js.Runtime>, priv seed: WindowSeed = WindowSeed.empty(), priv active: Vec<js.Runtime> = Vec.new_linear<js.Runtime>(), priv hops: u32 = 0, pub action_deadline: u64 = std.u64.MAX }
+pub linear struct Page { pub offices: Vec<ThreadOffice> = Vec.new_linear<ThreadOffice>(), priv hands: Vec<Hand> = Vec.new_linear<Hand>(), priv serving: bool = false, priv served: bool = false, priv saved: Vec<Frozen> = Vec.new_linear<Frozen>(), priv frozen: Vec<Frozen> = Vec.new_linear<Frozen>(), pub sync_hook: Option<SyncHook> = .None, pub top: u32 = 0, pub host: Host, pub runtimes: Vec<js.Runtime>, priv seed: WindowSeed = WindowSeed.empty(), priv active: Vec<js.Runtime> = Vec.new_linear<js.Runtime>(), priv hops: u32 = 0, pub action_deadline: u64 = std.u64.MAX }
 
 /// What to wait for after `goto`.
 pub enum Wait {
@@ -56,6 +56,7 @@ pub fn Page.open(move io: net.Handle, move o: PageOptions) -> Page {
 /// Return the borrowed script trees and successful new parses. No script
 /// object, global, inline cache or host handle crosses this boundary.
 pub fn Page.release_reusing(move p: Page, mut cache: js.ScriptCache) -> net.Handle {
+    dismiss_hands(mut p)
     std.mem.swap(mut p.host.script_cache, mut cache)
     while move (try p.runtimes.pop_linear()) is .Ok(rt) { rt.close_reusing(mut cache) }
     Page.release_io(move p)
@@ -69,14 +70,18 @@ pub fn Page.close(move p: Page) {
 /// Destroy all page state and roots; a worker can reuse just the pipe
 /// to the network thread after completing a page boundary on that pipe.
 pub fn Page.release_io(move p: Page) -> net.Handle {
-    let Page { host, runtimes, active, frozen, saved, seed, .. } = move p
+    dismiss_hands(mut p)
+    let Page { host, runtimes, active, frozen, saved, seed, offices, hands, .. } = move p
+    hands.drain_with { move x => x.close() }
+    close_offices(move offices)
     saved.drain_with { move old => discard_frozen(move old) }
     frozen.drain_with { move old => discard_frozen(move old) }
     seed.close()
     runtimes.drain_with { move rt => rt.close() }
     active.drain_with { move rt => rt.close() }
     storage_flush(host)
-    let Host { io, tools, gl_pool, .. } = move host
+    let Host { io, tools, gl_pool, desk, .. } = move host
+    close_desk(move desk)
     if move gl_pool is .Some(pool) { pool.close() }
     tools.close()
     move io
@@ -110,6 +115,9 @@ pub fn Page.pump_ready(mut p: Page, until: u64) -> u64 {
 }
 
 priv fn pump_one(mut p: Page, until: u64) -> bool {
+    // Workers with a thread and everything else take turns.
+    p.served = !p.hands.is_empty_linear() && !p.served && serve_hands(mut p)
+    if p.served { return true }
     if script_tasks(mut p) { return true }
     if p.host.o.replay_io && !p.host.scheduler.network_burst { collect_ready(mut p.host) }
     // A synchronous font or resource lookup may leave a whole stack of
@@ -151,6 +159,7 @@ priv fn pump_one(mut p: Page, until: u64) -> bool {
         }
         return true
     }
+    if !p.hands.is_empty_linear() { wake = std.num.min(wake, hands_wake(p)) }
     let t = now()
     if t >= wake { return t < until }
     if p.host.scheduler.sprint && advance_gap(mut p.host, t, wake, p.runtimes) { return true }
