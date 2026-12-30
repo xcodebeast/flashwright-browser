@@ -93,13 +93,14 @@ priv fn service_fetch_event(mut rt:js.Runtime, reg:u32, id:u64) fails { js.Throw
     let destination:RequestDestination = match req.dest {
         .Document=>.Document, .Frame=>.Iframe, .Image=>.Image, .Script=>.Script, .Font=>.Font, .Style=>.Style, _=>.Empty
     }
+    let redirect:RequestRedirect = if req.dest is .Document | .Frame { .Manual } else { match req.redirect { .Error=>.Error, .Follow=>.Follow, .Manual=>.Manual } }
     let headers = service_headers(mut rt,req.headers)
     let signal = fetch_signal(mut rt,NO_HANDLE)
     let body = if req.body.is_empty() { js.NULL } else {
         let s = bytes_stream(mut rt,req.body.clone())?
         wrap_readable_stream(mut rt,s)
     }
-    let r = add_request(mut rt,Request {url:strip_fragment(req.url),method:req.method.clone(),referrer:req.referrer.clone(),body,headers,mode,credentials,signal,destination})
+    let r = add_request(mut rt,Request {url:strip_fragment(req.url),method:req.method.clone(),referrer:req.referrer.clone(),body,headers,mode,credentials,signal,destination,redirect})
     let v = wrap_request(mut rt,r)
     let h = new_event(mut rt,CLS_FETCH_EVENT,"fetch",EventInit {cancelable:true})
     event_field(mut rt,h,"pending",js.Value.int(1))
@@ -166,6 +167,9 @@ priv fn service_result(mut rt:js.Runtime, id:u64, op:u32, v:js.Value, handled:js
             if Response_type(rt,h) is .Opaque | .Opaqueredirect | .Error { fail rt.type_error("Invalid response type") }
             let body = Body_body(rt,ref)
             if body_unusable(rt,body) { fail rt.type_error("Response body already used") }
+            // Flashwright: fetch_redirect.blood
+            let saved = saved_response(rt,h)
+            if service_moved(mut rt.host,id,saved) { rt.resolve(handled,js.UNDEFINED); return }
             let .Some(rec) = rt.host.services.fetches.get_view(id) else { return }
             if body.is_object() && rec.req.stream && !rec.external && rec.req.method != "HEAD" && rec.req.dest is .Fetch | .Xhr {
                 service_stream_start(mut rt,id,ref)?
@@ -200,7 +204,7 @@ priv fn service_answer(mut rt:js.Runtime, raw:u64, move answer:Option<SavedRespo
     match move answer {
         .Some(r) => {
             let SavedResponse {status,text,fields,bytes,..} = move r
-            let head = net.Head {status,status_text:move text,url:move url,headers:move fields,redirected:false,protocol:"serviceworker"}
+            let head = net.Head {status,status_text:move text,url:move url,headers:move fields,redirected:f.req.chain.hops > 0,protocol:"serviceworker"}
             rt.host.service_emit(.Head {id,head:move head})
             if f.req.method == "HEAD" { rt.host.service_emit(.Done {id,bytes:[]}) }
             else if f.req.stream {
@@ -230,7 +234,7 @@ priv fn service_stream_start(mut rt:js.Runtime,raw:u64,ref:Ref) fails { js.Throw
     let id = net.ReqId {raw}
     let saved = saved_response(rt,Handle {ix:ref.ix})
     let head = net.Head {status:saved.status,status_text:saved.text.clone(),url:strip_fragment(f.req.url),
-        headers:saved.fields.clone(),redirected:saved.redirected,protocol:"serviceworker"}
+        headers:saved.fields.clone(),redirected:saved.redirected || f.req.chain.hops > 0,protocol:"serviceworker"}
     if rt.host.io.tap.mode != .Off {
         let at = rt.host.io.now_ms()
         rt.host.io.tap.notes.push(.Start {id,req:f.req.clone(),held:false,at})
