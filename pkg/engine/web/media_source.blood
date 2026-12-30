@@ -8,6 +8,9 @@ priv const DRY: f64 = 0.11
 priv const SOUND_START: f64 = 0.2
 /// A media element's clock never counts further than this.
 priv const NEVER: f64 = std.f64.INFINITY
+/// A `.Media` callback that tells of the data that has come, and how often that is.
+priv const MEDIA_NEWS: u32 = 0x0800_0000
+priv const NEWS_EVERY: u64 = 350_000_000
 
 pub struct MediaSource {
     priv state: ReadyState = .Closed
@@ -21,8 +24,9 @@ pub struct MediaSource {
     priv live: Option<(f64, f64)> = .None
     /// Numbers given to packets.
     priv ids: u32 = 0
-    /// When `progress` was last heard.
-    priv told: u64 = 0
+    /// When the element's load began, and whether data came that no `progress` has told of.
+    priv since: u64 = 0
+    priv news: bool = false
     /// The buffers that sound and pictures come from.
     priv ear: Option<u32> = .None
     priv eye: Option<u32> = .None
@@ -78,7 +82,8 @@ priv fn mse_attach(mut h: Host, i: u32) -> bool {
     let wire = wire_new(mut h, .Element(i))
     h.html_api.media[i].file.wire = wire
     h.html_api.media[i].mse = .Some((ix, root, move url))
-    edit_source(mut h, s) { mut x => x.state = .Open; x.element = i; x.duration = std.f64.NAN; x.live = .None; x.ear = .None; x.eye = .None }
+    let since = h.page_now()
+    edit_source(mut h, s) { mut x => x.since = since; x.news = false; x.state = .Open; x.element = i; x.duration = std.f64.NAN; x.live = .None; x.ear = .None; x.eye = .None }
     wire_send(mut h, wire_begin(TO_FEED_OPEN, wire))
     do_later(mut h, .Source { source: root, name: "sourceopen", last: false })
     delay_load(mut h, i, false)
@@ -243,6 +248,21 @@ priv fn mse_turn(mut h: Host, i: u32, s: u32) {
     let now_ready = mse_state(h, i, s)
     if now_ready > ready { set_ready(mut h, i, now_ready) } else { media_clock(mut h, i) }
 }
+priv fn mse_news(mut h: Host, i: u32, s: u32) {
+    if h.slots.media_source.at[s].news { return }
+    h.slots.media_source.at[s].news = true
+    let since = h.slots.media_source.at[s].since
+    let at = since + (h.page_now().saturating_sub(since) / NEWS_EVERY + 1) * NEWS_EVERY
+    let doc = h.html_api.media[i].doc
+    h.scheduler.alarms.push(Alarm { doc, kind: .Media, handle: i | MEDIA_NEWS, at, interval: 0 })
+}
+priv fn mse_news_due(mut h: Host, i: u32) {
+    if i >= h.html_api.media.len() { return }
+    let s = h.html_api.media[i].mse ?? return
+    if !h.slots.media_source.at[s.0].news { return }
+    h.slots.media_source.at[s.0].news = false
+    if h.html_api.media[i].network == LOADING { media_event(mut h, i, "progress") }
+}
 /// Another size of picture shows from here on.
 priv fn mse_shape(mut h: Host, i: u32) {
     let s = h.html_api.media[i].mse ?? return
@@ -289,6 +309,7 @@ priv fn mse_finish(mut rt: js.Runtime, s: Handle, code: u16, message: str) {
         if rt.host.html_api.media[i].ready != HAVE_NOTHING {
             tell_ended(mut rt.host, i, true)
             rt.host.html_api.media[i].network = IDLE
+            rt.host.slots.media_source.at[s.ix].news = false
             media_event(mut rt.host, i, "progress")
             mse_turn(mut rt.host, i, s.ix)
             return
@@ -369,7 +390,7 @@ pub fn MediaSource_duration(rt: js.Runtime, this: Handle) -> f64 { rt.host.slots
 pub fn MediaSource_set_duration(mut rt: js.Runtime, this: Handle, value: f64) fails { js.Throw } {
     let start = "Failed to set the 'duration' property on 'MediaSource':"
     if value.is_nan() { fail rt.type_error("$start The duration is not a number.") }
-    if value < 0.0 { fail rt.type_error("$start The duration provided ($value) is less than the minimum bound (0).") }
+    if value < 0.0 { fail rt.type_error("$start The duration provided (${js.num.to_text(value)}) is less than the minimum bound (0).") }
     need_open(mut rt, this, start)?
     need_quiet(mut rt, this, start)?
     let highest: i64 = 0
@@ -424,7 +445,7 @@ pub fn MediaSource_end_of_stream(mut rt: js.Runtime, this: Handle, error: Option
 pub fn MediaSource_set_live_seekable_range(mut rt: js.Runtime, this: Handle, from: f64, to: f64) fails { js.Throw } {
     let start = "Failed to execute 'setLiveSeekableRange' on 'MediaSource':"
     need_open(mut rt, this, start)?
-    if from < 0.0 || from > to { fail rt.type_error("$start The start value provided ($from) is outside the range [0, $to].") }
+    if from < 0.0 || from > to { fail rt.type_error("$start The start value provided (${js.num.to_text(from)}) is outside the range [0, ${js.num.to_text(to)}].") }
     rt.host.slots.media_source.at[this.ix].live = .Some((from, to))
 }
 pub fn MediaSource_clear_live_seekable_range(mut rt: js.Runtime, this: Handle) fails { js.Throw } {

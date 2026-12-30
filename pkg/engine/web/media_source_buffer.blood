@@ -37,7 +37,7 @@ priv fn buffer_source(mut rt: js.Runtime, b: Handle, start: str) -> Handle fails
     let .Some(ix) = rt.host.slots.source_buffer.at[b.ix].source else { fail dom_error(mut rt, "InvalidStateError", "$start This SourceBuffer has been removed from the parent media source.") }
     Handle { ix }
 }
-priv fn seconds_text(v: f64) -> str { if v.is_nan() { "nan" } else if v == std.f64.INFINITY { "Infinity" } else { "$v" } }
+priv fn seconds_text(v: f64) -> str { if v.is_nan() { "nan" } else { js.num.to_text(v) } }
 priv fn micros_of(v: f64) -> i64 { if v == std.f64.INFINITY { i64.MAX } else { (v * 1.0e6).round().to_i64() } }
 
 pub fn SourceBuffer_mode(rt: js.Runtime, this: Handle) -> AppendMode { if rt.host.slots.source_buffer.at[this.ix].buf.sequence { .Sequence } else { .Segments } }
@@ -52,8 +52,8 @@ pub fn SourceBuffer_set_mode(mut rt: js.Runtime, this: Handle, v: AppendMode) fa
 }
 pub fn SourceBuffer_updating(rt: js.Runtime, this: Handle) -> bool { rt.host.slots.source_buffer.at[this.ix].updating }
 pub fn SourceBuffer_buffered(mut rt: js.Runtime, this: Handle) -> Handle fails { js.Throw } {
-    let s = buffer_source(mut rt, this, "Failed to read the 'buffered' property from 'SourceBuffer':")?
-    let list = rt.host.slots.source_buffer.at[this.ix].buf.spans(mse_ended(rt.host, s.ix)).map({ r => (r.0.to_f64() / 1.0e6, r.1.to_f64() / 1.0e6) })
+    let .Some(s) = rt.host.slots.source_buffer.at[this.ix].source else { fail dom_error(mut rt, "InvalidStateError", "This SourceBuffer has been removed from the parent media source.") }
+    let list = rt.host.slots.source_buffer.at[this.ix].buf.spans(mse_ended(rt.host, s)).map({ r => (r.0.to_f64() / 1.0e6, r.1.to_f64() / 1.0e6) })
     add_time_ranges(mut rt, TimeRanges { list: move list })
 }
 pub fn SourceBuffer_timestamp_offset(rt: js.Runtime, this: Handle) -> f64 { rt.host.slots.source_buffer.at[this.ix].buf.offset.to_f64() / 1.0e6 }
@@ -67,7 +67,7 @@ pub fn SourceBuffer_set_append_window_start(mut rt: js.Runtime, this: Handle, v:
     let start = "Failed to set the 'appendWindowStart' property on 'SourceBuffer':"
     let _ = buffer_free(mut rt, this, start)?
     let end = rt.host.slots.source_buffer.at[this.ix].to
-    if v < 0.0 || v >= end { fail rt.type_error("$start The value provided ($v) is outside the range (0, ${seconds_text(end)}].") }
+    if v < 0.0 || v >= end { fail rt.type_error("$start The value provided (${seconds_text(v)}) is outside the range (0, ${seconds_text(end)}].") }
     rt.host.slots.source_buffer.at[this.ix].from = v
     rt.host.slots.source_buffer.at[this.ix].buf.window_from = micros_of(v)
 }
@@ -77,7 +77,7 @@ pub fn SourceBuffer_set_append_window_end(mut rt: js.Runtime, this: Handle, v: f
     let _ = buffer_free(mut rt, this, start)?
     if v.is_nan() { fail rt.type_error("$start The value provided is not a number.") }
     let from = rt.host.slots.source_buffer.at[this.ix].from
-    if v <= from { fail rt.type_error("$start The value provided ($v) is less than ${if v == from { "or equal to " } else { "" }}the minimum bound ($from).") }
+    if v <= from { fail rt.type_error("$start The value provided (${seconds_text(v)}) is less than ${if v == from { "or equal to " } else { "" }}the minimum bound (${seconds_text(from)}).") }
     rt.host.slots.source_buffer.at[this.ix].to = v
     rt.host.slots.source_buffer.at[this.ix].buf.window_to = micros_of(v)
 }
@@ -140,8 +140,8 @@ pub fn SourceBuffer_remove(mut rt: js.Runtime, this: Handle, from: f64, to: f64)
     let start = "Failed to execute 'remove' on 'SourceBuffer':"
     let s = buffer_free(mut rt, this, start)?
     let d = rt.host.slots.media_source.at[s.ix].duration
-    if d.is_nan() || from < 0.0 || from > d { fail rt.type_error("$start The start provided ($from) is outside the range (0, ${if d.is_nan() { "0" } else { seconds_text(d) }}).") }
-    if to.is_nan() || to <= from { fail rt.type_error("$start The end value provided (${seconds_text(to)}) must be greater than the start value provided ($from).") }
+    if d.is_nan() || from < 0.0 || from > d { fail rt.type_error("$start The start provided (${seconds_text(from)}) is outside the range (0, ${if d.is_nan() { "0" } else { seconds_text(d) }}).") }
+    if to.is_nan() || to <= from { fail rt.type_error("$start The end value provided (${seconds_text(to)}) must be greater than the start value provided (${seconds_text(from)}).") }
     source_reopen(mut rt, s)
     buffer_do(mut rt, this, .Remove(from, to))
 }
@@ -169,11 +169,7 @@ priv fn buffer_work(mut rt: js.Runtime, b: Handle, turn: u32) {
             mse_buffers_open(mut rt, s)
             let end = mse_end(rt.host, ix)
             if end > rt.host.slots.media_source.at[ix].duration { mse_duration(mut rt.host, s, end) }
-            let t = rt.host.page_now()
-            if rt.host.html_api.media[i].ready >= HAVE_CURRENT && t.saturating_sub(rt.host.slots.media_source.at[ix].told) >= 350_000_000 {
-                rt.host.slots.media_source.at[ix].told = t
-                media_event(mut rt.host, i, "progress")
-            }
+            mse_news(mut rt.host, i, ix)
         }
     }
     rt.host.slots.source_buffer.at[b.ix].updating = false
@@ -183,8 +179,8 @@ priv fn buffer_work(mut rt: js.Runtime, b: Handle, turn: u32) {
 }
 priv fn append_failed(mut rt: js.Runtime, b: Handle, s: Handle, why: str) {
     let x: view SourceBuffer = rt.host.slots.source_buffer.at[b.ix]
-    let to = if x.to == std.f64.INFINITY { "inf" } else { "${x.to}" }
-    let text = if why.is_empty() { "RunSegmentParserLoop: stream parsing failed. append_window_start=${x.from} append_window_end=$to" } else { base.own(why) }
+    let to = if x.to == std.f64.INFINITY { "inf" } else { seconds_text(x.to) }
+    let text = if why.is_empty() { "RunSegmentParserLoop: stream parsing failed. append_window_start=${seconds_text(x.from)} append_window_end=$to" } else { base.own(why) }
     rt.host.slots.source_buffer.at[b.ix].updating = false
     rt.host.slots.source_buffer.at[b.ix].buf.reset()
     buffer_tell(mut rt, b, "error")

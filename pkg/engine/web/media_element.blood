@@ -40,7 +40,8 @@ priv enum MediaTask {
     Settle { promises: Vec<js.Root>, name: str, message: str }
 }
 
-priv struct VideoStill { at: f64, next: f64, bm: raster.Bitmap }
+/// `from`: before `at` when the file has nothing earlier.
+priv struct VideoStill { from: f64, at: f64, next: f64, bm: raster.Bitmap }
 
 /// The bytes of one resource: the request that brings them and what has come.
 priv struct MediaFile {
@@ -88,6 +89,8 @@ pub struct HtmlMedia {
     pub height: u32 = 0
     pub paused: bool = true
     pub seeking: bool = false
+    /// It has played to the end, which going there by seeking isn't.
+    priv done: bool = false
     priv sound: bool = false
     /// About how much of the file is sound, by its bit rates.
     priv share: f64 = 0.0
@@ -121,6 +124,7 @@ pub struct HtmlMedia {
     priv stills: Vec<VideoStill> = []
     /// Pictures asked for that haven't come.
     priv asked: u32 = 0
+    priv asked_at: f64 = 0.0
     priv still_token: u32 = 0
     priv picture: Option<u32> = .None
     priv frame_calls: Vec<(u32, js.Root)> = []
@@ -161,6 +165,7 @@ priv fn media_due(mut rt: js.Runtime, handle: u32) {
     if handle & AUDIO_CALL != 0 { audio_due(mut rt, handle); return }
     if handle & MEDIA_CLICK != 0 { player_due(mut rt, handle & 0x0fff_ffff); return }
     if handle & STREAM_CALL != 0 { stream_due(mut rt, handle); return }
+    if handle & MEDIA_NEWS != 0 { mse_news_due(mut rt.host, handle & 0x07ff_ffff); return }
     let i = handle
     if i >= rt.host.html_api.media.len() || rt.host.html_api.media[i].tasks.is_empty() { return }
     let (generation, task) = rt.host.html_api.media[i].tasks.remove(0) catch { NotFound {} => return }
@@ -266,7 +271,7 @@ priv fn media_tick(mut rt: js.Runtime, i: u32) {
             rt.host.html_api.media[i].file.told = now_ms
             media_event(mut rt.host, i, "timeupdate")
         }
-        if media_ended(rt.host, i) || rt.host.html_api.media[i].duration.is_finite() && t >= rt.host.html_api.media[i].duration { media_finish(mut rt.host, i) }
+        if rt.host.html_api.media[i].duration.is_finite() && t >= rt.host.html_api.media[i].duration { media_finish(mut rt.host, i) }
         else if source is .Some(k) {
             mse_shape(mut rt.host, i)
             if mse_state(rt.host, i, k) < HAVE_FUTURE { set_ready(mut rt.host, i, HAVE_CURRENT) }
@@ -281,13 +286,14 @@ priv fn media_tick(mut rt: js.Runtime, i: u32) {
 
 priv fn media_ended(h: Host, i: u32) -> bool {
     let m: view HtmlMedia = h.html_api.media[i]
-    m.ready >= HAVE_METADATA && m.duration.is_finite() && !m.seeking && media_time(h, i) >= m.duration && m.duration > 0.0
+    m.done && m.duration.is_finite() && media_time(h, i) >= m.duration
 }
 
 priv fn media_finish(mut h: Host, i: u32) {
     let n = h.html_api.media[i].node
     media_stop(mut h, i)
     if has_html(h.doc, n, "loop") { media_seek(mut h, i, 0.0); return }
+    h.html_api.media[i].done = true
     media_event(mut h, i, "timeupdate")
     if !h.html_api.media[i].paused {
         h.html_api.media[i].paused = true
@@ -326,7 +332,7 @@ priv fn media_load(mut h: Host, i: u32) {
     }
     forget_error(mut h, i)
     edit_media(mut h, i) { mut m =>
-        m.network = EMPTY; m.ready = HAVE_NOTHING; m.seeking = false; m.time = 0.0; m.start_at = 0.0; m.duration = std.f64.NAN
+        m.network = EMPTY; m.ready = HAVE_NOTHING; m.seeking = false; m.done = false; m.time = 0.0; m.start_at = 0.0; m.duration = std.f64.NAN
         m.width = 0; m.height = 0; m.played = []; m.url = ""; m.rate = m.default_rate; m.autoplaying = true; m.heard_data = false
         m.dry = NEVER; m.probe = 0; m.stills = []; m.asked = 0; m.last_shown = 0.0 - 1.0; m.gone = 0.0; m.deferred = false; m.sound = false; m.fps = 0.0; m.fed = MediaFeed {}; m.seen = 0
     }
@@ -789,6 +795,7 @@ priv fn media_seek(mut h: Host, i: u32, to: f64) {
     h.html_api.media[i].time = std.f64.max(range.0, std.f64.min(to, range.1))
     h.html_api.media[i].dry = NEVER
     h.html_api.media[i].seeking = true
+    h.html_api.media[i].done = false
     h.html_api.media[i].ready = HAVE_METADATA
     h.html_api.media[i].last_shown = 0.0 - 1.0
     media_event(mut h, i, "seeking")
@@ -805,6 +812,7 @@ priv fn ask_stills(mut h: Host, i: u32, token: u32, at: f64, count: u32) {
     b.push_u32_le(count)
     h.html_api.media[i].still_token = token
     h.html_api.media[i].asked = count
+    h.html_api.media[i].asked_at = at
     wire_send(mut h, move b)
 }
 priv fn take_still(mut h: Host, i: u32, token: u32, mut w: WireIn) {
@@ -823,14 +831,15 @@ priv fn take_still(mut h: Host, i: u32, token: u32, mut w: WireIn) {
     let kept: Vec<VideoStill> = []
     for s in move old { if s.next == at { kept.push(move s) } else if s.at < at && s.next <= at { kept.push(move s) } }
     if kept.len() > 3 { let _ = try kept.remove(0) }
-    kept.push(VideoStill { at, next, bm: raster.Bitmap { w: width, h: height, px: move px } })
+    kept.push(VideoStill { from: std.f64.min(at, h.html_api.media[i].asked_at), at, next, bm: raster.Bitmap { w: width, h: height, px: move px } })
     h.html_api.media[i].stills = move kept
+    h.html_api.media[i].asked_at = next
 }
 /// The decoded picture that shows at `t`.
 priv fn still_at(h: Host, i: u32, t: f64) -> Option<u64> {
     let list: view Vec<VideoStill> = h.html_api.media[i].stills
     for k in 0..list.len() {
-        if t < list[k].next - 1.0e-4 && (list[k].at <= t + 1.0e-4 || list[k].at < 0.05 && t <= list[k].at) { return .Some(k) }
+        if t < list[k].next - 1.0e-4 && list[k].from <= t + 1.0e-4 { return .Some(k) }
     }
     .None
 }
@@ -1121,7 +1130,7 @@ pub fn HTMLMediaElement_volume(mut rt: js.Runtime, this: base.NodeId) -> f64 {
     rt.host.html_api.media[i].volume
 }
 pub fn HTMLMediaElement_set_volume(mut rt: js.Runtime, this: base.NodeId, value: f64) fails { js.Throw } {
-    if value < 0.0 || value > 1.0 { fail dom_error(mut rt, "IndexSizeError", "Failed to set the 'volume' property on 'HTMLMediaElement': The volume provided ($value) is outside the range [0, 1].") }
+    if value < 0.0 || value > 1.0 { fail dom_error(mut rt, "IndexSizeError", "Failed to set the 'volume' property on 'HTMLMediaElement': The volume provided (${js.num.to_text(value)}) is outside the range [0, 1].") }
     let i = media_ix(mut rt.host, this)
     if rt.host.html_api.media[i].volume != value {
         rt.host.html_api.media[i].volume = value
