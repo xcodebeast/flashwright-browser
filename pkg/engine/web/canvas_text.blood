@@ -357,17 +357,67 @@ priv fn cv_typeset(mut rt: js.Runtime, r: Ref, value: str, bitmaps: bool, use: T
     out
 }
 
+/// Flashwright: a text shaped before, by `cv_text_key`, and the fonts of that time. Empty while it's being drawn.
+priv struct KnownText { version: u64, doc: u32, runs: Vec<(fonts.Run,f32)>, metrics: TextMetrics, x: f32 }
+
+/// Flashwright: everything that decides what a text looks like, but the fonts.
+priv fn cv_text_key(rt: js.Runtime, r: Ref, env: TypeEnv, text: str, use: TextUse) -> str {
+    let t: view CanvasType = cv(rt,r).state.text
+    let key = if use is .Measure { "m" } else { "d" }
+    key.push(if env.rtl { "r" } else { "l" })
+    key.push(t.align.text())
+    key.push(t.baseline.text())
+    key.push(t.direction.text())
+    if !(t.kern is .Auto && t.caps is .Normal && t.stretch is .Normal && t.rendering is .Auto) {
+        key.push("${t.kern.text()} ${t.caps.text()} ${t.stretch.text()} ${t.rendering.text()}")
+    }
+    if t.letter != "0px" || t.word != "0px" {
+        let v = rt.host.view.size
+        key.push("${t.letter} ${t.word} ${env.root} ${v.w} ${v.h}")
+    }
+    key.push("\n")
+    if t.lang != "inherit" { key.push(t.lang) }
+    key.push("\n")
+    key.push(t.font)
+    key.push("\n")
+    key.push(text)
+    key
+}
+
+/// Flashwright: `cv_typeset` for text that may have been shaped before. `cv_put_back` wants the result again.
+priv fn cv_known(mut rt: js.Runtime, r: Ref, value: str, use: TextUse) -> (str, KnownText) {
+    let env = cv_env(mut rt,r)
+    rt.host.fonts_ready()
+    register_faces(mut rt.host)
+    let key = if value.len() <= 256 { cv_text_key(rt,r,env,value,use) } else { "" }
+    let doc = rt.host.at
+    if !key.is_empty() && rt.host.canvases.texts.remove(key) is .Some(k) {
+        if k.version == rt.host.db.version && k.doc == doc { return (move key,move k) }
+    }
+    let s = cv_typeset(mut rt,r,value,use is .Measure,use)
+    (move key,KnownText { version: rt.host.db.version, doc, runs: move s.runs, metrics: s.metrics, x: s.x })
+}
+
+priv fn cv_put_back(mut rt: js.Runtime, move key: str, move k: KnownText) {
+    if key.is_empty() { return }
+    if rt.host.canvases.texts.len() >= 4096 { rt.host.canvases.texts.clear() }
+    rt.host.canvases.texts.insert(move key,move k)
+}
+
 pub fn CanvasText_measure_text(mut rt: js.Runtime, this: Ref, text: str) -> Handle {
-    let result = cv_typeset(mut rt,this,text,true,.Measure)
-    add_text_metrics(mut rt,move result.metrics)
+    let (key,known) = cv_known(mut rt,this,text,.Measure)
+    let metrics = known.metrics
+    cv_put_back(mut rt,move key,move known)
+    add_text_metrics(mut rt,move metrics)
 }
 
 priv fn cv_text(mut rt: js.Runtime, r: Ref, text: str, x: f64, y: f64, max_width: Option<f64>, stroke: bool) {
     if !x.is_finite() || !y.is_finite() || text.is_empty() { return }
     if max_width is .Some(v) && (!v.is_finite() || v <= 0.0) { return }
     if !stroke && max_width.is_none() && cv_plain(rt,r) {
-        let result = cv_typeset(mut rt,r,text,false,.Letters)
-        cv_letters(mut rt,r,result.runs,x.to_f32()+result.x,y.to_f32()+result.metrics.baseline)
+        let (key,known) = cv_known(mut rt,r,text,.Letters)
+        cv_letters(mut rt,r,known.runs,x.to_f32()+known.x,y.to_f32()+known.metrics.baseline)
+        cv_put_back(mut rt,move key,move known)
         return
     }
     let result = cv_typeset(mut rt,r,text,!stroke,.Outlines)
