@@ -58,6 +58,8 @@ priv struct Painter {
     /// Drawing the mask for `background-clip: text`: text only, all of it black.
     text_mask: bool
     lcd: bool = false
+    /// Flashwright: which text is grey although `lcd` is on.
+    text_layers: TextLayers = TextLayers {}
 }
 
 /// Boxes nested deeper than this aren't painted, so a hostile page can't run the stack out.
@@ -156,6 +158,11 @@ pub fn render_jobs(mut cache:Cache,tree:layout.Tree,doc:dom.Document,styles:css.
         cull: rect(0.0, 0.0, w.to_f32(), h.to_f32()), states: [], depth: 0, text_mask: false, lcd:o.lcd && o.backdrop.a == 255
     }
     concat(mut p, scaling(scale, scale).mul(translate(0.0 - sane(o.clip.x), 0.0 - sane(o.clip.y))))
+    if p.lcd {
+        let bare = o.dark && !scene.dark_canvas && (scene.canvas_bg == NONE || !has_background(style(v,scene.canvas_bg)))
+        p.text_layers = plan_text_layers(v,scale >= 1.5 || o.mobile,bare)
+        if !p.text_layers.items.is_empty() && p.text_layers.items[0] { p.lcd = false }
+    }
     let page = p.cull
     if parallel && !images.items.is_empty() {
         let jobs = plan_decodes(p.cache,v,page)
@@ -268,6 +275,8 @@ priv fn paint_item(mut p: Painter, mut db: fonts.FontDb, v: View, ix: u32, base_
     if p.depth >= MAX_DEPTH { return }
     p.depth += 1
     let b = v.scene.items[ix].box
+    let striped = p.lcd
+    if ix.to_u64() < p.text_layers.items.len() { p.lcd = !p.text_layers.items[ix] }
     if v.scene.items[ix].changes_canvas {
         let depth = v.scene.spatial.lookup(ix)
         if depth is .Some(group) && group.preserve {
@@ -288,6 +297,7 @@ priv fn paint_item(mut p: Painter, mut db: fonts.FontDb, v: View, ix: u32, base_
     } else {
         paint_item_body(mut p, mut db, v, ix, base_box, true)
     }
+    p.lcd = striped
     p.depth -= 1
 }
 
@@ -344,6 +354,11 @@ priv fn paint_plane(mut p: Painter, mut db: fonts.FontDb, v: View, ix: u32,r:bas
         clip_rect(mut p,grow(reach,2.0))
     }
     if !s.backdrop_filters.is_empty() && v.css.texts[s.text].visibility is .Visible { backdrop(mut p, v, s, r) }
+    // Flashwright: text in a group that's just translucent keeps its subpixels.
+    let under: Option<Under> = .None
+    if p.lcd && !p.c.record && group && s.opacity < 1.0 && s.blend == 0 && !masked && s.filters.is_empty() &&
+        !v.scene.items[ix].blend_backdrop && !p.text_mask && p.c.canvas.direct_clip().is_some() { under = .Some(keep_under(mut p.c.canvas)) }
+    if under.is_some() { group = false }
     if group { p.c.push_layer(s.opacity, blend_mode(s.blend), []) }
     let filtered = s.filters.len() > 0
     let cull = p.cull
@@ -360,6 +375,7 @@ priv fn paint_plane(mut p: Painter, mut db: fonts.FontDb, v: View, ix: u32,r:bas
         mask_box(mut p, mut db, v, b, s, r)
     }
     if group { p.c.pop_layer() }
+    if under is .Some(u) { mix_under(mut p.c.canvas,u,s.opacity) }
 }
 
 /// Everything an item paints, in the order of CSS 2.1 appendix E. `chain` is false when the canvas
@@ -404,6 +420,8 @@ priv enum Phase { Blocks, Floats, Foreground, Outlines }
 
 /// The content of `b`, clipped by its `overflow`, without its own background and outline.
 priv fn paint_inside(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32) {
+    let striped = p.lcd
+    if p.text_layers.ports.lookup(b) is .Some(grey) { p.lcd = !grey }
     let clip = clips(v, b)
     if clip {
         save(mut p)
@@ -420,6 +438,7 @@ priv fn paint_inside(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32) {
         walk(mut p, mut db, v, b, .Outlines)
     }
     if clip { restore(mut p) }
+    p.lcd = striped
 }
 
 /// A float, inline-block or flex item: painted as if it were a stacking context, except that items
@@ -464,9 +483,11 @@ priv fn walk(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32, phase: Phase
 priv fn walk_block(mut p: Painter, mut db: fonts.FontDb, v: View, c: u32, phase: Phase) {
     if phase is .Blocks { paint_decor(mut p, mut db, v, c) }
     let clip = clips(v, c)
+    let striped = p.lcd
     if clip {
         save(mut p)
         clip_box(mut p, overflow_box(v, c))
+        if p.text_layers.ports.lookup(c) is .Some(grey) { p.lcd = !grey }
     }
     if phase is .Foreground {
         if v.tree.boxes[c].kind is .Replaced { paint_replaced(mut p, mut db, v, c) }
@@ -475,7 +496,7 @@ priv fn walk_block(mut p: Painter, mut db: fonts.FontDb, v: View, c: u32, phase:
     }
     if v.tree.boxes[c].first != NONE { walk(mut p, mut db, v, c, phase) }
     if phase is .Blocks && v.tree.boxes[c].kind is .Table { paint_collapsed(mut p, v, c) }
-    if clip { restore(mut p) }
+    if clip { restore(mut p); p.lcd = striped }
     if phase is .Outlines { paint_outline(mut p, v, c) }
 }
 
