@@ -1,7 +1,7 @@
 // Compares static pages, rendered by the probe (tests/looks/probe), with Chromium, in seconds and without the whole browser.
 // node quick.mjs OUT FLASHWRIGHT_CHECKOUT PROBE [--only REGEX] [--dsf N] [--mobile]
 // The pages: those of cases.mjs after their scripts ran, with their styles written into the page, and the small ones of snippets.mjs.
-// Web fonts, pictures and the focus are left out, so Chromium renders the same page without them. Results go to OUT/quick, for crop.mjs too.
+// Pictures and the focus are left out, so Chromium renders the same page without them. Results go to OUT/quick, for crop.mjs too.
 import { fork } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -25,7 +25,10 @@ for (const p of list) {
   const made = join(refs, p.name + '.key'), key = [dsf, mobile, process.env.FONTCONFIG_FILE, p.html].join('\n');
   if (existsSync(made) && readFileSync(made, 'utf8') === key) continue;
   browser ??= await chromium.launch({ channel: 'chromium-headless-shell' });
-  page ??= await (await browser.newContext({ deviceScaleFactor: dsf, isMobile: mobile, javaScriptEnabled: false })).newPage();
+  if (!page) {
+    page = await (await browser.newContext({ deviceScaleFactor: dsf, isMobile: mobile, javaScriptEnabled: false })).newPage();
+    await page.route('http://fonts/**', r => r.fulfill({ path: join(out, 'www', new URL(r.request().url()).pathname), headers: { 'access-control-allow-origin': '*' } }));
+  }
   await page.setViewportSize({ width: p.w, height: p.h });
   await page.setContent(p.html);
   writeFileSync(join(refs, p.name + '.png'), await page.screenshot({ scale: 'device' }));

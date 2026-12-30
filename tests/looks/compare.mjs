@@ -11,7 +11,7 @@ const { getComparator, PNG } = createRequire(import.meta.url)(join(out, 'compara
 for (let i = 0; i < list.length; i += 6) {
   const file = join(dir, 'list' + k);
   writeFileSync(file, list.slice(i, i + 6).map(p => [join(dir, p.name + '.html'), join(dir, p.name + '.png'), p.w, p.h, dsf, mobile ? 'mobile' : ''].join('\t')).join('\n'));
-  execFileSync(probe, [file], { stdio: 'inherit' });
+  execFileSync(probe, [file, join(out, 'www')], { stdio: 'inherit' });
 }
 function look(p) {
   const a = readFileSync(join(refs, p.name + '.png')), b = readFileSync(join(dir, p.name + '.png'));
