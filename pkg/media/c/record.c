@@ -111,20 +111,36 @@ typedef struct Recording {
     int w, h;
     int64_t sound_ms_x48; // samples written, at 48 kHz
     double now;
-    bool header, key_seen;
+    bool header, key_seen, parts; // parts: the page gets the file bit by bit
     Out chunk;
+    size_t given, at; // bytes of the file the page has, and where in `chunk` the next go
 } Recording;
 struct Recorders { Port *port; Recording *list; };
 
 Recorders *recorders_new(Port *port) { Recorders *r = calloc(1, sizeof *r); if (!r) abort(); r->port = port; return r; }
 
-static int write_chunk(void *to, const uint8_t *p, int n) { out_bytes(&((Recording *)to)->chunk, p, n); return n; }
+static int write_chunk(void *to, const uint8_t *p, int n) {
+    Recording *r = to;
+    if (r->at + n > r->chunk.len) out_room(&r->chunk, r->at + n - r->chunk.len);
+    memcpy(r->chunk.p + r->at, p, n);
+    r->at += n;
+    return n;
+}
+// Until the page has got a part, the length can still be written at the start.
+static int64_t seek_chunk(void *to, int64_t offset, int whence) {
+    Recording *r = to;
+    if (whence & AVSEEK_SIZE) return r->given + r->chunk.len;
+    if ((whence & ~AVSEEK_FORCE) == SEEK_CUR) offset += r->given + r->at; else if ((whence & ~AVSEEK_FORCE) == SEEK_END) offset += r->given + r->chunk.len;
+    if (offset < (int64_t)r->given || offset > (int64_t)(r->given + r->chunk.len)) return AVERROR(EINVAL);
+    r->at = offset - r->given;
+    return offset;
+}
 static bool start(Recording *r, int w, int h) {
     if (r->header) return true;
     if (avformat_alloc_output_context2(&r->fmt, NULL, "webm", NULL) < 0) return false;
     uint8_t *buffer = av_malloc(32768);
-    r->io = avio_alloc_context(buffer, 32768, 1, r, NULL, write_chunk, NULL);
-    r->io->seekable = 0;
+    r->io = avio_alloc_context(buffer, 32768, 1, r, NULL, write_chunk, seek_chunk);
+    r->io->seekable = r->parts ? 0 : AVIO_SEEKABLE_NORMAL;
     r->fmt->pb = r->io;
     r->fmt->flags |= AVFMT_FLAG_FLUSH_PACKETS;
     if (r->audio) {
@@ -147,10 +163,9 @@ static bool start(Recording *r, int w, int h) {
         s->codecpar->width = w; s->codecpar->height = h;
     }
     AVDictionary *o = NULL;
-    av_dict_set(&o, "live", "1", 0);
-    int e = avformat_write_header(r->fmt, &o);
+    if (r->parts) av_dict_set(&o, "live", "1", 0);
+    r->header = avformat_write_header(r->fmt, &o) >= 0;
     av_dict_free(&o);
-    r->header = e >= 0;
     return r->header;
 }
 static void write_packet(Recording *r, int stream, const uint8_t *data, size_t len, double ms, bool key) {
@@ -216,11 +231,13 @@ void recorders_message(Recorders *c, uint8_t op, uint32_t id, In in) {
     } else if (op == IN_REC_FLUSH) {
         uint32_t token = in_u32(&in);
         bool last = in_u8(&in);
-        if (last) end(r); else if (r->header) { av_write_frame(r->fmt, NULL); avio_flush(r->io); }
+        if (last) { if (r->audio && !r->video) start(r, 0, 0); end(r); }
+        else { r->parts = true; if (r->header) { av_write_frame(r->fmt, NULL); avio_flush(r->io); r->io->seekable = 0; } }
         Out o; out_begin(&o, OUT_REC_DATA, id);
         out_u32(&o, token);
         out_bytes(&o, r->chunk.p, r->chunk.len);
-        r->chunk.len = 0;
+        r->given += r->chunk.len;
+        r->chunk.len = r->at = 0;
         out_send(c->port, &o);
     } else if (op == IN_REC_CLOSE) { *at = r->next; drop(r); }
 }

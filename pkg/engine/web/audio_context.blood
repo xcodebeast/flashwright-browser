@@ -7,6 +7,9 @@ priv const NO_OWNER: Handle = Handle { ix: NO_SLOT }
 /// In the handle of a `.Media` callback: it is for a context, and it is its clock.
 priv const AUDIO_CALL: u32 = 0x4000_0000
 priv const AUDIO_TICK: u32 = 0x2000_0000
+/// What Chromium plays to on a machine without a sound card: samples a second, and how many it takes at a time.
+priv const CARD_RATE: f64 = 44100.0
+priv const CARD_BLOCK: f64 = 441.0
 priv const FLOAT_MAX: f64 = 3.4028234663852886e38
 /// After a longer silence only this much of the past is worked out, in seconds.
 priv const AUDIO_PAST: f64 = 1.0
@@ -25,6 +28,8 @@ pub struct BaseAudioContext {
     pub channels: u32 = 2
     pub length: u32 = 0
     pub sink: js.Value = js.EMPTY_STRING
+    /// How many samples of `CARD_RATE` are taken at a time.
+    priv block: f64 = 441.0
     /// The page's time at which frame `base` was current; 0 when the clock stands.
     priv since: u64 = 0
     priv base: u64 = 0
@@ -70,16 +75,19 @@ pub fn BaseAudioContext.trace(c: BaseAudioContext, mut m: Trace) {
     for n in c.names { m.value(n.make) }
 }
 
-priv fn audio_block(rate: f64) -> u64 { std.num.max((2048.0 * rate / 48000.0 / 128.0).to_u64(), 1) * 128 }
+priv fn audio_block(hint: Option<LatencyHint>, rate: f64) -> f64 {
+    let block = if hint is .Some(.Double(s)) { std.f64.min(std.f64.max(std.f64.ceil(s * CARD_RATE / 128.0), 1.0), 64.0) * 128.0 }
+        else if hint is .Some(.AudioContextLatencyCategory(.Playback)) { 1024.0 } else { CARD_BLOCK }
+    std.f64.max(block, 128.0 * CARD_RATE / rate)
+}
 
-/// The frame a context is at now. It goes in steps, like a sound card that asks for a block at a time.
+/// The frame a context is at now. It goes in steps, like a sound card that takes a block at a time.
 priv fn audio_now(h: Host, c: Handle) -> u64 {
     let x: view BaseAudioContext = h.slots.base_audio_context.at[c.ix]
     if x.offline { return x.graph.frame }
     if x.since == 0 { return x.base }
-    let block = audio_block(x.graph.rate)
-    let frames = (h.page_now().saturating_sub(x.since).to_f64() / 1.0e9 * x.graph.rate).to_u64()
-    x.base + frames / block * block
+    let blocks = std.f64.floor(h.page_now().saturating_sub(x.since).to_f64() / 1.0e9 * CARD_RATE / x.block)
+    x.base + std.f64.ceil(blocks * x.block * x.graph.rate / CARD_RATE / 128.0).to_u64() * 128
 }
 priv fn audio_time(h: Host, c: Handle) -> f64 { audio_now(h, c).to_f64() / h.slots.base_audio_context.at[c.ix].graph.rate }
 
@@ -161,12 +169,11 @@ priv fn audio_plan(mut rt: js.Runtime, c: Handle) {
     if x.offline { return }
     let at: u64 = 0
     if x.since != 0 && !x.busy.is_empty() {
-        let block = audio_block(x.graph.rate)
-        let due: Option<u64> = if audio_scripted(rt.host, c) { .Some(audio_now(rt.host, c) + block) } else { x.graph.ends() }
-        if due is .Some(f) {
-            let blocks = (f.saturating_sub(x.base) + block - 1) / block
-            at = x.since + ((blocks * block).to_f64() / x.graph.rate * 1.0e9).to_u64() + 50_000
-        }
+        let long = x.block / CARD_RATE * 1.0e9
+        let blocks: Option<f64> = if audio_scripted(rt.host, c) { .Some(std.f64.floor(rt.host.page_now().saturating_sub(x.since).to_f64() / long) + 1.0) }
+            else if x.graph.ends() is .Some(f) { .Some(if f <= x.base { 0.0 } else { std.f64.floor(((f - x.base - 1) / 128 * 128).to_f64() / x.graph.rate * 1.0e9 / long) + 1.0 }) }
+            else { .None }
+        if blocks is .Some(n) { at = x.since + (n * long).to_u64() + 50_000 }
     }
     let keep = !x.busy.is_empty() && !(x.state is .Closed)
     if keep && x.root is .None {
@@ -258,12 +265,12 @@ priv fn check_rate(mut rt: js.Runtime, rate: f64, what: str) fails { js.Throw } 
 }
 
 pub fn AudioContext_new(mut rt: js.Runtime, opts: AudioContextOptions) -> Handle fails { js.Throw } {
-    let rate = (opts.sample_rate ?? 48000.0).to_f64()
+    let rate = if opts.sample_rate is .Some(r) { r.to_f64() } else { CARD_RATE }
     check_rate(mut rt, rate, "Failed to construct 'AudioContext': The hardware sample rate provided")?
     let free = rt.host.html_api.ever_active
     let since = if free { rt.host.page_now() } else { 0 }
     let state: AudioContextState = if free { .Running } else { .Suspended }
-    let c = new_context(mut rt, BaseAudioContext { graph: audio.Graph { rate }, state, since, locked: !free }, CLS_AUDIO_CONTEXT)
+    let c = new_context(mut rt, BaseAudioContext { graph: audio.Graph { rate }, state, since, block: audio_block(opts.latency_hint, rate), locked: !free }, CLS_AUDIO_CONTEXT)
     if !opts.sink_id.is_undefined() { rt.host.slots.base_audio_context.at[c.ix].sink = opts.sink_id }
     if free { audio_task(mut rt.host, c, .Event("statechange")) }
     c
@@ -276,8 +283,9 @@ priv fn audio_unlock(mut rt: js.Runtime, c: Handle) {
     for root in std.mem.take(mut rt.host.slots.base_audio_context.at[c.ix].waiting) { audio_task(mut rt.host, c, .Settle(root)) }
 }
 pub fn AudioContext_base_latency(rt: js.Runtime, this: Handle) -> f64 {
-    let rate = rt.host.slots.base_audio_context.at[this.ix].graph.rate
-    audio_block(rate).to_f64() / rate
+    let x: view BaseAudioContext = rt.host.slots.base_audio_context.at[this.ix]
+    let frames = x.block * x.graph.rate / CARD_RATE
+    if x.graph.rate == CARD_RATE || frames <= 128.0 { frames / x.graph.rate } else { std.f64.floor(frames + 1.0) / x.graph.rate }
 }
 pub fn AudioContext_output_latency() -> f64 { 0.0 }
 pub fn AudioContext_sink_id(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.base_audio_context.at[this.ix].sink }

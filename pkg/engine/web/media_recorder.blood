@@ -4,6 +4,8 @@ namespace web
 pub struct MediaRecorder {
     priv stream: js.Value = js.NULL
     priv mime: str = ""
+    /// What `mimeType` says once the recording has begun, which is a moment after `start()`.
+    priv begins: Option<str> = .None
     priv state: RecordingState = .Inactive
     priv bits_audio: u32 = 128_000
     priv bits_video: u32 = 2_500_000
@@ -88,9 +90,10 @@ pub fn MediaRecorder_start(mut rt: js.Runtime, this: Handle, slice: Option<u32>)
         if rt.host.slots.media_stream_track.at[t.ix].picture { if pictures && eye is .None { eye = .Some(t.ix) } } else if ear is .None { ear = .Some(t.ix) }
     }
     if ear is .None && eye is .None { fail dom_error(mut rt, "NotSupportedError", "Failed to execute 'start' on 'MediaRecorder': The MediaRecorder cannot start because there are no audio or video tracks available.") }
+    let begins = mime.clone()
     if !mime.contains("codecs=") {
         let codecs = if eye is .None { "opus" } else if ear is .None { "vp8" } else { "vp8,opus" }
-        rt.host.slots.media_recorder.at[this.ix].mime = "${if eye is .None && !mime.starts_with("video") { "audio" } else { "video" }}/webm;codecs=$codecs"
+        begins = "${if eye is .None && !mime.starts_with("video") { "audio" } else { "video" }}/webm;codecs=$codecs"
     }
     let tracks: Vec<js.Value> = []
     if ear is .Some(t) { tracks.push(wrap_media_stream_track(mut rt, Handle { ix: t })) }
@@ -110,13 +113,11 @@ pub fn MediaRecorder_start(mut rt: js.Runtime, this: Handle, slice: Option<u32>)
     b.push_u32_le(r.bits_video)
     wire_send(mut rt.host, move b)
     edit_recorder(mut rt.host, this) { mut r =>
-        r.state = .Recording; r.wire = wire; r.ear = ear; r.eye = eye; r.tracks = tracks.clone(); r.at = at; r.seen = 0; r.gone = 0; r.since = clock
+        r.state = .Recording; r.begins = .Some(begins); r.wire = wire; r.ear = ear; r.eye = eye; r.tracks = tracks.clone(); r.at = at; r.seen = 0; r.gone = 0; r.since = clock
         r.slice = (slice ?? 0).to_u64() * 1_000_000; r.cut = clock; r.ending = false; r.root = .Some(root)
     }
     let doc = rt.host.at
     rt.host.html_api.streams.recorders.push((doc, this))
-    recorder_event(mut rt, this, "start")
-    recorder_go(mut rt, this, RECORD_LAG)
     stream_clock(mut rt.host)
 }
 priv fn edit_recorder(mut h: Host, r: Handle, f: (mut MediaRecorder) -> ()) { f(mut h.slots.media_recorder.at[r.ix]) }
@@ -124,6 +125,10 @@ priv fn edit_recorder(mut h: Host, r: Handle, f: (mut MediaRecorder) -> ()) { f(
 /// Hand over what the tracks have given since the last time.
 priv fn recorder_go(mut rt: js.Runtime, r: Handle, lag: u64) {
     if !(rt.host.slots.media_recorder.at[r.ix].state is .Recording) { return }
+    if std.mem.take(mut rt.host.slots.media_recorder.at[r.ix].begins) is .Some(mime) {
+        rt.host.slots.media_recorder.at[r.ix].mime = mime
+        recorder_event(mut rt, r, "start")
+    }
     let wire = rt.host.slots.media_recorder.at[r.ix].wire
     let from = rt.host.slots.media_recorder.at[r.ix].at
     let to = stream_now(rt.host).saturating_sub(lag)

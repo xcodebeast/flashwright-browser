@@ -63,6 +63,8 @@ pub struct RTCPeerConnection {
 
     priv lines: Vec<js.Value> = []
     priv mids: u32 = 0
+    /// The last offer made, and `mids` and `version` before it.
+    priv offered: Option<(str, u32, u64)> = .None
     priv tracks: u32 = 0
     /// There is, or should be, a line for data channels.
     priv data: bool = false
@@ -264,7 +266,13 @@ priv fn call_run(mut rt: js.Runtime, c: Handle) {
     }
     let job = rt.host.slots.rtc_peer_connection.at[c.ix].jobs.remove(0) catch { NotFound {} => return }
     let result: Result<js.Value, js.Throw> = try { match job.op {
-        .Offer => { let text = make_offer(mut rt, c); describe(mut rt, "offer", text) }
+        .Offer => {
+            let x: view RTCPeerConnection = rt.host.slots.rtc_peer_connection.at[c.ix]
+            let (mids, version) = (x.mids, x.version)
+            let text = make_offer(mut rt, c)
+            rt.host.slots.rtc_peer_connection.at[c.ix].offered = .Some((text.clone(), mids, version))
+            describe(mut rt, "offer", text)
+        }
         .Answer => { let text = make_answer(mut rt, c)?; describe(mut rt, "answer", text) }
         .Local { kind, text } => { set_local(mut rt, c, kind, text)?; js.UNDEFINED }
         .Remote { kind, text } => { set_remote(mut rt, c, kind, text)?; js.UNDEFINED }
@@ -447,6 +455,19 @@ priv fn make_offer(mut rt: js.Runtime, c: Handle) -> str {
     }
     finish(mut rt, c, move out)
 }
+/// The offer for `setLocalDescription()`: the one the page was given last, if the connection would still make the same.
+priv fn same_offer(mut rt: js.Runtime, c: Handle) -> str {
+    if rt.host.slots.rtc_peer_connection.at[c.ix].offered.clone() is .Some((text, mids, version)) {
+        let x: view RTCPeerConnection = rt.host.slots.rtc_peer_connection.at[c.ix]
+        let (mids_now, version_now) = (x.mids, x.version)
+        rt.host.slots.rtc_peer_connection.at[c.ix].mids = mids
+        rt.host.slots.rtc_peer_connection.at[c.ix].version = version
+        if make_offer(mut rt, c) == text { return text }
+        rt.host.slots.rtc_peer_connection.at[c.ix].mids = mids_now
+        rt.host.slots.rtc_peer_connection.at[c.ix].version = version_now
+    }
+    make_offer(mut rt, c)
+}
 priv fn section_mid(rt: js.Runtime, c: Handle, k: u32) -> str {
     let x: view RTCPeerConnection = rt.host.slots.rtc_peer_connection.at[c.ix]
     if x.local_now is .Some(d) && k.to_u64() < d.desc.sections.len() { return d.desc.sections[k].mid.clone() }
@@ -539,7 +560,7 @@ priv fn set_local(mut rt: js.Runtime, c: Handle, kind: Option<RTCSdpType>, given
     }
     if (kind is .Offer) != as_offer { fail wrong_state(mut rt, what) }
     let text = base.own(given)
-    if text.is_empty() { text = if kind is .Offer { make_offer(mut rt, c) } else { make_answer(mut rt, c)? } }
+    if text.is_empty() { text = if kind is .Offer { same_offer(mut rt, c) } else { make_answer(mut rt, c)? } }
     let desc = read_sdp(mut rt, text, what)?
     for k in 0u32..desc.sections.len().to_u32() {
         let s: view sdp.Section = desc.sections[k]

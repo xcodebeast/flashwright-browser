@@ -41,7 +41,7 @@ typedef struct { uint16_t seq, len; bool filled; uint8_t *data; } Slot;
 typedef struct Channel {
     struct Channel *next;
     uint16_t stream;
-    bool open, closing, ordered;
+    bool agreed, closing, ordered; // agreed: the other side knows it, so it may skip the order
     int kind; // 0 reliable, 1 retransmits, 2 lifetime
     uint32_t limit;
     Item *first, *last; // waiting for room, or for the association
@@ -480,7 +480,7 @@ static int sctp_send(Call *c, uint16_t stream, uint32_t ppid, const void *p, siz
     struct sctp_sendv_spa spa = {0};
     spa.sendv_flags = SCTP_SEND_SNDINFO_VALID;
     spa.sendv_sndinfo.snd_sid = stream; spa.sendv_sndinfo.snd_ppid = htonl(ppid); spa.sendv_sndinfo.snd_flags = SCTP_EOR;
-    if (ch && ch->open) {
+    if (ch && ch->agreed) {
         if (!ch->ordered) spa.sendv_sndinfo.snd_flags |= SCTP_UNORDERED;
         if (ch->kind) {
             spa.sendv_flags |= SCTP_SEND_PRINFO_VALID;
@@ -529,13 +529,13 @@ static void channel_gone(Call *c, uint16_t stream) {
     }
 }
 static void dcep(Call *c, uint16_t stream, const uint8_t *p, size_t n) {
-    if (n && p[0] == 2) { Channel *h = channel(c, stream); if (h && !h->open) { h->open = true; tell(c, OUT_DC_OPEN, stream); } return; }
+    if (n && p[0] == 2) { Channel *h = channel(c, stream); if (h) h->agreed = true; return; }
     if (n < 12 || p[0] != 3 || channel(c, stream)) return;
     size_t label = get16(p + 8), protocol = get16(p + 10);
     if (12 + label + protocol > n) return;
     Channel *h = calloc(1, sizeof *h);
     if (!h) abort();
-    h->stream = stream; h->open = true; h->ordered = !(p[1] & 0x80); h->kind = p[1] & 3; h->limit = get32(p + 4);
+    h->stream = stream; h->agreed = true; h->ordered = !(p[1] & 0x80); h->kind = p[1] & 3; h->limit = get32(p + 4);
     h->next = c->channels; c->channels = h;
     uint8_t ack = 2;
     queue(h, 50, &ack, 1);
@@ -555,7 +555,7 @@ static int sctp_in(struct socket *sock, union sctp_sockstore addr, void *data, s
             if (s == SCTP_COMM_UP) c->sctp_up = true;
             else if (s == SCTP_COMM_LOST || s == SCTP_SHUTDOWN_COMP) { c->sctp_up = false; while (c->channels) channel_gone(c, c->channels->stream); }
             Out o; out_begin(&o, OUT_SCTP, c->id); out_u8(&o, c->sctp_up); out_send(c->all->port, &o);
-            if (c->sctp_up) for (Channel *h = c->channels; h; h = h->next) if (h->open) tell(c, OUT_DC_OPEN, h->stream); // agreed beforehand
+            if (c->sctp_up) for (Channel *h = c->channels; h; h = h->next) tell(c, OUT_DC_OPEN, h->stream);
         } else if (e->sn_header.sn_type == SCTP_STREAM_RESET_EVENT && !(e->sn_strreset_event.strreset_flags & (SCTP_STREAM_RESET_DENIED | SCTP_STREAM_RESET_FAILED))) {
             int count = (e->sn_strreset_event.strreset_length - sizeof(struct sctp_stream_reset_event)) / 2;
             if (e->sn_strreset_event.strreset_flags & SCTP_STREAM_RESET_INCOMING_SSN) for (int i = 0; i < count; i++) channel_gone(c, e->sn_strreset_event.strreset_stream_list[i]);
@@ -626,11 +626,10 @@ static void channel_open(Call *c, In *in) {
     Channel *h = calloc(1, sizeof *h);
     if (!h) abort();
     h->stream = in_u32(in); h->ordered = in_u8(in); h->kind = in_u8(in); h->limit = in_u32(in);
-    bool agreed = in_u8(in);
+    h->agreed = in_u8(in);
     char *label = in_str(in), *protocol = in_str(in);
     h->next = c->channels; c->channels = h;
-    if (agreed) { h->open = true; if (c->sctp_up) tell(c, OUT_DC_OPEN, h->stream); }
-    else {
+    if (!h->agreed) {
         size_t a = strlen(label), b = strlen(protocol);
         uint8_t *m = calloc(1, 12 + a + b);
         if (!m) abort();
@@ -640,6 +639,7 @@ static void channel_open(Call *c, In *in) {
         free(m);
     }
     free(label); free(protocol);
+    if (c->sctp_up) tell(c, OUT_DC_OPEN, h->stream); // without waiting for the answer
     drain(c);
 }
 
