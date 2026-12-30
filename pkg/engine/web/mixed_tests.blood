@@ -23,6 +23,13 @@ test "mixed content: a form on an HTTPS page refuses an insecure action" {
     assert !q.host.notes.any({ n => n.contains("Mixed Content") })
 }
 
+/// The last request that began: whether clients may answer it, and what it says.
+priv fn last_start(h: Host) -> (bool, net.Request) {
+    let out = (true, net.Request { url: "" })
+    for note in h.io.tap.notes { if note is .Start { req, held, .. } { out = (held, req.clone()) } }
+    out
+}
+
 test "mixed content: opaque embedded clients keep HTTPS without inheriting CORS access" {
     let h = Host.offline()?
     defer h.close()
@@ -31,12 +38,17 @@ test "mixed content: opaque embedded clients keep HTTPS without inheriting CORS 
     h.io.tap.mode = .Hold
     for doc in [1u32, 2] {
         h.enter(doc)
-        let req = net.Request { url: "http://cdn.test/script.js", dest: .Script, mode: .NoCors, referrer: h.doc.url.clone() }
-        let _ = h.fetch(move req, 0, 0)
-        let i = h.io.tap.held.len() - 1
-        assert h.io.tap.held[i].1.chain.secure_context
-        assert h.io.tap.held[i].1.referrer == "about:blank"
+        // As in Chrome, no client gets to answer what will be refused. This machine is trusted.
+        for (host, answered) in [("cdn.test", false), ("localhost", true)] {
+            let req = net.Request { url: "http://$host/script.js", dest: .Script, mode: .NoCors, referrer: h.doc.url.clone() }
+            let _ = h.fetch(move req, 0, 0)
+            let (held, sent) = last_start(h)
+            assert sent.url == "http://$host/script.js" && held == answered
+            assert sent.chain.secure_context
+            assert sent.referrer == "about:blank"
+        }
     }
+    assert h.io.tap.held.len() == 2
 }
 
 test "mixed content: a blank popup inherits its opener for form actions" {
@@ -68,9 +80,25 @@ test "mixed content: nested inherited HTTPS frame navigation keeps its restricti
     let ix = h.add_document(move v)
     h.enter(ix)
     h.navigate("http://cdn.test/next", "about:srcdoc")
-    assert h.io.tap.held.len() == 1
-    assert h.io.tap.held[0].1.chain.secure_context
-    assert h.io.tap.held[0].1.dest == .Frame
+    let (held, sent) = last_start(h)
+    assert sent.url == "http://cdn.test/next" && !held && h.io.tap.held.is_empty()
+    assert sent.chain.secure_context
+    assert sent.dest == .Frame
+}
+
+test "mixed content: only the pages around a frame decide where it may go" {
+    let h = Host.offline()?
+    defer h.close()
+    h.o.scripts = true
+    let nested = "<iframe sandbox srcdoc='<iframe></iframe>'></iframe>"
+    h.set_content(nested, "https://outer.test/")
+    assert !h.within_https(0) && h.within_https(1) && h.within_https(2)
+    let plain = Host.offline()?
+    defer plain.close()
+    plain.o.scripts = true
+    plain.set_content(nested, "http://outer.test/")
+    plain.parked[2].doc.url = "https://inner.test/"
+    assert !plain.within_https(1) && !plain.within_https(2)
 }
 
 
