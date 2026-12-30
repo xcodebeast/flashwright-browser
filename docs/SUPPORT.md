@@ -24,7 +24,7 @@ The website's landing page is built from the two lists below, so keep each item 
 - **All of WebDriver.** Some of the standard's own tests that Chrome passes still fail here.
 - **Live service tests.** Hosted model providers and paid search APIs were tested with local responses only.
 - **All of DevTools.** Traces contain fewer events than Chrome’s, and JavaScript coverage works by function, not by block.
-- **Audio and video.** Media is neither fetched nor decoded; pages show their player and its cover.
+- **MediaSource and WebCodecs.** Players that feed the video element themselves, as most streaming sites do, find neither. Files play: see Details.
 - **Stealth.** Pages that block automated browsers will block this one.
 - **An audit.** Blood is pre-alpha and its TLS code hasn't been audited, so don't rely on it for secrets.
 - **Long WebGL draws.** What a page draws waits until something looks at it (a paint, `readPixels`, a query) and is then drawn together by compiled shaders on up to four threads (`pkg/webgl/c`). One such batch may take **10 seconds**; one that takes longer reports `OUT_OF_MEMORY` and one console warning per context, because its framebuffer may contain partial geometry. On the command line and on x64 processors without AVX2, shaders are interpreted, and each draw is limited to **1.2 seconds** while a context has used less than **2.4 seconds** drawing time, then to **350 ms**, plus an instruction budget.
@@ -32,4 +32,4 @@ The website's landing page is built from the two lists below, so keep each item 
 
 ## Details
 
-- **Audio and video.** `canPlayType` answers as Chrome does, so that pages show their player and its cover instead of an "unsupported" message. The element then stays without data, and `play()` is rejected.
+- **Audio and video.** Pages that a client such as Playwright drives fetch, decode and play H.264, VP8, VP9 and AV1 video and MP3, AAC, Opus, Vorbis, FLAC and WAV sound, also through Web Audio, `drawImage` and `texImage2D`. Nothing reaches a speaker. On the command line media is not loaded: the element stays without data and `play()` is rejected.

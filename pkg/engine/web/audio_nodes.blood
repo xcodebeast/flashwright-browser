@@ -1,0 +1,759 @@
+namespace web
+
+/// Any node. What it does with sound is in the graph of its context.
+pub struct AudioNode {
+    pub context: Handle = NO_OWNER
+    pub node: u32 = 0
+    priv owner: js.Value = js.NULL
+    priv params: Vec<js.Value> = []
+    /// Its buffer, curve, element, stream or map of parameters.
+    priv data: js.Value = js.NULL
+    priv port: js.Value = js.NULL
+    priv started: bool = false
+    priv normalize: bool = true
+    /// The script of a worklet node, in its own world.
+    priv processor: js.Value = js.NULL
+    priv widths: Vec<u32> = []
+    priv names: Vec<str> = []
+    /// It said it was done.
+    priv idle: bool = false
+}
+pub fn AudioNode.trace(n: AudioNode, mut m: Trace) {
+    m.value(n.owner)
+    m.value(n.data)
+    m.value(n.port)
+    m.value(n.processor)
+    for p in n.params { m.value(p) }
+}
+
+priv fn add_node(mut rt: js.Runtime, c: Handle, cls: u16, move node: audio.Node) -> Handle {
+    let made = rt.host.slots.base_audio_context.at[c.ix].made.wrapping_add(1)
+    rt.host.slots.base_audio_context.at[c.ix].made = made
+    if made % 64 == 0 { audio_sweep(mut rt, c) }
+    let owner = wrap_base_audio_context(mut rt, c)
+    let n = rt.host.slots.base_audio_context.at[c.ix].graph.add(move node)
+    let h = rt.host.slots.audio_node.add(AudioNode { context: c, node: n, owner }, cls)
+    while rt.host.slots.base_audio_context.at[c.ix].slots.len() <= n.to_u64() { rt.host.slots.base_audio_context.at[c.ix].slots.push(NO_SLOT) }
+    rt.host.slots.base_audio_context.at[c.ix].slots[n] = h.ix
+    h
+}
+/// Let go of nodes whose objects are gone and through which no sound goes.
+priv fn audio_sweep(mut rt: js.Runtime, c: Handle) {
+    if rt.host.slots.base_audio_context.at[c.ix].rendering { return }
+    for n in 0..rt.host.slots.base_audio_context.at[c.ix].slots.len() {
+        let s = rt.host.slots.base_audio_context.at[c.ix].slots[n]
+        if s == NO_SLOT { continue }
+        let here = rt.host.slots.audio_node.obj[s] != NO_OBJ && rt.host.slots.audio_node.at[s].context == c && rt.host.slots.audio_node.at[s].node.to_u64() == n
+        rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].held = here
+        if !here { rt.host.slots.base_audio_context.at[c.ix].slots[n] = NO_SLOT }
+    }
+    rt.host.slots.base_audio_context.at[c.ix].graph.sweep()
+}
+
+/// The place of a node's sound: its context and its number there, brought up to now.
+priv fn node_at(mut rt: js.Runtime, this: Handle) -> (Handle, u64) {
+    let c = rt.host.slots.audio_node.at[this.ix].context
+    audio_touch(mut rt, c)
+    (c, rt.host.slots.audio_node.at[this.ix].node.to_u64())
+}
+priv fn node_of(rt: js.Runtime, this: Handle) -> (Handle, u64) { (rt.host.slots.audio_node.at[this.ix].context, rt.host.slots.audio_node.at[this.ix].node.to_u64()) }
+
+pub fn AudioNode_context(rt: js.Runtime, this: Handle) -> Handle { rt.host.slots.audio_node.at[this.ix].context }
+pub fn AudioNode_number_of_inputs(rt: js.Runtime, this: Handle) -> u32 { let (c, n) = node_of(rt, this); rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].inputs.len().to_u32() }
+pub fn AudioNode_number_of_outputs(rt: js.Runtime, this: Handle) -> u32 { let (c, n) = node_of(rt, this); rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].outputs }
+pub fn AudioNode_channel_count(rt: js.Runtime, this: Handle) -> u32 { let (c, n) = node_of(rt, this); rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].count }
+pub fn AudioNode_channel_count_mode(rt: js.Runtime, this: Handle) -> ChannelCountMode {
+    let (c, n) = node_of(rt, this)
+    match rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].mode { .Max => .Max, .ClampedMax => .ClampedMax, .Explicit => .Explicit }
+}
+pub fn AudioNode_channel_interpretation(rt: js.Runtime, this: Handle) -> ChannelInterpretation {
+    let (c, n) = node_of(rt, this)
+    if rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].discrete { .Discrete } else { .Speakers }
+}
+pub fn AudioNode_set_channel_count(mut rt: js.Runtime, this: Handle, v: u32) fails { js.Throw } { node_width(mut rt, this, v, "Failed to set the 'channelCount' property on 'AudioNode':")? }
+priv fn node_width(mut rt: js.Runtime, this: Handle, v: u32, start: str) fails { js.Throw } {
+    let (c, n) = node_at(mut rt, this)
+    let now = rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].count
+    let kind = rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].kind
+    match kind {
+        .Splitter | .Merger if v != now => fail dom_error(mut rt, "InvalidStateError", "$start ${if kind is .Splitter { "ChannelSplitter" } else { "ChannelMerger" }}: channelCount cannot be changed from $now")
+        .Script if v != now => fail dom_error(mut rt, "NotSupportedError", "$start channelCount cannot be changed from $now to $v")
+        .Destination => {
+            let most = AudioDestinationNode_max_channel_count(rt, this)
+            if rt.host.slots.base_audio_context.at[c.ix].offline { if v != now { fail dom_error(mut rt, "InvalidStateError", "$start cannot change channel count") } }
+            else if v == 0 || v > most { fail dom_error(mut rt, "IndexSizeError", "$start The channel count provided ($v) is outside the range [1, $most].") }
+        }
+        .Compressor | .Convolver | .Stereo | .Panner => if v == 0 || v > 2 { fail dom_error(mut rt, "NotSupportedError", "$start The channelCount provided ($v) is outside the range [1, 2].") }
+        _ => if v == 0 || v > 32 { fail dom_error(mut rt, "NotSupportedError", "$start The channel count provided ($v) is outside the range [1, 32].") }
+    }
+    rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].count = v
+}
+pub fn AudioNode_set_channel_count_mode(mut rt: js.Runtime, this: Handle, v: ChannelCountMode) fails { js.Throw } { node_mode(mut rt, this, v, "Failed to set the 'channelCountMode' property on 'AudioNode':")? }
+priv fn node_mode(mut rt: js.Runtime, this: Handle, v: ChannelCountMode, start: str) fails { js.Throw } {
+    let (c, n) = node_at(mut rt, this)
+    let kind = rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].kind
+    let text = match v { .Max => "max", .ClampedMax => "clamped-max", .Explicit => "explicit" }
+    match kind {
+        .Splitter | .Merger | .Script if !(v is .Explicit) => fail dom_error(mut rt, "InvalidStateError", "$start channelCountMode cannot be changed from 'explicit' to '$text'")
+        .Destination if !(v is .Explicit) && rt.host.slots.base_audio_context.at[c.ix].offline => fail dom_error(mut rt, "InvalidStateError", "$start cannot change channel count mode")
+        .Stereo | .Panner | .Convolver if v is .Max => {
+            let name = match kind { .Stereo => "StereoPanner", .Panner => "Panner", _ => "ConvolverNode" }
+            fail dom_error(mut rt, "NotSupportedError", "$start $name: 'max' is not allowed")
+        }
+        .Compressor if v is .Max => fail dom_error(mut rt, "NotSupportedError", "$start The provided value 'max' is not an allowed value for ChannelCountMode")
+        _ => {}
+    }
+    rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].mode = match v { .Max => .Max, .ClampedMax => .ClampedMax, .Explicit => .Explicit }
+}
+pub fn AudioNode_set_channel_interpretation(mut rt: js.Runtime, this: Handle, v: ChannelInterpretation) fails { js.Throw } {
+    let (c, n) = node_at(mut rt, this)
+    if rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].kind is .Splitter && v is .Speakers {
+        fail dom_error(mut rt, "InvalidStateError", "Failed to set the 'channelInterpretation' property on 'AudioNode': ChannelSplitter: channelInterpretation cannot be changed from 'discrete'")
+    }
+    rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].discrete = v is .Discrete
+}
+priv fn node_options(mut rt: js.Runtime, h: Handle, o: AudioNodeOptions, name: str) fails { js.Throw } {
+    let start = "Failed to construct '$name':"
+    if o.channel_count is .Some(v) { node_width(mut rt, h, v, start)? }
+    if o.channel_count_mode is .Some(v) { node_mode(mut rt, h, v, start)? }
+    if o.channel_interpretation is .Some(v) { AudioNode_set_channel_interpretation(mut rt, h, v)? }
+}
+
+// ---- Connections
+
+pub fn AudioNode_connect(mut rt: js.Runtime, this: Handle, to: Handle, output: u32, input: u32) -> Handle fails { js.Throw } {
+    let start = "Failed to execute 'connect' on 'AudioNode':"
+    if rt.host.slots.audio_node.at[this.ix].context != rt.host.slots.audio_node.at[to.ix].context { fail dom_error(mut rt, "InvalidAccessError", "$start cannot connect to an AudioNode belonging to a different audio context.") }
+    let (c, n) = node_at(mut rt, this)
+    let outs = AudioNode_number_of_outputs(rt, this)
+    let ins = AudioNode_number_of_inputs(rt, to)
+    if output >= outs { fail dom_error(mut rt, "IndexSizeError", "$start output index ($output) exceeds number of outputs ($outs).") }
+    if input >= ins { fail dom_error(mut rt, "IndexSizeError", "$start input index ($input) exceeds number of inputs ($ins).") }
+    let m = rt.host.slots.audio_node.at[to.ix].node
+    rt.host.slots.base_audio_context.at[c.ix].graph.connect(n.to_u32(), output, m, input)
+    node_works(mut rt, this)
+    node_works(mut rt, to)
+    to
+}
+pub fn AudioNode_connect_2(mut rt: js.Runtime, this: Handle, to: Handle, output: u32) fails { js.Throw } {
+    let start = "Failed to execute 'connect' on 'AudioNode':"
+    if rt.host.slots.audio_node.at[this.ix].context != rt.host.slots.audio_param.at[to.ix].context { fail dom_error(mut rt, "SyntaxError", "$start cannot connect to an AudioParam belonging to a different audio context.") }
+    let (c, n) = node_at(mut rt, this)
+    let outs = AudioNode_number_of_outputs(rt, this)
+    if output >= outs { fail dom_error(mut rt, "IndexSizeError", "$start output index ($output) exceeds number of outputs ($outs).") }
+    let (_, m, k) = param_at(rt, to)
+    rt.host.slots.base_audio_context.at[c.ix].graph.connect_param(n.to_u32(), output, m.to_u32(), k.to_u32())
+    node_works(mut rt, this)
+}
+/// A connected node that is script, or brings sound in, goes on without the page holding it.
+priv fn node_works(mut rt: js.Runtime, h: Handle) {
+    let (c, n) = node_of(rt, h)
+    if !(rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].kind is .Script | .Worklet | .Feed) { return }
+    let v = wrap_audio_node(mut rt, h)
+    audio_hold(mut rt, c, n.to_u32(), v)
+    audio_plan(mut rt, c)
+}
+
+priv fn unlink(mut rt: js.Runtime, this: Handle, output: Option<u32>, to: Option<Handle>, input: Option<u32>, to_param: Option<Handle>) fails { js.Throw } {
+    let start = "Failed to execute 'disconnect' on 'AudioNode':"
+    let (c, n) = node_at(mut rt, this)
+    let outs = AudioNode_number_of_outputs(rt, this)
+    if output is .Some(o) && o >= outs { fail dom_error(mut rt, "IndexSizeError", if outs == 0 { "$start The output index provided ($o) is outside the range [0, 0]." } else { "$start The output index provided ($o) is outside the range [0, ${outs - 1}]." }) }
+    let target: Option<u32> = .None
+    let param: Option<u32> = .None
+    if to is .Some(t) {
+        if rt.host.slots.audio_node.at[t.ix].context != c { fail dom_error(mut rt, "InvalidAccessError", "$start cannot disconnect from an AudioNode belonging to a different audio context.") }
+        let ins = AudioNode_number_of_inputs(rt, t)
+        if input is .Some(i) && i >= ins { fail dom_error(mut rt, "IndexSizeError", "$start input index ($i) exceeds number of inputs ($ins).") }
+        target = .Some(rt.host.slots.audio_node.at[t.ix].node)
+    }
+    if to_param is .Some(p) {
+        let (_, m, k) = param_at(rt, p)
+        target = .Some(m.to_u32())
+        param = .Some(k.to_u32())
+    }
+    let found = rt.host.slots.base_audio_context.at[c.ix].graph.disconnect(n.to_u32(), output, target, input, param)
+    if !found && target is .Some(_) { fail dom_error(mut rt, "InvalidAccessError", "$start the given ${if param is .None { "destination" } else { "AudioParam" }} is not connected.") }
+}
+pub fn AudioNode_disconnect(mut rt: js.Runtime, this: Handle) fails { js.Throw } { unlink(mut rt, this, .None, .None, .None, .None)? }
+pub fn AudioNode_disconnect_2(mut rt: js.Runtime, this: Handle, output: u32) fails { js.Throw } { unlink(mut rt, this, .Some(output), .None, .None, .None)? }
+pub fn AudioNode_disconnect_3(mut rt: js.Runtime, this: Handle, to: Handle) fails { js.Throw } { unlink(mut rt, this, .None, .Some(to), .None, .None)? }
+pub fn AudioNode_disconnect_4(mut rt: js.Runtime, this: Handle, to: Handle, output: u32) fails { js.Throw } { unlink(mut rt, this, .Some(output), .Some(to), .None, .None)? }
+pub fn AudioNode_disconnect_5(mut rt: js.Runtime, this: Handle, to: Handle, output: u32, input: u32) fails { js.Throw } { unlink(mut rt, this, .Some(output), .Some(to), .Some(input), .None)? }
+pub fn AudioNode_disconnect_6(mut rt: js.Runtime, this: Handle, to: Handle) fails { js.Throw } { unlink(mut rt, this, .None, .None, .None, .Some(to))? }
+pub fn AudioNode_disconnect_7(mut rt: js.Runtime, this: Handle, to: Handle, output: u32) fails { js.Throw } { unlink(mut rt, this, .Some(output), .None, .None, .Some(to))? }
+
+pub fn AudioDestinationNode_max_channel_count(rt: js.Runtime, this: Handle) -> u32 {
+    let (c, _) = node_of(rt, this)
+    if rt.host.slots.base_audio_context.at[c.ix].offline { rt.host.slots.base_audio_context.at[c.ix].channels } else { 2 }
+}
+
+// ---- Sources
+
+priv fn source_start(mut rt: js.Runtime, this: Handle, when: f64, name: str) -> (Handle, u64) fails { js.Throw } {
+    let start = "Failed to execute 'start' on '$name':"
+    if rt.host.slots.audio_node.at[this.ix].started { fail dom_error(mut rt, "InvalidStateError", "$start cannot call start more than once.") }
+    if when < 0.0 { fail rt.range_error("$start The start time provided (${js.num.to_text(when)}) is less than the minimum bound (0).") }
+    let (c, n) = node_at(mut rt, this)
+    let now = audio_time(rt.host, c)
+    rt.host.slots.audio_node.at[this.ix].started = true
+    rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].start = .Some(std.f64.max(when, now))
+    rt.host.slots.base_audio_context.at[c.ix].graph.touch()
+    let v = wrap_audio_node(mut rt, this)
+    audio_hold(mut rt, c, n.to_u32(), v)
+    audio_unlock(mut rt, c)
+    (c, n)
+}
+pub fn AudioScheduledSourceNode_start(mut rt: js.Runtime, this: Handle, when: f64) fails { js.Throw } {
+    let (c, _) = source_start(mut rt, this, when, "AudioScheduledSourceNode")?
+    audio_plan(mut rt, c)
+}
+pub fn AudioScheduledSourceNode_stop(mut rt: js.Runtime, this: Handle, when: f64) fails { js.Throw } {
+    let start = "Failed to execute 'stop' on 'AudioScheduledSourceNode':"
+    if !rt.host.slots.audio_node.at[this.ix].started { fail dom_error(mut rt, "InvalidStateError", "$start cannot call stop without calling start first.") }
+    if when < 0.0 { fail rt.range_error("$start The stop time provided (${js.num.to_text(when)}) is less than the minimum bound (0).") }
+    let (c, n) = node_at(mut rt, this)
+    let now = audio_time(rt.host, c)
+    rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].stop = std.f64.max(when, now)
+    audio_plan(mut rt, c)
+}
+
+pub fn BaseAudioContext_create_oscillator(mut rt: js.Runtime, this: Handle) -> Handle {
+    let half = rt.host.slots.base_audio_context.at[this.ix].graph.rate / 2.0
+    let wave = rt.host.slots.base_audio_context.at[this.ix].graph.wave(0, [], [], false)
+    add_node(mut rt, this, CLS_OSCILLATOR_NODE, audio.Node { kind: .Oscillator, params: [param(440.0, 0.0 - half, half), param(0.0, -153600.0, 153600.0)], osc: [audio.Osc { wave }] })
+}
+pub fn OscillatorNode_new(mut rt: js.Runtime, c: Handle, o: OscillatorOptions) -> Handle fails { js.Throw } {
+    if o.r#type is .Custom && o.periodic_wave.is_none() { fail dom_error(mut rt, "InvalidStateError", "Failed to construct 'OscillatorNode': A PeriodicWave must be specified if the type is set to \"custom\"") }
+    let h = BaseAudioContext_create_oscillator(mut rt, c)
+    node_options(mut rt, h, o.base, "OscillatorNode")?
+    let (_, n) = node_of(rt, h)
+    put_params(mut rt, c, n.to_u32(), 0, [o.frequency, o.detune])
+    if o.periodic_wave.is_some() { OscillatorNode_set_periodic_wave(mut rt, h, o.periodic_wave) } else { oscillator_shape(mut rt, h, o.r#type) }
+    h
+}
+priv fn oscillator_shape(mut rt: js.Runtime, this: Handle, v: OscillatorType) {
+    let (shape, id): (audio.Shape, u32) = match v { .Sine | .Custom => (.Sine, 0), .Square => (.Square, 1), .Sawtooth => (.Sawtooth, 2), .Triangle => (.Triangle, 3) }
+    let (c, n) = node_at(mut rt, this)
+    let wave = rt.host.slots.base_audio_context.at[c.ix].graph.wave(id, [], [], false)
+    rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].osc[0].shape = shape
+    rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].osc[0].custom = false
+    rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].osc[0].wave = wave
+}
+pub fn OscillatorNode_type(rt: js.Runtime, this: Handle) -> OscillatorType {
+    let (c, n) = node_of(rt, this)
+    let o: view audio.Osc = rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].osc[0]
+    if o.custom { return .Custom }
+    match o.shape { .Sine => .Sine, .Square => .Square, .Sawtooth => .Sawtooth, .Triangle => .Triangle }
+}
+pub fn OscillatorNode_set_type(mut rt: js.Runtime, this: Handle, v: OscillatorType) fails { js.Throw } {
+    if v is .Custom { fail dom_error(mut rt, "InvalidStateError", "Failed to set the 'type' property on 'OscillatorNode': 'type' cannot be set directly to 'custom'.  Use setPeriodicWave() to create a custom Oscillator type.") }
+    oscillator_shape(mut rt, this, v)
+}
+pub fn OscillatorNode_frequency(mut rt: js.Runtime, this: Handle) -> Handle { node_param(mut rt, this, 0) }
+pub fn OscillatorNode_detune(mut rt: js.Runtime, this: Handle) -> Handle { node_param(mut rt, this, 1) }
+pub fn OscillatorNode_set_periodic_wave(mut rt: js.Runtime, this: Handle, w: Handle) {
+    let (c, n) = node_at(mut rt, this)
+    let p: view PeriodicWave = rt.host.slots.periodic_wave.at[w.ix]
+    let wave = rt.host.slots.base_audio_context.at[c.ix].graph.wave(p.id, p.real, p.imag, p.raw)
+    rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].osc[0].custom = true
+    rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].osc[0].wave = wave
+}
+
+pub struct PeriodicWave { priv id: u32 = 0, priv real: Vec<f32> = [], priv imag: Vec<f32> = [], priv raw: bool = false }
+priv fn new_wave(mut rt: js.Runtime, real: [f32], imag: [f32], raw: bool, start: str) -> Handle fails { js.Throw } {
+    if real.len() < 2 { fail dom_error(mut rt, "IndexSizeError", "$start The length of the real array provided (${real.len()}) is less than the minimum bound (2).") }
+    if imag.len() < 2 && imag.len() == real.len() { fail dom_error(mut rt, "IndexSizeError", "$start The length of the imaginary array provided (${imag.len()}) is less than the minimum bound (2).") }
+    if real.len() != imag.len() { fail dom_error(mut rt, "IndexSizeError", "$start length of real array (${real.len()}) and length of imaginary array (${imag.len()}) must match.") }
+    rt.host.html_api.waves += 1
+    // The first four are the plain shapes.
+    let id = rt.host.html_api.waves + 3
+    add_periodic_wave(mut rt, PeriodicWave { id, real: std.slice.to_vec(real), imag: std.slice.to_vec(imag), raw })
+}
+pub fn BaseAudioContext_create_periodic_wave(mut rt: js.Runtime, real: Vec<f32>, imag: Vec<f32>, o: PeriodicWaveConstraints) -> Handle fails { js.Throw } {
+    new_wave(mut rt, real, imag, o.disable_normalization, "Failed to execute 'createPeriodicWave' on 'BaseAudioContext':")?
+}
+pub fn PeriodicWave_new(mut rt: js.Runtime, c: Handle, o: PeriodicWaveOptions) -> Handle fails { js.Throw } {
+    let zeros: Vec<f32> = Vec.filled(match o.real { .Some(v) => v.len(), .None => match o.imag { .Some(w) => w.len(), .None => 2 } }, 0.0)
+    let real = o.real.clone() ?? zeros.clone()
+    // Nothing given is a sine.
+    let imag = o.imag.clone() ?? (if o.real is .None { [0.0, 1.0] } else { zeros.clone() })
+    new_wave(mut rt, real, imag, o.base.disable_normalization, "Failed to construct 'PeriodicWave':")?
+}
+
+pub fn BaseAudioContext_create_constant_source(mut rt: js.Runtime, this: Handle) -> Handle { add_node(mut rt, this, CLS_CONSTANT_SOURCE_NODE, audio.Node { kind: .Constant, params: [free_param(1.0)] }) }
+pub fn ConstantSourceNode_new(mut rt: js.Runtime, c: Handle, o: ConstantSourceOptions) -> Handle {
+    let h = BaseAudioContext_create_constant_source(mut rt, c)
+    let (_, n) = node_of(rt, h)
+    put_params(mut rt, c, n.to_u32(), 0, [o.offset])
+    h
+}
+pub fn ConstantSourceNode_offset(mut rt: js.Runtime, this: Handle) -> Handle { node_param(mut rt, this, 0) }
+
+pub fn BaseAudioContext_create_buffer_source(mut rt: js.Runtime, this: Handle) -> Handle {
+    add_node(mut rt, this, CLS_AUDIO_BUFFER_SOURCE_NODE, audio.Node { kind: .Buffer, params: [k_param(1.0, 0.0 - FLOAT_MAX, FLOAT_MAX), k_param(0.0, 0.0 - FLOAT_MAX, FLOAT_MAX)], player: [audio.Player {}] })
+}
+pub fn AudioBufferSourceNode_new(mut rt: js.Runtime, c: Handle, o: AudioBufferSourceOptions) -> Handle fails { js.Throw } {
+    let h = BaseAudioContext_create_buffer_source(mut rt, c)
+    if o.buffer.is_some() { AudioBufferSourceNode_set_buffer(mut rt, h, o.buffer)? }
+    let (_, n) = node_of(rt, h)
+    put_params(mut rt, c, n.to_u32(), 0, [o.playback_rate, o.detune])
+    AudioBufferSourceNode_set_loop(mut rt, h, o.r#loop)
+    AudioBufferSourceNode_set_loop_start(mut rt, h, o.loop_start)
+    AudioBufferSourceNode_set_loop_end(mut rt, h, o.loop_end)
+    h
+}
+pub fn AudioBufferSourceNode_buffer(rt: js.Runtime, this: Handle) -> Handle { node_buffer(rt, this) }
+priv fn node_buffer(rt: js.Runtime, this: Handle) -> Handle {
+    let v = rt.host.slots.audio_node.at[this.ix].data
+    if v.is_object() { value_handle(rt, v) } else { NO_HANDLE }
+}
+pub fn AudioBufferSourceNode_set_buffer(mut rt: js.Runtime, this: Handle, buffer: Handle) fails { js.Throw } {
+    if buffer.is_some() && rt.host.slots.audio_node.at[this.ix].data.is_object() {
+        fail dom_error(mut rt, "InvalidStateError", "Failed to set the 'buffer' property on 'AudioBufferSourceNode': Cannot set buffer to non-null after it has been already been set to a non-null buffer")
+    }
+    let (c, n) = node_at(mut rt, this)
+    let v = if buffer.is_some() { wrap_audio_buffer(mut rt, buffer) } else { js.NULL }
+    rt.host.slots.audio_node.at[this.ix].data = v
+    rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].player[0].has = buffer.is_some()
+    if buffer.is_some() {
+        let b: view AudioBuffer = rt.host.slots.audio_buffer.at[buffer.ix]
+        let (length, channels, rate) = (b.length.to_u64(), b.views.len().to_u32(), b.sample_rate)
+        rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].player[0].length = length
+        rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].player[0].channels = channels
+        rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].player[0].rate = rate
+    }
+    audio_plan(mut rt, c)
+}
+pub fn AudioBufferSourceNode_start(mut rt: js.Runtime, this: Handle, when: f64, offset: Option<f64>, duration: Option<f64>) fails { js.Throw } {
+    let start = "Failed to execute 'start' on 'AudioBufferSourceNode':"
+    if !rt.host.slots.audio_node.at[this.ix].started {
+        if offset is .Some(v) && v < 0.0 { fail rt.range_error("$start The offset provided (${js.num.to_text(v)}) is less than the minimum bound (0).") }
+        if duration is .Some(v) && v < 0.0 { fail rt.range_error("$start The duration provided (${js.num.to_text(v)}) is less than the minimum bound (0).") }
+    }
+    let (c, n) = source_start(mut rt, this, when, "AudioBufferSourceNode")?
+    rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].player[0].offset = offset
+    rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].player[0].duration = duration
+    if duration is .Some(d) && rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].player[0].looping {
+        let from = rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].start ?? 0.0
+        rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].stop = from + d
+    }
+    audio_plan(mut rt, c)
+}
+pub fn AudioBufferSourceNode_playback_rate(mut rt: js.Runtime, this: Handle) -> Handle { node_param(mut rt, this, 0, "AudioBufferSource.playbackRate") }
+pub fn AudioBufferSourceNode_detune(mut rt: js.Runtime, this: Handle) -> Handle { node_param(mut rt, this, 1, "AudioBufferSource.detune") }
+pub fn AudioBufferSourceNode_loop(rt: js.Runtime, this: Handle) -> bool { let (c, n) = node_of(rt, this); rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].player[0].looping }
+pub fn AudioBufferSourceNode_loop_start(rt: js.Runtime, this: Handle) -> f64 { let (c, n) = node_of(rt, this); rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].player[0].loop_from }
+pub fn AudioBufferSourceNode_loop_end(rt: js.Runtime, this: Handle) -> f64 { let (c, n) = node_of(rt, this); rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].player[0].loop_to }
+pub fn AudioBufferSourceNode_set_loop(mut rt: js.Runtime, this: Handle, v: bool) { let (c, n) = node_at(mut rt, this); rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].player[0].looping = v; audio_plan(mut rt, c) }
+pub fn AudioBufferSourceNode_set_loop_start(mut rt: js.Runtime, this: Handle, v: f64) { let (c, n) = node_at(mut rt, this); rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].player[0].loop_from = v }
+pub fn AudioBufferSourceNode_set_loop_end(mut rt: js.Runtime, this: Handle, v: f64) { let (c, n) = node_at(mut rt, this); rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].player[0].loop_to = v }
+
+// ---- Plain nodes
+
+pub fn BaseAudioContext_create_gain(mut rt: js.Runtime, this: Handle) -> Handle { add_node(mut rt, this, CLS_GAIN_NODE, audio.Node { kind: .Gain, inputs: [[]], params: [free_param(1.0)] }) }
+pub fn GainNode_new(mut rt: js.Runtime, c: Handle, o: GainOptions) -> Handle fails { js.Throw } {
+    let h = BaseAudioContext_create_gain(mut rt, c)
+    node_options(mut rt, h, o.base, "GainNode")?
+    let (_, n) = node_of(rt, h)
+    put_params(mut rt, c, n.to_u32(), 0, [o.gain])
+    h
+}
+pub fn GainNode_gain(mut rt: js.Runtime, this: Handle) -> Handle { node_param(mut rt, this, 0) }
+
+priv fn new_delay(mut rt: js.Runtime, c: Handle, most: f64, start: str) -> Handle fails { js.Throw } {
+    if most <= 0.0 || most >= 180.0 { fail dom_error(mut rt, "NotSupportedError", "$start The max delay time provided (${js.num.to_text(most)}) is outside the range (0, 180).") }
+    add_node(mut rt, c, CLS_DELAY_NODE, audio.Node { kind: .Delay, inputs: [[]], params: [param(0.0, 0.0, most)], delay: [audio.Delay { most }] })
+}
+pub fn BaseAudioContext_create_delay(mut rt: js.Runtime, this: Handle, most: f64) -> Handle fails { js.Throw } { new_delay(mut rt, this, most, "Failed to execute 'createDelay' on 'BaseAudioContext':")? }
+pub fn DelayNode_new(mut rt: js.Runtime, c: Handle, o: DelayOptions) -> Handle fails { js.Throw } {
+    let h = new_delay(mut rt, c, o.max_delay_time, "Failed to construct 'DelayNode':")?
+    node_options(mut rt, h, o.base, "DelayNode")?
+    let (_, n) = node_of(rt, h)
+    put_params(mut rt, c, n.to_u32(), 0, [o.delay_time.to_f32()])
+    h
+}
+pub fn DelayNode_delay_time(mut rt: js.Runtime, this: Handle) -> Handle { node_param(mut rt, this, 0) }
+
+pub fn BaseAudioContext_create_biquad_filter(mut rt: js.Runtime, this: Handle) -> Handle {
+    let half = rt.host.slots.base_audio_context.at[this.ix].graph.rate / 2.0
+    add_node(mut rt, this, CLS_BIQUAD_FILTER_NODE, audio.Node { kind: .Biquad, inputs: [[]], params: [param(350.0, 0.0, half), param(0.0, -153600.0, 153600.0), free_param(1.0), param(0.0, 0.0 - FLOAT_MAX, 1541.273681640625)], biquad: [audio.Biquad {}] })
+}
+pub fn BiquadFilterNode_new(mut rt: js.Runtime, c: Handle, o: BiquadFilterOptions) -> Handle fails { js.Throw } {
+    let h = BaseAudioContext_create_biquad_filter(mut rt, c)
+    node_options(mut rt, h, o.base, "BiquadFilterNode")?
+    let (_, n) = node_of(rt, h)
+    put_params(mut rt, c, n.to_u32(), 0, [o.frequency, o.detune, o.q, o.gain])
+    BiquadFilterNode_set_type(mut rt, h, o.r#type)
+    h
+}
+pub fn BiquadFilterNode_type(rt: js.Runtime, this: Handle) -> BiquadFilterType {
+    let (c, n) = node_of(rt, this)
+    match rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].biquad[0].kind { .Lowpass => .Lowpass, .Highpass => .Highpass, .Bandpass => .Bandpass, .Lowshelf => .Lowshelf, .Highshelf => .Highshelf, .Peaking => .Peaking, .Notch => .Notch, .Allpass => .Allpass }
+}
+pub fn BiquadFilterNode_set_type(mut rt: js.Runtime, this: Handle, v: BiquadFilterType) {
+    let (c, n) = node_at(mut rt, this)
+    let kind: audio.Filter = match v { .Lowpass => .Lowpass, .Highpass => .Highpass, .Bandpass => .Bandpass, .Lowshelf => .Lowshelf, .Highshelf => .Highshelf, .Peaking => .Peaking, .Notch => .Notch, .Allpass => .Allpass }
+    rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].biquad[0].kind = kind
+}
+pub fn BiquadFilterNode_frequency(mut rt: js.Runtime, this: Handle) -> Handle { node_param(mut rt, this, 0) }
+pub fn BiquadFilterNode_detune(mut rt: js.Runtime, this: Handle) -> Handle { node_param(mut rt, this, 1) }
+pub fn BiquadFilterNode_q(mut rt: js.Runtime, this: Handle) -> Handle { node_param(mut rt, this, 2) }
+pub fn BiquadFilterNode_gain(mut rt: js.Runtime, this: Handle) -> Handle { node_param(mut rt, this, 3) }
+pub fn BiquadFilterNode_get_frequency_response(mut rt: js.Runtime, this: Handle, hz: js.Value, mag: js.Value, phase: js.Value) fails { js.Throw } {
+    let (c, n) = node_at(mut rt, this)
+    let vs: Vec<f64> = []
+    for k in 0u32..4 { let p = node_param(mut rt, this, k); vs.push(AudioParam_value(mut rt, p)) }
+    let rate = rt.host.slots.base_audio_context.at[c.ix].graph.rate
+    let f = std.f64.max(0.0, std.f64.min(1.0, vs[0] * std.f64.exp2(vs[1] / 1200.0) / (rate / 2.0)))
+    let k = audio.coefs(rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].biquad[0].kind, f, vs[2], vs[3])
+    filter_response(mut rt, [k.b0, k.b1, k.b2], [1.0, k.a1, k.a2], rate, hz, mag, phase, "BiquadFilterNode")?
+}
+priv fn filter_response(mut rt: js.Runtime, b: [f64], a: [f64], rate: f64, hz: js.Value, mag: js.Value, phase: js.Value, name: str) fails { js.Throw } {
+    let list = floats_of(rt, hz)
+    let start = "Failed to execute 'getFrequencyResponse' on '$name':"
+    let n = list.len()
+    for (v, what) in [(mag, "magResponse"), (phase, "phaseResponse")] {
+        let m = floats_of(rt, v).len()
+        if m != n { fail dom_error(mut rt, "InvalidAccessError", "$start $what length ($m) must match frequencyHz length ($n)") }
+    }
+    let ms: Vec<f32> = []
+    let ps: Vec<f32> = []
+    for f in list { let r = audio.response(b, a, f.to_f64() / (rate / 2.0)); ms.push(r.0); ps.push(r.1) }
+    floats_to(mut rt, mag, ms)
+    floats_to(mut rt, phase, ps)
+}
+
+priv fn new_iir(mut rt: js.Runtime, c: Handle, ff: [f64], fb: [f64], start: str) -> Handle fails { js.Throw } {
+    for (l, name) in [(ff.len(), "feedforward"), (fb.len(), "feedback")] { if l == 0 || l > 20 { fail dom_error(mut rt, "NotSupportedError", "$start The number of $name coefficients provided ($l) is outside the range [1, 20].") } }
+    if ff.all({ v => v == 0.0 }) { fail dom_error(mut rt, "InvalidStateError", "$start At least one feedforward coefficient must be non-zero.") }
+    if fb[0] == 0.0 { fail dom_error(mut rt, "InvalidStateError", "$start First feedback coefficient cannot be zero.") }
+    let b: Vec<f64> = []
+    let a: Vec<f64> = []
+    for v in ff { b.push(v / fb[0]) }
+    for v in fb { a.push(v / fb[0]) }
+    add_node(mut rt, c, CLS_IIR_FILTER_NODE, audio.Node { kind: .Iir, inputs: [[]], iir: [audio.Iir { b: move b, a: move a }] })
+}
+pub fn BaseAudioContext_create_iir_filter(mut rt: js.Runtime, this: Handle, ff: Vec<f64>, fb: Vec<f64>) -> Handle fails { js.Throw } { new_iir(mut rt, this, ff, fb, "Failed to execute 'createIIRFilter' on 'BaseAudioContext':")? }
+pub fn IIRFilterNode_new(mut rt: js.Runtime, c: Handle, o: IIRFilterOptions) -> Handle fails { js.Throw } {
+    let h = new_iir(mut rt, c, o.feedforward, o.feedback, "Failed to construct 'IIRFilterNode':")?
+    node_options(mut rt, h, o.base, "IIRFilterNode")?
+    h
+}
+pub fn IIRFilterNode_get_frequency_response(mut rt: js.Runtime, this: Handle, hz: js.Value, mag: js.Value, phase: js.Value) fails { js.Throw } {
+    let (c, n) = node_of(rt, this)
+    let b = rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].iir[0].b.clone()
+    let a = rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].iir[0].a.clone()
+    let rate = rt.host.slots.base_audio_context.at[c.ix].graph.rate
+    filter_response(mut rt, b, a, rate, hz, mag, phase, "IIRFilterNode")?
+}
+
+priv fn new_merger(mut rt: js.Runtime, c: Handle, n: u32, start: str) -> Handle fails { js.Throw } {
+    if n == 0 || n > 32 { fail dom_error(mut rt, "IndexSizeError", "$start The number of inputs provided ($n) is outside the range [1, 32].") }
+    add_node(mut rt, c, CLS_CHANNEL_MERGER_NODE, audio.Node { kind: .Merger, count: 1, mode: .Explicit, inputs: Vec.filled(n.to_u64(), []) })
+}
+pub fn BaseAudioContext_create_channel_merger(mut rt: js.Runtime, this: Handle, n: u32) -> Handle fails { js.Throw } { new_merger(mut rt, this, n, "Failed to execute 'createChannelMerger' on 'BaseAudioContext':")? }
+pub fn ChannelMergerNode_new(mut rt: js.Runtime, c: Handle, o: ChannelMergerOptions) -> Handle fails { js.Throw } {
+    let h = new_merger(mut rt, c, o.number_of_inputs, "Failed to construct 'ChannelMergerNode':")?
+    node_options(mut rt, h, o.base, "ChannelMergerNode")?
+    h
+}
+priv fn new_splitter(mut rt: js.Runtime, c: Handle, n: u32, start: str) -> Handle fails { js.Throw } {
+    if n == 0 || n > 32 { fail dom_error(mut rt, "IndexSizeError", "$start The number of outputs provided ($n) is outside the range [1, 32].") }
+    add_node(mut rt, c, CLS_CHANNEL_SPLITTER_NODE, audio.Node { kind: .Splitter, count: n, mode: .Explicit, discrete: true, inputs: [[]], outputs: n })
+}
+pub fn BaseAudioContext_create_channel_splitter(mut rt: js.Runtime, this: Handle, n: u32) -> Handle fails { js.Throw } { new_splitter(mut rt, this, n, "Failed to execute 'createChannelSplitter' on 'BaseAudioContext':")? }
+pub fn ChannelSplitterNode_new(mut rt: js.Runtime, c: Handle, o: ChannelSplitterOptions) -> Handle fails { js.Throw } {
+    let h = new_splitter(mut rt, c, o.number_of_outputs, "Failed to construct 'ChannelSplitterNode':")?
+    node_options(mut rt, h, o.base, "ChannelSplitterNode")?
+    h
+}
+
+pub fn BaseAudioContext_create_dynamics_compressor(mut rt: js.Runtime, this: Handle) -> Handle {
+    add_node(mut rt, this, CLS_DYNAMICS_COMPRESSOR_NODE, audio.Node { kind: .Compressor, mode: .ClampedMax, inputs: [[]]
+        params: [k_param(-24.0, -100.0, 0.0), k_param(30.0, 0.0, 40.0), k_param(12.0, 1.0, 20.0), k_param(0.003, 0.0, 1.0), k_param(0.25, 0.0, 1.0)], press: [audio.Compressor {}] })
+}
+pub fn DynamicsCompressorNode_new(mut rt: js.Runtime, c: Handle, o: DynamicsCompressorOptions) -> Handle fails { js.Throw } {
+    let h = BaseAudioContext_create_dynamics_compressor(mut rt, c)
+    node_options(mut rt, h, o.base, "DynamicsCompressorNode")?
+    let (_, n) = node_of(rt, h)
+    put_params(mut rt, c, n.to_u32(), 0, [o.threshold, o.knee, o.ratio, o.attack, o.release])
+    h
+}
+pub fn DynamicsCompressorNode_threshold(mut rt: js.Runtime, this: Handle) -> Handle { node_param(mut rt, this, 0, "DynamicsCompressor.threshold") }
+pub fn DynamicsCompressorNode_knee(mut rt: js.Runtime, this: Handle) -> Handle { node_param(mut rt, this, 1, "DynamicsCompressor.knee") }
+pub fn DynamicsCompressorNode_ratio(mut rt: js.Runtime, this: Handle) -> Handle { node_param(mut rt, this, 2, "DynamicsCompressor.ratio") }
+pub fn DynamicsCompressorNode_attack(mut rt: js.Runtime, this: Handle) -> Handle { node_param(mut rt, this, 3, "DynamicsCompressor.attack") }
+pub fn DynamicsCompressorNode_release(mut rt: js.Runtime, this: Handle) -> Handle { node_param(mut rt, this, 4, "DynamicsCompressor.release") }
+pub fn DynamicsCompressorNode_reduction(mut rt: js.Runtime, this: Handle) -> f64 {
+    let c = rt.host.slots.audio_node.at[this.ix].context
+    rt.host.slots.base_audio_context.at[c.ix].watched = true
+    let (_, n) = node_at(mut rt, this)
+    rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].press[0].reduction
+}
+
+pub fn BaseAudioContext_create_stereo_panner(mut rt: js.Runtime, this: Handle) -> Handle { add_node(mut rt, this, CLS_STEREO_PANNER_NODE, audio.Node { kind: .Stereo, mode: .ClampedMax, inputs: [[]], params: [param(0.0, -1.0, 1.0)] }) }
+pub fn StereoPannerNode_new(mut rt: js.Runtime, c: Handle, o: StereoPannerOptions) -> Handle fails { js.Throw } {
+    let h = BaseAudioContext_create_stereo_panner(mut rt, c)
+    node_options(mut rt, h, o.base, "StereoPannerNode")?
+    let (_, n) = node_of(rt, h)
+    put_params(mut rt, c, n.to_u32(), 0, [o.pan])
+    h
+}
+pub fn StereoPannerNode_pan(mut rt: js.Runtime, this: Handle) -> Handle { node_param(mut rt, this, 0) }
+
+pub fn BaseAudioContext_create_wave_shaper(mut rt: js.Runtime, this: Handle) -> Handle { add_node(mut rt, this, CLS_WAVE_SHAPER_NODE, audio.Node { kind: .Shaper, inputs: [[]], shaper: [audio.Shaper {}] }) }
+pub fn WaveShaperNode_new(mut rt: js.Runtime, c: Handle, o: WaveShaperOptions) -> Handle fails { js.Throw } {
+    let h = BaseAudioContext_create_wave_shaper(mut rt, c)
+    node_options(mut rt, h, o.base, "WaveShaperNode")?
+    if o.curve is .Some(list) {
+        shaper_curve(mut rt, h, .Some(list.clone()), "Failed to construct 'WaveShaperNode':")?
+    }
+    WaveShaperNode_set_oversample(mut rt, h, o.oversample)
+    h
+}
+priv fn shaper_curve(mut rt: js.Runtime, this: Handle, move curve: Option<Vec<f32>>, start: str) fails { js.Throw } {
+    let (c, n) = node_at(mut rt, this)
+    let given = curve.is_some()
+    let list = move curve ?? []
+    if given && list.len() < 2 { fail dom_error(mut rt, "InvalidAccessError", "$start The curve length provided (${list.len()}) is less than the minimum bound (2).") }
+    rt.host.slots.audio_node.at[this.ix].data = if list.is_empty() { js.NULL } else { new_floats(mut rt, list)? }
+    rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].shaper[0].curve = move list
+}
+pub fn WaveShaperNode_curve(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.audio_node.at[this.ix].data }
+pub fn WaveShaperNode_set_curve(mut rt: js.Runtime, this: Handle, v: js.Value) fails { js.Throw } {
+    let start = "Failed to set the 'curve' property on 'WaveShaperNode':"
+    if !v.is_object() { shaper_curve(mut rt, this, .None, start)?; return }
+    let list = floats_of(rt, v)
+    shaper_curve(mut rt, this, .Some(move list), start)?
+}
+pub fn WaveShaperNode_oversample(rt: js.Runtime, this: Handle) -> OverSampleType {
+    let (c, n) = node_of(rt, this)
+    match rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].shaper[0].over { 1 => .None, 2 => .N2x, _ => .N4x }
+}
+pub fn WaveShaperNode_set_oversample(mut rt: js.Runtime, this: Handle, v: OverSampleType) {
+    let (c, n) = node_at(mut rt, this)
+    rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].shaper[0].over = match v { .None => 1, .N2x => 2, .N4x => 4 }
+}
+
+pub fn BaseAudioContext_create_convolver(mut rt: js.Runtime, this: Handle) -> Handle { add_node(mut rt, this, CLS_CONVOLVER_NODE, audio.Node { kind: .Convolver, mode: .ClampedMax, inputs: [[]] }) }
+pub fn ConvolverNode_new(mut rt: js.Runtime, c: Handle, o: ConvolverOptions) -> Handle fails { js.Throw } {
+    let h = BaseAudioContext_create_convolver(mut rt, c)
+    node_options(mut rt, h, o.base, "ConvolverNode")?
+    rt.host.slots.audio_node.at[h.ix].normalize = !o.disable_normalization
+    if o.buffer.is_some() { ConvolverNode_set_buffer(mut rt, h, o.buffer)? }
+    h
+}
+pub fn ConvolverNode_buffer(rt: js.Runtime, this: Handle) -> Handle { node_buffer(rt, this) }
+pub fn ConvolverNode_set_buffer(mut rt: js.Runtime, this: Handle, b: Handle) fails { js.Throw } {
+    let start = "Failed to set the 'buffer' property on 'ConvolverNode':"
+    let (c, n) = node_at(mut rt, this)
+    let response: Vec<Vec<f32>> = []
+    let v = js.NULL
+    let scale: f64 = 1.0
+    if b.is_some() {
+        let rate = rt.host.slots.base_audio_context.at[c.ix].graph.rate
+        let own = rt.host.slots.audio_buffer.at[b.ix].sample_rate
+        let count = rt.host.slots.audio_buffer.at[b.ix].views.len()
+        if own != rate { fail dom_error(mut rt, "NotSupportedError", "$start The buffer sample rate of ${js.num.to_text(own)} does not match the context rate of ${js.num.to_text(rate)} Hz.") }
+        if !(count is 1 | 2 | 4) { fail dom_error(mut rt, "NotSupportedError", "$start The buffer must have 1, 2, or 4 channels, not $count") }
+        response = sound_copy(rt, b)
+        if rt.host.slots.audio_node.at[this.ix].normalize { scale = audio.normal(response, rate) }
+        v = wrap_audio_buffer(mut rt, b)
+    }
+    rt.host.slots.audio_node.at[this.ix].data = v
+    rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].reverb.clear()
+    rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].response = move response
+    rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].scale = scale
+}
+pub fn ConvolverNode_normalize(rt: js.Runtime, this: Handle) -> bool { rt.host.slots.audio_node.at[this.ix].normalize }
+pub fn ConvolverNode_set_normalize(mut rt: js.Runtime, this: Handle, v: bool) { rt.host.slots.audio_node.at[this.ix].normalize = v }
+
+// ---- Places
+
+pub fn BaseAudioContext_create_panner(mut rt: js.Runtime, this: Handle) -> Handle {
+    add_node(mut rt, this, CLS_PANNER_NODE, audio.Node { kind: .Panner, mode: .ClampedMax, inputs: [[]]
+        params: [free_param(0.0), free_param(0.0), free_param(0.0), free_param(1.0), free_param(0.0), free_param(0.0)], panner: [audio.Panner {}] })
+}
+pub fn PannerNode_new(mut rt: js.Runtime, c: Handle, o: PannerOptions) -> Handle fails { js.Throw } {
+    let h = BaseAudioContext_create_panner(mut rt, c)
+    node_options(mut rt, h, o.base, "PannerNode")?
+    let (_, n) = node_of(rt, h)
+    put_params(mut rt, c, n.to_u32(), 0, [o.position_x, o.position_y, o.position_z, o.orientation_x, o.orientation_y, o.orientation_z])
+    PannerNode_set_panning_model(mut rt, h, o.panning_model)
+    PannerNode_set_distance_model(mut rt, h, o.distance_model)
+    PannerNode_set_ref_distance(mut rt, h, o.ref_distance)?
+    PannerNode_set_max_distance(mut rt, h, o.max_distance)?
+    PannerNode_set_rolloff_factor(mut rt, h, o.rolloff_factor)?
+    PannerNode_set_cone_inner_angle(mut rt, h, o.cone_inner_angle)
+    PannerNode_set_cone_outer_angle(mut rt, h, o.cone_outer_angle)
+    PannerNode_set_cone_outer_gain(mut rt, h, o.cone_outer_gain)?
+    h
+}
+pub fn PannerNode_position_x(mut rt: js.Runtime, this: Handle) -> Handle { node_param(mut rt, this, 0) }
+pub fn PannerNode_position_y(mut rt: js.Runtime, this: Handle) -> Handle { node_param(mut rt, this, 1) }
+pub fn PannerNode_position_z(mut rt: js.Runtime, this: Handle) -> Handle { node_param(mut rt, this, 2) }
+pub fn PannerNode_orientation_x(mut rt: js.Runtime, this: Handle) -> Handle { node_param(mut rt, this, 3) }
+pub fn PannerNode_orientation_y(mut rt: js.Runtime, this: Handle) -> Handle { node_param(mut rt, this, 4) }
+pub fn PannerNode_orientation_z(mut rt: js.Runtime, this: Handle) -> Handle { node_param(mut rt, this, 5) }
+pub fn PannerNode_set_position(mut rt: js.Runtime, this: Handle, x: f32, y: f32, z: f32) { let (c, n) = node_of(rt, this); put_params(mut rt, c, n.to_u32(), 0, [x, y, z]) }
+pub fn PannerNode_set_orientation(mut rt: js.Runtime, this: Handle, x: f32, y: f32, z: f32) { let (c, n) = node_of(rt, this); put_params(mut rt, c, n.to_u32(), 3, [x, y, z]) }
+priv fn panner_of(rt: js.Runtime, this: Handle) -> view audio.Panner { let (c, n) = node_of(rt, this); rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].panner[0] }
+priv fn edit_panner(mut rt: js.Runtime, this: Handle, f: (mut audio.Panner) -> ()) { let (c, n) = node_at(mut rt, this); f(mut rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].panner[0]) }
+pub fn PannerNode_panning_model(rt: js.Runtime, this: Handle) -> PanningModelType { if panner_of(rt, this).head { .HRTF } else { .Equalpower } }
+pub fn PannerNode_set_panning_model(mut rt: js.Runtime, this: Handle, v: PanningModelType) { let head = v is .HRTF; edit_panner(mut rt, this, { p => p.head = head }) }
+pub fn PannerNode_distance_model(rt: js.Runtime, this: Handle) -> DistanceModelType { match panner_of(rt, this).model { .Linear => .Linear, .Inverse => .Inverse, .Exponential => .Exponential } }
+pub fn PannerNode_set_distance_model(mut rt: js.Runtime, this: Handle, v: DistanceModelType) { let model: audio.Distance = match v { .Linear => .Linear, .Inverse => .Inverse, .Exponential => .Exponential }; edit_panner(mut rt, this, { p => p.model = model }) }
+pub fn PannerNode_ref_distance(rt: js.Runtime, this: Handle) -> f64 { panner_of(rt, this).near }
+pub fn PannerNode_max_distance(rt: js.Runtime, this: Handle) -> f64 { panner_of(rt, this).far }
+pub fn PannerNode_rolloff_factor(rt: js.Runtime, this: Handle) -> f64 { panner_of(rt, this).rolloff }
+pub fn PannerNode_cone_inner_angle(rt: js.Runtime, this: Handle) -> f64 { panner_of(rt, this).inner }
+pub fn PannerNode_cone_outer_angle(rt: js.Runtime, this: Handle) -> f64 { panner_of(rt, this).outer }
+pub fn PannerNode_cone_outer_gain(rt: js.Runtime, this: Handle) -> f64 { panner_of(rt, this).outer_gain }
+pub fn PannerNode_set_ref_distance(mut rt: js.Runtime, this: Handle, v: f64) fails { js.Throw } {
+    if v < 0.0 { fail rt.range_error("Failed to set the 'refDistance' property on 'PannerNode': The refDistance provided (${js.num.to_text(v)}) is less than the minimum bound (0).") }
+    edit_panner(mut rt, this, { p => p.near = v })
+}
+pub fn PannerNode_set_max_distance(mut rt: js.Runtime, this: Handle, v: f64) fails { js.Throw } {
+    if v <= 0.0 { fail rt.range_error("Failed to set the 'maxDistance' property on 'PannerNode': The maxDistance provided (${js.num.to_text(v)}) is less than or equal to the minimum bound (0).") }
+    edit_panner(mut rt, this, { p => p.far = v })
+}
+pub fn PannerNode_set_rolloff_factor(mut rt: js.Runtime, this: Handle, v: f64) fails { js.Throw } {
+    if v < 0.0 { fail rt.range_error("Failed to set the 'rolloffFactor' property on 'PannerNode': The rolloffFactor provided (${js.num.to_text(v)}) is less than the minimum bound (0).") }
+    edit_panner(mut rt, this, { p => p.rolloff = v })
+}
+pub fn PannerNode_set_cone_inner_angle(mut rt: js.Runtime, this: Handle, v: f64) { edit_panner(mut rt, this, { p => p.inner = v }) }
+pub fn PannerNode_set_cone_outer_angle(mut rt: js.Runtime, this: Handle, v: f64) { edit_panner(mut rt, this, { p => p.outer = v }) }
+pub fn PannerNode_set_cone_outer_gain(mut rt: js.Runtime, this: Handle, v: f64) fails { js.Throw } {
+    if v < 0.0 || v > 1.0 { fail dom_error(mut rt, "InvalidStateError", "Failed to set the 'coneOuterGain' property on 'PannerNode': The coneOuterGain provided (${js.num.to_text(v)}) is outside the range [0, 1].") }
+    edit_panner(mut rt, this, { p => p.outer_gain = v })
+}
+
+// ---- Analysers
+
+pub fn BaseAudioContext_create_analyser(mut rt: js.Runtime, this: Handle) -> Handle {
+    audio_touch(mut rt, this)
+    add_node(mut rt, this, CLS_ANALYSER_NODE, audio.Node { kind: .Analyser, inputs: [[]], scope: [audio.Analyser {}] })
+}
+pub fn AnalyserNode_new(mut rt: js.Runtime, c: Handle, o: AnalyserOptions) -> Handle fails { js.Throw } {
+    let h = BaseAudioContext_create_analyser(mut rt, c)
+    node_options(mut rt, h, o.base, "AnalyserNode")?
+    AnalyserNode_set_fft_size(mut rt, h, o.fft_size)?
+    if o.min_decibels >= o.max_decibels { fail dom_error(mut rt, "IndexSizeError", "Failed to construct 'AnalyserNode': maxDecibels (${js.num.to_text(o.max_decibels)}) must be greater than minDecibels (${js.num.to_text(o.min_decibels)}).") }
+    edit_scope(mut rt, h, { a => a.low = o.min_decibels; a.high = o.max_decibels })
+    AnalyserNode_set_smoothing_time_constant(mut rt, h, o.smoothing_time_constant)?
+    h
+}
+priv fn scope_of(rt: js.Runtime, this: Handle) -> view audio.Analyser { let (c, n) = node_of(rt, this); rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].scope[0] }
+priv fn edit_scope(mut rt: js.Runtime, this: Handle, f: (mut audio.Analyser) -> ()) { let (c, n) = node_at(mut rt, this); f(mut rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].scope[0]) }
+pub fn AnalyserNode_fft_size(rt: js.Runtime, this: Handle) -> u32 { scope_of(rt, this).size }
+pub fn AnalyserNode_frequency_bin_count(rt: js.Runtime, this: Handle) -> u32 { scope_of(rt, this).size / 2 }
+pub fn AnalyserNode_min_decibels(rt: js.Runtime, this: Handle) -> f64 { scope_of(rt, this).low }
+pub fn AnalyserNode_max_decibels(rt: js.Runtime, this: Handle) -> f64 { scope_of(rt, this).high }
+pub fn AnalyserNode_smoothing_time_constant(rt: js.Runtime, this: Handle) -> f64 { scope_of(rt, this).smooth }
+pub fn AnalyserNode_set_fft_size(mut rt: js.Runtime, this: Handle, v: u32) fails { js.Throw } {
+    let start = "Failed to set the 'fftSize' property on 'AnalyserNode':"
+    if v < 32 || v > 32768 { fail dom_error(mut rt, "IndexSizeError", "$start The FFT size provided ($v) is outside the range [32, 32768].") }
+    if v & (v - 1) != 0 { fail dom_error(mut rt, "IndexSizeError", "$start The value provided ($v) is not a power of two.") }
+    edit_scope(mut rt, this, { a => a.size = v })
+}
+pub fn AnalyserNode_set_min_decibels(mut rt: js.Runtime, this: Handle, v: f64) fails { js.Throw } {
+    let high = scope_of(rt, this).high
+    if v >= high { fail dom_error(mut rt, "IndexSizeError", "Failed to set the 'minDecibels' property on 'AnalyserNode': The minDecibels provided (${js.num.to_text(v)}) is greater than the maximum bound (${js.num.to_text(high)}).") }
+    edit_scope(mut rt, this, { a => a.low = v })
+}
+pub fn AnalyserNode_set_max_decibels(mut rt: js.Runtime, this: Handle, v: f64) fails { js.Throw } {
+    let low = scope_of(rt, this).low
+    if v <= low { fail dom_error(mut rt, "IndexSizeError", "Failed to set the 'maxDecibels' property on 'AnalyserNode': The maxDecibels provided (${js.num.to_text(v)}) is less than the minimum bound (${js.num.to_text(low)}).") }
+    edit_scope(mut rt, this, { a => a.high = v })
+}
+pub fn AnalyserNode_set_smoothing_time_constant(mut rt: js.Runtime, this: Handle, v: f64) fails { js.Throw } {
+    if v < 0.0 || v > 1.0 { fail dom_error(mut rt, "IndexSizeError", "Failed to set the 'smoothingTimeConstant' property on 'AnalyserNode': The smoothing value provided (${js.num.to_text(v)}) is outside the range [0, 1].") }
+    edit_scope(mut rt, this, { a => a.smooth = v })
+}
+pub fn AnalyserNode_get_float_time_domain_data(mut rt: js.Runtime, this: Handle, to: js.Value) {
+    let _ = node_at(mut rt, this)
+    let list = scope_of(rt, this).wave()
+    floats_to(mut rt, to, list)
+}
+priv fn bytes_to(mut rt: js.Runtime, v: js.Value, from: [f64]) {
+    let .Some(s) = rt.buffer_span(v) else { return }
+    for i in 0..std.num.min(s.2, from.len()) { rt.buffers[s.0][s.1 + i] = std.f64.max(0.0, std.f64.min(255.0, from[i])).to_u8() }
+}
+pub fn AnalyserNode_get_byte_time_domain_data(mut rt: js.Runtime, this: Handle, to: js.Value) {
+    let _ = node_at(mut rt, this)
+    let out: Vec<f64> = []
+    for v in scope_of(rt, this).wave() { out.push(128.0 * (v.to_f64() + 1.0)) }
+    bytes_to(mut rt, to, out)
+}
+priv fn bands(mut rt: js.Runtime, this: Handle) -> Vec<f64> {
+    let (c, n) = node_at(mut rt, this)
+    let frame = rt.host.slots.base_audio_context.at[c.ix].graph.frame
+    rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].scope[0].bands(frame)
+}
+pub fn AnalyserNode_get_float_frequency_data(mut rt: js.Runtime, this: Handle, to: js.Value) {
+    let out: Vec<f32> = []
+    for v in bands(mut rt, this) { out.push(v.to_f32()) }
+    floats_to(mut rt, to, out)
+}
+pub fn AnalyserNode_get_byte_frequency_data(mut rt: js.Runtime, this: Handle, to: js.Value) {
+    let list = bands(mut rt, this)
+    let a: view audio.Analyser = scope_of(rt, this)
+    let scale = 255.0 / (a.high - a.low)
+    let out: Vec<f64> = []
+    for v in list { out.push((v - a.low) * scale) }
+    bytes_to(mut rt, to, out)
+}
+
+// ---- Script processors
+
+pub fn BaseAudioContext_create_script_processor(mut rt: js.Runtime, this: Handle, size: u32, ins: u32, outs: u32) -> Handle fails { js.Throw } {
+    let start = "Failed to execute 'createScriptProcessor' on 'BaseAudioContext':"
+    if size != 0 && (size < 256 || size > 16384 || size & (size - 1) != 0) { fail dom_error(mut rt, "IndexSizeError", "$start buffer size ($size) must be 0 or a power of two between 256 and 16384.") }
+    if ins == 0 && outs == 0 { fail dom_error(mut rt, "IndexSizeError", "$start number of input channels and output channels cannot both be zero.") }
+    if ins > 32 || outs > 32 { fail dom_error(mut rt, "IndexSizeError", "$start number of ${if ins > 32 { "input" } else { "output" }} channels (${std.num.max(ins, outs)}) exceeds maximum (32).") }
+    let block = if size == 0 { 8192 } else { size }
+    add_node(mut rt, this, CLS_SCRIPT_PROCESSOR_NODE, audio.Node { kind: .Script, count: std.num.max(ins, 1), mode: .Explicit, inputs: [[]], script: [audio.Script { size: block.to_u64(), ins, outs }] })
+}
+pub fn ScriptProcessorNode_buffer_size(rt: js.Runtime, this: Handle) -> i32 { let (c, n) = node_of(rt, this); rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].script[0].size.to_i32() }
+
+/// Hand a block to the page and take what it makes of it.
+priv fn audio_script(mut rt: js.Runtime, c: Handle, n: u32) {
+    let slot = rt.host.slots.base_audio_context.at[c.ix].slots[n]
+    if slot == NO_SLOT { return }
+    let s: view audio.Script = rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].script[0]
+    let (size, ins, outs) = (s.size, s.ins, s.outs)
+    let rate = rt.host.slots.base_audio_context.at[c.ix].graph.rate
+    let e = new_event(mut rt, CLS_AUDIO_PROCESSING_EVENT, "audioprocess", EventInit {})
+    let keep = wrap_event(mut rt, e)
+    let root = rt.root(keep)
+    defer rt.unroot(root)
+    let input = new_sound(mut rt, ins, size.to_u32(), rate) catch { js.Throw { .. } => return }
+    let iv = wrap_audio_buffer(mut rt, input)
+    event_field(mut rt, e, "inputBuffer", iv)
+    for ch in 0..ins.to_u64() {
+        let data = rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].script[0].given[ch].clone()
+        let v = rt.host.slots.audio_buffer.at[input.ix].views[ch]
+        floats_to(mut rt, v, data)
+    }
+    let output = new_sound(mut rt, outs, size.to_u32(), rate) catch { js.Throw { .. } => return }
+    let ov = wrap_audio_buffer(mut rt, output)
+    event_field(mut rt, e, "outputBuffer", ov)
+    let at = audio_time(rt.host, c) + size.to_f64() / rate
+    event_field(mut rt, e, "playbackTime", js.Value.num(at))
+    let _ = dispatch_event(mut rt, Ref { cls: CLS_SCRIPT_PROCESSOR_NODE, ix: slot }, e, true)
+    let said = sound_copy(rt, output)
+    rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].script[0].next = move said
+}
+pub fn AudioProcessingEvent_new(mut rt: js.Runtime, name: str, init: AudioProcessingEventInit) -> Handle {
+    let h = new_event(mut rt, CLS_AUDIO_PROCESSING_EVENT, name, init.base)
+    event_field(mut rt, h, "playbackTime", js.Value.num(init.playback_time))
+    let a = wrap_audio_buffer(mut rt, init.input_buffer)
+    event_field(mut rt, h, "inputBuffer", a)
+    let b = wrap_audio_buffer(mut rt, init.output_buffer)
+    event_field(mut rt, h, "outputBuffer", b)
+    h
+}
+pub fn AudioProcessingEvent_playback_time(mut rt: js.Runtime, this: Handle) -> f64 { field_or(mut rt, this, "playbackTime", js.Value.num(0.0)).as_num() }
+pub fn AudioProcessingEvent_input_buffer(mut rt: js.Runtime, this: Handle) -> Handle { let v = field_or(mut rt, this, "inputBuffer", js.NULL); value_handle(rt, v) }
+pub fn AudioProcessingEvent_output_buffer(mut rt: js.Runtime, this: Handle) -> Handle { let v = field_or(mut rt, this, "outputBuffer", js.NULL); value_handle(rt, v) }

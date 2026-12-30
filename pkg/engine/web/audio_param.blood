@@ -1,0 +1,202 @@
+namespace web
+
+pub struct AudioParam {
+    priv context: Handle = NO_OWNER
+    priv node: u32 = 0
+    priv ix: u32 = 0
+    /// Its node, or the listener.
+    priv owner: js.Value = js.NULL
+    /// What to call it when its rate can't be changed.
+    priv fixed: str = ""
+}
+pub fn AudioParam.trace(p: AudioParam, mut m: Trace) { m.value(p.owner) }
+
+priv fn param(value: f64, min: f64, max: f64) -> audio.Param { audio.Param.new(value.to_f32().to_f64(), min, max) }
+priv fn k_param(value: f64, min: f64, max: f64) -> audio.Param { audio.Param.new(value.to_f32().to_f64(), min, max, true) }
+priv fn free_param(value: f64) -> audio.Param { param(value, 0.0 - FLOAT_MAX, FLOAT_MAX) }
+
+/// The object of parameter `ix` of a node.
+priv fn node_param(mut rt: js.Runtime, this: Handle, ix: u32, fixed: str = "") -> Handle {
+    let k = ix.to_u64()
+    if rt.host.slots.audio_node.at[this.ix].params.len() > k && rt.host.slots.audio_node.at[this.ix].params[k].is_object() {
+        return value_handle(rt, rt.host.slots.audio_node.at[this.ix].params[k])
+    }
+    let owner = wrap_audio_node(mut rt, this)
+    let (context, node) = (rt.host.slots.audio_node.at[this.ix].context, rt.host.slots.audio_node.at[this.ix].node)
+    let h = add_audio_param(mut rt, AudioParam { context, node, ix, owner, fixed: base.own(fixed) })
+    let v = wrap_audio_param(mut rt, h)
+    while rt.host.slots.audio_node.at[this.ix].params.len() <= k { rt.host.slots.audio_node.at[this.ix].params.push(js.NULL) }
+    rt.host.slots.audio_node.at[this.ix].params[k] = v
+    h
+}
+
+priv fn param_at(rt: js.Runtime, this: Handle) -> (Handle, u64, u64) {
+    let p: view AudioParam = rt.host.slots.audio_param.at[this.ix]
+    (p.context, p.node.to_u64(), p.ix.to_u64())
+}
+
+pub fn AudioParam_value(mut rt: js.Runtime, this: Handle) -> f64 {
+    let (c, n, k) = param_at(rt, this)
+    let t = audio_time(rt.host, c)
+    let p: view audio.Param = rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].params[k]
+    if p.events.is_empty() || p.events[0].time > t { return p.value }
+    rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].params[k].timeline(t).to_f32().to_f64()
+}
+pub fn AudioParam_default_value(rt: js.Runtime, this: Handle) -> f64 { let (c, n, k) = param_at(rt, this); rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].params[k].first }
+pub fn AudioParam_min_value(rt: js.Runtime, this: Handle) -> f64 { let (c, n, k) = param_at(rt, this); rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].params[k].min }
+pub fn AudioParam_max_value(rt: js.Runtime, this: Handle) -> f64 { let (c, n, k) = param_at(rt, this); rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].params[k].max }
+pub fn AudioParam_automation_rate(rt: js.Runtime, this: Handle) -> AutomationRate { let (c, n, k) = param_at(rt, this); if rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].params[k].k_rate { .KRate } else { .ARate } }
+pub fn AudioParam_set_automation_rate(mut rt: js.Runtime, this: Handle, v: AutomationRate) fails { js.Throw } {
+    let (c, n, k) = param_at(rt, this)
+    let slow = v is .KRate
+    let fixed = rt.host.slots.audio_param.at[this.ix].fixed.clone()
+    if !fixed.is_empty() {
+        if slow { return }
+        fail dom_error(mut rt, "InvalidStateError", "Failed to set the 'automationRate' property on 'AudioParam': $fixed.automationRate is fixed and cannot be changed to \"a-rate\"")
+    }
+    audio_touch(mut rt, c)
+    rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].params[k].k_rate = slow
+}
+
+/// Set a parameter from now on.
+priv fn put_param(mut rt: js.Runtime, c: Handle, n: u64, k: u64, v: f64) {
+    audio_touch(mut rt, c)
+    let t = audio_time(rt.host, c)
+    let behind = rt.host.slots.base_audio_context.at[c.ix].graph.frame < audio_now(rt.host, c)
+    let x: view audio.Param = rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].params[k]
+    let p = std.f64.max(x.min, std.f64.min(x.max, v)).to_f32().to_f64()
+    if behind || !rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].params[k].events.is_empty() {
+        rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].params[k].insert(audio.ParamEvent { kind: .Set, time: t, value: p })
+        return
+    }
+    rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].params[k].value = p
+}
+priv fn param_changed(mut rt: js.Runtime, c: Handle, n: u64) { if rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].kind is .Buffer { audio_plan(mut rt, c) } }
+
+pub fn AudioParam_set_value(mut rt: js.Runtime, this: Handle, value: f32) fails { js.Throw } {
+    let v = value.to_f64()
+    let (c, n, k) = param_at(rt, this)
+    let t = audio_time(rt.host, c)
+    param_free(mut rt, this, t, "setValueAtTime(${js.num.to_text(v)}, ${js.num.to_text(t)})", "Failed to set the 'value' property on 'AudioParam':")?
+    put_param(mut rt, c, n, k, v)
+    param_changed(mut rt, c, n)
+}
+
+/// A time inside a curve belongs to the curve.
+priv fn param_free(mut rt: js.Runtime, this: Handle, t: f64, what: str, start: str) fails { js.Throw } {
+    let (c, n, k) = param_at(rt, this)
+    let p: view audio.Param = rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].params[k]
+    let .Some(i) = p.events.find_index({ e => e.kind is .Curve && t > e.time && t < e.time + e.extra }) else { return }
+    let at = js.num.to_text(p.events[i].time)
+    let long = js.num.to_text(p.events[i].extra)
+    fail dom_error(mut rt, "NotSupportedError", "$start $what overlaps setValueCurveAtTime(..., $at, $long)")
+}
+
+priv fn param_event(mut rt: js.Runtime, this: Handle, name: str, kind: audio.EventKind, value: f64, time: f64, extra: f64) fails { js.Throw } {
+    let start = "Failed to execute '$name' on 'AudioParam':"
+    if time < 0.0 { fail rt.range_error("$start Time must be a finite non-negative number: ${js.num.to_text(time)}") }
+    let (c, n, k) = param_at(rt, this)
+    let args = "${js.num.to_text(value)}, ${js.num.to_text(time)}"
+    let said = if kind is .Target { "$name($args, ${js.num.to_text(extra)})" } else { "$name($args)" }
+    param_free(mut rt, this, time, said, start)?
+    audio_touch(mut rt, c)
+    let now = audio_time(rt.host, c)
+    // A ramp starts from where the parameter is.
+    if kind is .Linear | .Exponential && rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].params[k].events.is_empty() {
+        let was = rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].params[k].value
+        rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].params[k].insert(audio.ParamEvent { kind: .Set, time: now, value: was })
+    }
+    let at = if kind is .Set | .Target { std.f64.max(time, now) } else { time }
+    rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].params[k].insert(audio.ParamEvent { kind, time: at, value: value.to_f32().to_f64(), extra })
+    param_changed(mut rt, c, n)
+}
+pub fn AudioParam_set_value_at_time(mut rt: js.Runtime, this: Handle, v: f32, t: f64) -> Handle fails { js.Throw } { param_event(mut rt, this, "setValueAtTime", .Set, v.to_f64(), t, 0.0)?; this }
+pub fn AudioParam_linear_ramp_to_value_at_time(mut rt: js.Runtime, this: Handle, v: f32, t: f64) -> Handle fails { js.Throw } { param_event(mut rt, this, "linearRampToValueAtTime", .Linear, v.to_f64(), t, 0.0)?; this }
+pub fn AudioParam_exponential_ramp_to_value_at_time(mut rt: js.Runtime, this: Handle, v: f32, t: f64) -> Handle fails { js.Throw } {
+    if v == 0.0 { fail rt.range_error("Failed to execute 'exponentialRampToValueAtTime' on 'AudioParam': The float target value provided (${js.num.to_text(v.to_f64())}) should not be in the range (-1.4013e-45, 1.4013e-45).") }
+    param_event(mut rt, this, "exponentialRampToValueAtTime", .Exponential, v.to_f64(), t, 0.0)?
+    this
+}
+pub fn AudioParam_set_target_at_time(mut rt: js.Runtime, this: Handle, v: f32, t: f64, constant: f32) -> Handle fails { js.Throw } {
+    if constant < 0.0 { fail rt.range_error("Failed to execute 'setTargetAtTime' on 'AudioParam': Time constant must be a finite non-negative number: ${js.num.to_text(constant.to_f64())}") }
+    param_event(mut rt, this, "setTargetAtTime", .Target, v.to_f64(), t, constant.to_f64())?
+    this
+}
+pub fn AudioParam_set_value_curve_at_time(mut rt: js.Runtime, this: Handle, move values: Vec<f32>, t: f64, duration: f64) -> Handle fails { js.Throw } {
+    let start = "Failed to execute 'setValueCurveAtTime' on 'AudioParam':"
+    if values.len() < 2 { fail dom_error(mut rt, "InvalidStateError", "$start The curve length provided (${values.len()}) is less than the minimum bound (2).") }
+    if t < 0.0 { fail rt.range_error("$start Time must be a finite non-negative number: ${js.num.to_text(t)}") }
+    if duration <= 0.0 { fail rt.range_error("$start Duration must be a finite positive number: ${js.num.to_text(duration)}") }
+    let (c, n, k) = param_at(rt, this)
+    audio_touch(mut rt, c)
+    let at = std.f64.max(t, audio_time(rt.host, c))
+    let p: view audio.Param = rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].params[k]
+    if p.events.find_index({ e => at < e.time && e.time < at + duration || e.kind is .Curve && at < e.time + e.extra && e.time < at + duration }) is .Some(i) {
+        let e: view audio.ParamEvent = p.events[i]
+        let what = match e.kind {
+            .Curve => "setValueCurveAtTime(..., ${js.num.to_text(e.time)}, ${js.num.to_text(e.extra)})"
+            .Set => "setValueAtTime(${js.num.to_text(e.value)}, ${js.num.to_text(e.time)})"
+            .Linear => "linearRampToValueAtTime(${js.num.to_text(e.value)}, ${js.num.to_text(e.time)})"
+            .Exponential => "exponentialRampToValueAtTime(${js.num.to_text(e.value)}, ${js.num.to_text(e.time)})"
+            .Target => "setTargetAtTime(${js.num.to_text(e.value)}, ${js.num.to_text(e.time)}, ${js.num.to_text(e.extra)})"
+        }
+        fail dom_error(mut rt, "NotSupportedError", "$start setValueCurveAtTime(..., ${js.num.to_text(t)}, ${js.num.to_text(duration)}) overlaps $what")
+    }
+    rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].params[k].insert(audio.ParamEvent { kind: .Curve, time: at, value: 0.0, extra: duration, curve: move values })
+    param_changed(mut rt, c, n)
+    this
+}
+priv fn param_cancel(mut rt: js.Runtime, this: Handle, t: f64, name: str, hold: bool) fails { js.Throw } {
+    if t < 0.0 { fail rt.range_error("Failed to execute '$name' on 'AudioParam': Time must be a finite non-negative number: ${js.num.to_text(t)}") }
+    let (c, n, k) = param_at(rt, this)
+    audio_touch(mut rt, c)
+    let at = std.f64.max(t, audio_time(rt.host, c))
+    if hold { rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].params[k].cancel_and_hold(at) }
+    else { rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].params[k].cancel(at) }
+    param_changed(mut rt, c, n)
+}
+pub fn AudioParam_cancel_scheduled_values(mut rt: js.Runtime, this: Handle, t: f64) -> Handle fails { js.Throw } { param_cancel(mut rt, this, t, "cancelScheduledValues", false)?; this }
+pub fn AudioParam_cancel_and_hold_at_time(mut rt: js.Runtime, this: Handle, t: f64) -> Handle fails { js.Throw } { param_cancel(mut rt, this, t, "cancelAndHoldAtTime", true)?; this }
+
+// ---- The listener
+
+pub struct AudioListener { priv context: Handle = NO_OWNER, priv node: u32 = 0, priv owner: js.Value = js.NULL, priv params: Vec<js.Value> = [] }
+pub fn AudioListener.trace(l: AudioListener, mut m: Trace) { m.value(l.owner); for p in l.params { m.value(p) } }
+
+pub fn BaseAudioContext_listener(mut rt: js.Runtime, this: Handle) -> Handle {
+    if rt.host.slots.base_audio_context.at[this.ix].listener.is_object() { return value_handle(rt, rt.host.slots.base_audio_context.at[this.ix].listener) }
+    audio_touch(mut rt, this)
+    let params: Vec<audio.Param> = []
+    for v in [0.0f64, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0] { params.push(free_param(v)) }
+    let node = rt.host.slots.base_audio_context.at[this.ix].graph.add(audio.Node { kind: .Listener, params: move params, outputs: 0 })
+    rt.host.slots.base_audio_context.at[this.ix].graph.listener = .Some(node)
+    let owner = wrap_base_audio_context(mut rt, this)
+    let h = add_audio_listener(mut rt, AudioListener { context: this, node, owner })
+    let me = wrap_audio_listener(mut rt, h)
+    rt.host.slots.base_audio_context.at[this.ix].listener = me
+    for ix in 0u32..9 {
+        let p = add_audio_param(mut rt, AudioParam { context: this, node, ix, owner: me })
+        let v = wrap_audio_param(mut rt, p)
+        rt.host.slots.audio_listener.at[h.ix].params.push(v)
+    }
+    h
+}
+priv fn ear_param(rt: js.Runtime, this: Handle, k: u64) -> Handle { value_handle(rt, rt.host.slots.audio_listener.at[this.ix].params[k]) }
+pub fn AudioListener_position_x(rt: js.Runtime, this: Handle) -> Handle { ear_param(rt, this, 0) }
+pub fn AudioListener_position_y(rt: js.Runtime, this: Handle) -> Handle { ear_param(rt, this, 1) }
+pub fn AudioListener_position_z(rt: js.Runtime, this: Handle) -> Handle { ear_param(rt, this, 2) }
+pub fn AudioListener_forward_x(rt: js.Runtime, this: Handle) -> Handle { ear_param(rt, this, 3) }
+pub fn AudioListener_forward_y(rt: js.Runtime, this: Handle) -> Handle { ear_param(rt, this, 4) }
+pub fn AudioListener_forward_z(rt: js.Runtime, this: Handle) -> Handle { ear_param(rt, this, 5) }
+pub fn AudioListener_up_x(rt: js.Runtime, this: Handle) -> Handle { ear_param(rt, this, 6) }
+pub fn AudioListener_up_y(rt: js.Runtime, this: Handle) -> Handle { ear_param(rt, this, 7) }
+pub fn AudioListener_up_z(rt: js.Runtime, this: Handle) -> Handle { ear_param(rt, this, 8) }
+priv fn put_params(mut rt: js.Runtime, c: Handle, n: u32, first: u64, vs: [f32]) { for i in 0..vs.len() { put_param(mut rt, c, n.to_u64(), first + i, vs[i].to_f64()) } }
+pub fn AudioListener_set_position(mut rt: js.Runtime, this: Handle, x: f32, y: f32, z: f32) {
+    let (c, n) = (rt.host.slots.audio_listener.at[this.ix].context, rt.host.slots.audio_listener.at[this.ix].node)
+    put_params(mut rt, c, n, 0, [x, y, z])
+}
+pub fn AudioListener_set_orientation(mut rt: js.Runtime, this: Handle, x: f32, y: f32, z: f32, xu: f32, yu: f32, zu: f32) {
+    let (c, n) = (rt.host.slots.audio_listener.at[this.ix].context, rt.host.slots.audio_listener.at[this.ix].node)
+    put_params(mut rt, c, n, 3, [x, y, z, xu, yu, zu])
+}

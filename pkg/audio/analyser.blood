@@ -1,0 +1,60 @@
+namespace audio
+
+priv const HEARD: u64 = 32768
+
+pub struct Analyser {
+    pub size: u32 = 2048
+    pub low: f64 = -100.0
+    pub high: f64 = -30.0
+    pub smooth: f64 = 0.8
+    heard: Vec<f32> = []
+    at: u64 = 0
+    levels: Vec<f64> = []
+    taken: Option<u64> = .None
+}
+
+priv fn listen(mut n: Node, mut out: Bus) {
+    out.clear(n.inp[0].channels)
+    out.mix(n.inp[0], true)
+    if n.inp[0].silent && n.scope[0].heard.is_empty() { n.scope[0].at += QUANTUM; return }
+    if n.scope[0].heard.is_empty() { n.scope[0].heard = Vec.filled(HEARD, 0.0) }
+    let one = Bus.new(1)
+    one.mix(n.inp[0], false)
+    let at = n.scope[0].at
+    for i in 0..QUANTUM { n.scope[0].heard[(at + i) & (HEARD - 1)] = one.px[i] }
+    n.scope[0].at = at + QUANTUM
+}
+
+/// The last `size` samples.
+pub fn Analyser.wave(a: Analyser) -> Vec<f32> {
+    let n = a.size.to_u64()
+    if a.heard.is_empty() { return Vec.filled(n, 0.0) }
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n { out.push(a.heard[(a.at + HEARD - n + i) & (HEARD - 1)]) }
+    move out
+}
+
+/// How loud each band is, in decibels, smoothed over the times it was asked for.
+pub fn Analyser.bands(mut a: Analyser, frame: u64) -> Vec<f64> {
+    let n = a.size.to_u64()
+    if a.levels.len() != n / 2 { a.levels = Vec.filled(n / 2, 0.0); a.taken = .None }
+    if a.taken != .Some(frame) {
+        a.taken = .Some(frame)
+        let re: Vec<f64> = Vec.with_capacity(n)
+        let heard = a.wave()
+        for i in 0..n {
+            let t = i.to_f64() / n.to_f64()
+            re.push(heard[i].to_f64() * (0.42 - 0.5 * std.f64.cos(std.f64.TAU * t) + 0.08 * std.f64.cos(2.0 * std.f64.TAU * t)))
+        }
+        let im: Vec<f64> = Vec.filled(n, 0.0)
+        Fft.new(n).run(mut re, mut im)
+        for i in 0..n / 2 {
+            let m = std.f64.hypot(re[i], if i == 0 { 0.0 } else { im[i] }) / n.to_f64()
+            let v = a.smooth * a.levels[i] + (1.0 - a.smooth) * m
+            a.levels[i] = if v.is_finite() { v } else { 0.0 }
+        }
+    }
+    let out: Vec<f64> = Vec.with_capacity(n / 2)
+    for v in a.levels { out.push(if v == 0.0 { std.f64.NEG_INFINITY } else { to_db(v) }) }
+    move out
+}
