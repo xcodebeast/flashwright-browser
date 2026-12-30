@@ -770,8 +770,9 @@ static void ice_new(Call *c) {
     char sdp[JUICE_MAX_SDP_STRING_LEN] = "", ufrag[257] = "", pwd[257] = "";
     juice_get_local_description(c->juice, sdp, sizeof sdp);
     char *u = strstr(sdp, "a=ice-ufrag:"), *p = strstr(sdp, "a=ice-pwd:");
-    if (u) sscanf(u + 12, "%256[^\r\n]", ufrag);
-    if (p) sscanf(p + 10, "%256[^\r\n]", pwd);
+    // Not sscanf: with newer headers it needs a newer glibc than the program may.
+    if (u) snprintf(ufrag, sizeof ufrag, "%.*s", (int)strcspn(u + 12, "\r\n"), u + 12);
+    if (p) snprintf(pwd, sizeof pwd, "%.*s", (int)strcspn(p + 10, "\r\n"), p + 10);
     Out o; out_begin(&o, OUT_PC_READY, c->id);
     out_str(&o, ufrag); out_str(&o, pwd); out_bytes(&o, c->all->digest, 32);
     out_send(c->all->port, &o);
