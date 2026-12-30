@@ -211,7 +211,7 @@ These switches of Chrome do here what they do there:
 |---|---|
 | `--disable-web-security` | Pages read other origins: fetch, frames, canvases, style sheets |
 | `--disable-blink-features=AutomationControlled` | `navigator.webdriver` is `false` |
-| `--blink-settings=imagesEnabled=false` | Images aren't asked for |
+| `--blink-settings=imagesEnabled=false` | Images aren't asked for. As in Chrome only the last `--blink-settings` counts, and one without `primaryPointerType=4` leaves pages without a mouse for media queries |
 | `--js-flags=--expose-gc` | `gc()` |
 | `--disable-3d-apis`, `--disable-webgl`, `--disable-software-rasterizer` | No WebGL |
 | `--disable-notifications` | No `Notification` |

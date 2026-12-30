@@ -35,7 +35,7 @@ priv fn handle_key(rt: js.Runtime, h: Handle) -> str {
 
 /// The root is always there.
 priv fn file_there(h: Host, key: str, dir: bool) -> bool {
-    if key.find("\n").is_none() { return dir }
+    if !key.contains("\n") { return dir }
     if h.files.files.get_view(key) is .Some(f) { f.dir == dir } else { false }
 }
 
@@ -97,7 +97,7 @@ priv fn file_handle(mut rt: js.Runtime, move origin: str, move path: str, dir: b
 pub fn FileSystemHandle_kind(rt: js.Runtime, this: Handle) -> FileSystemHandleKind { if rt.host.slots.file_system_handle.at[this.ix].dir { .Directory } else { .File } }
 pub fn FileSystemHandle_name(rt: js.Runtime, this: Handle) -> str {
     let path: view str = rt.host.slots.file_system_handle.at[this.ix].path
-    let from = if path.rfind("\n") is .Some(i) { i + 1 } else { 0 }
+    let from = if path.contains("\n") { (path.rfind("\n") ?? 0) + 1 } else { 0 }
     base.own(path[from..])
 }
 pub fn FileSystemHandle_is_same_entry(rt: js.Runtime, this: Handle, other: Handle) -> js.Value {
@@ -113,7 +113,7 @@ pub fn FileSystemHandle_remove(mut rt: js.Runtime, this: Handle, options: FileSy
 }
 
 priv fn remove_file(mut rt: js.Runtime, key: str, recursive: bool) fails { js.Throw } {
-    let root = key.find("\n").is_none()
+    let root = !key.contains("\n")
     if !root && !rt.host.files.files.contains(key) { fail missing_file(mut rt) }
     let below = files_below(rt.host, key)
     if !below.is_empty() && !recursive { fail dom_error(mut rt, "InvalidModificationError", "The object can not be modified in this way.") }
@@ -161,7 +161,8 @@ pub fn FileSystemDirectoryHandle_resolve(mut rt: js.Runtime, this: Handle, other
     let out = rt.new_array([])
     if from == to { return out }
     if !to.starts_with("$from\n") { return js.NULL }
-    for part in to[from.len() + 1..].split("\n") { let v = rt.str(part); rt.array_push(out, v) }
+    let below = base.own(to[from.len() + 1..])
+    for part in below.split("\n") { let v = rt.str(part); rt.array_push(out, v) }
     out
 }
 
@@ -190,7 +191,7 @@ priv fn list_step(mut rt: js.Runtime, state: js.Value, stop: bool) -> js.Value {
     if names.is_undefined() {
         if !file_there(rt.host, folder, true) { let e = missing_file(mut rt); return fetch_err(mut rt, e.v) }
         let found: Vec<str> = []
-        for key in files_below(rt.host, folder) { let name = key[folder.len() + 1..]; if name.find("\n").is_none() { found.push(base.own(name)) } }
+        for key in files_below(rt.host, folder) { let name = key[folder.len() + 1..]; if !name.contains("\n") { found.push(base.own(name)) } }
         found.sort()
         names = rt.new_array([])
         for name in found { let v = rt.str(name); rt.array_push(names, v) }
@@ -233,7 +234,7 @@ pub fn FileSystemFileHandle_get_file(mut rt: js.Runtime, this: Handle) -> js.Val
 
 priv fn file_type(name: str) -> str {
     let dot = name.rfind(".") ?? return ""
-    match std.text.ascii_lower_str(name[dot + 1..]) {
+    match lower(name[dot + 1..]) {
         "txt" | "text" => "text/plain", "html" | "htm" => "text/html", "css" => "text/css", "js" | "mjs" => "text/javascript", "json" => "application/json"
         "csv" => "text/csv", "xml" => "text/xml", "md" => "text/markdown", "pdf" => "application/pdf", "zip" => "application/zip", "wasm" => "application/wasm"
         "png" => "image/png", "jpg" | "jpeg" => "image/jpeg", "gif" => "image/gif", "webp" => "image/webp", "svg" => "image/svg+xml", "ico" => "image/x-icon", "avif" => "image/avif"
@@ -274,6 +275,8 @@ priv fn draft_call(mut rt: js.Runtime, id: u32, draft: u32, chunk: js.Value) fai
     }
 }
 
+priv fn byte_count(n: f64) -> u64 { if n > 0.0 { n.to_u64() } else { 0 } }
+
 priv fn draft_write(mut rt: js.Runtime, draft: u32, chunk: js.Value) fails { js.Throw } {
     let kind = "write"
     let data = chunk
@@ -287,16 +290,15 @@ priv fn draft_write(mut rt: js.Runtime, draft: u32, chunk: js.Value) fails { js.
         position = rt.get_str(chunk, "position")?
         size = rt.get_str(chunk, "size")?
     }
-    let whole = { (n: f64) -> u64 => if n > 0.0 { n.to_u64() } else { 0 } }
     match kind {
         "seek" => {
             if position.is_nullish() { fail dom_error(mut rt, "SyntaxError", "Invalid params passed. seek requires a position argument") }
             let n = rt.to_number(position)?
-            draft_with(mut rt, draft, { mut d => d.at = whole(n) })
+            draft_with(mut rt, draft, { mut d => d.at = byte_count(n) })
         }
         "truncate" => {
             if size.is_nullish() { fail dom_error(mut rt, "SyntaxError", "Invalid params passed. truncate requires a size argument") }
-            let n = whole(rt.to_number(size)?)
+            let n = byte_count(rt.to_number(size)?)
             if n > FILE_BYTES { fail win_error(mut rt, "QuotaExceededError", "The operation failed because it would cause the application to exceed its storage quota.") }
             draft_with(mut rt, draft, { mut d => resize_bytes(mut d.data, n); d.at = std.num.min(d.at, n) })
         }
@@ -305,7 +307,7 @@ priv fn draft_write(mut rt: js.Runtime, draft: u32, chunk: js.Value) fails { js.
             let bytes = if rt.buffer_span(data).is_some() { source_bytes(mut rt, data)? }
                 else if data.is_object() && unwrap(rt, data).cls is CLS_BLOB | CLS_FILE { rt.host.slots.blob.at[unwrap(rt, data).ix].data.clone() }
                 else { std.bytes.of_str(rt.to_text(data)?).to_vec() }
-            let at: Option<u64> = if position.is_nullish() { .None } else { .Some(whole(rt.to_number(position)?)) }
+            let at: Option<u64> = if position.is_nullish() { .None } else { .Some(byte_count(rt.to_number(position)?)) }
             let end = bytes.len() + (at ?? 0)
             if end > FILE_BYTES { fail win_error(mut rt, "QuotaExceededError", "The operation failed because it would cause the application to exceed its storage quota.") }
             draft_with(mut rt, draft, { mut d =>
