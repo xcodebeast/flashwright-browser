@@ -11,6 +11,26 @@ priv const TO_CLOSE: u8 = 4
 priv const TO_PCM: u8 = 5
 priv const TO_FRAME: u8 = 6
 priv const TO_DECODE: u8 = 7
+priv const TO_REC_OPEN: u8 = 10
+priv const TO_REC_AUDIO: u8 = 11
+priv const TO_REC_VIDEO: u8 = 12
+priv const TO_REC_FLUSH: u8 = 13
+priv const TO_REC_CLOSE: u8 = 14
+priv const TO_PC_NEW: u8 = 20
+priv const TO_PC_GATHER: u8 = 21
+priv const TO_PC_REMOTE: u8 = 22
+priv const TO_PC_CANDIDATE: u8 = 23
+priv const TO_PC_CLOSE: u8 = 24
+priv const TO_PC_RESTART: u8 = 25
+priv const TO_DC_OPEN: u8 = 26
+priv const TO_DC_SEND: u8 = 27
+priv const TO_DC_CLOSE: u8 = 28
+priv const TO_SEND_SOUND: u8 = 29
+priv const TO_SEND_PICTURE: u8 = 30
+priv const TO_RECEIVERS: u8 = 31
+priv const TO_PULL: u8 = 32
+priv const TO_WATCH: u8 = 33
+priv const TO_STATS: u8 = 34
 
 priv const FROM_INFO: u8 = 1
 priv const FROM_NEED: u8 = 2
@@ -18,9 +38,24 @@ priv const FROM_PCM: u8 = 3
 priv const FROM_FRAME: u8 = 4
 priv const FROM_DECODED: u8 = 5
 priv const FROM_BROKEN: u8 = 6
+priv const FROM_REC_DATA: u8 = 7
+priv const FROM_PC_READY: u8 = 20
+priv const FROM_ICE: u8 = 21
+priv const FROM_DTLS: u8 = 22
+priv const FROM_CANDIDATE: u8 = 23
+priv const FROM_DC_NEW: u8 = 24
+priv const FROM_DC_OPEN: u8 = 25
+priv const FROM_DC_MESSAGE: u8 = 26
+priv const FROM_DC_CLOSED: u8 = 27
+priv const FROM_DC_DRAINED: u8 = 28
+priv const FROM_ACTIVE: u8 = 29
+priv const FROM_PULLED: u8 = 30
+priv const FROM_PICTURE: u8 = 31
+priv const FROM_STATS: u8 = 32
+priv const FROM_SCTP: u8 = 33
 
 @derive(Copy)
-priv enum WireOwner { Element(u32), Decode(js.Root, f64) }
+priv enum WireOwner { Element(u32), Decode(js.Root, f64), Recorder(u32), Call(u32) }
 
 /// Who waits for the answers to which number.
 pub struct MediaWire {
@@ -55,6 +90,20 @@ priv fn WireIn.u32(mut w: WireIn) -> u32 { w.at += 4; if w.at <= w.bytes.len() {
 priv fn WireIn.u64(mut w: WireIn) -> u64 { w.at += 8; if w.at <= w.bytes.len() { std.bytes.load_u64_le(w.bytes, w.at - 8) } else { 0 } }
 priv fn WireIn.f64(mut w: WireIn) -> f64 { std.f64.from_bits(w.u64()) }
 
+priv fn WireIn.text(mut w: WireIn) -> str { let b = w.blob(); std.text.from_utf8_lossy(b) }
+priv fn WireIn.blob(mut w: WireIn) -> Vec<u8> {
+    let n = w.u32().to_u64()
+    let from = std.num.min(w.at, w.bytes.len())
+    w.at = std.num.min(from + n, w.bytes.len())
+    std.slice.to_vec(w.bytes[from..w.at])
+}
+priv fn WireIn.rest(mut w: WireIn) -> Vec<u8> {
+    let from = std.num.min(w.at, w.bytes.len())
+    w.at = w.bytes.len()
+    std.slice.to_vec(w.bytes[from..])
+}
+priv fn wire_text(mut b: std.bytes.Bytes, s: str) { b.push_u32_le(s.len().to_u32()); b.push_str(s) }
+
 priv fn wire_id(bytes: [u8]) -> u32 { if bytes.len() < 5 { 0 } else { std.bytes.load_u32_le(bytes, 1) } }
 
 /// A message came: a task for the document that asked.
@@ -71,11 +120,13 @@ priv fn wire_message(mut rt: js.Runtime, id: u32, move bytes: Vec<u8>) {
     match owner.1 {
         .Element(ix) => element_message(mut rt.host, ix, op, mut w)
         .Decode(root, rate) => if op == FROM_DECODED { decoded(mut rt, id, root, rate, mut w) }
+        .Recorder(ix) => if op == FROM_REC_DATA { recorder_data(mut rt, Handle { ix }, mut w) }
+        .Call(ix) => call_message(mut rt, Handle { ix }, op, mut w)
     }
 }
 
 priv fn wire_answers(bytes: [u8], id: u32, token: u32) -> bool {
-    wire_id(bytes) == id && bytes.len() >= 9 && bytes[0] is FROM_PCM | FROM_FRAME | FROM_BROKEN && std.bytes.load_u32_le(bytes, 5) == token
+    wire_id(bytes) == id && bytes.len() >= 9 && bytes[0] is FROM_PCM | FROM_FRAME | FROM_BROKEN | FROM_PULLED && std.bytes.load_u32_le(bytes, 5) == token
 }
 
 /// Wait for the answer to `token`. Everything else that comes meanwhile keeps its turn.

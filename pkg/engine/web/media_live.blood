@@ -1,0 +1,64 @@
+/// Flashwright: a media element that plays a stream (`srcObject`). It has no file: its clock runs from when it plays and its
+/// picture is the track's newest. Its sound goes to no speaker, so nobody asks for it.
+namespace web
+
+priv fn live_track(h: Host, i: u32) -> Option<u32> {
+    let s = h.html_api.media[i].live?
+    for t in h.slots.media_stream.at[s].tracks { if h.slots.media_stream_track.at[t.0].picture { return .Some(t.0) } }
+    .None
+}
+
+/// Resource selection found a stream.
+priv fn live_begin(mut h: Host, i: u32) {
+    h.html_api.media[i].network = LOADING
+    media_event(mut h, i, "loadstart")
+    delay_load(mut h, i, false)
+    live_open(mut h, i)
+    media_clock(mut h, i)
+}
+/// The first picture, or a stream of sound alone, is all there is to load.
+priv fn live_open(mut h: Host, i: u32) {
+    let s = h.html_api.media[i].live ?? return
+    if h.html_api.media[i].ready != HAVE_NOTHING || h.slots.media_stream.at[s].tracks.is_empty() { return }
+    let video = h.doc.is_element(h.html_api.media[i].node, base.atom.VIDEO)
+    if video && live_track(h, i) is .Some(_) { if live_still(mut h, i) is .None { return } }
+    edit_media(mut h, i) { mut m => m.duration = std.f64.INFINITY; m.sound = true; m.ready = HAVE_METADATA }
+    media_event(mut h, i, "durationchange")
+    if h.html_api.media[i].width > 0 { media_resized(mut h, i); media_event(mut h, i, "resize") }
+    media_event(mut h, i, "loadedmetadata")
+    set_ready(mut h, i, HAVE_ENOUGH)
+}
+/// The picture of now becomes the only still. While it's paused, the one it stopped at stays.
+priv fn live_still(mut h: Host, i: u32) -> Option<u64> {
+    let have = !h.html_api.media[i].stills.is_empty()
+    let t = live_track(h, i) ?? return if have { .Some(0) } else { .None }
+    if have && h.html_api.media[i].paused && h.html_api.media[i].time > 0.0 { return .Some(0) }
+    let seen = if have { h.html_api.media[i].seen } else { 0 }
+    let .Some((number, bm)) = track_look(mut h, t, seen) else { return if have { .Some(0) } else { .None } }
+    let at = media_time(h, i)
+    let (w, height) = (bm.w, bm.h)
+    let changed = h.html_api.media[i].width != w || h.html_api.media[i].height != height
+    h.html_api.media[i].seen = number
+    h.html_api.media[i].stills = [VideoStill { at, next: std.f64.INFINITY, bm: move bm }]
+    if changed {
+        h.html_api.media[i].width = w
+        h.html_api.media[i].height = height
+        if h.html_api.media[i].ready != HAVE_NOTHING { media_resized(mut h, i); media_event(mut h, i, "resize") }
+    }
+    .Some(0)
+}
+
+pub fn HTMLMediaElement_src_object(mut rt: js.Runtime, this: base.NodeId) -> js.Value {
+    let i = media_ix(mut rt.host, this)
+    if rt.host.html_api.media[i].source is .Some(root) { rt.rooted(root) } else { js.NULL }
+}
+pub fn HTMLMediaElement_set_src_object(mut rt: js.Runtime, this: base.NodeId, value: js.Value) fails { js.Throw } {
+    let r = unwrap(rt, value)
+    if !value.is_nullish() && r.cls != CLS_MEDIA_STREAM { fail rt.type_error("Failed to set the 'srcObject' property on 'HTMLMediaElement': The provided value is not of type '(MediaSourceHandle or MediaStream)'.") }
+    let i = media_ix(mut rt.host, this)
+    if rt.host.html_api.media[i].source is .Some(old) { rt.unroot(old) }
+    let had = rt.host.html_api.media[i].live.is_some()
+    rt.host.html_api.media[i].source = if value.is_nullish() { .None } else { .Some(rt.root(value)) }
+    rt.host.html_api.media[i].live = if value.is_nullish() { .None } else { .Some(r.ix) }
+    if had || !value.is_nullish() { media_load(mut rt.host, i) }
+}

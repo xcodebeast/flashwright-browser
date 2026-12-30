@@ -1,0 +1,231 @@
+/// Flashwright: cameras, microphones and screens. As in a headless Chromium there are none, unless the browser was started
+/// with `--use-fake-device-for-media-stream`; `--use-fake-ui-for-media-stream` stands in for the person who says yes.
+namespace web
+
+pub struct MediaDeviceInfo { priv id: str = "", priv kind: str = "", priv label: str = "", priv group: str = "" }
+
+/// The same for a site as long as the browser runs, and another for the next site.
+priv fn device_id(h: Host, name: str) -> str {
+    let hash = std.crypto.sha256(std.bytes.of_str("${h.platform.session_name} ${frame_origin(h, h.at)} $name"))
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    for b in hash { out.push_byte(hex.byte((b >> 4).to_u64())); out.push_byte(hex.byte((b & 15).to_u64())) }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+priv fn device_group(h: Host, name: str) -> str { device_id(h, "group of $name") }
+
+/// Whether the person lets the page use the `microphone` or the `camera`.
+priv fn may_capture(h: Host, name: str) -> bool {
+    match page_permission(h, name) { .Granted => true, .Denied => false, .Prompt => h.platform.fake_ui }
+}
+
+pub fn MediaDevices_enumerate_devices(mut rt: js.Runtime) -> js.Value {
+    let list = rt.new_array([])
+    if !rt.host.platform.fake_devices { return list }
+    let keep = rt.root(list)
+    let ears = may_capture(rt.host, "microphone")
+    let eyes = may_capture(rt.host, "camera")
+    for d in [("audioinput", "Fake Default Audio Input", "default"), ("audioinput", "Fake Audio Input 1", "mic1"), ("audioinput", "Fake Audio Input 2", "mic2"), ("videoinput", "fake_device_0", "camera")
+        ("audiooutput", "Fake Default Audio Output", "default"), ("audiooutput", "Fake Audio Output 1", "out1"), ("audiooutput", "Fake Audio Output 2", "out2")] {
+        // Who may not use them learns only that there are some.
+        let known = if d.0 == "videoinput" { eyes } else { ears }
+        if !known && !(d.2 is "default" | "camera") { continue }
+        let group = if d.0 == "videoinput" { "camera" } else { "microphone" }
+        let info = if known {
+            MediaDeviceInfo { kind: d.0, label: d.1, id: if d.2 == "default" { "default" } else { device_id(rt.host, d.2) }, group: device_group(rt.host, group) }
+        } else { MediaDeviceInfo { kind: d.0 } }
+        let h = rt.host.slots.media_device_info.add(move info, if d.0 == "audiooutput" { CLS_MEDIA_DEVICE_INFO } else { CLS_INPUT_DEVICE_INFO })
+        let v = wrap_media_device_info(mut rt, h)
+        rt.array_push(list, v)
+    }
+    rt.unroot(keep)
+    list
+}
+pub fn MediaDeviceInfo_device_id(rt: js.Runtime, this: Handle) -> str { rt.host.slots.media_device_info.at[this.ix].id.clone() }
+pub fn MediaDeviceInfo_kind(rt: js.Runtime, this: Handle) -> str { rt.host.slots.media_device_info.at[this.ix].kind.clone() }
+pub fn MediaDeviceInfo_label(rt: js.Runtime, this: Handle) -> str { rt.host.slots.media_device_info.at[this.ix].label.clone() }
+pub fn MediaDeviceInfo_group_id(rt: js.Runtime, this: Handle) -> str { rt.host.slots.media_device_info.at[this.ix].group.clone() }
+pub fn MediaDeviceInfo_to_json(mut rt: js.Runtime, this: Handle) -> js.Value {
+    let o = rt.new_object()
+    let keep = rt.root(o)
+    let d = rt.host.slots.media_device_info.at[this.ix].clone()
+    win_text(mut rt, o, "deviceId", d.id)
+    win_text(mut rt, o, "kind", d.kind)
+    win_text(mut rt, o, "label", d.label)
+    win_text(mut rt, o, "groupId", d.group)
+    rt.unroot(keep)
+    o
+}
+pub fn InputDeviceInfo_get_capabilities(mut rt: js.Runtime, this: Handle) -> js.Value {
+    let d = rt.host.slots.media_device_info.at[this.ix].clone()
+    if d.label.is_empty() { return rt.new_object() }
+    if d.kind == "videoinput" { camera_abilities(mut rt, d.id) } else { microphone_abilities(mut rt, d.id) }
+}
+priv fn microphone_abilities(mut rt: js.Runtime, device: str) -> js.Value {
+    let o = rt.new_object()
+    let keep = rt.root(o)
+    put_flags(mut rt, o, "autoGainControl", [js.TRUE, js.FALSE])
+    put_range(mut rt, o, "channelCount", 1.0, 2.0)
+    win_text(mut rt, o, "deviceId", device)
+    let remote = rt.str("remote-only")
+    put_flags(mut rt, o, "echoCancellation", [js.TRUE, js.FALSE, remote])
+    let g = device_group(rt.host, "microphone")
+    win_text(mut rt, o, "groupId", g)
+    put_range(mut rt, o, "latency", 0.01, 0.01)
+    put_flags(mut rt, o, "noiseSuppression", [js.TRUE, js.FALSE])
+    put_range(mut rt, o, "sampleRate", 44100.0, 48000.0)
+    put_range(mut rt, o, "sampleSize", 16.0, 16.0)
+    put_flags(mut rt, o, "voiceIsolation", [js.FALSE])
+    rt.unroot(keep)
+    o
+}
+priv fn put_steps(mut rt: js.Runtime, o: js.Value, key: str) {
+    put_range(mut rt, o, key, 10.0, 100.0)
+    let r = rt.get_str(o, key) ?? return
+    put_num(mut rt, r, "step", 5.0)
+}
+priv fn camera_abilities(mut rt: js.Runtime, device: str) -> js.Value {
+    let o = rt.new_object()
+    let keep = rt.root(o)
+    put_range(mut rt, o, "aspectRatio", 1.0 / 2160.0, 3840.0)
+    win_text(mut rt, o, "deviceId", device)
+    put_list(mut rt, o, "exposureMode", ["manual", "continuous"])
+    put_steps(mut rt, o, "exposureTime")
+    put_list(mut rt, o, "facingMode", [])
+    put_steps(mut rt, o, "focusDistance")
+    put_list(mut rt, o, "focusMode", ["manual", "continuous"])
+    put_range(mut rt, o, "frameRate", 0.0, 20.0)
+    let g = device_group(rt.host, "camera")
+    win_text(mut rt, o, "groupId", g)
+    put_range(mut rt, o, "height", 1.0, 2160.0)
+    put_list(mut rt, o, "resizeMode", ["none", "crop-and-scale"])
+    put_range(mut rt, o, "width", 1.0, 3840.0)
+    rt.unroot(keep)
+    o
+}
+
+// ---- Constraints
+
+priv struct Wish { exact: Option<f64> = .None, ideal: Option<f64> = .None, min: f64 = 0.0, max: f64 = std.f64.INFINITY }
+priv fn wish(mut rt: js.Runtime, c: js.Value, key: str) -> Wish fails { js.Throw } {
+    let w = Wish {}
+    if !c.is_object() { return w }
+    let v = rt.get_str(c, key)?
+    if v.is_undefined() { return w }
+    if !v.is_object() { w.ideal = .Some(rt.to_number(v)?); return w }
+    let exact = rt.get_str(v, "exact")?
+    if !exact.is_undefined() { w.exact = .Some(rt.to_number(exact)?) }
+    let ideal = rt.get_str(v, "ideal")?
+    if !ideal.is_undefined() { w.ideal = .Some(rt.to_number(ideal)?) }
+    let min = rt.get_str(v, "min")?
+    if !min.is_undefined() { w.min = rt.to_number(min)? }
+    let max = rt.get_str(v, "max")?
+    if !max.is_undefined() { w.max = rt.to_number(max)? }
+    w
+}
+priv fn Wish.value(w: Wish) -> Option<f64> { if w.exact is .Some(_) { w.exact } else if w.ideal is .Some(v) { .Some(std.f64.max(w.min, std.f64.min(w.max, v))) } else if w.min > 0.0 { .Some(w.min) } else { .None } }
+priv fn Wish.fits(w: Wish, lo: f64, hi: f64) -> bool { (if w.exact is .Some(v) { v >= lo && v <= hi } else { true }) && w.min <= hi && w.max >= lo && w.min <= w.max }
+
+priv fn overconstrained(mut rt: js.Runtime, name: str) -> js.Throw {
+    let h = OverconstrainedError_new(mut rt, name, "")
+    js.Throw { v: wrap_dom_exception(mut rt, h) }
+}
+pub fn OverconstrainedError_new(mut rt: js.Runtime, constraint: str, message: str) -> Handle {
+    rt.host.slots.dom_exception.add(DOMException { name: "OverconstrainedError", message: base.own(message), constraint: base.own(constraint) }, CLS_OVERCONSTRAINED_ERROR)
+}
+pub fn OverconstrainedError_constraint(rt: js.Runtime, this: Handle) -> str { rt.host.slots.dom_exception.at[this.ix].constraint.clone() }
+
+/// The width, height and rate for a wish; the size 0 is the source's own.
+priv fn picture_shape(mut rt: js.Runtime, c: js.Value, own: (u32, u32), fps: f64) -> (u32, u32, f64) fails { js.Throw } {
+    let w = wish(mut rt, c, "width")?
+    let h = wish(mut rt, c, "height")?
+    let rate = wish(mut rt, c, "frameRate")?
+    if !w.fits(1.0, 3840.0) { fail overconstrained(mut rt, "width") }
+    if !h.fits(1.0, 2160.0) { fail overconstrained(mut rt, "height") }
+    if !rate.fits(0.0, fps) { fail overconstrained(mut rt, "frameRate") }
+    let shape = own.0.to_f64() / std.f64.max(1.0, own.1.to_f64())
+    let (a, b): (u32, u32) = (0, 0)
+    let (want_w, want_h) = (w.value(), h.value())
+    if want_w is .Some(x) && want_h is .Some(y) { a = x.round().to_u32(); b = y.round().to_u32() }
+    else if want_w is .Some(x) { a = x.round().to_u32(); b = std.f64.max(1.0, (x / (if x > 640.0 { 16.0 / 9.0 } else { shape })).round()).to_u32() }
+    else if want_h is .Some(y) { b = y.round().to_u32(); a = std.f64.max(1.0, (y * (if y > 480.0 { 16.0 / 9.0 } else { shape })).round()).to_u32() }
+    if (a, b) == own { a = 0; b = 0 }
+    let r = if rate.value() is .Some(v) { std.f64.min(v, fps) } else { 0.0 }
+    (std.num.min(a, 3840), std.num.min(b, 2160), r)
+}
+/// The device that `deviceId` names. Only `exact` insists.
+priv fn check_device(mut rt: js.Runtime, c: js.Value, known: [str]) fails { js.Throw } {
+    if !c.is_object() { return }
+    let v = rt.get_str(c, "deviceId")?
+    if !v.is_object() { return }
+    let exact = rt.get_str(v, "exact")?
+    if exact.is_undefined() { return }
+    if rt.is_array(exact)? {
+        for i in 0..rt.array_len(exact.ix()) { let x = rt.get_str(exact, "$i")?; let id = rt.to_text(x)?; if known.any({ k => k == id }) { return } }
+        fail overconstrained(mut rt, "deviceId")
+    }
+    let id = rt.to_text(exact)?
+    if !known.any({ k => k == id }) { fail overconstrained(mut rt, "deviceId") }
+}
+/// A wish for something that is on or off: `None` when there's none.
+priv fn flag_wish(mut rt: js.Runtime, c: js.Value, key: str) -> Option<bool> fails { js.Throw } {
+    if !c.is_object() { return .None }
+    let v = rt.get_str(c, key)?
+    if v.is_undefined() { return .None }
+    if !v.is_object() { return .Some(rt.truthy(v)) }
+    let exact = rt.get_str(v, "exact")?
+    if !exact.is_undefined() { return .Some(rt.truthy(exact)) }
+    let ideal = rt.get_str(v, "ideal")?
+    if ideal.is_undefined() { .None } else { .Some(rt.truthy(ideal)) }
+}
+
+pub fn MediaDevices_get_user_media(mut rt: js.Runtime, constraints: MediaStreamConstraints) -> js.Value fails { js.Throw } {
+    let (ears, eyes) = (constraints.audio, constraints.video)
+    if !rt.truthy(ears) && !rt.truthy(eyes) { fail rt.type_error("At least one of audio and video must be requested") }
+    if !rt.host.platform.fake_devices { fail win_error(mut rt, "NotFoundError", "Requested device not found") }
+    if rt.truthy(ears) {
+        let known = ["default", device_id(rt.host, "mic1"), device_id(rt.host, "mic2")]
+        check_device(mut rt, ears, known)?
+        if !wish(mut rt, ears, "channelCount")?.fits(1.0, 2.0) { fail overconstrained(mut rt, "channelCount") }
+        if !wish(mut rt, ears, "sampleRate")?.fits(44100.0, 48000.0) { fail overconstrained(mut rt, "sampleRate") }
+    }
+    let shape: (u32, u32, f64) = (0, 0, 0.0)
+    let camera = device_id(rt.host, "camera")
+    if rt.truthy(eyes) {
+        check_device(mut rt, eyes, [camera.clone()])?
+        if eyes.is_object() { shape = picture_shape(mut rt, eyes, (640, 480), 20.0)? }
+    }
+    if rt.truthy(ears) && !may_capture(rt.host, "microphone") || rt.truthy(eyes) && !may_capture(rt.host, "camera") { fail win_error(mut rt, "NotAllowedError", "Permission denied") }
+    let s = new_stream(mut rt, "", [])
+    let v = wrap_media_stream(mut rt, s)
+    let keep = rt.root(v)
+    defer rt.unroot(keep)
+    if rt.truthy(ears) {
+        let processed = flag_wish(mut rt, ears, "echoCancellation")? ?? true
+        let source = new_source(mut rt, TrackSource { origin: .Microphone, device: "default" })
+        let t = new_track(mut rt, MediaStreamTrack { label: "Fake Default Audio Input", source, constraints: ears, processed })
+        stream_put(mut rt, s, t)
+    }
+    if rt.truthy(eyes) {
+        let source = new_source(mut rt, TrackSource { origin: .Camera, device: camera, fps: 20.0 })
+        let t = new_track(mut rt, MediaStreamTrack { picture: true, label: "fake_device_0", source, constraints: eyes, w: shape.0, h: shape.1, fps: shape.2 })
+        stream_put(mut rt, s, t)
+    }
+    rt.host.slots.media_stream.at[s.ix].active = true
+    v
+}
+pub fn MediaDevices_get_display_media(mut rt: js.Runtime, options: DisplayMediaStreamOptions) -> js.Value fails { js.Throw } {
+    if !rt.truthy(options.audio) && !rt.truthy(options.video) { fail rt.type_error("either audio or video must be requested") }
+    if !rt.host.platform.fake_ui { fail win_error(mut rt, "NotSupportedError", "Not supported") }
+    let source = new_source(mut rt, TrackSource { origin: .Screen, device: "screen:-3:0", fps: 30.0 })
+    let t = new_track(mut rt, MediaStreamTrack { picture: true, label: "screen:-3:0", source })
+    let s = new_stream(mut rt, "", [t])
+    wrap_media_stream(mut rt, s)
+}
+pub fn Navigator_get_user_media(mut rt: js.Runtime, constraints: js.Value, done: js.Value, failed: js.Value) fails { js.Throw } {
+    let audio = rt.get_str(constraints, "audio")?
+    let video = rt.get_str(constraints, "video")?
+    let made = MediaDevices_get_user_media(mut rt, MediaStreamConstraints { audio, video }) catch { js.Throw { v } => { win_job(mut rt, 5, [failed, v], 0); return } }
+    win_job(mut rt, 5, [done, made], 0)
+}
+pub fn Navigator_webkit_get_user_media(mut rt: js.Runtime, constraints: js.Value, done: js.Value, failed: js.Value) fails { js.Throw } { Navigator_get_user_media(mut rt, constraints, done, failed)? }
