@@ -12,7 +12,10 @@ priv struct View {
     css: view css.Styles
     images: view Images
     scene: view Scene
+    /// Flashwright: boxes, borders and lines snap to CSS pixels at any `dots`, like Chrome's with an emulated `deviceScaleFactor`.
     scale: f32
+    /// Device pixels per CSS pixel.
+    dots: f32 = 1.0
 }
 
 /// A box that's painted on its own in stacking order: a stacking context, or a positioned box with
@@ -54,6 +57,8 @@ priv struct Scene {
     dark_canvas: bool = false
     canvas_bg: u32
     viewport_overflow: u32
+    /// Something blends with the page itself.
+    page_blends: bool = false
 }
 
 priv const EMPTY: base.Rect = base.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
@@ -129,7 +134,8 @@ priv fn clips(v: View, b: u32) -> bool {
     clips_overflow(style(v, b))
 }
 
-priv fn build(tree: layout.Tree, doc: dom.Document, st: css.Styles) -> Scene {
+/// `scale` is the device pixels per CSS pixel, 0 when nothing is drawn on pixels.
+priv fn build(tree: layout.Tree, doc: dom.Document, st: css.Styles, scale: f32 = 0.0) -> Scene {
     let n = tree.boxes.len()
     let sc = Scene {
         overrides: Map.new(), inherited: Map.new()
@@ -153,7 +159,7 @@ priv fn build(tree: layout.Tree, doc: dom.Document, st: css.Styles) -> Scene {
         sc.ink.push(EMPTY)
     }
     if n == 0 { return sc }
-    place_boxes(tree, mut sc)
+    place_boxes(tree, st, scale, mut sc)
     find_canvas(tree, doc, st, mut sc)
     stack_items(tree, doc, st, mut sc)
     index_inline_items(tree, mut sc)
@@ -164,7 +170,7 @@ priv fn build(tree: layout.Tree, doc: dom.Document, st: css.Styles) -> Scene {
 
 /// Page positions. A box hangs off its `origin`, which may come later in the array, so follow each
 /// chain to the first box that's already known.
-priv fn place_boxes(tree: layout.Tree, mut sc: Scene) {
+priv fn place_boxes(tree: layout.Tree, st: css.Styles, scale: f32, mut sc: Scene) {
     let n = tree.boxes.len().to_u32()
     let done: Vec<bool> = [false for _ in 0..n]
     let chain: Vec<u32> = []
@@ -183,9 +189,35 @@ priv fn place_boxes(tree: layout.Tree, mut sc: Scene) {
                 x += sc.at[o].x - tree.boxes[o].scroll_x
                 y += sc.at[o].y - tree.boxes[o].scroll_y
             }
+            if scale > 0.0 && b != 0 && on_whole_pixels(tree, st, b, scale) {
+                x = std.f32.floor(x * scale + 0.5) / scale
+                y = std.f32.floor(y * scale + 0.5) / scale
+            }
             sc.at[b] = base.Point { x: sane(x), y: sane(y) }
         }
     }
+}
+
+/// Flashwright: Chrome draws a transformed box, or one that `will-change` says is about to be, from a whole pixel on, with all
+/// that's in it. A move by whole pixels isn't enough of a transform for that.
+priv fn on_whole_pixels(tree: layout.Tree, st: css.Styles, b: u32, scale: f32) -> bool {
+    let box = tree.boxes[b]
+    if box.kind is .Inline | .Text | .Marker || box.node.is_none() && box.pseudo is .None { return false }
+    let s = st.pool[box.style]
+    if !s.transform.is_empty() {
+        let m = box_transform(st, s, base.Rect { x: 0.0, y: 0.0, w: box.w, h: box.h })
+        if m.a != 1.0 || m.d != 1.0 || m.b != 0.0 || m.c != 0.0 { return true }
+        let x = m.e * scale
+        let y = m.f * scale
+        if x != x.round() || y != y.round() { return true }
+    }
+    s.will_change_stacking && hints_resize(st, box.style)
+}
+
+priv fn hints_resize(st: css.Styles, id: u32) -> bool {
+    let .Some(w) = resolved(st, id, css.prop.WILL_CHANGE) else { return false }
+    for name in css.val_text(w).split(",") { if name.trim() is "transform" | "rotate" | "scale" { return true } }
+    false
 }
 
 /// The root element's background covers the whole canvas, or `<body>`'s when the root has none
@@ -249,6 +281,7 @@ priv fn stack_items(tree: layout.Tree, doc: dom.Document, st: css.Styles, mut sc
                     // The root already paints into the canvas. For other
                     // contexts only allocate a surface when a direct item
                     // blends, not for every transform or non-auto z-index.
+                    if ctx == 0 && blends { sc.page_blends = true }
                     if ctx != 0 && blends {
                         sc.items[ctx].blend_backdrop = true
                         sc.items[ctx].changes_canvas = true
@@ -365,6 +398,7 @@ priv fn measure_ink(tree: layout.Tree, st: css.Styles, mut sc: Scene) {
         let boxed = !(tree.boxes[b].kind is .Inline | .Text)
         if boxed && b != 0 && b != sc.viewport_overflow && clips_overflow(s) { inner = clip_axes(s, inner, r) }
         if tree.boxes[b].kind is .Marker | .Replaced { inner = inner.union(grow(r, st.texts[s.text].size)) }
+        if st.parts && tree.boxes[b].node.is_some() && tree.boxes[b].kind is .Replaced { inner = inner.union(grow(r, thumb_reach(st, tree.boxes[b].node))) }
         let own = if boxed { own_ink(s, r) } else { EMPTY }
         sc.ink[b] = sc.ink[b].union(own).union(inner)
     }

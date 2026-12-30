@@ -1,0 +1,83 @@
+/// Flashwright: what a page calls for every object it draws goes past the general way through `gl_native`, which reads
+/// every argument by the name of its method. Anything unusual still takes it.
+namespace web
+
+/// Places in `GL_METHOD_NAMES`. The test beside this file compares them.
+priv const GL_ACTIVE_TEXTURE: u32 = 5
+priv const GL_BIND_TEXTURE: u32 = 11
+priv const GL_DRAW_ARRAYS: u32 = 45
+priv const GL_DRAW_ELEMENTS: u32 = 46
+/// uniform1f to uniform4f, then uniform1i.
+priv const GL_UNIFORM_F: u32 = 99
+priv const GL_USE_PROGRAM: u32 = 107
+/// uniform1fv to uniform4fv.
+priv const GL_UNIFORM_FV: u32 = 126
+/// uniformMatrix2fv to uniformMatrix4fv.
+priv const GL_UNIFORM_MATRIX: u32 = 134
+
+/// The number of a live object of this context, 0 for null.
+priv fn gl_live(rt: js.Runtime, ctx: js.Value, v: js.Value, kind: u32) -> Option<u32> {
+    if v.is_nullish() { return .Some(0) }
+    if rt.class_of(v) != GL_OBJECT || rt.hidden(v,1).ix() != kind || rt.hidden(v,0) != ctx || rt.hidden(v,5) != rt.hidden(ctx,2) || rt.hidden(v,4) == js.TRUE { return .None }
+    .Some(rt.hidden(v,2).ix())
+}
+priv fn gl_state(mut s: Slots, r: Ref, f: (mut webgl.Context) -> bool) -> bool {
+    if r.cls == CLS_CANVAS_RENDERING_CONTEXT2_D { f(mut s.canvas_rendering_context2_d.at[r.ix].ctx.gl[0].state) }
+    else { f(mut s.offscreen_canvas_rendering_context2_d.at[r.ix].ctx.gl[0].state) }
+}
+priv fn gl_draws(mut s: Slots, r: Ref, name: str, u: [u32;12], deadline: u64, pool: Option<webgl.Pool>) -> bool {
+    if pool is .Some(p) { gl_state(mut s,r,{ mut g => g.deadline_ns = deadline; g.quick_draw(name,u,p) }) } else { false }
+}
+/// True when the call is done. None of these calls answers anything.
+priv fn gl_quick(mut rt: js.Runtime, r: Ref, ctx: js.Value, id: u32, a: js.Args) -> bool {
+    let first = rt.arg(a,0)
+    if id == GL_DRAW_ARRAYS || id == GL_DRAW_ELEMENTS {
+        let u: [u32;12] = [0;12]
+        let n: u32 = if id == GL_DRAW_ARRAYS { 3 } else { 4 }
+        for i in 0u32..n {
+            let v = rt.arg(a,i)
+            if !v.is_int() { return false }
+            u[i] = v.as_int().to_u32()
+        }
+        let done = gl_draws(mut rt.host.slots,r,if id == GL_DRAW_ARRAYS { "drawArrays" } else { "drawElements" },u,rt.deadline_ns,rt.host.gl_pool)
+        return done && !gl_of(rt,r).state.draw_cut_off
+    }
+    if id == GL_ACTIVE_TEXTURE {
+        if !first.is_int() { return false }
+        let k = first.as_int().to_u32()
+        return gl_state(mut rt.host.slots,r,{ mut g => g.quick_unit(k) })
+    }
+    if id == GL_BIND_TEXTURE {
+        let .Some(i) = gl_live(rt,ctx,rt.arg(a,1),webgl.TEXTURE) else { return false }
+        if !first.is_int() { return false }
+        let k = first.as_int().to_u32()
+        return gl_state(mut rt.host.slots,r,{ mut g => g.quick_texture(k,i) })
+    }
+    if id == GL_USE_PROGRAM {
+        let .Some(i) = gl_live(rt,ctx,first,webgl.PROGRAM) else { return false }
+        return gl_state(mut rt.host.slots,r,{ mut g => g.quick_program(i) })
+    }
+    let single = id >= GL_UNIFORM_F && id <= GL_UNIFORM_F+4
+    let matrix = id >= GL_UNIFORM_MATRIX && id < GL_UNIFORM_MATRIX+3
+    if !single && !matrix && !(id >= GL_UNIFORM_FV && id < GL_UNIFORM_FV+4) { return false }
+    let .Some(at) = gl_live(rt,ctx,first,webgl.LOCATION) else { return false }
+    if at == 0 { return false }
+    let program = rt.hidden(first,3)
+    if rt.class_of(program) != GL_OBJECT || rt.hidden(first,7) != rt.hidden(program,7) { return false }
+    let parent = rt.hidden(program,2).ix()
+    let x: [f32;16] = [0.0;16]
+    let n: u32 = 0
+    if single {
+        n = if id == GL_UNIFORM_F+4 { 1 } else { id-GL_UNIFORM_F+1 }
+        for i in 0..n {
+            let v = rt.arg(a,i+1)
+            if !v.is_number() || (id == GL_UNIFORM_F+4 && !(v.is_int() && v.as_int() >= 0 && v.as_int() < 32)) { return false }
+            x[i] = v.as_num().to_f32()
+        }
+    } else {
+        if matrix && rt.arg(a,1) != js.FALSE { return false }
+        n = if matrix { (id-GL_UNIFORM_MATRIX+2)*(id-GL_UNIFORM_MATRIX+2) } else { id-GL_UNIFORM_FV+1 }
+        if !js.gl_floats(rt,rt.arg(a,if matrix { 2 } else { 1 }),mut x[0..n]) { return false }
+    }
+    gl_state(mut rt.host.slots,r,{ mut g => g.quick_uniform(parent,at,x[0..n],id == GL_UNIFORM_F+4) })
+}

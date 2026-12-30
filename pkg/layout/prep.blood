@@ -150,8 +150,6 @@ priv fn prepare_box(mut c: Ctx, mut p: Prep, doc: dom.Document, s: css.Styles, m
     }
 }
 
-priv fn std.f32.round_half(x: f32) -> f32 { (x + 0.5).floor() }
-
 priv fn same_font(a: css.TextStyle, b: css.TextStyle) -> bool {
     a.zoom == b.zoom && a.size == b.size && a.weight == b.weight && a.slant == b.slant && a.stretch == b.stretch &&
     a.letter_spacing == b.letter_spacing && a.word_spacing == b.word_spacing && a.lang == b.lang &&
@@ -175,7 +173,7 @@ priv fn Ctx.ready_with(mut c: Ctx, mut p: Prep, s: css.Styles, mut db: fonts.Fon
 /// A sweep at thousandths of a CSS pixel shows two truncations in
 /// Chrome: the font cache key uses hundredths, then the platform face
 /// uses 26.6. Don't quantize the CSS size used for unitless leading.
-priv fn face_size(px: f32) -> f32 {
+pub fn face_size(px: f32) -> f32 {
     let clamped = fmin(fmax(sane(px),0.0),10000.0)
     ((clamped * 100.0).floor() * 64.0 / 100.0).floor() / 64.0
 }
@@ -206,10 +204,10 @@ pub fn Ctx.ready_from(mut c:Ctx,mut db:fonts.FontDb,i:u32,t:css.TextStyle) {
         m.descent = tall.descent
         m.line_gap = tall.line_gap
     }
-    let ascent = sane(m.ascent).round_half()
-    let descent = sane(m.descent).round_half()
+    let ascent = fonts.whole(sane(m.ascent))
+    let descent = fonts.whole(sane(m.descent))
     let gap = fmax(sane(m.line_gap), 0.0)
-    let normal = ascent + descent + gap.round_half()
+    let normal = ascent + descent + fonts.whole(gap)
     if vertical_mode(t.writing_mode) && !(t.orientation is .Sideways) {
         // Vertical text hangs from the middle of its line, not from a baseline.
         let height = ascent + descent
@@ -220,9 +218,9 @@ pub fn Ctx.ready_from(mut c:Ctx,mut db:fonts.FontDb,i:u32,t:css.TextStyle) {
         ready: true, face, size, ascent, descent, x_height: m.x_height, cap_height: m.cap_height, zero: m.zero_advance
         line_height: match t.line_height {
             .Normal => normal
-            // Unitless leading truncates after multiplying by font size.
+            // Unitless leading truncates after multiplying by the font size, itself a whole layout unit.
             // Fixed lengths instead round to the nearest layout unit.
-            .Number(n) => (fmax(sane(n * css_size), 0.0) * 64.0).floor() / 64.0
+            .Number(n) => fmax(sane(n * (css_size * 64.0).round()), 0.0).floor() / 64.0
             .Px(p) => (fmax(sane(p * t.zoom), 0.0) * 64.0).round() / 64.0
         }
         normal_lh: t.line_height is .Normal, trims: !t.space_all
@@ -653,10 +651,10 @@ priv fn push_spaced(mut c: Ctx, mut p: Prep, s: css.Styles, mut db: fonts.FontDb
     if p.at() > from { p.raw.push(RawItem { k: .Text, box, from, to: p.at(), tx }) }
 }
 
-priv fn fallback_strut(m: fonts.Metrics) -> (f32,f32) {
-    let gap = fmax(sane(m.line_gap),0.0).round()
+priv fn fallback_strut(db: fonts.FontDb, m: fonts.Metrics) -> (f32,f32) {
+    let gap = fonts.whole(fmax(sane(m.line_gap),0.0))
     let half = (gap / 2.0).floor()
-    (sane(m.ascent).round() + half,sane(m.descent).round() + gap - half)
+    (fonts.whole(sane(m.ascent)) + half,fonts.whole(sane(m.descent)) + gap - half)
 }
 
 priv fn has_capital(ch:u32) -> bool {
@@ -861,7 +859,7 @@ priv fn finish(mut c: Ctx, mut p: Prep, s: css.Styles, mut db: fonts.FontDb, b: 
                     let key = (f.ix,std.f32.to_bits(size))
                     if p.fallback.get_view(key) is .Some(pair) { extra = pair.to_owned() }
                     else {
-                        extra = fallback_strut(db.metrics(f,size))
+                        extra = fallback_strut(db,db.metrics(f,size))
                         if vertical_mode(text_at(c,s,it.tx).writing_mode) {
                             let half = (extra.0 + extra.1) / 2.0
                             extra = (half,half)
@@ -1017,7 +1015,7 @@ priv fn label_width(mut c:Ctx,mut p:Prep,s:css.Styles,mut db:fonts.FontDb,tx:u32
 /// letters that the first one hasn't got makes the line as high as it needs, so a button in Japanese is higher.
 priv fn label_size(mut c:Ctx,mut p:Prep,s:css.Styles,mut db:fonts.FontDb,tx:u32,label:str) -> (f32,f32) {
     let width:f32 = 0.0
-    let strut = fallback_strut(db.metrics(c.ts[tx].face,c.ts[tx].size))
+    let strut = fallback_strut(db,db.metrics(c.ts[tx].face,c.ts[tx].size))
     let at:u64 = 0
     while at < label.len() {
         let start = at
@@ -1038,11 +1036,23 @@ priv fn label_size(mut c:Ctx,mut p:Prep,s:css.Styles,mut db:fonts.FontDb,tx:u32,
         let size = run_size(c,s,mut db,tx,face)
         width += db.shape(part,face,options(text_at(c,s,tx),size,c.ts[tx].rtl)).width
         if face != c.ts[tx].face {
-            let more = fallback_strut(db.metrics(face,size))
+            let more = fallback_strut(db,db.metrics(face,size))
             strut = (fmax(strut.0,more.0),fmax(strut.1,more.1))
         }
     }
     (width,strut.0 + strut.1)
+}
+
+/// `bolder` than this.
+pub fn bolder(weight: u16) -> u16 { if weight < 350 { 400 } else if weight < 550 { 700 } else if weight < 900 { 900 } else { weight } }
+
+/// The name of an option group in a list, which is bold.
+priv fn group_width(c: Ctx, s: css.Styles, mut db: fonts.FontDb, tx: u32, label: str) -> f32 {
+    let t = text_at(c,s,tx)
+    let ch: u32 = 32
+    for one in label.chars() { ch = 0u32 + one; break }
+    let face = db.select_language(fonts.Query { families: t.families.clone(), weight: bolder(t.weight), slant: t.slant, stretch: t.stretch },ch,t.lang)
+    db.shape(label,face,options(t,c.ts[tx].size,c.ts[tx].rtl)).width
 }
 
 /// Width of a select is the widest shaped label plus the arrow,
@@ -1054,6 +1064,11 @@ priv fn option_width(mut c: Ctx, mut p: Prep, s: css.Styles, doc: dom.Document, 
     let budget: u64 = 65536
     while at.is_some() && budget > 0 {
         budget -= 1
+        if list && doc.is_element(at,base.atom.OPTGROUP) && doc.attr(at,base.atom.LABEL) is .Some(name) && !doc.has_attr(at,base.atom.HIDDEN) {
+            let end = name.floor_char_boundary(std.num.min(name.len(),budget))
+            w = fmax(w,group_width(c,s,mut db,tx,name[..end]))
+            budget -= end
+        }
         if !doc.is_element(at,base.atom.OPTION) {
             at = doc.next_in(at,select)
             continue

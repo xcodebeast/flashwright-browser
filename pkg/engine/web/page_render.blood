@@ -171,6 +171,7 @@ priv fn solve_requested(mut h:Host,reason:str,target:base.NodeId,clean:bool) -> 
     h.paint_cache.forget_scene()
     if h.view.inline_reads.candidate != layout.NONE { h.view.inline_reads = InlineReads {} }
     h.fonts_ready()
+    h.db.set_device_scale(h.o.scale)
     register_faces(mut h)
     // Each round loads the fonts the last one found missing; fallbacks can need another.
     for _round in 0..5 {
@@ -288,7 +289,7 @@ priv fn box_limit(h:Host) -> u64 {
 
 priv fn layout_options(h:Host) -> layout.Options {
     let max_boxes = box_limit(h)
-    let opts = layout.Options { viewport:h.view.size, scale:h.o.scale, max_boxes, cache_prefix:h.o.layout_mode is .Batch, retain:h.o.layout_mode is .Batch && h.view.scripts.realm != NO_SLOT, cache_lines:!(h.o.layout_mode is .Current), awake:h.view.sections.clone(), all_awake:awake_all(h) }
+    let opts = layout.Options { viewport:h.view.size, scale:h.o.scale, phone:h.o.phone, max_boxes, cache_prefix:h.o.layout_mode is .Batch, retain:h.o.layout_mode is .Batch && h.view.scripts.realm != NO_SLOT, cache_lines:!(h.o.layout_mode is .Current), awake:h.view.sections.clone(), all_awake:awake_all(h) }
     if !h.images.is_empty() {
         for s in 0..h.view.styles.pool.len().to_u32() {
             let style: view css.ComputedStyle = h.view.styles.pool[s]
@@ -730,13 +731,21 @@ pub fn Host.reset(mut h: Host) {
     h.view = View.new(h.o, base.Size { w: h.o.width, h: h.o.height })
 }
 
-/// Explicitly requested horizontal RGB antialiasing is only safe on opaque
+/// Horizontal RGB antialiasing, requested or (Flashwright) set up on this machine, is only safe on opaque
 /// page surfaces. Transparent frames and print do not know their backdrop.
 /// The painter still rejects subpixel masks on layers, non-solid clips
 /// and transformed or large type.
 pub fn screen_paint(clip: base.Rect, scale: f32, backdrop: base.Color, print: bool, lcd_text: bool = false) -> paint.Options {
     let lcd = lcd_text && !print && backdrop.a == 255
     paint.Options { clip, scale, backdrop, lcd }
+}
+
+/// Flashwright: `screen_paint` for this page and machine.
+pub fn Host.paint_options(h: Host, clip: base.Rect, scale: f32, backdrop: base.Color) -> paint.Options {
+    let o = screen_paint(clip,scale,backdrop,h.o.print,h.o.lcd_text || h.db.striped())
+    o.mobile = h.o.phone
+    o.dark = h.o.dark
+    o
 }
 
 /// Painting can be the first to need a system font: for text in a picture, say. Fetch it and paint again,
@@ -763,7 +772,7 @@ priv fn bands_once(mut h: Host, clip: base.Rect, backdrop: base.Color) -> raster
     let w = std.num.max(std.f32.ceil(clip.w * scale - 0.01).to_u32(), 1)
     let rows = std.num.max(std.f32.ceil(clip.h * scale - 0.01).to_u32(), 1)
     if rows <= 131072 && w.to_u64() * rows.to_u64() <= 67108864 {
-        return paint.render_with(mut h.paint_cache, h.view.tree, h.doc, h.view.styles, mut h.db, h.pictures, screen_paint(clip,scale,backdrop,h.o.print,h.o.lcd_text))
+        return paint.render_with(mut h.paint_cache, h.view.tree, h.doc, h.view.styles, mut h.db, h.pictures, h.paint_options(clip,scale,backdrop))
     }
     let stride = w.to_u64() * 4
     let px: Vec<u8> = Vec.with_capacity((stride + 1) * rows.to_u64())
@@ -772,7 +781,7 @@ priv fn bands_once(mut h: Host, clip: base.Rect, backdrop: base.Color) -> raster
     while start < rows {
         let n = std.num.min(rows - start, band)
         let r = base.Rect { x: clip.x, y: clip.y + start.to_f32() / scale, w: clip.w, h: n.to_f32() / scale }
-        let part = paint.render_with(mut h.paint_cache, h.view.tree, h.doc, h.view.styles, mut h.db, h.pictures, screen_paint(r,scale,backdrop,h.o.print,h.o.lcd_text))
+        let part = paint.render_with(mut h.paint_cache, h.view.tree, h.doc, h.view.styles, mut h.db, h.pictures, h.paint_options(r,scale,backdrop))
         if part.w != w || part.h != n { return raster.Bitmap { w: 0, h: 0, px: [] } }
         px.append_copy(part.px)
         start += n
@@ -799,6 +808,7 @@ priv fn snapshot_ranges(mut p: Page) {
 /// Convert UTF-16 DOM range endpoints once for paint's byte-indexed glyphs.
 /// A range never crosses document boundaries, even during frame painting.
 pub fn paint_selection(mut h: Host) {
+    follow_caret(mut h)
     place_caret(mut h)
     h.paint_cache.selection.clear()
     let handle = h.dom.selection.range
@@ -823,13 +833,15 @@ pub fn paint_selection(mut h: Host) {
     }
     // Their `::selection` styles are made only now.
     let seen: Set<u32> = Set.new()
-    for i in h.paint_cache.selection.keys_view().to_vec() {
-        let up = base.NodeId { ix: i }
-        while up.is_some() && !seen.contains(up.ix) {
-            seen.insert(up.ix)
-            if h.doc.at(up).kind is .Element { let _ = h.view.css.ask_pseudo(mut h.doc, mut h.view.styles, up, .Selection) }
-            up = h.doc.at(up).parent
-        }
+    for i in h.paint_cache.selection.keys_view().to_vec() { ask_selection(mut h, mut seen, base.NodeId { ix: i }) }
+}
+
+priv fn ask_selection(mut h: Host, mut seen: Set<u32>, n: base.NodeId) {
+    let up = n
+    while up.is_some() && !seen.contains(up.ix) {
+        seen.insert(up.ix)
+        if h.doc.at(up).kind is .Element { let _ = h.view.css.ask_pseudo(mut h.doc, mut h.view.styles, up, .Selection) }
+        up = h.doc.at(up).parent
     }
 }
 

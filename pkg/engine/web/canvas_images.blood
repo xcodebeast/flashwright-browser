@@ -33,15 +33,20 @@ priv fn cv_snapshot(c: Drawing) -> ImageBitmap {
     ImageBitmap { bm: c.surface.backing().to_owned(), space:c.settings.color_space, tainted: c.tainted, open_layers: !c.layers.is_empty() }
 }
 
-priv fn cv_element(rt: js.Runtime, n: base.NodeId) -> ImageBitmap {
-    if rt.host.canvases.nodes.lookup(cv_key(rt.host,n)) is .Some(r) { return cv_snapshot(cv(rt,r)) }
+/// Flashwright: before anything reads a canvas: WebGL may still have to draw it.
+priv fn cv_show(mut rt: js.Runtime, r: Ref) {
+    let ns = gl_show(mut rt.host.slots,r,rt.deadline_ns,rt.host.gl_pool)
+    rt.host.tools.drawing_ns += ns
+}
+priv fn cv_element(mut rt: js.Runtime, n: base.NodeId) -> ImageBitmap {
+    if rt.host.canvases.nodes.lookup(cv_key(rt.host,n)) is .Some(r) { cv_show(mut rt,r); return cv_snapshot(cv(rt,r)) }
     ImageBitmap { bm: raster.Bitmap.new(HTMLCanvasElement_width(rt.host.doc,n), HTMLCanvasElement_height(rt.host.doc,n)) }
 }
 
-priv fn cv_offscreen(rt: js.Runtime, id: Handle) -> ImageBitmap {
+priv fn cv_offscreen(mut rt: js.Runtime, id: Handle) -> ImageBitmap {
+    let r = unwrap(rt,rt.host.slots.offscreen_canvas.at[id.ix].context)
+    if !r.is_none() { cv_show(mut rt,r); return cv_snapshot(cv(rt,r)) }
     let c: view OffscreenCanvas = rt.host.slots.offscreen_canvas.at[id.ix]
-    let r = unwrap(rt,c.context)
-    if !r.is_none() { return cv_snapshot(cv(rt,r)) }
     if c.w > 131072 || c.h > 131072 { return ImageBitmap {} }
     ImageBitmap { bm: raster.Bitmap.new(c.w.to_u32(),c.h.to_u32()) }
 }
@@ -50,8 +55,8 @@ priv fn cv_source(mut rt: js.Runtime, value: js.Value, extended: bool) -> ImageB
     let r = unwrap(rt,value)
     let id = Handle { ix:r.ix }
     let out = ImageBitmap {}
-    if r.cls == CLS_HTML_CANVAS_ELEMENT { out = cv_element(rt,r.as_node()) }
-    else if r.cls == CLS_OFFSCREEN_CANVAS { out = cv_offscreen(rt,id) }
+    if r.cls == CLS_HTML_CANVAS_ELEMENT { out = cv_element(mut rt,r.as_node()) }
+    else if r.cls == CLS_OFFSCREEN_CANVAS { out = cv_offscreen(mut rt,id) }
     else if r.cls == CLS_IMAGE_BITMAP { out = rt.host.slots.image_bitmap.at[r.ix].clone() }
     else if r.cls == CLS_VIDEO_FRAME {
         if !rt.host.slots.video_frame.at[r.ix].open { fail dom_error(mut rt,"InvalidStateError",if extended { "The image source is not usable." } else { "The VideoFrame has been closed" }) }
@@ -182,6 +187,7 @@ pub fn ImageBitmapRenderingContext_transfer_from_image_bitmap(mut rt: js.Runtime
 pub fn OffscreenCanvas_transfer_to_image_bitmap(mut rt: js.Runtime, this: Handle) -> Handle fails { js.Throw } {
     let r = unwrap(rt,rt.host.slots.offscreen_canvas.at[this.ix].context)
     if r.is_none() { fail cv_error(mut rt,"InvalidStateError") }
+    cv_show(mut rt,r)
     let b = cv_snapshot(cv(rt,r))
     if b.open_layers || b.bm.w == 0 || b.bm.h == 0 { fail cv_error(mut rt,"InvalidStateError") }
     edit_cv(mut rt.host.slots,r) { mut c =>

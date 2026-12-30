@@ -513,7 +513,7 @@ SHORT = {
     "border-bottom": ("Any", wsc("border-bottom")), "border-left": ("Any", wsc("border-left")),
     "border-block-start": ("Any", wsc("border-block-start")), "border-block-end": ("Any", wsc("border-block-end")),
     "border-inline-start": ("Any", wsc("border-inline-start")), "border-inline-end": ("Any", wsc("border-inline-end")),
-    "outline": ("Any", ["outline-color", "outline-style", "outline-width"]),
+    "outline": ("Any", ["outline-width", "outline-style", "outline-color"]),
     "column-rule": ("Any", wsc("column-rule")), "row-rule": ("Any", wsc("row-rule")),
     "-webkit-text-stroke": ("Any", ["-webkit-text-stroke-width", "-webkit-text-stroke-color"]),
     "flex-flow": ("Any", ["flex-direction", "flex-wrap"]),

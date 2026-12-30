@@ -3,7 +3,16 @@ namespace paint
 
 /// The box a background is painted into: a border box, its edges, and its rounded shape.
 @derive(Copy)
-priv struct BgBox { r: base.Rect, border: base.Edges, padding: base.Edges, shape: RBox }
+priv struct BgBox { r: base.Rect, border: base.Edges, padding: base.Edges, shape: RBox, strip: Option<BgStrip> = .None }
+
+/// Flashwright: an inline box broken over lines, put back into one line. Its pictures are placed in that.
+@derive(Copy)
+priv struct BgStrip { r: base.Rect, border: base.Edges, padding: base.Edges }
+
+priv fn BgBox.origin(b: BgBox, which: css.BoxArea) -> base.Rect {
+    let .Some(s) = b.strip else { return b.area(which).r }
+    BgBox { r: s.r, border: s.border, padding: s.padding, shape: plain(s.r) }.area(which).r
+}
 
 priv fn bg_area(b:BgBox, which:css.BoxArea) -> RBox { b.area(which) }
 
@@ -56,6 +65,7 @@ priv fn grid_area(v: View, b: u32, whole: base.Rect) -> base.Rect {
 
 priv fn paint_decor(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32) {
     paint_frame(mut p, mut db, v, b)
+    paint_scrolled_ground(mut p, v, b)
     if !p.text_mask && !(v.tree.boxes[b].kind is .Viewport | .Text | .Inline | .Marker) { paint_column_rules(mut p, v, b) }
 }
 
@@ -92,17 +102,16 @@ priv fn paint_frame(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32) {
     if n.is_some() && v.doc.is_element(n,base.atom.SELECT) && v.tree.boxes[b].pseudo is .None
         && !s.appearance_none && ix < v.css.resolved.len() && !v.css.resolved[ix].styled_frame
         && !v.doc.has_attr(n,base.atom.MULTIPLE) && number_attr(v.doc,n,"size",1.0) <= 1.0 {
-        // Square, but for the four corner pixels.
         if !s.box_shadows.is_empty() { paint_outer_shadows(mut p,s,box.shape,false) }
-        select_frame(mut p,r,s.border[0].color,ts.dark)
+        field_frame(mut p,look_of(v,n,ts),r,v.scale,true)
         return
     }
     if native_frame(v,b) {
         if !s.box_shadows.is_empty() { paint_outer_shadows(mut p,s,box.shape,false) }
-        if k is .Block && !frameless(v.doc,v.tree.boxes[b].node) {
-            let edge = if ts.dark { rgb(133,133,133) } else { rgb(118,118,118) }
-            if css.disabled(v.doc,v.tree.boxes[b].node) { edge = with_alpha(edge,0.3) }
-            widget(mut p,r,2.0,edge,theme_face(s.background,true))
+        // A text area clips what's in it, so its frame can't wait for that.
+        if n.is_some() && v.doc.is_element(n,base.atom.TEXTAREA) { field_frame(mut p,look_of(v,n,ts),r,v.scale,s.background.a > 0) }
+        else if k is .Block && !frameless(v.doc,v.tree.boxes[b].node) {
+            push_frame(mut p,look_of(v,v.tree.boxes[b].node,ts),r,v.scale)
         }
         return
     }
@@ -112,7 +121,8 @@ priv fn paint_frame(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32) {
         // legend still shows the fieldset background underneath it.
         let cut = raster.Path.new()
         cut.rect(grow(r,1.0))
-        cut.rect(rect(label.x,r.y-1.0,label.w,box.border.t+1.0))
+        let gap = snap(rect(label.x,r.y,label.w,box.border.t),v.scale)
+        cut.rect(rect(gap.x,r.y-1.0,gap.w,box.border.t+1.0))
         save(mut p)
         p.c.clip_path(cut,.EvenOdd)
         paint_border(mut p,v.scale,border_sides(v,s,b),box.shape,box.border)
@@ -133,7 +143,7 @@ priv fn paint_box(mut p: Painter, mut db: fonts.FontDb, v: View, s: css.Computed
         if s.bg_layers.len() > 0 && s.bg_layers[s.bg_layers.len() - 1].clip is .Text {
             paint_text_background(mut p, mut db, v, s, box, b,fragment)
         } else {
-            paint_background(mut p, mut db, v, s, if bordered && b != NONE { tucked(box,border_sides(v,s,b),v.scale) } else { box })
+            paint_background(mut p, mut db, v, s, if bordered { tucked(box,border_sides(v,s,b),v.scale) } else { box })
         }
     }
     if s.box_shadows.len() > 0 { paint_inset_shadows(mut p, s, shrink(box.shape, box.border)) }
@@ -151,7 +161,7 @@ priv fn tucked(box: BgBox, sides: [css.BorderSide; 4], scale: f32) -> BgBox {
     }
     let by = min2(1.0 / scale,min2(min2(e.t,e.b),min2(e.l,e.r)) / 2.0)
     if !(by > 0.0) { return box }
-    BgBox { r: box.r, padding: box.padding, border: base.Edges { t: e.t - by, r: e.r - by, b: e.b - by, l: e.l - by }
+    BgBox { r: box.r, strip: box.strip, padding: box.padding, border: base.Edges { t: e.t - by, r: e.r - by, b: e.b - by, l: e.l - by }
         shape: shrink(box.shape,base.Edges { t: by, r: by, b: by, l: by }) }
 }
 
@@ -274,7 +284,7 @@ priv fn layer_natural(pic: Picture) -> layout.Replaced {
 }
 
 priv fn draw_layer(mut p: Painter, mut db: fonts.FontDb, v: View, l: css.BgLayer, box: BgBox, clip: RBox) {
-    let area = if l.fixed { rect(0.0, 0.0, v.tree.viewport.w, v.tree.viewport.h) } else { box.area(l.origin).r }
+    let area = if l.fixed { rect(0.0, 0.0, v.tree.viewport.w, v.tree.viewport.h) } else { box.origin(l.origin) }
     if area.is_empty() { return }
     let pic = NONE
     let natural = layout.Replaced { w: 0.0, h: 0.0, ratio: 0.0 }

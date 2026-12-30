@@ -1,0 +1,345 @@
+/// Flashwright: which text Chromium draws with subpixels. It paints a page in layers that move on their own, such as fixed
+/// headers and scrolled boxes. A layer's text gets subpixels only when all of it lies on background that the layer itself
+/// knows to be opaque (cc::PictureLayerImpl::ComputeLCDTextDisallowedReason, PaintChunker, PaintArtifactCompositor).
+/// The painter has no such layers, so this works out what they'd be. Pages that would have just one cost a look at each item.
+namespace paint
+
+priv struct TextLayers {
+    /// By item and by scrolled box, whether their text is grey. Empty when everything is in the page's own layer.
+    items: Vec<bool> = []
+    ports: Map<u32,bool> = Map.new()
+    /// By box, for those painted after the caret in another layer than their item.
+    late: Map<u32,bool> = Map.new()
+}
+
+priv struct PageLayer {
+    /// What it covers on the page.
+    area: base.Rect = EMPTY
+    /// It stays where it is while the page scrolls.
+    pinned: bool = false
+    /// The part of it known to be opaque: one rectangle.
+    solid: base.Rect = EMPTY
+    /// The layer of the box it moves with, itself unless it's only there because it's above another one.
+    group: u64
+    grey: bool = false
+}
+
+priv struct LayerPlan {
+    layers: Vec<PageLayer>
+    /// The boxes of each item in tree order, and the layer each box's content goes to.
+    boxes: Vec<Vec<u32>>
+    of: Vec<u32>
+    ports: Vec<u32> = []
+    dense: bool
+    rolls: bool
+    caret: Option<Blinking>
+    late: Vec<u32> = []
+}
+
+/// `bare`: the page has a dark scheme asked of it but neither takes it nor has a background.
+priv fn plan_text_layers(mut db: fonts.FontDb, v: View, dense: bool, bare: bool, focus: Option<Caret>) -> TextLayers {
+    let caret: Option<Blinking> = if focus is .Some(c) { blinking(mut db,v,c) } else { .None }
+    let rolls = v.tree.page.h > v.tree.viewport.h + 0.5 || v.tree.page.w > v.tree.viewport.w + 0.5
+    let any = bare || caret.is_some()
+    for i in 1..v.scene.items.len() { if any { break }; any = moves_alone(v,i.to_u32(),rolls) }
+    let ports = false
+    for b in v.scene.order { if any && ports { break }; if port_of(v,b,dense) { ports = true; any = true } }
+    if !any { return TextLayers {} }
+    let everything = rect(0.0-FAR,0.0-FAR,2.0*FAR,2.0*FAR)
+    let plan = LayerPlan {
+        layers: [PageLayer { area: everything, solid: if bare { EMPTY } else { everything }, group: 0 }]
+        boxes: [[] for _ in 0..v.scene.items.len()], of: Vec.filled(v.tree.boxes.len(),0), dense, rolls, caret
+    }
+    for b in v.scene.order { if v.scene.layer[b] != NONE { plan.boxes[v.scene.layer[b]].push(b) } }
+    plan_item(mut plan,mut db,v,0,0,0)
+    let out = TextLayers {}
+    for i in 0..v.scene.items.len() { out.items.push(plan.layers[plan.of[v.scene.items[i].box]].grey) }
+    for b in plan.ports { out.ports.insert(b,plan.layers[plan.of[b]].grey) }
+    for b in plan.late { out.late.insert(b,plan.layers[plan.of[b]].grey) }
+    // Of a scrolled box that is an item too, only the content is in the layer it scrolls.
+    out
+}
+
+priv fn plan_item(mut plan: LayerPlan, mut db: fonts.FontDb, v: View, ix: u32, under: u64, depth: u32) {
+    if depth >= MAX_DEPTH { return }
+    let b = v.scene.items[ix].box
+    let at = under
+    if ix != 0 {
+        let reach = drawn_part(plan,v,ix,true)
+        if moves_alone(v,ix,plan.rolls) {
+            at = plan.layers.len()
+            let pinned = plan.layers[under].pinned || plan.rolls && style(v,b).position is .Fixed | .Sticky
+            plan.layers.push(PageLayer { area: reach, pinned, group: at, grey: hints_transform(v,b) })
+        } else { at = layer_above(mut plan,v,under,reach) }
+    }
+    plan.of[b] = at.to_u32()
+    let count = plan.boxes[ix].len()
+    // What's in the item is painted after the items with a negative z-index, which can have layers of their own.
+    let kids: [u32] = v.scene.items[ix].kids
+    let below: u64 = 0
+    while below < kids.len() && v.scene.items[kids[below]].z < 0 { below += 1 }
+    if below > 0 {
+        note_solid(mut plan.layers[at],v,b)
+        let known = plan.layers.len()
+        for i in 0..below { plan_item(mut plan,mut db,v,kids[i],at,depth + 1) }
+        if plan.layers.len() > known { at = layer_above(mut plan,v,at,drawn_part(plan,v,ix,false)) }
+        plan.of[b] = at.to_u32()
+    }
+    for i in 0..count {
+        let k = plan.boxes[ix][i]
+        let up = v.tree.boxes[k].parent
+        let into = if k == b || up == NONE || v.scene.layer[up] != ix { at } else { plan.of[up].to_u64() }
+        if port_of(v,k,plan.dense) {
+            into = plan.layers.len()
+            plan.layers.push(PageLayer { area: border_box(v,k), pinned: plan.layers[at].pinned, group: into })
+            plan.ports.push(k)
+        }
+        plan.of[k] = into.to_u32()
+        if below == 0 || k != b { note_solid(mut plan.layers[into],v,k) }
+    }
+    plan_after_caret(mut plan,v,ix,at)
+    for i in 0..count { note_text(mut plan,mut db,v,plan.boxes[ix][i]) }
+    for i in below..kids.len() {
+        let k = kids[i]
+        let up = v.tree.boxes[v.scene.items[k].box].parent
+        plan_item(mut plan,mut db,v,k,if up == NONE { at } else { std.num.max(at,plan.of[up].to_u64()) },depth + 1)
+    }
+}
+
+/// The layer for something that moves with layer `under` and is painted now: that one, unless another came in between that
+/// it overlaps.
+priv fn layer_above(mut plan: LayerPlan, v: View, under: u64, reach: base.Rect) -> u64 {
+    if reach.is_empty() { return under }
+    let k = plan.layers.len()
+    let pinned = plan.layers[under].pinned
+    while k > under + 1 {
+        k -= 1
+        let l: view PageLayer = plan.layers[k]
+        // Of two that scroll apart, the pinned one can come to lie on what's further down.
+        let there = if l.pinned && !pinned { over_scroll(v,l.area) } else { l.area }
+        let here = if pinned && !l.pinned { over_scroll(v,reach) } else { reach }
+        if !overlaps(there,here) { continue }
+        let group = plan.layers[under].group
+        if plan.layers[k].group == group && k != group {
+            plan.layers[k].area = plan.layers[k].area.union(reach)
+            return k
+        }
+        let new = plan.layers.len()
+        plan.layers.push(PageLayer { area: reach, pinned, group })
+        return new
+    }
+    plan.layers[under].area = join(plan.layers[under].area,reach)
+    under
+}
+
+/// All places a pinned box gets to on the page while it scrolls down from here.
+priv fn over_scroll(v: View, r: base.Rect) -> base.Rect {
+    if r.is_empty() { return r }
+    let view = v.tree.viewport
+    rect(r.x,r.y,r.w + max2(v.tree.page.w - view.w,0.0),r.h + max2(v.tree.page.h - view.h,0.0))
+}
+
+priv fn join(a: base.Rect, b: base.Rect) -> base.Rect { if a.is_empty() { b } else if b.is_empty() { a } else { a.union(b) } }
+
+/// Where an item itself has something, without those in it: lines of text and boxes, even those that show nothing. Chromium
+/// counts what can be under the mouse.
+priv fn drawn_part(plan: LayerPlan, v: View, ix: u32, frame: bool) -> base.Rect {
+    let b = v.scene.items[ix].box
+    let all = EMPTY
+    for i in 0..plan.boxes[ix].len() {
+        let k = plan.boxes[ix][i]
+        let box = v.tree.boxes[k]
+        if box.style == NONE { continue }
+        let s = style(v,k)
+        if (frame || k != b) && !(box.kind is .Text | .Inline | .Break) && visible(text_style(v,k)) { all = join(all,own_ink(s,border_box(v,k))) }
+        for l in box.lines_from..box.lines_to {
+            for f in v.tree.lines[l].from..v.tree.lines[l].to {
+                let fr = v.tree.frags[f]
+                if v.scene.layer[fr.box] != ix || !visible(text_style(v,fr.box)) { continue }
+                all = join(all,rect(v.scene.at[k].x - box.scroll_x + fr.x,v.scene.at[k].y - box.scroll_y + fr.y,fr.w,fr.h))
+            }
+        }
+    }
+    let s = style(v,b)
+    if s.transform.is_empty() || all.is_empty() || v.tree.boxes[b].kind is .Inline { all } else { map_rect(box_transform(v.css,s,border_box(v,b)),all) }
+}
+
+priv fn overlaps(a: base.Rect, b: base.Rect) -> bool {
+    !a.is_empty() && !b.is_empty() && a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
+}
+
+/// Whether Chromium gives an item a layer for its own sake.
+priv fn moves_alone(v: View, ix: u32, rolls: bool) -> bool {
+    let b = v.scene.items[ix].box
+    let id = v.tree.boxes[b].style
+    let s = style(v,b)
+    if s.position is .Fixed || !s.backdrop_filters.is_empty() || hides_back(v.css,id) || preserve_depth(v.css,id,s) { return true }
+    if s.position is .Sticky && (rolls || in_port(v,b)) { return true }
+    if s.will_change_stacking || resolved(v.css,id,css.prop.WILL_CHANGE).is_some() { if hints(v,id,false) { return true } }
+    !s.transform.is_empty() && in_space(v,id)
+}
+
+/// A transform function with a depth, even one of 0.
+priv fn in_space(v: View, id: u32) -> bool {
+    let .Some(t) = resolved(v.css,id,css.prop.TRANSFORM) else { return false }
+    let text = std.text.ascii_lower_str(css.val_text(t))
+    for f in ["3d(","translatez(","rotatex(","rotatey(","scalez(","perspective("] { if text.contains(f) { return true } }
+    false
+}
+
+priv fn hints_transform(v: View, b: u32) -> bool { hints(v,v.tree.boxes[b].style,true) }
+
+priv fn hints(v: View, id: u32, transform: bool) -> bool {
+    let .Some(w) = resolved(v.css,id,css.prop.WILL_CHANGE) else { return false }
+    for name in css.val_text(w).split(",") {
+        match name.trim() {
+            "transform" | "translate" | "rotate" | "scale" => return true
+            "opacity" | "filter" | "backdrop-filter" | "top" | "left" | "right" | "bottom" => if !transform { return true }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn scrolls(v: View, b: u32) -> bool {
+    if b == 0 || v.tree.boxes[b].style == NONE || b == v.scene.viewport_overflow || !clips(v,b) { return false }
+    let s = style(v,b)
+    let box = v.tree.boxes[b]
+    s.overflow_x is .Auto | .Scroll && box.scroll_w > box.w - box.border.l - box.border.r + 0.5 ||
+        s.overflow_y is .Auto | .Scroll && box.scroll_h > box.h - box.border.t - box.border.b + 0.5
+}
+
+/// Whether the content of a box is in a layer that scrolls. `rolls`: it's known to have more than it shows. On screens with few pixels that's not worth grey text.
+priv fn port_of(v: View, b: u32, dense: bool, rolls: bool = false) -> bool {
+    let k = v.tree.boxes[b].kind
+    if k is .Text | .Inline | .Break || !rolls && !scrolls(v,b) { return false }
+    dense || style(v,b).background.a == 255
+}
+
+priv fn in_port(v: View, b: u32) -> bool {
+    let at = v.tree.boxes[b].parent
+    let steps: u32 = 0
+    while at != NONE && steps < MAX_DEPTH {
+        if scrolls(v,at) { return true }
+        at = v.tree.boxes[at].parent
+        steps += 1
+    }
+    false
+}
+
+/// Take a box's background into what's known to be opaque.
+priv fn note_solid(mut l: PageLayer, v: View, b: u32) {
+    if v.tree.boxes[b].style == NONE || v.tree.boxes[b].kind is .Text | .Inline | .Break { return }
+    // What the theme draws isn't known to be opaque.
+    if native_frame(v,b) { return }
+    let s = style(v,b)
+    // Around a shadow Chromium cuts the box out first, and doesn't look past that.
+    for sh in s.box_shadows { if !sh.inset && (sh.dx != 0.0 || sh.dy != 0.0 || sh.blur != 0.0 || sh.spread != 0.0) { return } }
+    if s.background.a != 255 && !solid_gradient(s) || !(v.css.texts[s.text].visibility is .Visible) { return }
+    let r = snap(border_box(v,b),v.scale)
+    let round = radii(v.css,s,border_box(v,b),r)
+    let most: f32 = 0.0
+    for i in 0u64..4 { most = max2(most,max2(round.rx[i],round.ry[i])) }
+    if most > 0.0 { r = grow(r,0.0 - std.f32.ceil(most * 0.29290 * v.scale) / v.scale) }
+    l.solid = most_covered(l.solid,r)
+}
+
+/// Whether a gradient without a see-through colour fills the box.
+priv fn solid_gradient(s: css.ComputedStyle) -> bool {
+    for l in s.bg_layers {
+        if l.blend != 0 || !(l.clip is .BorderBox) || !(l.size is .Auto | .Dims { w: .Auto, h: .Auto }) { continue }
+        let stops = match l.image {
+            .Linear { stops, .. } => stops
+            .Radial { stops, .. } => stops
+            .Conic { stops, .. } => stops
+            _ => continue
+        }
+        if stops.all({ s => s.hint || s.color.a == 255 }) { return true }
+    }
+    false
+}
+
+/// The larger of two rectangles, or both when together they are one.
+priv fn most_covered(a: base.Rect, b: base.Rect) -> base.Rect {
+    if b.is_empty() || within(b,a) { return a }
+    if a.is_empty() || within(a,b) { return b }
+    let beside = a.y == b.y && a.h == b.h && a.x <= b.right() && b.x <= a.right()
+    let above = a.x == b.x && a.w == b.w && a.y <= b.bottom() && b.y <= a.bottom()
+    if beside || above { return a.union(b) }
+    if a.w * a.h >= b.w * b.h { a } else { b }
+}
+
+priv fn within(a: base.Rect, b: base.Rect) -> bool {
+    a.x >= b.x && a.y >= b.y && a.right() <= b.right() && a.bottom() <= b.bottom()
+}
+
+/// What a piece of text covers: its box and the bounds of its first and last letters, all in whole device pixels.
+priv fn text_extent(mut db: fonts.FontDb, v: View, r: base.Rect, run: fonts.Run) -> base.Rect {
+    let k = v.scale
+    let from = r.x * k
+    let to = r.right() * k
+    let n = run.glyphs.len()
+    if n > 0 && run.size > 0.0 {
+        let em = run.size * k
+        let first = path_bounds(glyph_shape(mut db,run.face,run.glyphs[0].id,run.synth_bold))
+        let last = path_bounds(glyph_shape(mut db,run.face,run.glyphs[n - 1].id,run.synth_bold))
+        from = min2(from,from + std.f32.floor(first.x * em))
+        to = max2(to,to - run.glyphs[n - 1].advance * k + std.f32.ceil(last.right() * em))
+    }
+    let (x, y) = (std.f32.floor(from + 0.001),std.f32.floor(r.y * k + 0.001))
+    rect(x / k,y / k,(std.f32.ceil(to - 0.001) - x) / k,(std.f32.ceil(r.bottom() * k - 0.001) - y) / k)
+}
+
+/// Text that isn't all on the opaque part makes its layer grey.
+priv fn note_text(mut plan: LayerPlan, mut db: fonts.FontDb, v: View, b: u32) {
+    let box = v.tree.boxes[b]
+    let ox = v.scene.at[b].x - box.scroll_x
+    let oy = v.scene.at[b].y - box.scroll_y
+    for l in box.lines_from..box.lines_to {
+        for f in v.tree.lines[l].from..v.tree.lines[l].to {
+            let fr = v.tree.frags[f]
+            if fr.run == NONE || fr.w <= 0.0 || !visible(text_style(v,fr.box)) { continue }
+            let into = plan.of[fr.box]
+            if plan.layers[into].grey { continue }
+            let r = rect(ox + fr.x,oy + fr.y,fr.w,fr.h)
+            let solid = grow(plan.layers[into].solid,0.01)
+            let run = v.tree.runs[fr.run]
+            // Far from the edges the letters needn't be looked at.
+            if within(grow(r,run.size),solid) { continue }
+            if !within(text_extent(mut db,v,r,run),solid) { plan.layers[into].grey = true }
+        }
+    }
+}
+
+/// For an `opacity` on a page whose text has subpixels: draw the group on the page and mix the result with what was there.
+/// It's the same as a layer for everything else, and text keeps its subpixels, as in Skia.
+priv struct Under { x: u32, y: u32, w: u32, h: u32, px: Vec<u8> }
+
+priv fn keep_under(mut c: raster.Canvas) -> Under {
+    let r = c.clip_bounds()
+    let u = Under { x: r.x.to_u32(), y: r.y.to_u32(), w: r.w.to_u32(), h: r.h.to_u32(), px: Vec.with_capacity((r.w * r.h).to_u64() * 4) }
+    let stride = c.w.to_u64() * 4
+    let (x, y, w, h) = (u.x.to_u64() * 4, u.y.to_u64(), u.w.to_u64() * 4, u.h.to_u64())
+    c.edit_pixels { mut px => for j in y..y + h { for i in j * stride + x..j * stride + x + w { u.px.push(px[i]) } } }
+    u
+}
+
+@overflow(wrap)
+priv fn mix_under(mut c: raster.Canvas, u: Under, opacity: f32) {
+    let a = std.f32.round(clamp3(opacity,0.0,1.0) * 255.0).to_u32()
+    let stride = c.w.to_u64() * 4
+    let (x, y, w, h) = (u.x.to_u64() * 4, u.y.to_u64(), u.w.to_u64() * 4, u.h.to_u64())
+    c.edit_pixels { mut px =>
+        for j in 0..h {
+            let at = (y + j) * stride + x
+            let from = j * w
+            for i in 0..w {
+                let new = px[at + i].to_u32()
+                let old = u.px[from + i].to_u32()
+                if new == old { continue }
+                let t = new * a + old * (255 - a) + 128
+                px[at + i] = ((t + (t >> 8)) >> 8).to_u8()
+            }
+        }
+    }
+}
