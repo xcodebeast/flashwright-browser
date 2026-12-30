@@ -47,7 +47,7 @@ for (const r of ['inventory', 'settings']) { add('apps', `inventory-${r}`, `inve
 add('apps', 'svgomg', '/svgomg/index.html');
 
 for (const d of [false, true]) add('site', `site-home${d ? '-dark' : ''}`, '/site/index.html', { dark: d });
-add('site', 'site-home-full', '/site/index.html', { full: true });
+add('site', 'site-home-full', '/site/index.html', { full: true, wait: 300, do: p => p.evaluate(() => { for (const v of document.querySelectorAll('video')) { v.autoplay = false; v.load(); } }) });
 for (const n of ['differences', 'gpu', 'options', 'watch', 'sharding', 'videos']) add('site', `site-${n}`, `/site/docs/${n}/`);
 add('site', 'site-options-full', '/site/docs/options/', { full: true });
 add('site', 'site-options@2', '/site/docs/options/', { dsf: 2, device: true });
