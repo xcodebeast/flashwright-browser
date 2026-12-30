@@ -1,0 +1,32 @@
+namespace web
+
+/// What `new Audio('missing.mp3').play()` leads to when `answer` is what the network says.
+priv fn missing_sound(answer: (net.ReqId) -> net.Event) -> str fails { std.sys.IoError, ScriptError } {
+    let io = net.Handle.offline()?
+    let sink = io.rx.sink()
+    defer sink.release()
+    let p = Page.open(move io, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    p.host.tools.on = true
+    p.host.platform.switches.autoplay = "no-user-gesture-required"
+    let _ = p.set_content("<p>x</p>", "https://sound.test/")
+    p.wait(.Load, 1000)?
+    let before = p.host.io.next_id
+    let _ = p.evaluate("""
+        var L = [], a = new Audio('missing.mp3');
+        for (const n of ['play', 'playing', 'loadstart', 'error']) a.addEventListener(n, () => L.push(n));
+        a.play().then(() => L.push('played'), e => L.push(e.name));
+        1
+        """)?
+    for _ in 0..50 { if p.host.io.next_id > before { break }; let _ = p.pump(deadline_in(20)) }
+    let _ = sink.send(answer(net.ReqId { raw: p.host.io.next_id }))
+    p.wait(.Function("L.length > 3"), 1000)?
+    p.evaluate("L.join() + a.paused + a.error.code + a.networkState")?
+}
+
+test "playing a file that can't be loaded reports the error and then rejects with NotSupportedError, as in Chromium" {
+    let gone = missing_sound { id => .Head { id, head: net.Head { status: 404, status_text: "Not Found", url: "https://sound.test/missing.mp3", redirected: false, headers: [], protocol: "h2" } } }?
+    assert gone == "\"play,loadstart,error,NotSupportedErrorfalse43\""
+    let unreachable = missing_sound { id => .Failed { id, kind: .Dns, message: "no such host" } }?
+    assert unreachable == "\"play,loadstart,error,NotSupportedErrorfalse43\""
+}
