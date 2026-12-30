@@ -1,6 +1,7 @@
 /// Flashwright: arrows, check marks, stars and other signs belong to no script. FreeType fits those by its rules for
 /// Chinese characters (afcjk.c), up and down as well as sideways: stems keep their width and move by less than a quarter of
-/// a pixel. This is for fonts without such characters, whose alignment zones aren't here.
+/// a pixel, or in web fonts (`full`) get even widths and whole places. This is for fonts without such characters, whose
+/// alignment zones aren't here.
 namespace fonts
 
 /// In place of a script's number.
@@ -8,14 +9,14 @@ const SIGNS: u8 = 254
 /// Such fonts have it, and the usual width of a stem is measured on it.
 priv const HAN_SAMPLE: u32 = 0x56D7
 
-priv fn fit_sign(d: [u8], f: Font, glyph: u32, scale: i64, size: f32) -> Option<raster.Path> {
+priv fn fit_sign(d: [u8], f: Font, glyph: u32, scale: i64, size: f32, full: bool) -> Option<raster.Path> {
     if glyph_for(d, f, HAN_SAMPLE) != 0 || scale <= 0 { return .None }
     let c = Contours {}
     let up = read_fit_glyph(d, f, glyph, mut c, false)
     let turned = Contours {}
     let side = read_fit_glyph(d, f, glyph, mut turned, true)
-    fit_stems(mut up, f.upem.to_i64(), scale, false)
-    fit_stems(mut side, f.upem.to_i64(), scale, true)
+    fit_stems(mut up, f.upem.to_i64(), scale, false, full)
+    fit_stems(mut side, f.upem.to_i64(), scale, true, full)
     for i in 0..up.points.len() {
         c.xs[i] = side.points[i].new.to_f32()
         c.ys[i] = up.points[i].new.to_f32()
@@ -25,12 +26,12 @@ priv fn fit_sign(d: [u8], f: Font, glyph: u32, scale: i64, size: f32) -> Option<
     .Some(out)
 }
 
-priv fn fit_stems(mut g: FitGlyph, upem: i64, scale: i64, across: bool) {
+priv fn fit_stems(mut g: FitGlyph, upem: i64, scale: i64, across: bool, full: bool) {
     for p in mut g.points { p.old = fixed_mul(p.y, scale); p.new = p.old }
     pair_runs(mut g, upem, scale)
     let edges = stem_edges(mut g, upem, scale)
     if edges.is_empty() { return }
-    place_stems(mut edges, across)
+    place_stems(mut edges, across, full)
     for r in g.runs {
         let by = edges[r.edge].new - edges[r.edge].old
         let i = r.first
@@ -151,7 +152,7 @@ priv fn stem_edges(mut g: FitGlyph, upem: i64, scale: i64) -> Vec<FitEdge> {
     edges
 }
 
-priv fn place_stems(mut edges: Vec<FitEdge>, across: bool) {
+priv fn place_stems(mut edges: Vec<FitEdge>, across: bool, full: bool) {
     let n = edges.len()
     let last: Option<i64> = .None
     let by: i64 = 0
@@ -164,17 +165,21 @@ priv fn place_stems(mut edges: Vec<FitEdge>, across: bool) {
         if last is .Some(y) && (e.new < y + 64 || o.new < y + 64) { continue }
         edges[i].done = true
         if e.link.to_u64() < i {
-            edges[i].new = o.new + e.old - o.old
+            edges[i].new = o.new - sign_width(o.old - e.old, full)
             last = .Some(edges[i].new)
             continue
         }
         // Sideways the others go along with the first one.
-        let moved = stem_shift(e, o, by, across)
-        let from = (e.old + o.old) / 2 + by - (o.old - e.old) / 2 + moved
+        let wide = sign_width(o.old - e.old, full)
+        let start = (e.old + o.old) / 2 + by - wide / 2
+        let whole: i64 = if full { 64 } else if e.round && o.round { if across { 49 } else { 55 } } else if across { 59 } else { 61 }
+        let moved = stem_shift(start, wide, whole)
+        if !full { moved = i_max(-14, i_min(14, moved)) }
+        let from = start + moved
         if across && first { by = moved }
         first = false
         edges[i].new = from
-        edges[e.link].new = from + o.old - e.old
+        edges[e.link].new = from + wide
         edges[e.link].done = true
         last = .Some(edges[e.link].new)
     }
@@ -204,11 +209,16 @@ priv fn place_stems(mut edges: Vec<FitEdge>, across: bool) {
 /// The nearest whole number, as FT_MulDiv has it.
 priv fn div_round(a: i64, b: i64) -> i64 { if a < 0 { 0 - (b / 2 - a) / b } else { (a + b / 2) / b } }
 
-/// How far a stem goes from its place, already `by` away, to cover whole pixels better.
-priv fn stem_shift(e: FitEdge, o: FitEdge, by: i64, across: bool) -> i64 {
-    let whole: i64 = if e.round && o.round { if across { 49 } else { 55 } } else if across { 59 } else { 61 }
-    let wide = o.old - e.old
-    let from = (e.old + o.old) / 2 + by - wide / 2
+/// A little evener, for web fonts.
+priv fn sign_width(wide: i64, full: bool) -> i64 {
+    if !full || wide >= 192 { return wide }
+    if wide < 54 { return wide + (54 - wide) / 2 }
+    let part = wide & 63
+    wide - part + (if part >= 10 && part < 22 { 10 } else if part >= 42 && part < 54 { 54 } else { part })
+}
+
+/// How far a stem goes from its place to cover whole pixels better. One narrower than `whole` only has to be in one.
+priv fn stem_shift(from: i64, wide: i64, whole: i64) -> i64 {
     let a = from & 63
     let b = (from + wide) & 63
     if a == 0 || b == 0 { return 0 }
@@ -216,7 +226,7 @@ priv fn stem_shift(e: FitEdge, o: FitEdge, by: i64, across: bool) -> i64 {
     if wide <= whole {
         if b < wide { go = if 64 - a <= b { 64 - a } else { 0 - b } }
     } else {
-        if a >= whole || 64 - a >= whole || b >= whole || 64 - b >= whole { return 0 }
+        if whole < 64 && (a >= whole || 64 - a >= whole || b >= whole || 64 - b >= whole) { return 0 }
         let part = wide & 63
         if part < 32 { if 64 - a <= part || b <= part { return 0 } } else { part = 64 - whole }
         let up = 64 - a - part
@@ -225,5 +235,5 @@ priv fn stem_shift(e: FitEdge, o: FitEdge, by: i64, across: bool) -> i64 {
         if down <= whole - b { down = 0 - down } else { down = whole - b }
         go = if i_abs(up) <= i_abs(down) { up } else { down }
     }
-    i_max(-14, i_min(14, go))
+    go
 }
