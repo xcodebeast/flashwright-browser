@@ -1,0 +1,64 @@
+/// The caret a picture of the page shows.
+namespace web
+
+/// Half of a blink.
+priv const BLINK_NS: u64 = 500_000_000
+
+/// Tells the painter where the caret of this document is, if it shows one now.
+priv fn place_caret(mut h: Host) {
+    h.paint_cache.caret = .None
+    if h.o.print { return }
+    let focused = input_focused(h)
+    if focused.is_none() { return }
+    let found: Option<(base.NodeId, u32)> = if is_field(h.doc, focused) { field_caret(h, focused) } else { edited_caret(h, focused) }
+    let .Some((n, at)) = found else { return }
+    let of = if h.doc.at(n).kind is .Element { n } else { h.doc.at(n).parent }
+    let id = css.style_id(h.view.styles, of, .None)
+    if id >= h.view.styles.pool.len() { return }
+    let ink = css.Paint { c: h.view.styles.texts[h.view.styles.pool[id].text].color }
+    let own = css.computed_text(h.view.styles, of, .None, "caret-color")
+    let color = ink.c
+    if own != "auto" && css.parse_value(css.prop.COLOR, own) is .Some(v) { color = css.resolve_color(v, css.ColorCtx { cur: ink }).c }
+    if color.a == 0 { return }
+    // It starts to blink where it was put, and shows first.
+    let now = std.perf.now_ns()
+    if h.events.input.blink.0 != n || h.events.input.blink.1 != at { h.events.input.blink = (n, at, now) }
+    if (now - h.events.input.blink.2) / BLINK_NS % 2 == 1 { return }
+    h.paint_cache.caret = .Some(paint.Caret { node: n, at, color })
+}
+
+/// How many characters of a field's text come before its caret.
+priv fn field_caret(h: Host, n: base.NodeId) -> Option<(base.NodeId, u32)> {
+    let area = h.doc.is_element(n, base.atom.TEXTAREA)
+    if !area && !input_scrolls(h.doc, n) && input_type(h.doc, n) != "number" || has_html(h.doc, n, "readonly") { return .None }
+    let ix = h.html_api.fields.get(html_key(h, n)) ?? NO_SLOT
+    if ix >= h.html_api.data.len() { return .Some((n, 0)) }
+    let s: view FieldState = h.html_api.data[ix]
+    if s.start != s.end { return .None }
+    let value = if s.dirty { s.value.clone() } else if area { h.doc.text_content(n) } else { base.own(ha(h.doc, n, "value")) }
+    let k: u32 = 0
+    for _ in units_slice(value, 0, s.start).chars() { k += 1 }
+    .Some((n, k))
+}
+
+/// The caret in an element that `contenteditable` or `designMode` opened for editing.
+priv fn edited_caret(h: Host, focused: base.NodeId) -> Option<(base.NodeId, u32)> {
+    let selected = h.view.selected_range
+    let handle = h.dom.selection.range
+    if handle.is_some() && handle.ix < h.slots.abstract_range.at.len() { selected = .Some(h.slots.abstract_range.at[handle.ix]) }
+    let .Some(r) = selected else { return .None }
+    if r.start != r.end || r.start.node.ix >= h.doc.nodes.len() { return .None }
+    let (n, at) = (r.start.node, r.start.at)
+    if !h.doc.is_inclusive_ancestor(focused, n) || editing_host(h.doc, n).is_none() { return .None }
+    if h.doc.at(n).kind is .Element {
+        // Beside a text it's drawn with that text.
+        let before = if at > 0 { h.doc.child_at(n, at - 1) } else { base.NO_NODE }
+        let after = h.doc.child_at(n, at)
+        if before.is_some() && h.doc.at(before).kind is .Text { n = before; at = units(h.doc.at(before).text) }
+        else if after.is_some() && h.doc.at(after).kind is .Text { n = after; at = 0 }
+        else { return if at == 0 { .Some((n, 0)) } else { .None } }
+    }
+    let b = css_box(h, n)
+    if b == layout.NONE { return .None }
+    .Some((n, shown_at(text_steps(h, b), unit_to_byte(h.doc.at(n).text, at).to_u32())))
+}

@@ -195,13 +195,13 @@ Rules that keep it whole: a command's function answers `Some(json)`, or `None` w
 - **Missing**: targets for cross-site frames (they stay in the page's target), prerendering, DevTools windows, installed web apps, WebRTC, WebTransport.
 - `Browser.getVersion` says `Chrome/159` because both libraries read a version there. The `User-Agent` stays the engine's own.
 
-## Sharing the HTTP cache between contexts
+## The HTTP cache of a context
 
-Each browser context has its own HTTP cache, as in Chrome. `Storage.setHttpCacheSharing`
-with `{"browserContextId": "…", "enabled": true}` lets a context read and fill one cache
-that all contexts with sharing on use, for as long as the browser runs. Cookies and storage
-stay apart, and a response that varies by cookie is kept for the same cookies only.
-The command is ours; Chrome doesn't have it.
+Each browser context has its own HTTP cache, as in Chrome. The pages of a context share it,
+from the moment a second page navigates there. `Storage.setHttpCacheSharing` with
+`{"browserContextId": "…", "enabled": true}` starts it with the first page, so that what a
+context's only page loaded stays when that page closes. With `false` the context goes back
+to the default. `Network.clearBrowserCache` empties it. The command is ours; Chrome doesn't have it.
 
 ## Launch arguments that change pages
 
