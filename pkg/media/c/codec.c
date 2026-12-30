@@ -4,6 +4,7 @@
 // jobs on a thread that lives only while there are any, so a page with fifty idle sounds has no threads.
 #include "fwm.h"
 #include <math.h>
+#include <time.h>
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/channel_layout.h>
@@ -55,7 +56,6 @@ struct Source {
     size_t cap;
     uint64_t total; // 0 while nobody knows
     bool ended, closed;
-    uint64_t asked; // the last offset the page was asked for
     Span *spans;
     int span_count;
     Lane lanes[2];
@@ -98,6 +98,8 @@ static int read_bytes(void *opaque, uint8_t *buf, int size) {
     Source *s = l->s;
     pthread_mutex_lock(&s->lock);
     int got = 0;
+    int64_t asked = -1;
+    time_t again = 0;
     for (;;) {
         if (s->closed) { got = AVERROR_EXIT; break; }
         if (s->total && (uint64_t)l->at >= s->total) { got = AVERROR_EOF; break; }
@@ -110,11 +112,15 @@ static int read_bytes(void *opaque, uint8_t *buf, int size) {
             break;
         }
         if (s->ended) { got = AVERROR_EOF; break; }
-        if (s->asked != (uint64_t)l->at) {
-            s->asked = l->at;
+        struct timespec t;
+        clock_gettime(CLOCK_REALTIME, &t);
+        // The page downloads one part at a time, so what was asked for may have made way for what the other lane needs.
+        if (asked != l->at || t.tv_sec >= again) {
+            asked = l->at; again = t.tv_sec + 2;
             Out o; out_begin(&o, OUT_NEED, s->id); out_u64(&o, l->at); out_send(s->owner->port, &o);
         }
-        pthread_cond_wait(&s->more, &s->lock);
+        t.tv_sec += 1;
+        pthread_cond_timedwait(&s->more, &s->lock, &t);
     }
     pthread_mutex_unlock(&s->lock);
     return got;
@@ -567,7 +573,7 @@ void codecs_message(Codecs *c, uint8_t op, uint32_t id, In in) {
     if (op == IN_OPEN) {
         Source *s = calloc(1, sizeof *s);
         if (!s) abort();
-        s->owner = c; s->id = id; s->total = in_u64(&in); s->refs = 1; s->asked = UINT64_MAX;
+        s->owner = c; s->id = id; s->total = in_u64(&in); s->refs = 1;
         pthread_mutex_init(&s->lock, NULL); pthread_cond_init(&s->more, NULL);
         for (int i = 0; i < 2; i++) { s->lanes[i].s = s; s->lanes[i].stream = -1; }
         s->lanes[0].wants_video = true;
