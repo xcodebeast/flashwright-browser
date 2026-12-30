@@ -1,0 +1,426 @@
+/// Flashwright: `MediaSource`. Scripts bring the stream in pieces, `pkg/mse` takes them apart and decides what stays, the C
+/// side keeps the packets and decodes them, and the element plays them like a file's.
+namespace web
+
+/// Data that ends this soon is as good as none while the clock runs, in seconds, as Chromium's renderer sees it.
+priv const DRY: f64 = 0.11
+/// How much sound there must be to begin.
+priv const SOUND_START: f64 = 0.2
+/// A media element's clock never counts further than this.
+priv const NEVER: f64 = std.f64.INFINITY
+
+pub struct MediaSource {
+    priv state: ReadyState = .Closed
+    /// NaN until the first initialization segment.
+    priv duration: f64 = std.f64.NAN
+    priv element: u32 = 0
+    /// The lists, once somebody has looked, and the buffers in them.
+    priv all: js.Value = js.NULL
+    priv active: js.Value = js.NULL
+    priv buffers: Vec<(u32, js.Value)> = []
+    priv live: Option<(f64, f64)> = .None
+    /// Numbers given to packets.
+    priv ids: u32 = 0
+    /// When `progress` was last heard.
+    priv told: u64 = 0
+    /// The buffers that sound and pictures come from.
+    priv ear: Option<u32> = .None
+    priv eye: Option<u32> = .None
+}
+pub fn MediaSource.trace(s: MediaSource, mut m: Trace) {
+    m.value(s.all)
+    m.value(s.active)
+    for b in s.buffers { m.value(b.1) }
+}
+pub struct SourceBufferList { priv source: js.Value = js.NULL, priv active: bool = false }
+pub fn SourceBufferList.trace(l: SourceBufferList, mut m: Trace) { m.value(l.source) }
+
+/// What the object URLs of this page's sources stand for. The element that plays one keeps its root when the URL is revoked.
+pub struct SourceUrls { priv list: Map<str, (u32, js.Root)> = Map.new() }
+
+pub fn URL_create_object_url_2(mut rt: js.Runtime, obj: Handle) -> str {
+    let origin = WindowOrWorkerGlobalScope_origin(rt)
+    let key = "blob:$origin/${fetch_nonce(mut rt.host)}"
+    let v = wrap_media_source(mut rt, obj)
+    let root = rt.root(v)
+    rt.host.html_api.source_urls.list.insert(key.clone(), (obj.ix, root))
+    key
+}
+priv fn revoke_source(mut rt: js.Runtime, url: str) {
+    let (_, root) = rt.host.html_api.source_urls.list.lookup(url) ?? return
+    rt.host.html_api.source_urls.list.remove(url)
+    if !rt.host.html_api.media.any({ m => m.mse is .Some(s) && s.2 == url }) { rt.unroot(root) }
+}
+
+// ---- Between the source and the element
+
+priv fn source_tell(mut rt: js.Runtime, s: Handle, name: str) { let v = wrap_media_source(mut rt, s); event_later(mut rt, v, name) }
+priv fn list_tell(mut rt: js.Runtime, s: Handle, active: bool, name: str) {
+    let list = source_list(mut rt, s, active)
+    let v = wrap_source_buffer_list(mut rt, list)
+    event_later(mut rt, v, name)
+}
+priv fn edit_source(mut h: Host, s: Handle, f: (mut MediaSource) -> ()) { f(mut h.slots.media_source.at[s.ix]) }
+
+/// The element's URL is a source's: open it. False when there's none by that name that is free.
+priv fn mse_attach(mut h: Host, i: u32) -> bool {
+    if h.html_api.source_urls.list.is_empty() { return false }
+    let url = strip_fragment(h.html_api.media[i].url)
+    let (ix, root) = h.html_api.source_urls.list.lookup(url) ?? return false
+    let s = Handle { ix }
+    if !(h.slots.media_source.at[ix].state is .Closed) { return false }
+    let wire = wire_new(mut h, .Element(i))
+    h.html_api.media[i].file.wire = wire
+    h.html_api.media[i].mse = .Some((ix, root, move url))
+    edit_source(mut h, s) { mut x => x.state = .Open; x.element = i; x.duration = std.f64.NAN; x.live = .None; x.ear = .None; x.eye = .None }
+    wire_send(mut h, wire_begin(TO_FEED_OPEN, wire))
+    do_later(mut h, .Source { source: root, name: "sourceopen", last: false })
+    delay_load(mut h, i, false)
+    true
+}
+/// The element lets go of its source, which scripts hear in the order of what else happens.
+priv fn mse_close(mut h: Host, i: u32) {
+    let kept = std.mem.replace(mut h.html_api.media[i].mse, .None)
+    let (ix, root, url) = move kept ?? return
+    let s = Handle { ix }
+    for b in std.mem.take(mut h.slots.media_source.at[ix].buffers) { buffer_gone(mut h, b.0) }
+    edit_source(mut h, s) { mut x => x.state = .Closed; x.duration = std.f64.NAN; x.live = .None }
+    let last = !h.html_api.source_urls.list.contains(url)
+    do_later(mut h, .Source { source: root, name: "sourceclose", last })
+}
+/// The buffers of `s` that have had an initialization segment.
+priv fn active_buffers(h: Host, s: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for b in h.slots.media_source.at[s].buffers { if h.slots.source_buffer.at[b.0].active { out.push(b.0) } }
+    out
+}
+
+/// What a buffer has decided goes to the decoder in one message.
+priv fn mse_send(mut h: Host, s: Handle, buffer: u32) {
+    let told = std.mem.take(mut h.slots.source_buffer.at[buffer].buf.told)
+    if told.is_empty() { return }
+    let i = h.slots.media_source.at[s.ix].element
+    let out = wire_begin(TO_FEED, h.html_api.media[i].file.wire)
+    for t in move told {
+        match move t {
+            .Config { video, number, track } => {
+                if video { if h.slots.media_source.at[s.ix].eye is .None { h.slots.media_source.at[s.ix].eye = .Some(buffer) } }
+                else if h.slots.media_source.at[s.ix].ear is .None { h.slots.media_source.at[s.ix].ear = .Some(buffer) }
+                if !feeds(h, s, buffer, video) { continue }
+                feed_head(mut out, 0, video)
+                for v in [number, codec_number(track.codec), track.hz, track.channels, track.width, track.height, track.turns, track.extra.len().to_u32()] { out.push_u32_le(v) }
+                out.push_bytes(track.extra)
+            }
+            .Keep { video, piece, data } => {
+                if !feeds(h, s, buffer, video) { continue }
+                feed_head(mut out, 1, video)
+                out.push_u32_le(piece.id)
+                out.push_u32_le(piece.config)
+                for v in [piece.pts, piece.dts, piece.group, piece.dur] { out.push_u64_le(v.to_bits()) }
+                out.push_byte(if piece.key { 1 } else { 0 })
+                out.push_u32_le(data.len().to_u32())
+                out.push_bytes(data)
+            }
+            .Drop { video, ids } => {
+                if !feeds(h, s, buffer, video) { continue }
+                feed_head(mut out, 2, video)
+                out.push_u32_le(ids.len().to_u32())
+                for id in ids { out.push_u32_le(id) }
+            }
+        }
+    }
+    wire_send(mut h, move out)
+}
+priv fn feed_head(mut b: std.bytes.Bytes, what: u8, video: bool) { b.push_byte(what); b.push_byte(if video { 1 } else { 0 }) }
+/// Whether the sound or the pictures of the element come from this buffer: only one can give them.
+priv fn feeds(h: Host, s: Handle, buffer: u32, video: bool) -> bool { (if video { h.slots.media_source.at[s.ix].eye } else { h.slots.media_source.at[s.ix].ear }) == .Some(buffer) }
+/// As `CODECS` in feed.c numbers them.
+priv fn codec_number(c: mse.Codec) -> u32 { match c { .H264 => 0, .Vp8 => 1, .Vp9 => 2, .Av1 => 3, .Aac => 4, .Mp3 => 5, .Opus => 6, .Vorbis => 7, .Flac => 8 } }
+priv fn tell_ended(mut h: Host, i: u32, ended: bool) {
+    let b = wire_begin(TO_FEED, h.html_api.media[i].file.wire)
+    b.push_byte(3)
+    b.push_byte(if ended { 1 } else { 0 })
+    wire_send(mut h, move b)
+}
+
+// ---- What the element asks
+
+priv fn mse_ended(h: Host, s: u32) -> bool { h.slots.media_source.at[s].state is .Ended }
+/// `buffered` of the element: where everything that plays has something.
+priv fn mse_ranges(h: Host, s: u32) -> Vec<(f64, f64)> {
+    let lists: Vec<Vec<(i64, i64)>> = []
+    for b in active_buffers(h, s) { for l in h.slots.source_buffer.at[b].buf.lines { lists.push(l.lane.spans()) } }
+    mse.meet(move lists, mse_ended(h, s)).map({ r => (r.0.to_f64() / 1.0e6, r.1.to_f64() / 1.0e6) })
+}
+priv fn mse_seekable(h: Host, i: u32, s: u32) -> Vec<(f64, f64)> {
+    let d = h.html_api.media[i].duration
+    if d.is_nan() || h.html_api.media[i].ready == HAVE_NOTHING { return [] }
+    if d.is_finite() { return if d > 0.0 { [(0.0, d)] } else { [] } }
+    let have = mse_ranges(h, s)
+    let (from, to) = (0.0, if have.is_empty() { 0.0 } else { have[have.len() - 1].1 })
+    if h.slots.media_source.at[s].live is .Some(l) {
+        if have.is_empty() { return [l] }
+        return [(std.f64.min(l.0, have[0].0), std.f64.max(l.1, to))]
+    }
+    if have.is_empty() { [] } else { [(from, to)] }
+}
+/// How much there is of everything after `t`, and whether that's enough to begin with. Nothing when there's a gap at `t`.
+priv fn mse_left(h: Host, s: u32, t: f64) -> Option<(f64, bool)> {
+    let ended = mse_ended(h, s)
+    let left = NEVER
+    let enough = true
+    let any = false
+    for b in active_buffers(h, s) {
+        for l in h.slots.source_buffer.at[b].buf.lines {
+            let end = l.lane.reaches((t * 1.0e6).to_i64(), ended)?
+            any = true
+            if end == i64.MAX { continue }
+            let more = end.to_f64() / 1.0e6 - t
+            left = std.f64.min(left, more)
+            let start = if l.video { 2.0 * l.lane.pace().to_f64() / 1.0e6 } else { SOUND_START }
+            if more < start - 1.0e-6 { enough = false }
+        }
+    }
+    if any { .Some((left, enough)) } else { .None }
+}
+priv fn mse_state(h: Host, i: u32, s: u32) -> u16 {
+    let .Some((left, enough)) = mse_left(h, s, media_time(h, i)) else { return if h.html_api.media[i].since != 0 { HAVE_CURRENT } else { HAVE_METADATA } }
+    if enough && (h.html_api.media[i].paused || left > DRY + 0.02) { HAVE_ENOUGH } else { HAVE_CURRENT }
+}
+/// Where the clock must stop for want of data.
+priv fn mse_dry(h: Host, i: u32) -> f64 {
+    let s = h.html_api.media[i].mse ?? return NEVER
+    let t = media_time(h, i)
+    let .Some((left, _)) = mse_left(h, s.0, t) else { return t }
+    t + std.f64.max(left - DRY, 0.0)
+}
+/// Whether the picture for `t` has come.
+priv fn mse_shows(h: Host, i: u32, t: f64) -> bool {
+    let s = h.html_api.media[i].mse ?? return true
+    let b = h.slots.media_source.at[s.0].eye ?? return false
+    h.slots.source_buffer.at[b].buf.lines.any({ l => l.video && l.lane.reaches((t * 1.0e6).to_i64(), false) is .Some(_) })
+}
+
+// ---- What happens to the element
+
+/// Every buffer has had its initialization segment.
+priv fn mse_opened(mut h: Host, i: u32, s: Handle) {
+    let video = h.doc.is_element(h.html_api.media[i].node, base.atom.VIDEO)
+    let duration = h.slots.media_source.at[s.ix].duration
+    let changed = !(h.html_api.media[i].duration == duration)
+    let (hz, wide, width, height): (u32, u32, u32, u32) = (0, 0, 0, 0)
+    for b in active_buffers(h, s.ix) {
+        for l in h.slots.source_buffer.at[b].buf.lines {
+            if l.setups.is_empty() { continue }
+            let t: view mse.Track = l.setups[0]
+            if !l.video { hz = t.hz; wide = t.channels } else if video { let turned = t.turns & 1 == 1; width = if turned { t.height } else { t.width }; height = if turned { t.width } else { t.height } }
+        }
+    }
+    let ear = h.slots.media_source.at[s.ix].ear is .Some(_)
+    edit_media(mut h, i) { mut m => m.duration = duration; m.sound = ear; m.hz = hz; m.wide = wide; m.width = width; m.height = height; m.ready = HAVE_METADATA }
+    if changed { media_event(mut h, i, "durationchange") }
+    if width > 0 { media_resized(mut h, i); media_event(mut h, i, "resize") }
+    media_event(mut h, i, "loadedmetadata")
+    capture_later(mut h, i, true)
+    let start = h.html_api.media[i].start_at
+    if start > 0.0 { media_seek(mut h, i, start) }
+}
+/// The buffers have changed, or the stream has ended.
+priv fn mse_turn(mut h: Host, i: u32, s: u32) {
+    if h.html_api.media[i].ready == HAVE_NOTHING || h.html_api.media[i].error != 0 { return }
+    if h.html_api.media[i].fps == 0.0 && h.slots.media_source.at[s].eye is .Some(b) {
+        for l in h.slots.source_buffer.at[b].buf.lines { if l.video && l.lane.pace() > 0 { h.html_api.media[i].fps = 1.0e6 / l.lane.pace().to_f64() } }
+    }
+    let ready = h.html_api.media[i].ready
+    if ready == HAVE_METADATA { if h.html_api.media[i].probe == 0 { media_probe(mut h, i) }; return }
+    let now_ready = mse_state(h, i, s)
+    if now_ready > ready { set_ready(mut h, i, now_ready) } else { media_clock(mut h, i) }
+}
+/// Another size of picture shows from here on.
+priv fn mse_shape(mut h: Host, i: u32) {
+    let s = h.html_api.media[i].mse ?? return
+    let b = h.slots.media_source.at[s.0].eye ?? return
+    if h.html_api.media[i].width == 0 { return }
+    let at = (media_time(h, i) * 1.0e6).to_i64()
+    let size: Option<(u32, u32)> = .None
+    for l in h.slots.source_buffer.at[b].buf.lines {
+        if !l.video { continue }
+        let n = l.lane.config_at(at) ?? continue
+        let t: view mse.Track = l.setups[n - 1]
+        size = .Some(if t.turns & 1 == 1 { (t.height, t.width) } else { (t.width, t.height) })
+    }
+    let (width, height) = size ?? return
+    if h.html_api.media[i].width == width && h.html_api.media[i].height == height { return }
+    h.html_api.media[i].width = width
+    h.html_api.media[i].height = height
+    media_resized(mut h, i)
+    media_event(mut h, i, "resize")
+}
+/// The duration changes, of the source and at once of the element.
+priv fn mse_duration(mut h: Host, s: Handle, to: f64) {
+    if h.slots.media_source.at[s.ix].duration == to { return }
+    h.slots.media_source.at[s.ix].duration = to
+    let i = h.slots.media_source.at[s.ix].element
+    media_note(mut h, i)
+    h.html_api.media[i].duration = to
+    media_event(mut h, i, "durationchange")
+    if h.html_api.media[i].ready != HAVE_NOTHING && media_time(h, i) > to { media_seek(mut h, i, to) }
+}
+/// The highest end of anything that's buffered.
+priv fn mse_end(h: Host, s: u32) -> f64 {
+    let end: i64 = 0
+    for b in h.slots.media_source.at[s].buffers { for l in h.slots.source_buffer.at[b.0].buf.lines { end = std.num.max(end, l.lane.end()) } }
+    end.to_f64() / 1.0e6
+}
+/// The end of the stream, for good or for an error with this code.
+priv fn mse_finish(mut rt: js.Runtime, s: Handle, code: u16, message: str) {
+    rt.host.slots.media_source.at[s.ix].state = .Ended
+    source_tell(mut rt, s, "sourceended")
+    let i = rt.host.slots.media_source.at[s.ix].element
+    if code == 0 {
+        mse_duration(mut rt.host, s, mse_end(rt.host, s.ix))
+        if rt.host.html_api.media[i].ready != HAVE_NOTHING {
+            tell_ended(mut rt.host, i, true)
+            rt.host.html_api.media[i].network = IDLE
+            media_event(mut rt.host, i, "progress")
+            mse_turn(mut rt.host, i, s.ix)
+            return
+        }
+    }
+    mse_buffers_open(mut rt, s)
+    if rt.host.html_api.media[i].ready != HAVE_NOTHING { media_broke(mut rt.host, i, code, message); return }
+    media_failed(mut rt.host, i, if code == 0 || message.contains("_EOS_") { "PipelineStatus::DEMUXER_ERROR_COULD_NOT_OPEN: MediaSource endOfStream before demuxer initialization completes (before HAVE_METADATA) is treated as an error. This may also occur as consequence of other MediaSource errors before HAVE_METADATA." } else { message })
+}
+/// Appending to an ended source opens it again.
+priv fn source_reopen(mut rt: js.Runtime, s: Handle) {
+    if !(rt.host.slots.media_source.at[s.ix].state is .Ended) { return }
+    rt.host.slots.media_source.at[s.ix].state = .Open
+    let i = rt.host.slots.media_source.at[s.ix].element
+    tell_ended(mut rt.host, i, false)
+    rt.host.html_api.media[i].network = LOADING
+    source_tell(mut rt, s, "sourceopen")
+}
+/// New initialization segments: buffers become active, the duration is known, the element may have its metadata.
+priv fn mse_buffers_open(mut rt: js.Runtime, s: Handle) {
+    let ix = s.ix
+    for b in rt.host.slots.media_source.at[ix].buffers.map({ b => b.0 }) {
+        for d in std.mem.take(mut rt.host.slots.source_buffer.at[b].buf.lasts) {
+            if rt.host.slots.media_source.at[ix].duration.is_nan() {
+                rt.host.slots.media_source.at[ix].duration = if d is .Some(t) { t.to_f64() / 1.0e6 } else { std.f64.INFINITY }
+            }
+            if !rt.host.slots.source_buffer.at[b].active {
+                rt.host.slots.source_buffer.at[b].active = true
+                list_tell(mut rt, s, true, "addsourcebuffer")
+            }
+        }
+    }
+    let i = rt.host.slots.media_source.at[ix].element
+    let all: view Vec<(u32, js.Value)> = rt.host.slots.media_source.at[ix].buffers
+    if rt.host.html_api.media[i].ready == HAVE_NOTHING && !all.is_empty() && all.all({ b => rt.host.slots.source_buffer.at[b.0].active }) { mse_opened(mut rt.host, i, s) }
+}
+
+// ---- The interface
+
+pub fn MediaSource_new(mut rt: js.Runtime) -> Handle { add_media_source(mut rt, MediaSource {}) }
+pub fn MediaSource_can_construct_in_dedicated_worker() -> bool { false }
+pub fn MediaSource_is_type_supported(t: str) -> bool { mse.parse_type(t) is .Some(_) }
+pub fn MediaSource_ready_state(rt: js.Runtime, this: Handle) -> ReadyState { rt.host.slots.media_source.at[this.ix].state }
+
+priv fn source_list(mut rt: js.Runtime, s: Handle, active: bool) -> Handle {
+    let x: view MediaSource = rt.host.slots.media_source.at[s.ix]
+    let have = if active { x.active } else { x.all }
+    if have.is_object() { return value_handle(rt, have) }
+    let v = wrap_media_source(mut rt, s)
+    let list = add_source_buffer_list(mut rt, SourceBufferList { source: v, active })
+    let made = wrap_source_buffer_list(mut rt, list)
+    if active { rt.host.slots.media_source.at[s.ix].active = made } else { rt.host.slots.media_source.at[s.ix].all = made }
+    list
+}
+pub fn MediaSource_source_buffers(mut rt: js.Runtime, this: Handle) -> Handle { source_list(mut rt, this, false) }
+pub fn MediaSource_active_source_buffers(mut rt: js.Runtime, this: Handle) -> Handle { source_list(mut rt, this, true) }
+pub fn SourceBufferList_length(rt: js.Runtime, this: Handle) -> u32 { source_buffers_of(rt, this).len().to_u32() }
+pub fn SourceBufferList_indexed_get(rt: js.Runtime, this: Handle, index: u32) -> Handle {
+    let list = source_buffers_of(rt, this)
+    if index.to_u64() < list.len() { Handle { ix: list[index] } } else { NO_HANDLE }
+}
+priv fn source_buffers_of(rt: js.Runtime, list: Handle) -> Vec<u32> {
+    let l: view SourceBufferList = rt.host.slots.source_buffer_list.at[list.ix]
+    let s = value_handle(rt, l.source)
+    if l.active { active_buffers(rt.host, s.ix) } else { rt.host.slots.media_source.at[s.ix].buffers.map({ b => b.0 }) }
+}
+
+priv const NOT_OPEN: str = "The MediaSource's readyState is not 'open'."
+priv const STILL_UPDATING: str = "The 'updating' attribute is true on one or more of this MediaSource's SourceBuffers."
+priv fn need_open(mut rt: js.Runtime, s: Handle, start: str) fails { js.Throw } {
+    if !(rt.host.slots.media_source.at[s.ix].state is .Open) { fail dom_error(mut rt, "InvalidStateError", "$start $NOT_OPEN") }
+}
+priv fn need_quiet(mut rt: js.Runtime, s: Handle, start: str) fails { js.Throw } {
+    if rt.host.slots.media_source.at[s.ix].buffers.any({ b => rt.host.slots.source_buffer.at[b.0].updating }) { fail dom_error(mut rt, "InvalidStateError", "$start $STILL_UPDATING") }
+}
+
+pub fn MediaSource_duration(rt: js.Runtime, this: Handle) -> f64 { rt.host.slots.media_source.at[this.ix].duration }
+pub fn MediaSource_set_duration(mut rt: js.Runtime, this: Handle, value: f64) fails { js.Throw } {
+    let start = "Failed to set the 'duration' property on 'MediaSource':"
+    if value.is_nan() { fail rt.type_error("$start The duration is not a number.") }
+    if value < 0.0 { fail rt.type_error("$start The duration provided ($value) is less than the minimum bound (0).") }
+    need_open(mut rt, this, start)?
+    need_quiet(mut rt, this, start)?
+    let highest: i64 = 0
+    for b in rt.host.slots.media_source.at[this.ix].buffers { highest = std.num.max(highest, rt.host.slots.source_buffer.at[b.0].buf.highest()) }
+    if value < highest.to_f64() / 1.0e6 {
+        fail dom_error(mut rt, "InvalidStateError", "$start Setting duration below highest presentation timestamp of any buffered coded frames is disallowed. Instead, first do asynchronous remove(newDuration, oldDuration) on all sourceBuffers, where newDuration < oldDuration.")
+    }
+    let to = std.f64.max(value, mse_end(rt.host, this.ix))
+    mse_duration(mut rt.host, this, to)
+}
+
+pub fn MediaSource_add_source_buffer(mut rt: js.Runtime, this: Handle, t: str) -> Handle fails { js.Throw } {
+    let start = "Failed to execute 'addSourceBuffer' on 'MediaSource':"
+    if t.is_empty() { fail rt.type_error("$start The type provided is empty") }
+    let .Some((kind, codecs)) = mse.parse_type(t) else { fail dom_error(mut rt, "NotSupportedError", "$start The type provided ('$t') is unsupported.") }
+    need_open(mut rt, this, start)?
+    if codecs.is_empty() { fail dom_error(mut rt, "NotSupportedError", "$start The type provided ('$t') is not supported for SourceBuffer creation.") }
+    let i = rt.host.slots.media_source.at[this.ix].element
+    if rt.host.html_api.media[i].ready != HAVE_NOTHING {
+        fail win_error(mut rt, "QuotaExceededError", "$start This MediaSource has reached the limit of SourceBuffer objects it can handle. No additional SourceBuffer objects may be added.")
+    }
+    let b = add_source_buffer(mut rt, SourceBuffer { source: .Some(this.ix), buf: mse.Buffer.new(kind, move codecs) })
+    let v = wrap_source_buffer(mut rt, b)
+    rt.host.slots.media_source.at[this.ix].buffers.push((b.ix, v))
+    list_tell(mut rt, this, false, "addsourcebuffer")
+    b
+}
+pub fn MediaSource_remove_source_buffer(mut rt: js.Runtime, this: Handle, buffer: Handle) fails { js.Throw } {
+    let k = rt.host.slots.media_source.at[this.ix].buffers.find_index({ b => b.0 == buffer.ix }) ?? u64.MAX
+    if k == u64.MAX { fail dom_error(mut rt, "NotFoundError", "Failed to execute 'removeSourceBuffer' on 'MediaSource': The SourceBuffer provided is not contained in this MediaSource.") }
+    if rt.host.slots.source_buffer.at[buffer.ix].updating { buffer_stop(mut rt, buffer) }
+    // Its packets go too.
+    rt.host.slots.source_buffer.at[buffer.ix].buf.remove(0, i64.MAX, i64.MAX)
+    mse_send(mut rt.host, this, buffer.ix)
+    let was = rt.host.slots.source_buffer.at[buffer.ix].active
+    let _ = try rt.host.slots.media_source.at[this.ix].buffers.remove(k)
+    buffer_gone(mut rt.host, buffer.ix)
+    edit_source(mut rt.host, this) { mut x => if x.ear == .Some(buffer.ix) { x.ear = .None }; if x.eye == .Some(buffer.ix) { x.eye = .None } }
+    if was { list_tell(mut rt, this, true, "removesourcebuffer") }
+    list_tell(mut rt, this, false, "removesourcebuffer")
+}
+pub fn MediaSource_end_of_stream(mut rt: js.Runtime, this: Handle, error: Option<EndOfStreamError>) fails { js.Throw } {
+    let start = "Failed to execute 'endOfStream' on 'MediaSource':"
+    need_open(mut rt, this, start)?
+    need_quiet(mut rt, this, start)?
+    match error {
+        .None => mse_finish(mut rt, this, 0, "")
+        .Some(.Network) => mse_finish(mut rt, this, 2, "PipelineStatus::CHUNK_DEMUXER_ERROR_EOS_STATUS_NETWORK_ERROR")
+        .Some(.Decode) => mse_finish(mut rt, this, 3, "PipelineStatus::CHUNK_DEMUXER_ERROR_EOS_STATUS_DECODE_ERROR")
+    }
+}
+pub fn MediaSource_set_live_seekable_range(mut rt: js.Runtime, this: Handle, from: f64, to: f64) fails { js.Throw } {
+    let start = "Failed to execute 'setLiveSeekableRange' on 'MediaSource':"
+    need_open(mut rt, this, start)?
+    if from < 0.0 || from > to { fail rt.type_error("$start The start value provided ($from) is outside the range [0, $to].") }
+    rt.host.slots.media_source.at[this.ix].live = .Some((from, to))
+}
+pub fn MediaSource_clear_live_seekable_range(mut rt: js.Runtime, this: Handle) fails { js.Throw } {
+    need_open(mut rt, this, "Failed to execute 'clearLiveSeekableRange' on 'MediaSource':")?
+    rt.host.slots.media_source.at[this.ix].live = .None
+}

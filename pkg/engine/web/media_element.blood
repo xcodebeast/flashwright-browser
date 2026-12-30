@@ -68,6 +68,10 @@ pub struct HtmlMedia {
     priv seen: u64 = 0
     /// Streams that `captureStream` made of it.
     priv captures: Vec<js.Root> = []
+    /// The `MediaSource` it plays, the root of its object and the URL: media_source.blood.
+    priv mse: Option<(u32, js.Root, str)> = .None
+    /// Where the clock has to stop until more is buffered.
+    priv dry: f64 = std.f64.INFINITY
     pub tracks: Option<js.Root> = .None
     pub track: Option<js.Root> = .None
     pub node: base.NodeId = base.NO_NODE
@@ -187,7 +191,7 @@ priv fn media_time(h: Host, i: u32) -> f64 {
     let m: view HtmlMedia = h.html_api.media[i]
     if m.since == 0 { return m.time }
     let t = m.time + h.page_now().saturating_sub(m.since).to_f64() / 1.0e9 * m.rate
-    if m.duration.is_finite() && t > m.duration { m.duration } else { t }
+    std.f64.min(if m.duration.is_finite() && t > m.duration { m.duration } else { t }, std.f64.max(m.dry, m.time))
 }
 
 /// Take in what has passed, so that the clock can be stopped or changed.
@@ -221,7 +225,9 @@ priv fn media_stop(mut h: Host, i: u32) {
 priv fn media_clock(mut h: Host, i: u32) {
     let m: view HtmlMedia = h.html_api.media[i]
     let runs = !m.paused && !m.seeking && m.ready >= HAVE_FUTURE && m.error == 0 && !media_ended(h, i)
-    if !runs { media_stop(mut h, i) } else if m.since == 0 { h.html_api.media[i].since = h.page_now(); h.html_api.media[i].ran = h.page_now() }
+    let stands = m.since == 0
+    if m.mse is .Some(_) { media_note(mut h, i); let dry = if runs { mse_dry(h, i) } else { NEVER }; h.html_api.media[i].dry = dry }
+    if !runs { media_stop(mut h, i) } else if stands { h.html_api.media[i].since = h.page_now(); h.html_api.media[i].ran = h.page_now() }
     h.cancel_callback(.Media, i | MEDIA_TICK)
     let live = h.html_api.media[i].live.is_some()
     let opens = live && h.html_api.media[i].ready == HAVE_NOTHING
@@ -229,7 +235,7 @@ priv fn media_clock(mut h: Host, i: u32) {
     let wait: f64 = if opens || live && !h.html_api.media[i].frame_calls.is_empty() { 0.02 } else if runs { 0.25 } else { 0.0 }
     let rate = h.html_api.media[i].rate
     if runs && !live && rate > 0.0 {
-        let left = (h.html_api.media[i].duration - media_time(h, i)) / rate
+        let left = (std.f64.min(h.html_api.media[i].duration, h.html_api.media[i].dry) - media_time(h, i)) / rate
         if left.is_finite() && left < wait { wait = left }
         if !h.html_api.media[i].frame_calls.is_empty() {
             let still = still_at(h, i, media_time(h, i))
@@ -256,7 +262,10 @@ priv fn media_tick(mut rt: js.Runtime, i: u32) {
             media_event(mut rt.host, i, "timeupdate")
         }
         if media_ended(rt.host, i) || rt.host.html_api.media[i].duration.is_finite() && t >= rt.host.html_api.media[i].duration { media_finish(mut rt.host, i) }
-        else if !live {
+        else if rt.host.html_api.media[i].mse is .Some(s) {
+            mse_shape(mut rt.host, i)
+            if mse_state(rt.host, i, s.0) < HAVE_FUTURE { set_ready(mut rt.host, i, HAVE_CURRENT) }
+        } else if !live {
             media_fill(mut rt.host, i)
             if !rt.host.html_api.media[i].duration.is_finite() { find_end(mut rt.host, i) }
             if buffered_state(rt.host, i) < HAVE_FUTURE { set_ready(mut rt.host, i, HAVE_CURRENT) }
@@ -304,6 +313,7 @@ priv fn media_load(mut h: Host, i: u32) {
     h.html_api.media[i].generation += 1
     let before = h.html_api.media[i].network
     if before == LOADING || before == IDLE { media_event(mut h, i, "abort") }
+    mse_close(mut h, i)
     if before != EMPTY {
         media_event(mut h, i, "emptied")
         h.html_api.media[i].paused = true
@@ -313,7 +323,7 @@ priv fn media_load(mut h: Host, i: u32) {
     edit_media(mut h, i) { mut m =>
         m.network = EMPTY; m.ready = HAVE_NOTHING; m.seeking = false; m.time = 0.0; m.start_at = 0.0; m.duration = std.f64.NAN
         m.width = 0; m.height = 0; m.played = []; m.url = ""; m.rate = m.default_rate; m.autoplaying = true; m.heard_data = false
-        m.probe = 0; m.stills = []; m.asked = 0; m.last_shown = 0.0 - 1.0; m.gone = 0.0; m.deferred = false; m.sound = false; m.fps = 0.0; m.fed = MediaFeed {}; m.seen = 0
+        m.dry = NEVER; m.probe = 0; m.stills = []; m.asked = 0; m.last_shown = 0.0 - 1.0; m.gone = 0.0; m.deferred = false; m.sound = false; m.fps = 0.0; m.fed = MediaFeed {}; m.seen = 0
     }
     media_resized(mut h, i)
     media_begin(mut h, i)
@@ -390,6 +400,7 @@ priv fn media_failed(mut h: Host, i: u32, message: str) {
     if h.html_api.media[i].from_children {
         let at = h.html_api.media[i].candidate
         media_task(mut h, i, .SourceError(at))
+        mse_close(mut h, i)
         let next = if at.is_some() && h.doc.at(at).parent == h.html_api.media[i].node { source_from(h, h.doc.at(at).next) } else { base.NO_NODE }
         next_candidate(mut h, i, next)
         return
@@ -400,6 +411,7 @@ priv fn media_failed(mut h: Host, i: u32, message: str) {
     h.html_api.media[i].network = NO_SOURCE
     settle_plays(mut h, i, "NotSupportedError", "Failed to load because no supported source was found.")
     media_event(mut h, i, "error")
+    mse_close(mut h, i)
     delay_load(mut h, i, false)
 }
 /// Something went wrong after the resource had proven usable.
@@ -419,6 +431,7 @@ priv fn forget_error(mut h: Host, i: u32) {
 }
 
 priv fn media_fetch_first(mut h: Host, i: u32) {
+    if mse_attach(mut h, i) { return }
     let n = h.html_api.media[i].node
     let wanted = !h.html_api.media[i].paused || has_html(h.doc, n, "autoplay")
     if !wanted && std.text.eq_ignore_ascii_case(ha(h.doc, n, "preload"), "none") {
@@ -589,6 +602,7 @@ priv fn byte_of(h: Host, i: u32, t: f64) -> u64 {
 priv fn buffered_ranges(h: Host, i: u32) -> Vec<(f64, f64)> {
     let m: view HtmlMedia = h.html_api.media[i]
     if m.ready == HAVE_NOTHING || m.live.is_some() { return [] }
+    if m.mse is .Some(s) { return mse_ranges(h, s.0) }
     if m.file.whole { return [(0.0, m.duration)] }
     if m.file.total == 0 || !m.duration.is_finite() { return [] }
     let k = m.duration / m.file.total.to_f64()
@@ -597,6 +611,7 @@ priv fn buffered_ranges(h: Host, i: u32) -> Vec<(f64, f64)> {
 /// The ready state that the data at the current time allows.
 priv fn buffered_state(h: Host, i: u32) -> u16 {
     let m: view HtmlMedia = h.html_api.media[i]
+    if m.mse is .Some(s) { return mse_state(h, i, s.0) }
     if m.file.whole { return HAVE_ENOUGH }
     if !m.duration.is_finite() { return if m.file.request != 0 { HAVE_ENOUGH } else { HAVE_CURRENT } }
     let t = media_time(h, i)
@@ -638,7 +653,7 @@ priv fn element_message(mut h: Host, i: u32, op: u8, mut w: WireIn) {
             let frames = w.u32()
             let end = w.u8() != 0
             if token != h.html_api.media[i].probe { return }
-            if end && !h.html_api.media[i].duration.is_finite() && rate > 0 {
+            if end && h.html_api.media[i].mse is .None && !h.html_api.media[i].duration.is_finite() && rate > 0 {
                 learn_end(mut h, i, h.html_api.media[i].probe_at + frames.to_f64() / rate.to_f64())
             }
             probe_done(mut h, i)
@@ -688,11 +703,15 @@ priv fn media_opened(mut h: Host, i: u32, mut w: WireIn) {
 
 /// Ask for what is at the current time. Its coming is what "has current data" means.
 priv fn media_probe(mut h: Host, i: u32) {
-    let token = wire_token(mut h)
     let at = media_time(h, i)
+    let fed = h.html_api.media[i].mse is .Some(_)
+    h.html_api.media[i].probe = 0
+    // It waits until something for this time is appended.
+    if h.html_api.media[i].mse is .Some(s) && mse_state(h, i, s.0) < HAVE_ENOUGH { return }
+    let token = wire_token(mut h)
     h.html_api.media[i].probe = token
     h.html_api.media[i].probe_at = at
-    if h.html_api.media[i].width > 0 && (h.html_api.media[i].duration.is_finite() || !h.html_api.media[i].sound) {
+    if h.html_api.media[i].width > 0 && (fed || h.html_api.media[i].duration.is_finite() || !h.html_api.media[i].sound) {
         ask_stills(mut h, i, token, at, 1)
         return
     }
@@ -710,6 +729,7 @@ priv fn probe_done(mut h: Host, i: u32) {
         h.html_api.media[i].seeking = false
         media_event(mut h, i, "timeupdate")
         media_event(mut h, i, "seeked")
+        mse_shape(mut h, i)
     }
     set_ready(mut h, i, std.num.max(buffered_state(h, i), h.html_api.media[i].ready))
 }
@@ -754,13 +774,15 @@ priv fn media_playing(mut h: Host, i: u32) {
 priv fn seekable_ranges(h: Host, i: u32) -> Vec<(f64, f64)> {
     let m: view HtmlMedia = h.html_api.media[i]
     if m.ready == HAVE_NOTHING || m.live.is_some() { return [] }
+    if m.mse is .Some(s) { return mse_seekable(h, i, s.0) }
     [(0.0, if m.file.seekable && m.duration.is_finite() { m.duration } else { 0.0 })]
 }
 priv fn media_seek(mut h: Host, i: u32, to: f64) {
     if h.html_api.media[i].live.is_some() { return }
+    let range = seekable_ranges(h, i).get(0) ?? return
     media_stop(mut h, i)
-    let last = seekable_ranges(h, i)[0].1
-    h.html_api.media[i].time = std.f64.max(0.0, std.f64.min(to, last))
+    h.html_api.media[i].time = std.f64.max(range.0, std.f64.min(to, range.1))
+    h.html_api.media[i].dry = NEVER
     h.html_api.media[i].seeking = true
     h.html_api.media[i].ready = HAVE_METADATA
     h.html_api.media[i].last_shown = 0.0 - 1.0
@@ -790,7 +812,7 @@ priv fn take_still(mut h: Host, i: u32, token: u32, mut w: WireIn) {
     h.html_api.media[i].asked = if end { 0 } else { h.html_api.media[i].asked.saturating_sub(1) }
     let size = width.to_u64() * height.to_u64() * 4
     if size == 0 || w.at + size > w.bytes.len() { return }
-    if end && !h.html_api.media[i].duration.is_finite() && !h.html_api.media[i].sound { learn_end(mut h, i, at + LAST_PICTURE) }
+    if end && h.html_api.media[i].mse is .None && !h.html_api.media[i].duration.is_finite() && !h.html_api.media[i].sound { learn_end(mut h, i, at + LAST_PICTURE) }
     let px = std.slice.to_vec(w.bytes[w.at..w.at + size])
     let old = std.mem.take(mut h.html_api.media[i].stills)
     let kept: Vec<VideoStill> = []
@@ -835,7 +857,7 @@ priv fn media_still(mut h: Host, i: u32, wait: bool) -> Option<u64> {
     if plays && h.html_api.media[i].asked == 0 {
         let next = if last > 0 { h.html_api.media[i].stills[last - 1].next } else { t }
         let near = found is .Some(k) && last - k <= 2
-        if next.is_finite() && (near || found.is_none()) { let token = wire_token(mut h); ask_stills(mut h, i, token, std.f64.max(next, t), 2) }
+        if next.is_finite() && (near || found.is_none()) && mse_shows(h, i, std.f64.max(next, t)) { let token = wire_token(mut h); ask_stills(mut h, i, token, std.f64.max(next, t), 2) }
     }
     found
 }
@@ -960,6 +982,7 @@ priv fn media_drop(mut h: Host, doc: u32) {
         h.html_api.media[i].since = 0
         h.html_api.media[i].stills = []
         close_file(mut h, i)
+        mse_close(mut h, i)
     }
 }
 

@@ -1,0 +1,193 @@
+/// Flashwright: `SourceBuffer`. What the bytes mean and what of them stays is decided in `pkg/mse`.
+namespace web
+
+priv enum BufferJob { Append(Vec<u8>), Remove(f64, f64) }
+
+pub struct SourceBuffer {
+    /// Nothing once it has been removed or its source closed.
+    priv source: Option<u32> = .None
+    priv buf: mse.Buffer = mse.Buffer.new(.Mp4, [])
+    priv updating: bool = false
+    priv job: Option<BufferJob> = .None
+    /// Counts jobs, so that one that was aborted isn't done.
+    priv turn: u32 = 0
+    /// It has had an initialization segment.
+    priv active: bool = false
+    priv from: f64 = 0.0
+    priv to: f64 = std.f64.INFINITY
+}
+
+priv fn buffer_gone(mut h: Host, b: u32) {
+    h.slots.source_buffer.at[b].source = .None
+    h.slots.source_buffer.at[b].active = false
+    h.slots.source_buffer.at[b].updating = false
+    h.slots.source_buffer.at[b].job = .None
+    h.slots.source_buffer.at[b].turn += 1
+    h.slots.source_buffer.at[b].buf = mse.Buffer.new(.Mp4, [])
+}
+priv fn buffer_tell(mut rt: js.Runtime, b: Handle, name: str) { let v = wrap_source_buffer(mut rt, b); event_later(mut rt, v, name) }
+
+/// The source, unless the buffer is out of it or busy.
+priv fn buffer_free(mut rt: js.Runtime, b: Handle, start: str) -> Handle fails { js.Throw } {
+    let s = buffer_source(mut rt, b, start)?
+    if rt.host.slots.source_buffer.at[b.ix].updating { fail dom_error(mut rt, "InvalidStateError", "$start This SourceBuffer is still processing an 'appendBuffer' or 'remove' operation.") }
+    s
+}
+priv fn buffer_source(mut rt: js.Runtime, b: Handle, start: str) -> Handle fails { js.Throw } {
+    let .Some(ix) = rt.host.slots.source_buffer.at[b.ix].source else { fail dom_error(mut rt, "InvalidStateError", "$start This SourceBuffer has been removed from the parent media source.") }
+    Handle { ix }
+}
+priv fn seconds_text(v: f64) -> str { if v.is_nan() { "nan" } else if v == std.f64.INFINITY { "Infinity" } else { "$v" } }
+priv fn micros_of(v: f64) -> i64 { if v == std.f64.INFINITY { i64.MAX } else { (v * 1.0e6).round().to_i64() } }
+
+pub fn SourceBuffer_mode(rt: js.Runtime, this: Handle) -> AppendMode { if rt.host.slots.source_buffer.at[this.ix].buf.sequence { .Sequence } else { .Segments } }
+pub fn SourceBuffer_set_mode(mut rt: js.Runtime, this: Handle, v: AppendMode) fails { js.Throw } {
+    let start = "Failed to set the 'mode' property on 'SourceBuffer':"
+    let s = buffer_free(mut rt, this, start)?
+    if v is .Segments && rt.host.slots.source_buffer.at[this.ix].buf.parser.kind.untimed() {
+        fail rt.type_error("$start The mode value provided (segments) is invalid for a byte stream format that uses generated timestamps.")
+    }
+    source_reopen(mut rt, s)
+    rt.host.slots.source_buffer.at[this.ix].buf.set_sequence(v is .Sequence)
+}
+pub fn SourceBuffer_updating(rt: js.Runtime, this: Handle) -> bool { rt.host.slots.source_buffer.at[this.ix].updating }
+pub fn SourceBuffer_buffered(mut rt: js.Runtime, this: Handle) -> Handle fails { js.Throw } {
+    let s = buffer_source(mut rt, this, "Failed to read the 'buffered' property from 'SourceBuffer':")?
+    let list = rt.host.slots.source_buffer.at[this.ix].buf.spans(mse_ended(rt.host, s.ix)).map({ r => (r.0.to_f64() / 1.0e6, r.1.to_f64() / 1.0e6) })
+    add_time_ranges(mut rt, TimeRanges { list: move list })
+}
+pub fn SourceBuffer_timestamp_offset(rt: js.Runtime, this: Handle) -> f64 { rt.host.slots.source_buffer.at[this.ix].buf.offset.to_f64() / 1.0e6 }
+pub fn SourceBuffer_set_timestamp_offset(mut rt: js.Runtime, this: Handle, v: f64) fails { js.Throw } {
+    let s = buffer_free(mut rt, this, "Failed to set the 'timestampOffset' property on 'SourceBuffer':")?
+    source_reopen(mut rt, s)
+    rt.host.slots.source_buffer.at[this.ix].buf.set_offset(micros_of(v))
+}
+pub fn SourceBuffer_append_window_start(rt: js.Runtime, this: Handle) -> f64 { rt.host.slots.source_buffer.at[this.ix].from }
+pub fn SourceBuffer_set_append_window_start(mut rt: js.Runtime, this: Handle, v: f64) fails { js.Throw } {
+    let start = "Failed to set the 'appendWindowStart' property on 'SourceBuffer':"
+    let _ = buffer_free(mut rt, this, start)?
+    let end = rt.host.slots.source_buffer.at[this.ix].to
+    if v < 0.0 || v >= end { fail rt.type_error("$start The value provided ($v) is outside the range (0, ${seconds_text(end)}].") }
+    rt.host.slots.source_buffer.at[this.ix].from = v
+    rt.host.slots.source_buffer.at[this.ix].buf.window_from = micros_of(v)
+}
+pub fn SourceBuffer_append_window_end(rt: js.Runtime, this: Handle) -> f64 { rt.host.slots.source_buffer.at[this.ix].to }
+pub fn SourceBuffer_set_append_window_end(mut rt: js.Runtime, this: Handle, v: f64) fails { js.Throw } {
+    let start = "Failed to set the 'appendWindowEnd' property on 'SourceBuffer':"
+    let _ = buffer_free(mut rt, this, start)?
+    if v.is_nan() { fail rt.type_error("$start The value provided is not a number.") }
+    let from = rt.host.slots.source_buffer.at[this.ix].from
+    if v <= from { fail rt.type_error("$start The value provided ($v) is less than ${if v == from { "or equal to " } else { "" }}the minimum bound ($from).") }
+    rt.host.slots.source_buffer.at[this.ix].to = v
+    rt.host.slots.source_buffer.at[this.ix].buf.window_to = micros_of(v)
+}
+
+/// Give up what it's doing, which scripts hear.
+priv fn buffer_stop(mut rt: js.Runtime, b: Handle) {
+    rt.host.slots.source_buffer.at[b.ix].updating = false
+    rt.host.slots.source_buffer.at[b.ix].job = .None
+    rt.host.slots.source_buffer.at[b.ix].turn += 1
+    buffer_tell(mut rt, b, "abort")
+    buffer_tell(mut rt, b, "updateend")
+}
+pub fn SourceBuffer_abort(mut rt: js.Runtime, this: Handle) fails { js.Throw } {
+    let start = "Failed to execute 'abort' on 'SourceBuffer':"
+    let s = buffer_source(mut rt, this, start)?
+    need_open(mut rt, s, start)?
+    if rt.host.slots.source_buffer.at[this.ix].job is .Some(.Remove(_, _)) { fail dom_error(mut rt, "InvalidStateError", "$start Aborting asynchronous remove() operation is disallowed.") }
+    if rt.host.slots.source_buffer.at[this.ix].updating { buffer_stop(mut rt, this) }
+    rt.host.slots.source_buffer.at[this.ix].buf.reset()
+    rt.host.slots.source_buffer.at[this.ix].from = 0.0
+    rt.host.slots.source_buffer.at[this.ix].to = std.f64.INFINITY
+    rt.host.slots.source_buffer.at[this.ix].buf.window_from = 0
+    rt.host.slots.source_buffer.at[this.ix].buf.window_to = i64.MAX
+}
+
+priv fn buffer_do(mut rt: js.Runtime, b: Handle, move job: BufferJob) {
+    rt.host.slots.source_buffer.at[b.ix].updating = true
+    rt.host.slots.source_buffer.at[b.ix].job = .Some(move job)
+    let turn = rt.host.slots.source_buffer.at[b.ix].turn
+    buffer_tell(mut rt, b, "updatestart")
+    let v = wrap_source_buffer(mut rt, b)
+    let root = rt.root(v)
+    do_later(mut rt.host, .Buffer { buffer: root, turn })
+}
+pub fn SourceBuffer_append_buffer(mut rt: js.Runtime, this: Handle, data: js.Value) fails { js.Throw } {
+    let start = "Failed to execute 'appendBuffer' on 'SourceBuffer':"
+    let s = buffer_free(mut rt, this, start)?
+    let i = rt.host.slots.media_source.at[s.ix].element
+    if rt.host.html_api.media[i].error != 0 { fail dom_error(mut rt, "InvalidStateError", "$start The HTMLMediaElement.error attribute is not null.") }
+    source_reopen(mut rt, s)
+    let bytes: Vec<u8> = if rt.buffer_span(data) is .Some(x) { rt.buffers[x.0][x.1..x.1 + x.2].to_vec() } else { [] }
+    let now = micros_of(media_time(rt.host, i))
+    let fits = rt.host.slots.source_buffer.at[this.ix].buf.make_room(bytes.len(), now)
+    mse_send(mut rt.host, s, this.ix)
+    if !fits { fail win_error(mut rt, "QuotaExceededError", "$start The SourceBuffer is full, and cannot free space to append additional buffers.") }
+    buffer_do(mut rt, this, .Append(move bytes))
+}
+pub fn SourceBuffer_append_buffer_2(mut rt: js.Runtime, this: Handle, data: js.Value) fails { js.Throw } { SourceBuffer_append_buffer(mut rt, this, data)? }
+pub fn SourceBuffer_change_type(mut rt: js.Runtime, this: Handle, t: str) fails { js.Throw } {
+    let start = "Failed to execute 'changeType' on 'SourceBuffer':"
+    if t.is_empty() { fail rt.type_error("$start The type provided is empty") }
+    let s = buffer_free(mut rt, this, start)?
+    let kept: Option<(mse.Container, Vec<mse.Codec>)> = mse.parse_type(t)
+    let .Some((kind, codecs)) = kept else { fail dom_error(mut rt, "NotSupportedError", "$start Changing to the type provided ('$t') is not supported.") }
+    if codecs.is_empty() { fail dom_error(mut rt, "NotSupportedError", "$start Changing to the type provided ('$t') is not supported.") }
+    source_reopen(mut rt, s)
+    rt.host.slots.source_buffer.at[this.ix].buf.change(kind, move codecs)
+}
+pub fn SourceBuffer_remove(mut rt: js.Runtime, this: Handle, from: f64, to: f64) fails { js.Throw } {
+    let start = "Failed to execute 'remove' on 'SourceBuffer':"
+    let s = buffer_free(mut rt, this, start)?
+    let d = rt.host.slots.media_source.at[s.ix].duration
+    if d.is_nan() || from < 0.0 || from > d { fail rt.type_error("$start The start provided ($from) is outside the range (0, ${if d.is_nan() { "0" } else { seconds_text(d) }}).") }
+    if to.is_nan() || to <= from { fail rt.type_error("$start The end value provided (${seconds_text(to)}) must be greater than the start value provided ($from).") }
+    source_reopen(mut rt, s)
+    buffer_do(mut rt, this, .Remove(from, to))
+}
+
+/// The task of an append or a removal.
+priv fn buffer_work(mut rt: js.Runtime, b: Handle, turn: u32) {
+    if rt.host.slots.source_buffer.at[b.ix].turn != turn { return }
+    let ix = rt.host.slots.source_buffer.at[b.ix].source ?? return
+    let s = Handle { ix }
+    let i = rt.host.slots.media_source.at[ix].element
+    let job = std.mem.replace(mut rt.host.slots.source_buffer.at[b.ix].job, .None)
+    let kept = move job ?? return
+    match move kept {
+        .Remove(from, to) => {
+            let whole = rt.host.slots.media_source.at[ix].duration
+            rt.host.slots.source_buffer.at[b.ix].buf.remove(micros_of(from), micros_of(to), micros_of(whole))
+            mse_send(mut rt.host, s, b.ix)
+        }
+        .Append(bytes) => {
+            let ids = rt.host.slots.media_source.at[ix].ids
+            let r = try rt.host.slots.source_buffer.at[b.ix].buf.append(bytes, mut ids)
+            rt.host.slots.media_source.at[ix].ids = ids
+            mse_send(mut rt.host, s, b.ix)
+            if move r is .Err(bad) { append_failed(mut rt, b, s, bad.why); return }
+            mse_buffers_open(mut rt, s)
+            let end = mse_end(rt.host, ix)
+            if end > rt.host.slots.media_source.at[ix].duration { mse_duration(mut rt.host, s, end) }
+            let t = rt.host.page_now()
+            if rt.host.html_api.media[i].ready >= HAVE_CURRENT && t.saturating_sub(rt.host.slots.media_source.at[ix].told) >= 350_000_000 {
+                rt.host.slots.media_source.at[ix].told = t
+                media_event(mut rt.host, i, "progress")
+            }
+        }
+    }
+    rt.host.slots.source_buffer.at[b.ix].updating = false
+    buffer_tell(mut rt, b, "update")
+    buffer_tell(mut rt, b, "updateend")
+    mse_turn(mut rt.host, i, ix)
+}
+priv fn append_failed(mut rt: js.Runtime, b: Handle, s: Handle, why: str) {
+    let x: view SourceBuffer = rt.host.slots.source_buffer.at[b.ix]
+    let to = if x.to == std.f64.INFINITY { "inf" } else { "${x.to}" }
+    let text = if why.is_empty() { "RunSegmentParserLoop: stream parsing failed. append_window_start=${x.from} append_window_end=$to" } else { base.own(why) }
+    rt.host.slots.source_buffer.at[b.ix].updating = false
+    rt.host.slots.source_buffer.at[b.ix].buf.reset()
+    buffer_tell(mut rt, b, "error")
+    buffer_tell(mut rt, b, "updateend")
+    mse_finish(mut rt, s, 3, "PipelineStatus::CHUNK_DEMUXER_ERROR_APPEND_FAILED: $text")
+}

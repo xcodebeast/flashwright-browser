@@ -9,7 +9,7 @@
 
 // From the page.
 enum {
-    IN_OPEN = 1, IN_DATA, IN_END, IN_CLOSE, IN_PCM, IN_FRAME, IN_DECODE,
+    IN_OPEN = 1, IN_DATA, IN_END, IN_CLOSE, IN_PCM, IN_FRAME, IN_DECODE, IN_FEED_OPEN, IN_FEED,
     IN_REC_OPEN = 10, IN_REC_AUDIO, IN_REC_VIDEO, IN_REC_FLUSH, IN_REC_CLOSE,
     IN_RTC_FIRST = 20,
 };
@@ -66,6 +66,19 @@ Calls *calls_new(Port *port);
 void calls_message(Calls *c, uint8_t op, uint32_t id, In in);
 void calls_stop(Calls *c); // its thread ends soon after
 void calls_free(Calls *c);
+
+// What scripts have put into a MediaSource. The caller locks.
+typedef struct Feed Feed;
+typedef struct { int64_t group, dts; uint32_t id; bool past; } Place; // a packet, or the beginning
+struct AVPacket; struct AVCodecContext;
+Feed *feed_new(void);
+void feed_free(Feed *f);
+void feed_read(Feed *f, In in);
+bool feed_ended(Feed *f);
+bool feed_any(Feed *f, bool video);
+bool feed_next(Feed *f, bool video, Place *at, struct AVPacket *to, uint32_t *setup);
+void feed_seek(Feed *f, bool video, int64_t t, Place *at);
+struct AVCodecContext *feed_codec(Feed *f, bool video, uint32_t number, int *turns, int64_t *shift);
 
 // A decoded picture as opaque RGBA, false for a pixel format no web codec uses. `out` holds width * height * 4 bytes.
 struct AVFrame;
