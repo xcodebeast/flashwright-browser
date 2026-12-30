@@ -1,0 +1,142 @@
+/// Sound with a place: how loud it is from there, and from which side it comes.
+namespace audio
+
+priv fn dot(a: [f64; 3], b: [f64; 3]) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+priv fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
+priv fn less(a: [f64; 3], b: [f64; 3], x: f64) -> [f64; 3] { [a[0] - b[0] * x, a[1] - b[1] * x, a[2] - b[2] * x] }
+priv fn unit(a: [f64; 3]) -> [f64; 3] {
+    let n = std.f64.sqrt(dot(a, a))
+    if n == 0.0 { [0.0, 0.0, 0.0] } else { [a[0] / n, a[1] / n, a[2] / n] }
+}
+/// In degrees. 0 when one of them has no direction.
+priv fn between(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let n = std.f64.sqrt(dot(a, a) * dot(b, b))
+    if n == 0.0 { return 0.0 }
+    std.f64.acos(std.f64.max(-1.0, std.f64.min(1.0, dot(a, b) / n))) * 180.0 / std.f64.PI
+}
+
+@derive(Copy)
+priv struct Place { azimuth: f64, elevation: f64, gain: f64 }
+
+priv fn place(p: Panner, at: [f64; 3], toward: [f64; 3], ear: [f64; 3], forward: [f64; 3], up: [f64; 3]) -> Place {
+    let way = less(at, ear, 1.0)
+    let far = std.f64.sqrt(dot(way, way))
+    let azimuth: f64 = 0.0
+    let elevation: f64 = 0.0
+    if far > 0.0 {
+        let s = unit(way)
+        let right = unit(cross(forward, up))
+        let ahead = unit(forward)
+        let above = cross(right, ahead)
+        let flat = less(s, above, dot(s, above))
+        azimuth = between(flat, right)
+        if dot(flat, ahead) < 0.0 { azimuth = 360.0 - azimuth }
+        azimuth = if azimuth <= 270.0 { 90.0 - azimuth } else { 450.0 - azimuth }
+        elevation = 90.0 - between(s, above)
+    }
+    let gain: f64 = 1.0
+    match p.model {
+        .Linear => {
+            let lo = std.f64.min(p.near, p.far)
+            let hi = std.f64.max(p.near, p.far)
+            let r = std.f64.max(0.0, std.f64.min(1.0, p.rolloff))
+            gain = if lo == hi { 1.0 - r } else { 1.0 - r * (std.f64.max(lo, std.f64.min(hi, far)) - lo) / (hi - lo) }
+        }
+        .Inverse => gain = if p.near == 0.0 { 0.0 } else { p.near / (p.near + p.rolloff * (std.f64.max(far, p.near) - p.near)) }
+        .Exponential => gain = if p.near == 0.0 { 0.0 } else { std.f64.pow(std.f64.max(far, p.near) / p.near, 0.0 - p.rolloff) }
+    }
+    if dot(toward, toward) > 0.0 && (p.inner < 360.0 || p.outer < 360.0) {
+        let a = between(less(ear, at, 1.0), toward)
+        let inner = p.inner.abs() / 2.0
+        let outer = p.outer.abs() / 2.0
+        if a > inner { gain *= if a >= outer { p.outer_gain } else { 1.0 + (p.outer_gain - 1.0) * (a - inner) / (outer - inner) } }
+    }
+    Place { azimuth, elevation, gain }
+}
+
+priv fn spot(ps: [Param], first: u64, i: u64) -> [f64; 3] { [ps[first].at(i), ps[first + 1].at(i), ps[first + 2].at(i)] }
+
+/// `ears` are the listener's parameters, or nothing when it never moved.
+priv fn position(mut n: Node, mut out: Bus, ears: [Param], rate: f64) {
+    out.clear(2)
+    let head = n.panner[0].head
+    if n.inp[0].silent && (!head || n.panner[0].ears.is_empty() || n.panner[0].ears[0].quiet > 1024) { return }
+    out.silent = false
+    let two = n.inp[0].channels > 1
+    let moves = false
+    for p in n.params { if p.varies { moves = true } }
+    for p in ears { if p.varies { moves = true } }
+    let where_at = { i: u64 =>
+        if ears.is_empty() { place(n.panner[0], spot(n.params, 0, i), spot(n.params, 3, i), [0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]) }
+        else { place(n.panner[0], spot(n.params, 0, i), spot(n.params, 3, i), spot(ears, 0, i), spot(ears, 3, i), spot(ears, 6, i)) }
+    }
+    if head {
+        let p = where_at(QUANTUM - 1)
+        around(mut n, mut out, p, two, rate)
+        return
+    }
+    let p = where_at(0)
+    for i in 0..QUANTUM {
+        if moves && i > 0 { p = where_at(i) }
+        // What is behind sounds like its mirror image in front.
+        let a = std.f64.max(-180.0, std.f64.min(180.0, p.azimuth))
+        if a < -90.0 { a = -180.0 - a } else if a > 90.0 { a = 180.0 - a }
+        let l = n.inp[0].px[i].to_f64()
+        let r = if two { n.inp[0].px[QUANTUM + i].to_f64() } else { l }
+        let (x, y) = pan(l, r, two, a / 90.0)
+        out.px[i] = (x * p.gain).to_f32()
+        out.px[QUANTUM + i] = (y * p.gain).to_f32()
+    }
+}
+
+/// A head as a ball 17.5 cm wide: the far ear hears later, and less of the high sounds (Brown and Duda's model).
+pub struct Ears { line: [Vec<f32>; 2], at: u64, late: [f64; 2], shade: [f64; 2], x: [f64; 2], y: [f64; 2], gain: f64, quiet: u64 }
+priv const RADIUS: f64 = 0.0875
+priv const SOUND: f64 = 343.0
+
+priv fn around(mut n: Node, mut out: Bus, p: Place, two: bool, rate: f64) {
+    let across = std.f64.sin(p.azimuth * std.f64.PI / 180.0) * std.f64.cos(p.elevation * std.f64.PI / 180.0)
+    let late: [f64; 2] = [0.0, 0.0]
+    let shade: [f64; 2] = [0.0, 0.0]
+    for e in 0u64..2 {
+        let c = if e == 0 { 0.0 - across } else { across }
+        let a = std.f64.acos(std.f64.max(-1.0, std.f64.min(1.0, c)))
+        late[e] = RADIUS / SOUND * rate * (if a < std.f64.HALF_PI { 1.0 - c } else { 1.0 + a - std.f64.HALF_PI })
+        shade[e] = 1.05 + 0.95 * std.f64.cos(a * 180.0 / 150.0)
+    }
+    let size = (rate * 0.001).to_u64().next_power_of_two() * 2
+    if n.panner[0].ears.is_empty() {
+        n.panner[0].ears.push(Ears { line: [Vec.filled(size, 0.0), Vec.filled(size, 0.0)], at: 0, late, shade, x: [0.0, 0.0], y: [0.0, 0.0], gain: p.gain, quiet: 0 })
+    }
+    n.panner[0].ears[0].quiet = if n.inp[0].silent { n.panner[0].ears[0].quiet + QUANTUM } else { 0 }
+    let from: view Ears = n.panner[0].ears[0]
+    let (late0, shade0, gain0, at) = (from.late, from.shade, from.gain, from.at)
+    let beta = 2.0 * SOUND / RADIUS / (2.0 * rate)
+    for e in 0u64..2 {
+        let src = if two { e * QUANTUM } else { 0 }
+        let x1 = n.panner[0].ears[0].x[e]
+        let y1 = n.panner[0].ears[0].y[e]
+        for i in 0..QUANTUM {
+            // It moves there within the quantum, or it would click.
+            let t = (i + 1).to_f64() / QUANTUM.to_f64()
+            n.panner[0].ears[0].line[e][(at + i) & (size - 1)] = n.inp[0].px[src + i]
+            let pos = (at + i + size).to_f64() - (late0[e] + (late[e] - late0[e]) * t)
+            let a = pos.to_u64()
+            let m = pos - a.to_f64()
+            let u = n.panner[0].ears[0].line[e][a & (size - 1)].to_f64()
+            let v = n.panner[0].ears[0].line[e][(a + 1) & (size - 1)].to_f64()
+            let x = if m == 0.0 { u } else { u + (v - u) * m }
+            let al = shade0[e] + (shade[e] - shade0[e]) * t
+            let y = ((al + beta) * x + (beta - al) * x1 + (1.0 - beta) * y1) / (1.0 + beta)
+            x1 = x
+            y1 = y
+            out.px[e * QUANTUM + i] = (y * (gain0 + (p.gain - gain0) * t)).to_f32()
+        }
+        n.panner[0].ears[0].x[e] = x1
+        n.panner[0].ears[0].y[e] = y1
+    }
+    n.panner[0].ears[0].at = at + QUANTUM
+    n.panner[0].ears[0].late = late
+    n.panner[0].ears[0].shade = shade
+    n.panner[0].ears[0].gain = p.gain
+}

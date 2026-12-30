@@ -1,0 +1,156 @@
+namespace audio
+
+@derive(Copy, Eq, Show)
+pub enum EventKind { Set, Linear, Exponential, Target, Curve }
+
+pub struct ParamEvent {
+    pub kind: EventKind
+    pub time: f64
+    pub value: f64
+    /// `Target`: its time constant. `Curve`: how long it takes.
+    pub extra: f64 = 0.0
+    pub curve: Vec<f32> = []
+    /// What the parameter was when a `Target` took over.
+    pub from: Option<f64> = .None
+}
+
+pub struct Param {
+    pub value: f64
+    pub first: f64
+    pub min: f64
+    pub max: f64
+    pub k_rate: bool = false
+    pub events: Vec<ParamEvent> = []
+    pub inputs: Vec<(u32, u32)> = []
+    /// Of the quantum being rendered: one value, or one for each frame.
+    pub one: f64 = 0.0
+    pub varies: bool = false
+    pub all: Vec<f32> = []
+}
+
+pub fn Param.new(value: f64, min: f64, max: f64, k_rate: bool = false) -> Param { Param { value, first: value, min, max, k_rate, one: value } }
+
+pub fn Param.at(p: Param, i: u64) -> f64 { if p.varies { p.all[i].to_f64() } else { p.one } }
+
+/// What event `k` makes of time `t`, if nothing follows it.
+priv fn held(mut p: Param, k: u64, t: f64) -> f64 {
+    match p.events[k].kind {
+        .Set | .Linear | .Exponential => p.events[k].value
+        .Curve => {
+            let e: view ParamEvent = p.events[k]
+            let n = e.curve.len()
+            let x = (t - e.time) / e.extra * (n - 1).to_f64()
+            if x >= (n - 1).to_f64() { return e.curve[n - 1].to_f64() }
+            if x <= 0.0 { return e.curve[0].to_f64() }
+            let i = x.to_u64()
+            let a = e.curve[i].to_f64()
+            a + (e.curve[i + 1].to_f64() - a) * (x - i.to_f64())
+        }
+        .Target => {
+            let from: f64 = p.value
+            if p.events[k].from is .Some(v) { from = v } else {
+                let start = p.events[k].time
+                if k > 0 { from = held(mut p, k - 1, start) }
+                p.events[k].from = .Some(from)
+            }
+            let e: view ParamEvent = p.events[k]
+            if e.extra <= 0.0 { return e.value }
+            e.value + (from - e.value) * std.f64.exp((e.time - t) / e.extra)
+        }
+    }
+}
+
+/// The automation's value at `t`. `value` when nothing has begun.
+pub fn Param.timeline(mut p: Param, t: f64) -> f64 {
+    let n = p.events.len()
+    let k: u64 = 0
+    while k < n && p.events[k].time <= t { k += 1 }
+    if k == 0 { return p.value }
+    if k < n && p.events[k].kind is .Linear | .Exponential {
+        let t1 = if p.events[k - 1].kind is .Curve { p.events[k - 1].time + p.events[k - 1].extra } else { p.events[k - 1].time }
+        if t < t1 { return held(mut p, k - 1, t) }
+        let v1 = held(mut p, k - 1, t1)
+        let t2 = p.events[k].time
+        let v2 = p.events[k].value
+        let x = if t2 > t1 { (t - t1) / (t2 - t1) } else { 1.0 }
+        if p.events[k].kind is .Linear { return v1 + (v2 - v1) * x }
+        return if v1 * v2 <= 0.0 { v1 } else { v1 * std.f64.pow(v2 / v1, x) }
+    }
+    held(mut p, k - 1, t)
+}
+
+/// Forget what is over, so that a long game doesn't gather events.
+priv fn Param.trim(mut p: Param, t: f64) {
+    let k: u64 = 0
+    while k < p.events.len() && p.events[k].time <= t { k += 1 }
+    if k < 2 { return }
+    let _ = held(mut p, k - 1, t)
+    let left = k - 1
+    p.events.retain { _ => if left > 0 { left -= 1; false } else { true } }
+}
+
+/// Prepare the values of a quantum that begins at `frame`. `extra` holds what is connected to it, one value a frame.
+pub fn Param.fill(mut p: Param, frame: u64, rate: f64, extra: [f32]) {
+    let t = frame.to_f64() / rate
+    if p.events.is_empty() && extra.len() == 0 {
+        p.varies = false
+        p.one = clean(p, p.value)
+        return
+    }
+    p.trim(t)
+    let end = (frame + QUANTUM).to_f64() / rate
+    // Between events the value often stands still.
+    let still = extra.len() == 0 && (p.events.is_empty() || p.events[p.events.len() - 1].time <= t && !(p.events[p.events.len() - 1].kind is .Target | .Curve) || p.events[0].time > end)
+    if still || p.k_rate {
+        let v = if p.events.is_empty() { p.value } else { p.timeline(t) }
+        if !p.events.is_empty() && p.events[0].time <= t { p.value = v.to_f32().to_f64() }
+        p.varies = false
+        p.one = clean(p, if extra.len() > 0 { v + extra[0].to_f64() } else { v })
+        return
+    }
+    p.varies = true
+    if p.all.is_empty() { p.all = Vec.filled(QUANTUM, 0.0) }
+    let steady = p.value
+    let moving = !p.events.is_empty()
+    for i in 0..QUANTUM {
+        let v = if moving { p.timeline((frame + i).to_f64() / rate) } else { steady }
+        steady = v
+        p.all[i] = clean(p, if extra.len() > 0 { v + extra[i].to_f64() } else { v }).to_f32()
+    }
+    if moving && p.events[0].time <= end { p.value = steady.to_f32().to_f64() }
+}
+priv fn clean(p: Param, v: f64) -> f64 { if v.is_nan() { p.first } else { std.f64.max(p.min, std.f64.min(p.max, v)) } }
+
+/// In the order of their times. One of the same kind at the same time is replaced.
+pub fn Param.insert(mut p: Param, move e: ParamEvent) {
+    let i: u64 = 0
+    while i < p.events.len() && p.events[i].time <= e.time {
+        if p.events[i].time == e.time && p.events[i].kind == e.kind { p.events[i] = move e; return }
+        i += 1
+    }
+    p.events.insert(i, move e)
+}
+/// Whether `[from, to)` runs into a curve, or, for a new curve, into anything.
+pub fn Param.collides(p: Param, from: f64, to: f64, curve: bool) -> bool {
+    for e in p.events {
+        if e.kind is .Curve && (from < e.time + e.extra && (to > e.time || from >= e.time)) { return true }
+        if curve && e.time > from && e.time < to { return true }
+    }
+    false
+}
+pub fn Param.cancel(mut p: Param, t: f64) {
+    p.events.retain { e => e.time < t && !(e.kind is .Curve && e.time + e.extra > t) }
+}
+pub fn Param.cancel_and_hold(mut p: Param, t: f64) {
+    if p.events.is_empty() { return }
+    let v = p.timeline(t)
+    let next: Option<EventKind> = .None
+    for e in p.events { if e.time > t { next = .Some(e.kind); break } }
+    if next is .Some(kind) && kind is .Linear | .Exponential {
+        p.events.retain { e => e.time <= t }
+        p.insert(ParamEvent { kind, time: t, value: v })
+        return
+    }
+    p.events.retain { e => e.time <= t }
+    p.insert(ParamEvent { kind: .Set, time: t, value: v })
+}

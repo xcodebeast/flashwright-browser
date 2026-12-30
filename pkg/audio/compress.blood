@@ -1,0 +1,127 @@
+/// The compressor every browser has: a look ahead of 6 ms, a knee, and a release that depends on how far down it is.
+namespace audio
+
+priv const AHEAD: f64 = 0.006
+priv const RING: u64 = 4096
+
+pub struct Compressor {
+    detector: f64 = 0.0
+    level: f64 = 1.0
+    attack_db: f64 = -1.0
+    pub reduction: f64 = 0.0
+    lines: Vec<Vec<f32>> = []
+    at: u64 = 0
+    /// The curve and what it was made for.
+    made: Option<(f64, f64, f64)> = .None
+    k: f64 = 0.0
+    bend: f64 = 0.0
+    knee: f64 = 0.0
+    knee_db: f64 = 0.0
+    knee_out_db: f64 = 0.0
+    slope: f64 = 0.0
+    makeup: f64 = 1.0
+    idle: u64 = 0
+}
+pub fn to_db(x: f64) -> f64 { 20.0 * std.f64.log10(x) }
+pub fn from_db(x: f64) -> f64 { std.f64.pow(10.0, x / 20.0) }
+
+priv fn bent(x: f64, k: f64, from: f64) -> f64 { if x < from { x } else { from + (1.0 - std.f64.exp(0.0 - k * (x - from))) / k } }
+
+priv fn Compressor.curve(mut c: Compressor, threshold: f64, knee: f64, ratio: f64) {
+    if c.made == .Some((threshold, knee, ratio)) { return }
+    c.made = .Some((threshold, knee, ratio))
+    c.bend = from_db(threshold)
+    c.slope = 1.0 / ratio
+    // Look for the bend whose slope at the end of the knee is that of the ratio.
+    let x = from_db(threshold + knee)
+    let lo: f64 = 0.1
+    let hi: f64 = 10000.0
+    let k: f64 = 5.0
+    for _ in 0..15 {
+        let slope: f64 = 1.0
+        if x >= c.bend {
+            let dx = to_db(x * 1.001) - to_db(x)
+            slope = (to_db(bent(x * 1.001, k, c.bend)) - to_db(bent(x, k, c.bend))) / dx
+        }
+        if slope < c.slope { hi = k } else { lo = k }
+        k = std.f64.sqrt(lo * hi)
+    }
+    c.k = k
+    c.knee_db = threshold + knee
+    c.knee = x
+    c.knee_out_db = to_db(bent(x, k, c.bend))
+    c.makeup = std.f64.pow(1.0 / c.shape(1.0), 0.6)
+}
+priv fn Compressor.shape(c: Compressor, x: f64) -> f64 {
+    if x < c.knee { bent(x, c.k, c.bend) } else { from_db(c.knee_out_db + c.slope * (to_db(x) - c.knee_db)) }
+}
+
+/// Threshold, knee, ratio, attack and release are `n.params`.
+priv fn compress(mut n: Node, mut out: Bus, rate: f64) {
+    let ch = n.inp[0].channels.to_u64()
+    out.clear(ch.to_u32())
+    if n.inp[0].silent {
+        n.press[0].idle += QUANTUM
+        if n.press[0].idle > RING && n.press[0].level >= 1.0 { n.press[0].reduction = 0.0; return }
+    } else { n.press[0].idle = 0 }
+    out.silent = false
+    let attack = std.f64.max(0.001, n.params[3].at(0)) * rate
+    let release = n.params[4].at(0) * rate
+    n.press[0].curve(n.params[0].at(0), n.params[1].at(0), n.params[2].at(0))
+    while n.press[0].lines.len() < ch { n.press[0].lines.push(Vec.filled(RING, 0.0)) }
+    let y1 = release * 0.09
+    let y2 = release * 0.16
+    let y3 = release * 0.42
+    let y4 = release * 0.98
+    // A fourth order polynomial through the four.
+    let ka = y1
+    let kb = 0.0 - 1.5788320352845888 * y1 + 2.3305837032074286 * y2 - 0.9141194204840429 * y3 + 0.1623677525612032 * y4
+    let kc = 0.5334142869106424 * y1 - 1.272736789213631 * y2 + 0.9258856042207512 * y3 - 0.18656310191776226 * y4
+    let kd = 0.08783463138207234 * y1 - 0.1694162967925622 * y2 + 0.08588057951595272 * y3 - 0.00429891410546283 * y4
+    let ke = 0.0 - 0.042416883008123074 * y1 + 0.1115693827987602 * y2 - 0.09764676325265872 * y3 + 0.028494263462021576 * y4
+    let behind = (AHEAD * rate).to_u64()
+    let meter = 1.0 - std.f64.exp(-1.0 / (0.325 * rate))
+    let detector = n.press[0].detector
+    let level = n.press[0].level
+    let shown = n.press[0].reduction
+    let at = n.press[0].at
+    for part in 0u64..4 {
+        let wanted = std.f64.asin(std.f64.min(1.0, detector)) / std.f64.HALF_PI
+        let rises = wanted > level
+        let diff = if wanted == 0.0 { if rises { -1.0 } else { 1.0 } } else { to_db(level / wanted) }
+        let envelope: f64 = 1.0
+        if rises {
+            n.press[0].attack_db = -1.0
+            if !diff.is_finite() { diff = -1.0 }
+            let x = 0.25 * (std.f64.min(0.0, std.f64.max(-12.0, diff)) + 12.0)
+            envelope = from_db(5.0 / (ka + x * (kb + x * (kc + x * (kd + x * ke)))))
+        } else {
+            if !diff.is_finite() { diff = 1.0 }
+            if n.press[0].attack_db == -1.0 || n.press[0].attack_db < diff { n.press[0].attack_db = diff }
+            envelope = 1.0 - std.f64.pow(0.25 / std.f64.max(0.5, n.press[0].attack_db), 1.0 / attack)
+        }
+        for j in 0u64..32 {
+            let i = part * 32 + j
+            let top: f64 = 0.0
+            for c in 0..ch {
+                let x = n.inp[0].px[c * QUANTUM + i]
+                n.press[0].lines[c][at & (RING - 1)] = x
+                top = std.f64.max(top, x.to_f64().abs())
+            }
+            let share = if top <= 0.0001 { 1.0 } else { n.press[0].shape(top) / top }
+            let pace = if share > detector { from_db(std.f64.max(2.0, 0.0 - to_db(share)) / (0.0025 * rate)) - 1.0 } else { 1.0 }
+            detector = std.f64.min(1.0, detector + (share - detector) * pace)
+            if envelope < 1.0 { level += (wanted - level) * envelope } else { level = std.f64.min(1.0, level * envelope) }
+            let warped = std.f64.sin(std.f64.HALF_PI * level)
+            let db = to_db(warped)
+            shown = if db < shown { db } else { shown + (db - shown) * meter }
+            let g = n.press[0].makeup * warped
+            for c in 0..ch { out.px[c * QUANTUM + i] = (n.press[0].lines[c][(at + RING - behind) & (RING - 1)].to_f64() * g).to_f32() }
+            at += 1
+        }
+    }
+    n.press[0].detector = detector
+    n.press[0].level = level
+    n.press[0].reduction = shown
+    n.press[0].at = at
+}

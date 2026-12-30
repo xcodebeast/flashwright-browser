@@ -130,6 +130,8 @@ pub linear struct Io {
     next: u64
     net_in: std.bytes.Bytes
     quit: bool
+    /// Flashwright: 0 until a page plays something.
+    media: u64 = 0
 }
 
 /// Random bytes from the system, taken in blocks.
@@ -201,14 +203,14 @@ pub fn with_io_prepared<T,R>(config: net.Config, prepare: () -> T, body: (move n
 /// The thread's body: answer commands until `Quit`.
 pub fn run(config: net.Config, cmds: std.sync.Channel<net.Cmd>, events: std.sync.Sink<net.Event>, boot: std.sync.Channel<net.Boot>)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process } {
-    let _ = run_cycle(config, cmds, events, boot, .None)
+    provide { Media.Absent } { let _ = run_cycle(config, cmds, events, boot, .None) }
 }
 
 /// A long-lived thread can run consecutive jobs, never a shared Io.
 /// Report failed boot or poller shutdown to the process supervisor.
 /// `bell` is for a page that waits on a poller of its own.
 pub fn run_cycle(config: net.Config, cmds: std.sync.Channel<net.Cmd>, events: std.sync.Sink<net.Event>, boot: std.sync.Channel<net.Boot>, move bell: Option<net.Bell>) -> bool
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, Media } {
     match move (try io_open(config, events, boot)) {
         .Ok(io) => {
             let left = io
@@ -298,7 +300,8 @@ priv fn refuse_all(cmds: std.sync.Channel<net.Cmd>, events: std.sync.Sink<net.Ev
     }
 }
 
-pub fn Io.close(move io: Io) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } {
+pub fn Io.close(move io: Io) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, Media } {
+    if io.media != 0 { Media.close(io.media) }
     for i in 0..io.conns.len_linear() { io.conn_shut(i.to_u32(), true) }
     let Io { events, bell, poller, conns, lookups, root_checks, font_lock, .. } = move io
     Vec.drain_with(move font_lock, { move fd => std.sys.Fs.close_quiet(move fd) })
@@ -311,7 +314,7 @@ pub fn Io.close(move io: Io) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.
 }
 
 priv fn io_loop(mut io: Io, cmds: std.sync.Channel<net.Cmd>)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, Media } {
     let evs: Vec<std.sys.PollEvent> = []
     while true {
         if !io.root_checks.is_empty_linear() { io.poll_roots() }
@@ -337,10 +340,11 @@ priv fn io_loop(mut io: Io, cmds: std.sync.Channel<net.Cmd>)
                 io.conn_event((t & 0xff_ffff).to_u32(), ((t >> 24) & 0xff).to_u32(), ((t >> 32) & 0xff_ffff).to_u32(), e.readable || e.hangup || e.error, e.writable || e.hangup || e.error)
             } else if (t & TOKEN_DNS) != 0 && t != std.u64.MAX {
                 io.dns_event(t & 0xffff_ffff, ((t >> 32) & 0xff_ffff).to_u32())
-            }
+            } else if t == TOKEN_MEDIA { io.media_event() }
         }
         while true {
             match move cmds.try_recv() {
+                .Ok(.Media { bytes }) => io.media_send(bytes)
                 .Ok(c) => io.command(c.clone())
                 .Err(.Empty) => break
                 .Err(.Closed) => { io.quit = true; break }
@@ -540,6 +544,7 @@ priv fn Io.command(mut io: Io, move c: net.Cmd)
             io.config.insecure = ignore
         }
         .SetHeaders(h) => { io.config.headers = move h }
+        .Media { .. } => {}
         .Quit => { io.quit = true }
     }
 }

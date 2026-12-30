@@ -1,0 +1,79 @@
+namespace audio
+
+/// A half band filter: what lies between two samples, 63.5 samples late.
+priv const TAPS: u64 = 128
+pub struct Fir { kernel: Vec<f32> = [], past: Vec<f32> = [], at: u64 = 0 }
+
+priv fn Fir.new(gain: f64) -> Fir {
+    let kernel: Vec<f32> = []
+    for i in 0..TAPS {
+        let s = std.f64.PI * (i.to_f64() - (TAPS / 2).to_f64() + 0.5)
+        let x = i.to_f64() / TAPS.to_f64()
+        let window = 0.42 - 0.5 * std.f64.cos(std.f64.TAU * x) + 0.08 * std.f64.cos(2.0 * std.f64.TAU * x)
+        kernel.push((gain * std.f64.sin(s) / s * window).to_f32())
+    }
+    Fir { kernel: move kernel, past: Vec.filled(TAPS, 0.0) }
+}
+/// Take a sample; answer the one between, and the one 64 samples ago.
+priv fn Fir.next(mut f: Fir, x: f32) -> (f32, f32) {
+    let old = f.past[(f.at + TAPS / 2) & (TAPS - 1)]
+    f.past[f.at & (TAPS - 1)] = x
+    let y: f32 = 0.0
+    for k in 0..TAPS { y += f.kernel[k] * f.past[(f.at + TAPS - k) & (TAPS - 1)] }
+    f.at += 1
+    (y, old)
+}
+
+priv fn curved(curve: [f32], x: f32) -> f32 {
+    let n = curve.len()
+    let v = 0.5 * (x.to_f64() + 1.0) * (n - 1).to_f64()
+    if !(v > 0.0) { return curve[0] }
+    if v >= (n - 1).to_f64() { return curve[n - 1] }
+    let i = v.to_u64()
+    let m = v - i.to_f64()
+    ((1.0 - m) * curve[i].to_f64() + m * curve[i + 1].to_f64()).to_f32()
+}
+
+priv fn shape(mut n: Node, mut out: Bus) {
+    let ch = n.inp[0].channels.to_u64()
+    out.clear(ch.to_u32())
+    if n.shaper[0].curve.is_empty() { out.mix(n.inp[0], true); return }
+    // A curve may lift silence.
+    if n.inp[0].silent && n.shaper[0].up.is_empty() && curved(n.shaper[0].curve, 0.0) == 0.0 { return }
+    out.silent = false
+    let over = n.shaper[0].over
+    if over == 1 {
+        for i in 0..out.px.len() { out.px[i] = curved(n.shaper[0].curve, n.inp[0].px[i]) }
+        return
+    }
+    while n.shaper[0].up.len() < ch {
+        n.shaper[0].up.push([Fir.new(1.0), Fir.new(1.0)])
+        n.shaper[0].down.push([Down.new(), Down.new()])
+    }
+    for c in 0..ch {
+        for i in 0..QUANTUM {
+            let (mid, old) = n.shaper[0].up[c][0].next(n.inp[0].px[c * QUANTUM + i])
+            let y: [f32; 2] = [0.0, 0.0]
+            for k in 0u64..2 {
+                let x = if k == 0 { old } else { mid }
+                if over == 2 { y[k] = curved(n.shaper[0].curve, x); continue }
+                let (b, a) = n.shaper[0].up[c][1].next(x)
+                let u = curved(n.shaper[0].curve, a)
+                let v = curved(n.shaper[0].curve, b)
+                y[k] = n.shaper[0].down[c][1].next(u, v)
+            }
+            out.px[c * QUANTUM + i] = n.shaper[0].down[c][0].next(y[0], y[1])
+        }
+    }
+}
+/// Two samples back into one. The odd ones are filtered, the even ones only wait: a half band filter needs no more.
+pub struct Down { odd: Fir, even: Vec<f32>, at: u64, last: f32 }
+priv fn Down.new() -> Down { Down { odd: Fir.new(0.5), even: Vec.filled(TAPS, 0.0), at: 0, last: 0.0 } }
+priv fn Down.next(mut d: Down, even: f32, odd: f32) -> f32 {
+    let (y, _) = d.odd.next(d.last)
+    d.last = odd
+    let old = d.even[(d.at + TAPS / 2) & (TAPS - 1)]
+    d.even[d.at & (TAPS - 1)] = even
+    d.at += 1
+    y + 0.5 * old
+}
