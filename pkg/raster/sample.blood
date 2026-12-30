@@ -1,0 +1,266 @@
+/// Flashwright: images turned, scaled or skewed, several pixels at a time. Each gives the bytes that `image_row` works out one by one;
+/// where a sample would reach over the edge of the image, that still does it.
+namespace raster
+
+priv const SWAPPED: [u8; 32] = [4, 5, 6, 7, 0, 1, 2, 3, 12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3, 12, 13, 14, 15, 8, 9, 10, 11]
+/// The first of each two pixels.
+priv const FIRST: [u32; 8] = [0xFFFF_FFFF, 0, 0xFFFF_FFFF, 0, 0xFFFF_FFFF, 0, 0xFFFF_FFFF, 0]
+
+/// Every two pixels change places.
+@inline(always)
+priv fn swapped(v: simd<u16, 16>) -> simd<u16, 16> {
+    let t: [u8; 32] = [0; 32]
+    std.simd.u16x16.store(v, mut t, 0)
+    u8_u16(std.simd.u8x32.swizzle(std.simd.u8x32.load(t, 0), std.simd.u8x32.from_array(SWAPPED)))
+}
+
+/// Whole numbers up to two million at or below `v`, as floats and as integers.
+@inline(always)
+@overflow(wrap)
+priv fn floors(v: simd<f32, 8>) -> (simd<f32, 8>, simd<u32, 8>) {
+    let big = splat8(12582912.0)
+    let r = (v + big) - big
+    let f = r - sel(r > v, splat8(1.0), splat8(0.0))
+    (f, f32_u32(f + big) - std.simd.u32x8.splat(0x4B40_0000))
+}
+
+/// Whether all are in `0..n`: what is below 0 wraps around.
+@inline(always)
+priv fn all_below(v: simd<u32, 8>, n: u32) -> bool { std.simd.boolx8.all(v < std.simd.u32x8.splat(n)) }
+
+/// The nearest of `0..n`, for numbers from minus two billion on.
+@inline(always)
+priv fn kept_in(v: simd<u32, 8>, n: u32) -> simd<u32, 8> {
+    let big = std.simd.u32x8.splat(0x7FFF_FFFF)
+    let last = std.simd.u32x8.splat(n - 1)
+    let up = std.simd.u32x8.select(v > big, std.simd.u32x8.splat(0), v)
+    std.simd.u32x8.select(up > last, last, up)
+}
+
+/// How a sample's two neighbours count, twice each: `full - w` for the first, `w` for the second.
+@inline(always)
+@overflow(wrap)
+priv fn weigh(mut to: [u32; 8], j: u64, w: u32, full: u32) {
+    to[j * 2] = (full - w) * 0x0001_0001
+    to[j * 2 + 1] = w * 0x0001_0001
+}
+
+/// Mixes every two pixels, of which each byte has 16 bits. The result is there twice.
+@inline(always)
+@overflow(wrap)
+priv fn mix_pairs(v: simd<u16, 16>, w: simd<u16, 16>) -> simd<u16, 16> {
+    let m = v * w
+    m + swapped(m)
+}
+
+/// Four pixels between their four neighbours each: `top` and `low` hold two of each. The results are at even places.
+@inline(always)
+@overflow(wrap)
+priv fn between4(top: [u32; 8], low: [u32; 8], wx: [u32; 8], wy: [u32; 8], coarse: bool) -> [u32; 8] {
+    let m = std.simd.u16x16.splat(255)
+    let high = std.simd.u16x16.splat(0xFF00)
+    let (t, l) = (u32_u16(std.simd.u32x8.from_array(top)), u32_u16(std.simd.u32x8.from_array(low)))
+    let (x, y) = (u32_u16(std.simd.u32x8.from_array(wx)), u32_u16(std.simd.u32x8.from_array(wy)))
+    let one = u32_u16(std.simd.u32x8.from_array(FIRST))
+    let two = one ^ std.simd.u16x16.splat(0xFFFF)
+    if coarse {
+        // Weights are sixteenths: nothing is lost before the end.
+        let rb = (mix_pairs(t & m, x) & one) | (mix_pairs(l & m, x) & two)
+        let ga = (mix_pairs(t >> 8, x) & one) | (mix_pairs(l >> 8, x) & two)
+        return std.simd.u32x8.to_array(u16_u32((mix_pairs(rb, y) >> 8) | (mix_pairs(ga, y) & high)))
+    }
+    let half = std.simd.u16x16.splat(128)
+    let rb = (((mix_pairs(t & m, x) + half) >> 8) & one) | (((mix_pairs(l & m, x) + half) >> 8) & two)
+    let ga = (((mix_pairs(t >> 8, x) + half) >> 8) & one) | (((mix_pairs(l >> 8, x) + half) >> 8) & two)
+    std.simd.u32x8.to_array(u16_u32(((mix_pairs(rb, y) + half) >> 8) | ((mix_pairs(ga, y) + half) & high)))
+}
+
+priv const STEPS8: [f32; 8] = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
+
+/// Fills what it can of pixels `from..n` and says up to which one. `u0`, `v0` is where pixel 0 is in the image, and `out` starts
+/// with pixel `first`.
+@overflow(wrap)
+fn turned_row(m: base.Affine, t: Texture, b: Bitmap, u0: f32, v0: f32, from: u64, n: u64, mut out: [u8], first: u64 = 0) -> u64 {
+    if t.x0 < 0 || t.y0 < 0 || t.x1 > b.w.to_i32() || t.y1 > b.h.to_i32() || t.x1 - t.x0 < 2 || t.y1 - t.y0 < 2 || t.step_x > 0.0 || t.step_y > 0.0 { return from }
+    let i = from
+    let step = std.simd.f32x8.from_array(STEPS8)
+    let (w, h) = ((t.x1 - t.x0).to_u32(), (t.y1 - t.y0).to_u32())
+    let (x0, y0) = (std.simd.u32x8.splat(t.x0.to_u32()), std.simd.u32x8.splat(t.y0.to_u32()))
+    let stride = b.w.to_u64() * 4
+    let start = t.y0.to_u64() * stride + t.x0.to_u64() * 4
+    let nearest = t.q is .Nearest
+    let coarse = t.q is .Linear
+    let full: u32 = if coarse { 16 } else { 256 }
+    while i + 8 <= n {
+        let k = splat8(i.to_f32()) + step
+        let u = splat8(u0) + k * splat8(m.a)
+        let v = splat8(v0) + k * splat8(m.b)
+        let far = splat8(2000000.0)
+        if !std.simd.boolx8.all((u < far) & (v < far) & (u > splat8(-2000000.0)) & (v > splat8(-2000000.0))) { return i }
+        if nearest {
+            let (_, xs) = floors(u - vmax(splat8(0.000001), vmax(u, splat8(0.0) - u) * splat8(0.0000003)))
+            let (_, ys) = floors(v - vmax(splat8(0.000001), vmax(v, splat8(0.0) - v) * splat8(0.0000003)))
+            xs = xs - x0
+            ys = ys - y0
+            if !all_below(xs, w) || !all_below(ys, h) {
+                if !t.clamp { return i }
+                xs = kept_in(xs, w)
+                ys = kept_in(ys, h)
+            }
+            let (x, y) = (std.simd.u32x8.to_array(xs), std.simd.u32x8.to_array(ys))
+            for j in 0u64..8 { std.bytes.store_u32_le_slice(mut out, (i - first + j) * 4, std.bytes.load_u32_le(b.px, start + y[j].to_u64() * stride + x[j].to_u64() * 4)) }
+            i += 8
+            continue
+        }
+        let (fu, xs) = floors(u - splat8(0.5))
+        let (fv, ys) = floors(v - splat8(0.5))
+        xs = xs - x0
+        ys = ys - y0
+        let inside = all_below(xs, w - 1) && all_below(ys, h - 1)
+        if !inside && !t.clamp { return i }
+        let (px, py) = (u - splat8(0.5) - fu, v - splat8(0.5) - fv)
+        // The scalar way cuts off what is left of a sixteenth, and rounds halves of a 256th up.
+        let (gx, gy) = if coarse { (std.simd.u32x8.to_array(cut(px * splat8(16.0))), std.simd.u32x8.to_array(cut(py * splat8(16.0)))) }
+            else { (std.simd.u32x8.to_array(cut(px * splat8(256.0) + splat8(0.5))), std.simd.u32x8.to_array(cut(py * splat8(256.0) + splat8(0.5)))) }
+        let one = std.simd.u32x8.splat(1)
+        let (xe, ye) = if inside { (xs, ys) } else { (kept_in(xs + one, w), kept_in(ys + one, h)) }
+        if !inside { xs = kept_in(xs, w); ys = kept_in(ys, h) }
+        let (x, y) = (std.simd.u32x8.to_array(xs), std.simd.u32x8.to_array(ys))
+        let (xn, yn) = (std.simd.u32x8.to_array(xe), std.simd.u32x8.to_array(ye))
+        for half in 0u64..2 {
+            let top: [u32; 8] = [0; 8]
+            let low: [u32; 8] = [0; 8]
+            let ax: [u32; 8] = [0; 8]
+            let ay: [u32; 8] = [0; 8]
+            for j in 0u64..4 {
+                let q = half * 4 + j
+                let at = start + y[q].to_u64() * stride + x[q].to_u64() * 4
+                if inside {
+                    let (p, r) = (std.bytes.load_u64_le(b.px, at), std.bytes.load_u64_le(b.px, at + stride))
+                    top[j * 2] = p.to_u32()
+                    top[j * 2 + 1] = (p >> 32).to_u32()
+                    low[j * 2] = r.to_u32()
+                    low[j * 2 + 1] = (r >> 32).to_u32()
+                } else {
+                    let (across, down) = ((xn[q] - x[q]).to_u64() * 4, (yn[q] - y[q]).to_u64() * stride)
+                    top[j * 2] = std.bytes.load_u32_le(b.px, at)
+                    top[j * 2 + 1] = std.bytes.load_u32_le(b.px, at + across)
+                    low[j * 2] = std.bytes.load_u32_le(b.px, at + down)
+                    low[j * 2 + 1] = std.bytes.load_u32_le(b.px, at + down + across)
+                }
+                weigh(mut ax, j, gx[q], full)
+                weigh(mut ay, j, gy[q], full)
+            }
+            let c = between4(top, low, ax, ay, coarse)
+            for j in 0u64..4 { std.bytes.store_u32_le_slice(mut out, (i - first + half * 4 + j) * 4, c[j * 2]) }
+        }
+        i += 8
+    }
+    i
+}
+
+/// A row between two sizes of an image, `fraction` 256ths of the way to the smaller one. Says up to which pixel it got.
+fn mixed_row(m: base.Affine, t: Texture, b: Bitmap, small: Texture, mip: Bitmap, fraction: u32, u0: f32, v0: f32, n: u64, mut out: [u8]) -> u64 {
+    let (sx, sy) = (mip.w.to_f32() / b.w.to_f32(), mip.h.to_f32() / b.h.to_f32())
+    let less = base.Affine { a: m.a * sx, b: m.b * sy, ..m }
+    let line: [u8; 512] = [0; 512]
+    let at: u64 = 0
+    while at < n {
+        let end = std.num.min(n, at + 128)
+        let a = turned_row(m, t, b, u0, v0, at, end, mut out)
+        let c = turned_row(less, small, mip, u0 * sx, v0 * sy, at, end, mut line, at)
+        let e = at + (std.num.min(a, c) - at) / 8 * 8
+        mix_rows(mut out[at * 4..e * 4], line[0..(e - at) * 4], fraction)
+        if e < at + 128 { return e }
+        at = e
+    }
+    at
+}
+
+/// `mix_px` for whole eights of pixels.
+@overflow(wrap)
+priv fn mix_rows(mut d: [u8], s: [u8], t: u32) {
+    let m = std.simd.u16x16.splat(255)
+    let half = std.simd.u16x16.splat(128)
+    let (a, b) = (std.simd.u16x16.splat((256 - t).to_u16()), std.simd.u16x16.splat(t.to_u16()))
+    let i: u64 = 0
+    while i + 32 <= d.len() {
+        let (x, y) = (std.simd.u16x16.load(d, i), std.simd.u16x16.load(s, i))
+        let rb = ((x & m) * a + (y & m) * b + half) >> 8
+        let ga = ((x >> 8) * a + (y >> 8) * b + half) & std.simd.u16x16.splat(0xFF00)
+        std.simd.u16x16.store(rb | ga, mut d, i)
+        i += 32
+    }
+}
+
+/// Without its fraction.
+@inline(always)
+priv fn cut(v: simd<f32, 8>) -> simd<u32, 8> { floors(v).1 }
+
+priv const SPREAD: [u8; 32] = [
+    0, 255, 255, 255, 1, 255, 255, 255, 2, 255, 255, 255, 3, 255, 255, 255
+    4, 255, 255, 255, 5, 255, 255, 255, 6, 255, 255, 255, 7, 255, 255, 255
+]
+
+/// Two pixels as eight floats.
+@inline(always)
+priv fn wide2(b: [u8], at: u64) -> simd<f32, 8> {
+    let p = std.bytes.load_u64_le(b, at)
+    let t: [u8; 32] = [0; 32]
+    let (l, h) = (p.to_u32(), (p >> 32).to_u32())
+    std.simd.u32x8.store(std.simd.u32x8.from_array([l, h, l, h, l, h, l, h]), mut t, 0)
+    let v = std.simd.u8x32.swizzle(std.simd.u8x32.load(t, 0), std.simd.u8x32.from_array(SPREAD))
+    std.simd.u8x32.store(v, mut t, 0)
+    byte_f32(std.simd.u32x8.load(t, 0))
+}
+
+/// `cubic_px` for a pixel whose sixteen neighbours are all in the image.
+fn cubic_inside(b: Bitmap, ix: i32, iy: i32, wx: [f32; 4], wy: [f32; 4]) -> u32 {
+    let stride = b.w.to_u64() * 4
+    let at = (iy - 1).to_u64() * stride + (ix - 1).to_u64() * 4
+    let left = std.simd.f32x8.from_array([wx[0], wx[0], wx[0], wx[0], wx[1], wx[1], wx[1], wx[1]])
+    let right = std.simd.f32x8.from_array([wx[2], wx[2], wx[2], wx[2], wx[3], wx[3], wx[3], wx[3]])
+    let sum = splat8(0.0)
+    for j in 0u64..4 {
+        let row = wide2(b.px, at + j * stride) * left + wide2(b.px, at + j * stride + 8) * right
+        sum = sum + row * splat8(wy[j])
+    }
+    let v = std.simd.f32x8.to_array(sum)
+    let a = clamp32(v[3] + v[7], 0.0, 255.0)
+    let r = clamp32(v[0] + v[4], 0.0, a)
+    let g = clamp32(v[1] + v[5], 0.0, a)
+    let bl = clamp32(v[2] + v[6], 0.0, a)
+    (r + 0.5).to_u32() | ((g + 0.5).to_u32() << 8) | ((bl + 0.5).to_u32() << 16) | ((a + 0.5).to_u32() << 24)
+}
+
+/// Half the size each way, for even sizes: what `halve` does, eight pixels at a time.
+@overflow(wrap)
+fn halve_even(b: Bitmap, mut out: Bitmap) {
+    let stride = b.w.to_u64() * 4
+    let w = out.w.to_u64()
+    let m = std.simd.u16x16.splat(255)
+    for y in 0..out.h.to_u64() {
+        let row = y * 2 * stride
+        let to = y * w * 4
+        let x: u64 = 0
+        while x + 4 <= w {
+            let (a, c) = (std.simd.u16x16.load(b.px, row + x * 8), std.simd.u16x16.load(b.px, row + stride + x * 8))
+            let rb = (a & m) + (c & m)
+            let ga = (a >> 8) + (c >> 8)
+            let p = std.simd.u32x8.to_array(u16_u32((((rb + swapped(rb)) >> 2) & m) | ((((ga + swapped(ga)) >> 2) & m) << 8)))
+            for j in 0u64..4 { std.bytes.store_u32_le_slice(mut out.px, to + (x + j) * 4, p[j * 2]) }
+            x += 4
+        }
+        while x < w {
+            let rb: u64 = 0
+            let ga: u64 = 0
+            for at in [row + x * 8, row + x * 8 + 4, row + stride + x * 8, row + stride + x * 8 + 4] {
+                let p = std.bytes.load_u32_le(b.px, at).to_u64()
+                rb += p & 0x00FF_00FF
+                ga += (p >> 8) & 0x00FF_00FF
+            }
+            std.bytes.store_u32_le_slice(mut out.px, to + x * 4, (((rb >> 2) & 0x00FF_00FF) | (((ga >> 2) & 0x00FF_00FF) << 8)).to_u32())
+            x += 1
+        }
+    }
+}
