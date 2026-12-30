@@ -68,7 +68,7 @@ typedef struct {
     const Surface *levels[14 * 6];
     uint32_t chain, levels_known; /* Usable levels in a row, and those that exist. A cube has six of each. */
     Sampler s;
-    bool dark, mips, linear_mag, linear_min, two;
+    bool dark, mips, linear_mag, linear_min, two, plain; /* `plain`: for bytes.h. */
     uint32_t func;
 } Unit;
 
@@ -97,7 +97,10 @@ enum { HEAD = 10, MOST_PARTS = 64 }; /* A vertex: x y z w in clip space, x y in 
 enum { V_FX = 4, V_FY, V_Z, V_IW, V_SIZE, V_OUT };
 
 struct Program;
+/* The parts of a program a tile needs. */
+typedef struct { uint32_t nparts; const uint32_t *slot; const uint8_t *flat; } Parts;
 typedef struct Draw {
+    Parts parts;
     const struct Program *program; const State *s; const Target *t; const Stage *fs; vf *vs_consts, *fs_consts;
     const Unit *(*units)[4]; const vf *order;
     int clip[4], point_clip[4]; /* Left, bottom, right, top. */
@@ -130,9 +133,6 @@ struct Thread {
 };
 bool out_of_time(Batch *b);
 void stuck(Batch *b);
-/* The parts of a program a tile needs. */
-typedef struct { uint32_t nparts; const uint32_t *slot; const uint8_t *flat; } Parts;
-Parts parts_of(const struct Program *p);
 void draw_tri(Thread *t, const Tri *tri, int tile_x, int tile_y);
 void flush_quads(Thread *t);
 enum { TILE = 64 };

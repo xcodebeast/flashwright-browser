@@ -121,6 +121,7 @@ static Color cube(const Unit *u, int level, int face, vf x, vf y, bool linear, u
 
 /* Half the logarithm of a squared length, straight between powers of two, as SwiftShader has it. */
 INL vf half_log2(vf x) { x = vmin(x, vset(1e18f)); x *= x; return (vtof((vi)x) - vset(1065353216.f)) * vset(2.9802322387695312e-8f); }
+#include "bytes.h"
 /* What a step to the next pixel covers of the first level: the square of the longer side, in texels. */
 INL vf cover(const Unit *u, const Look *l, const vf *at, const vf *dx, const vf *dy) {
     const Surface *s = u->levels[0]; vf w = vset((float)s->w), h = vset((float)s->h);
@@ -151,6 +152,7 @@ void sample_call(vf *area, const Look *l, Thread *t) {
     uint32_t n = ((vu)area[11])[0]; const Unit *u = n < 32 ? t->units[n][l->slot] : NULL;
     vf one = l->kind == 5126 ? vset(1) : (vf)viset(1); Color out = {{vset(0), vset(0), vset(0), l->shadow ? vset(0) : one}};
     if (!u || !u->chain) { put(area, out); return; }
+    if (u->plain && l->how < 2 && !(l->offset[0] | l->offset[1]) && !l->shadow && l->kind == 5126 && sample_plain(area, l, u, ((vi)t->order[K_DX1])[0] == 3)) return;
     if (l->how == 3) {
         vi level = (vi)area[3], x = (vi)area[0] + l->offset[0], y = (vi)area[1] + l->offset[1], z = (vi)area[2] + l->offset[2]; int left = 255;
         for (int c = 0; c < 4; c++) out.c[c] = vset(0);

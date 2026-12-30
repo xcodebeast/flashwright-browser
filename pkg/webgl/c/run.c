@@ -53,7 +53,6 @@ typedef struct Program {
     uint32_t color, kind; int32_t pos[4], size;
     uint32_t ncaptured; uint32_t captured[MOST_PARTS];
 } Program;
-Parts parts_of(const Program *p) { return (Parts){p->nparts, p->slot, p->flat}; }
 
 typedef struct { const uint32_t *p, *end; bool bad; } In;
 static uint32_t word(In *i) { if (i->p >= i->end) { i->bad = true; return 0; } return *i->p++; }
@@ -577,7 +576,10 @@ static const Unit *unit_of(Session *s, const uint32_t *w, bool float_linear) {
     }
     const Surface *l = u->levels[0]; uint32_t min = u->s.min, mag = u->s.mag; u->mips = min >= 9984; u->two = min >= 9986; u->linear_mag = mag == 9729; u->linear_min = min == 9729 || min == 9985 || min == 9987;
     bool smooth = mag == 9729 || !(min == 9728 || min == 9984), hard = l->store == 4 || (l->store == 1 && !float_linear) || (l->store == 3 && !u->s.mode);
-    u->dark = (u->mips && x->chain < x->whole) || (smooth && hard); u->func = u->s.mode ? u->s.compare : 0; return u;
+    u->dark = (u->mips && x->chain < x->whole) || (smooth && hard); u->func = u->s.mode ? u->s.compare : 0;
+    u->plain = w[1] == 0 && !u->dark && !u->func; for (int k = 0; k < 2; k++) u->plain &= u->s.wrap[k] == 10497 || u->s.wrap[k] == 33071;
+    for (uint32_t k = 0; k < u->chain; k++) u->plain &= u->levels[k]->store == 0 && !u->levels[k]->srgb;
+    return u;
 }
 static vf *constants_of(Session *s, Thread *t, const Program *p, int k, const Stage *g, const uint32_t *values, const State *st, const vf *order) {
     vf *c = take(&s->arena, (K_FIXED + g->nconsts) * sizeof(vf)); if (!c) return NULL;
@@ -614,7 +616,7 @@ static Draw *draw_of(Session *s, const uint32_t *w, size_t n, const uint32_t *ca
     Call c; memcpy(&c, call, sizeof c); const Program *p = program_of(s, c.serial); Draw *d = take(&s->arena, sizeof *d);
     if (!p || !d || c.state + sizeof(State) / 4 > n || c.attrs + 16 * 13 > n || c.nunits > 128 || c.units + (size_t)c.nunits * 14 > n || c.values + (size_t)p->nvalues > n) return NULL;
     memset(d, 0, sizeof *d); const State *g = (const State *)(const void *)(w + c.state); static const Target nothing; if (!t) t = &nothing;
-    d->program = p; d->s = g; d->t = t; d->fs = p->fs; d->order = s->order[t->flipped];
+    d->program = p; d->parts = (Parts){p->nparts, p->slot, p->flat}; d->s = g; d->t = t; d->fs = p->fs; d->order = s->order[t->flipped];
     if (same->attrs != c.attrs || !same->fetch) { same->fetch = attrs_of(s, w + c.attrs); same->attrs = c.attrs; }
     if (same->units != c.units || !same->table) {
         same->units = c.units; same->table = take(&s->arena, 32 * sizeof *same->table); if (!same->table) return NULL;

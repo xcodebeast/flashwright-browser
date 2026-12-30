@@ -14,6 +14,8 @@ INL vi compared(uint32_t func, vf a, vf b) {
         case 516: return a > b; case 517: return a != b; case 518: return a >= b; default: return viset(-1);
     }
 }
+/* The same to the last bit before the shader and after it: a second pass may ask for equal depths. */
+INL vf depth_at(vf zx, vf dx, vf zy, vf dy, vf z0) { return vfma(zx, dx, vfma(zy, dy, z0)); }
 /* As the buffer keeps it. 24 bits are kept as floats, as SwiftShader does. */
 INL vf kept(vf z, uint32_t bits) {
     z = vclamp01(z); return bits == 16 ? vfloor(z * vset(65535) + vset(.5f)) / vset(65535) : z;
@@ -92,12 +94,16 @@ static void merge(const Draw *w, const Spot *o, vi mask, vf *c) {
         vi old = viset(0);
         for (int j = 0; j < 4; j++) c[j] = vclamp01(c[j]);
         if (w->mask != 15) { keep = ((w->mask & 1 ? 0 : 0xffu) | (w->mask & 2 ? 0 : 0xff00u) | (w->mask & 4 ? 0 : 0xff0000u) | (w->mask & 8 ? 0 : 0xff000000u)); }
-        if (w->blend || keep) {
+        if (w->blend || keep || bits != 255) {
             if (o->whole) { uint64_t d[4]; for (int q = 0; q < 4; q++) memcpy(&d[q], t->rgba + o->at[q * 2] * 4, 8); memcpy(&old, d, 32); }
             else for (int k = 0; k < 8; k++) if (bits >> k & 1) memcpy((int32_t *)&old + k, t->rgba + o->at[k] * 4, 4);
         }
         vf k255 = vset(255), half = vset(.5f);
-        if (w->blend) {
+        if (w->blend && w->blend < 3 && !t->srgb) { /* As below, with colours up to 255. */
+            vf a = c[3], g = vset(1) - a, f = w->blend == 1 ? k255 : a * k255;
+            for (int j = 0; j < 4; j++) c[j] = vmin(vfma(vtof((vi)((vu)old >> (8 * j)) & 255), g, c[j] * (j == 3 && w->blend == 2 && w->s->src_a == 1 ? k255 : f)), k255);
+            k255 = vset(1);
+        } else if (w->blend) {
             vf b[4], k = vset(1 / 255.f), one = vset(1); for (int j = 0; j < 4; j++) b[j] = vtof((vi)((vu)old >> (8 * j)) & 255) * k;
             if (t->srgb) for (int j = 0; j < 3; j++) b[j] = to_linear(b[j]);
             if (w->blend == 1) { vf g = one - c[3]; for (int j = 0; j < 4; j++) c[j] = vfma(b[j], g, c[j]); }
@@ -108,7 +114,10 @@ static void merge(const Draw *w, const Spot *o, vi mask, vf *c) {
         if (t->srgb) for (int j = 0; j < 3; j++) c[j] = to_srgb(c[j]);
         out = vtoi(c[0] * k255 + half) | vtoi(c[1] * k255 + half) << 8 | vtoi(c[2] * k255 + half) << 16 | (vi)((vu)vtoi(c[3] * k255 + half) << 24);
         if (keep) out = (out & (int)~keep) | (old & (int)keep);
-        if (bits == 255 && o->whole) { uint64_t d[4]; memcpy(d, &out, 32); for (int q = 0; q < 4; q++) memcpy(t->rgba + o->at[q * 2] * 4, &d[q], 8); return; }
+        if (o->whole) { /* Pixels around are this thread's too. The second quad first: when it is there for nothing, it is where the first one is. */
+            uint64_t d[4]; if (bits != 255) out = (vi)vsel(mask, (vf)out, (vf)old);
+            memcpy(d, &out, 32); for (int q = 3; q >= 0; q--) memcpy(t->rgba + o->at[q * 2] * 4, &d[q], 8); return;
+        }
         for (int k = 0; k < 8; k++) if (bits >> k & 1) memcpy(t->rgba + o->at[k] * 4, (int32_t *)&out + k, 4);
         return;
     }
@@ -146,12 +155,12 @@ static void shade(Thread *t, const Quad *a, const Quad *b) {
     if (w->at_x >= 0) f[w->at_x] = x;
     if (w->at_y >= 0) f[w->at_y] = y;
     if (w->at_w >= 0) f[w->at_w] = iw;
-    if (w->at_z >= 0 || w->late_z || w->at_depth >= 0) { z = vfma(two(ta->zx, tb->zx), dx, vfma(two(ta->zy, tb->zy), dy, two(ta->z0, tb->z0))); if (w->at_z >= 0) f[w->at_z] = z; if (w->at_depth >= 0) f[w->at_depth] = z; }
+    if (w->at_z >= 0 || w->late_z || w->at_depth >= 0) { z = depth_at(two(ta->zx, tb->zx), dx, two(ta->zy, tb->zy), dy, two(ta->z0, tb->z0)); if (w->at_z >= 0) f[w->at_z] = z; if (w->at_depth >= 0) f[w->at_depth] = z; }
     if (w->at_front >= 0) f[w->at_front] = two(ta->front, tb->front);
     if (w->at_px >= 0) f[w->at_px] = (x - two(ta->px, tb->px)) * two(ta->size, tb->size);
     if (w->at_py >= 0) f[w->at_py] = vset(1) - (y - two(ta->py, tb->py)) * two(ta->size, tb->size);
     vi mask = vmask((int)(a->mask | b->mask << 4)); f[w->at_kill] = (vf)~mask;
-    Parts parts = parts_of(w->program);
+    const Parts parts = w->parts;
     if (p == q) for (uint32_t i = 0; i < parts.nparts; i++) f[parts.slot[i]] = parts.flat[i] ? vset(ta->v[2][HEAD + i]) : vfma(vset(p->x[i + 1]), dx, vfma(vset(p->y[i + 1]), dy, vset(p->a[i + 1]))) * over;
     else for (uint32_t i = 0; i < parts.nparts; i++) f[parts.slot[i]] = parts.flat[i] ? two(ta->v[2][HEAD + i], tb->v[2][HEAD + i]) : vfma(two(p->x[i + 1], q->x[i + 1]), dx, vfma(two(p->y[i + 1], q->y[i + 1]), dy, two(p->a[i + 1], q->a[i + 1]))) * over;
     int done = w->fs->main(f, w->fs_consts, t);
@@ -220,7 +229,6 @@ void draw_tri(Thread *t, const Tri *tri, int tile_x, int tile_y) {
     }
     bool rows = w->late_z ? w->probe : w->test_z || w->test_s; Planes *p = NULL;
     vi along[3]; for (int i = 0; i < n; i++) along[i] = STEPS * ex[i];
-    vf z_row = vset(0), z_step = vset(0); if (rows) { z_row = vtof(STEPS) * vset(tri->zx); z_step = vset(tri->zy); }
     for (int y = y0; y < top; y += 8) {
         int from = bottom > y ? bottom - y : 0, to = top - y < 8 ? top - y : 8;
         for (int x = x0; x < right; x += 8) {
@@ -233,17 +241,17 @@ void draw_tri(Thread *t, const Tri *tri, int tile_x, int tile_y) {
             }
             if (out) continue;
             int across = 255; if (x < left) across &= 255 << (left - x); if (x + 8 > right) across &= 255 >> (x + 8 - right);
-            uint8_t bits[8]; uint32_t any = 0; vf z = rows ? z_row + vset(tri->z0 + ((float)x + .5f - tri->x0) * tri->zx + ((float)y + .5f - tri->y0) * tri->zy) : vset(0);
+            uint8_t bits[8]; uint32_t any = 0; vf dx = vtof(STEPS + x) + vset(.5f) - vset(tri->x0);
             for (int r = 0; r < 8; r++) {
                 bits[r] = 0; if (r < from || r >= to) continue;
                 int b = across;
                 if (m == 1) b &= ~vbits(e[0] + ins[0] * r); else if (m == 2) b &= ~vbits((e[0] + ins[0] * r) | (e[1] + ins[1] * r)); else if (m == 3) b &= ~vbits((e[0] + ins[0] * r) | (e[1] + ins[1] * r) | (e[2] + ins[2] * r));
-                if (b && rows) b = test_row(w, tri->front, x, y + r, b, z + z_step * vset((float)r));
+                if (b && rows) b = test_row(w, tri->front, x, y + r, b, depth_at(vset(tri->zx), dx, vset(tri->zy), vset((float)(y + r) + .5f - tri->y0), vset(tri->z0)));
                 bits[r] = (uint8_t)b; any |= (uint32_t)b;
             }
             if (!any) continue;
             if (!w->mask && !w->late_z) { if (w->count) for (int r = 0; r < 8; r++) t->samples[w->query] += (uint64_t)__builtin_popcount(bits[r]); continue; } /* Only depth. */
-            if (!p) { p = &t->planes[t->plane ^= 1]; plan(p, tri, parts_of(w->program)); }
+            if (!p) { p = &t->planes[t->plane ^= 1]; plan(p, tri, w->parts); }
             for (int r = 0; r < 8; r += 2) {
                 uint32_t a = bits[r], b = bits[r + 1]; if (!(a | b)) continue;
                 for (int k = 0; k < 8; k += 2) { uint32_t q = (a >> k & 3) | (b >> k & 3) << 2; if (q) quad(t, tri, p, x + k, y + r, q); }

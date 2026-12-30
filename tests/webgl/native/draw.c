@@ -48,6 +48,14 @@ int main(int argc, char **argv) {
             uint32_t r = fwgl_run(s[k], W, n, 0, 5000000000ull, counts, 1); if (r) { printf("case %d: returned %u\n", t, r); bad++; }
         }
         if (memcmp(rgba[0], rgba[1], sizeof rgba[0]) || memcmp(dep[0], dep[1], sizeof dep[0])) { printf("case %d: threads differ\n", t); bad++; }
+        /* Depth first, then colour where the depth is equal: the same pixels whether the shader may discard or not. */
+        for (int k = 0; k < m; k++) v[k].c[3] = 1;
+        for (int k = 0; k < 2; k++) {
+            n = 0; target(); clear(X, Y); attrs(); state(X, Y, 2 | 4 | 32, 513, 1, 0); draw(1, 4, 0, (uint32_t)(m / 3 * 3)); state(X, Y, 2 | 32 | 15 << 9, 514, 1, 0); draw(1 + (uint32_t)k, 4, 0, (uint32_t)(m / 3 * 3));
+            uint32_t info[8] = {X, Y, 1, 0, 4, 0, 5126, 24}, counts[1]; fwgl_begin(s[1]); fwgl_buffer(s[1], 5, (uint8_t *)v, sizeof v); fwgl_surface(s[1], 1, 0, info, 8, rgba[k], sizeof rgba[k], NULL, 0, dep[k], X * Y, st, X * Y);
+            uint32_t r = fwgl_run(s[1], W, n, 0, 5000000000ull, counts, 1); int no = 0; for (int i = 0; i < X * Y; i++) no += dep[k][i] < 1 && !rgba[k][i * 4 + 3]; if (r || no) { printf("case %d: returned %u, %d pixels lost to an equal depth\n", t, r, no); bad++; }
+        }
+        if (memcmp(rgba[0], rgba[1], sizeof rgba[0])) { printf("case %d: a discard changes equal depths\n", t); bad++; }
     }
     printf("%d cases, %d wrong\n", cases, bad);
     if (argc > 2) { /* Speed: a full screen of the mesh. */
