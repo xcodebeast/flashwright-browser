@@ -204,7 +204,26 @@ static bool lane_codec(Lane *l) {
     l->codec = c;
     return true;
 }
-static double origin(Lane *l) { return l->fmt->start_time == AV_NOPTS_VALUE ? 0 : l->fmt->start_time / (double)AV_TIME_BASE; }
+// What begins before 0 moves there, what begins later keeps its times. An MP3's start is only what its encoder put before the sound.
+static double origin(Lane *l) {
+    int64_t from = l->fmt->start_time;
+    return from == AV_NOPTS_VALUE || (from > 0 && strcmp(l->fmt->iformat->name, "mp3")) ? 0 : from / (double)AV_TIME_BASE;
+}
+// Where the clock begins: at the first sound or picture.
+static double first_time(Lane *l, int a, int v) {
+    double from = INFINITY;
+    for (int k = 0; k < 2; k++) {
+        int i = k ? v : a;
+        if (i < 0) continue;
+        AVStream *st = l->fmt->streams[i];
+        if (st->start_time == AV_NOPTS_VALUE) return 0;
+        double t = st->start_time * av_q2d(st->time_base) - origin(l);
+        // Opus begins with a run-up that isn't heard.
+        if (st->codecpar->codec_id == AV_CODEC_ID_OPUS) t -= st->codecpar->initial_padding / 48000.0;
+        if (t < from) from = t;
+    }
+    return from > 0 && from < INFINITY ? from : 0;
+}
 static double seconds(Lane *l, int64_t ts) {
     if (l->s->feed) return (ts - l->shift) / 1e6;
     return ts * av_q2d(l->fmt->streams[l->stream]->time_base) - origin(l);
@@ -385,7 +404,7 @@ static void do_pcm(Lane *l, Job *j) {
     if (gap > j->count) gap = j->count;
     size_t have = l->placed ? l->fifo_len : 0;
     if (have > j->count - gap) have = j->count - gap;
-    if (!have) gap = 0;
+    if (!have && !more) gap = 0;
     out_u32(&o, j->rate); out_u32(&o, ch); out_u32(&o, gap + have); out_u8(&o, !more);
     memset(out_room(&o, gap * ch * sizeof(float)), 0, gap * ch * sizeof(float));
     if (have) { out_bytes(&o, l->fifo + l->fifo_at * ch, have * ch * sizeof(float)); fifo_drop(l, have); }
@@ -561,6 +580,9 @@ static void do_info(Lane *l) {
         double whole = l->fmt->bit_rate, sound = p ? p->bit_rate : 0; // containers often leave out a stream's own rate
         if (p && !sound) sound = whole / 2 < 96000 ? whole / 2 : 96000;
         out_f64(&o, !p ? 0 : v < 0 || sound >= whole ? 1 : sound / whole);
+        double from = first_time(l, a, v);
+        out_f64(&o, from);
+        out_f64(&o, strncmp(l->fmt->iformat->name, "mov", 3) ? 0 : from); // its duration goes from the first to the last
     }
     out_send(l->s->owner->port, &o);
 }
