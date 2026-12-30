@@ -4,17 +4,38 @@
 namespace raster
 
 /// Adds the edges of `p` under `m`. False when a point isn't finite. Shapes too large for 16.16 get exact edges.
-fn Scan.snapped(mut s: Scan, p: Path, m: base.Affine) -> bool {
+fn Scan.snapped(mut s: Scan, p: Path, m: base.Affine, rule: FillRule) -> bool {
     let o = base.Point { x: s.x.to_f32(), y: s.y.to_f32() }
     for q in p.pts {
         let t = m.apply(q.x, q.y)
         if !((t.x - o.x).abs() < 1.0e6 && (t.y - o.y).abs() < 1.0e6) { return s.path(p, m, FLAT) }
     }
+    let box = Box { x0: 1.0e9, y0: 1.0e9, x1: -1.0e9, y1: -1.0e9 }
+    for q in p.pts {
+        let t = m.apply(q.x, q.y)
+        box = Box { x0: min32(box.x0, t.x - o.x), y0: min32(box.y0, t.y - o.y), x1: max32(box.x1, t.x - o.x), y1: max32(box.y1, t.y - o.y) }
+    }
+    s.rimmed = !s.fine && box.x1 - box.x0 < 16384.0 && box.y1 - box.y0 < 16384.0
+    if s.rimmed {
+        s.convex = bulges(p)
+        s.rims.clear()
+        s.cells.clear()
+        s.cell = 0
+        if !s.edges_of(p, m, o) { return false }
+        let (x0, y0, x1, y1) = (box.x0.floor().to_i64(), box.y0.floor().to_i64(), box.x1.ceil().to_i64(), box.y1.ceil().to_i64())
+        if s.convex { s.walk_convex(x0, y0, x1, y1); return true }
+        if s.walk_crossed(x0, y0, x1, y1, rule, p.pts.len()) { return true }
+        s.rimmed = false
+    }
+    s.edges_of(p, m, o)
+}
+
+priv fn Scan.edges_of(mut s: Scan, p: Path, m: base.Affine, o: base.Point) -> bool {
     let at: u64 = 0
     let start = base.Point { x: 0.0, y: 0.0 }
     let pen = start
     for v in p.verbs {
-        if s.segs.len() > 1000000 { return false }
+        if s.segs.len() > 1000000 || s.rims.len() > 1000000 { return false }
         let n: u64 = match v { .Close => 0, .Move | .Line => 1, .Quad => 2, .Cubic => 3 }
         if at + n > p.pts.len() { return false }
         let q: [base.Point; 3] = [start, start, start]
@@ -51,6 +72,7 @@ priv fn Scan.piece(mut s: Scan, x0: i64, y0: i64, x1: i64, y1: i64, up: bool) {
 }
 
 priv fn Scan.straight(mut s: Scan, a: base.Point, b: base.Point) {
+    if s.rimmed { s.rim_line(a, b); return }
     let y0 = quarter(units(a.y) << 8)
     let y1 = quarter(units(b.y) << 8)
     if y0 != y1 { s.piece(units(a.x) << 8, y0, units(b.x) << 8, y1, false) }
@@ -100,7 +122,7 @@ priv fn toward(a: base.Point, b: base.Point, t: f32) -> base.Point { base.Point 
 
 /// A parabola, cut where it turns back.
 priv fn Scan.bend(mut s: Scan, a: base.Point, b: base.Point, c: base.Point) {
-    if s.misses(min32(a.x, min32(b.x, c.x)), max32(a.x, max32(b.x, c.x)), min32(a.y, min32(b.y, c.y)), max32(a.y, max32(b.y, c.y))) {
+    if !s.convex && s.misses(min32(a.x, min32(b.x, c.x)), max32(a.x, max32(b.x, c.x)), min32(a.y, min32(b.y, c.y)), max32(a.y, max32(b.y, c.y))) {
         s.straight(a, c)
         return
     }
@@ -136,6 +158,11 @@ priv fn Scan.bend_down(mut s: Scan, a: base.Point, b: base.Point, c: base.Point)
     let x = x0 << 8
     let y = quarter(y0 << 8)
     let end = quarter(y2 << 8)
+    if s.rimmed {
+        let d2 = Two { x: ax >> (shift - 1) >> 2, y: ay >> (shift - 1) >> 2 }
+        s.rim_curve(Rim { count: 1i64 << shift, shift: shift - 1, at: Two { x, y }, d1: Two { x: dx, y: dy }, d2, last: Two { x: x2 << 8, y: end }, up })
+        return
+    }
     let sx = x
     let sy = y
     let n = 1i64 << shift
@@ -169,7 +196,7 @@ priv fn Scan.curve(mut s: Scan, a: base.Point, b: base.Point, c: base.Point, d: 
     let hx = max32(max32(a.x, b.x), max32(c.x, d.x))
     let ly = min32(min32(a.y, b.y), min32(c.y, d.y))
     let hy = max32(max32(a.y, b.y), max32(c.y, d.y))
-    if s.misses(lx, hx, ly, hy) { s.straight(a, d); return }
+    if !s.convex && s.misses(lx, hx, ly, hy) { s.straight(a, d); return }
     if corner(a, b, c, d) is .Some(q) {
         let far = 0.04289322 * ((a.x - 2.0 * q.x + d.x) * (a.x - 2.0 * q.x + d.x) + (a.y - 2.0 * q.y + d.y) * (a.y - 2.0 * q.y + d.y)).sqrt()
         let n: u32 = 0
@@ -243,6 +270,10 @@ priv fn Scan.curve_down(mut s: Scan, a: base.Point, b: base.Point, c: base.Point
     let px = x[0] << 8
     let py = quarter(y[0] << 8)
     let end = quarter(y[3] << 8)
+    if s.rimmed {
+        s.rim_curve(Rim { count: 0 - (1i64 << shift), shift, down, at: Two { x: px, y: py }, d1: Two { x: i[0], y: j[0] }, d2: Two { x: i[1], y: j[1] }, d3: Two { x: i[2], y: j[2] }, last: Two { x: x[3] << 8, y: end }, up })
+        return
+    }
     let sy = py
     let n = 1i64 << shift
     for k in 1..=n {
