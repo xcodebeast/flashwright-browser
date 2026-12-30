@@ -16,7 +16,7 @@ priv struct Spot { property: str, at: u64 }
 /// Every installed face for one language, best first.
 priv struct Order { lang: str, faces: Vec<u32> }
 
-priv struct Rank { entry: u32, strong: u64, weak: u64, off: f32, revision: u32 }
+priv struct Rank { entry: u32, strong: u64, other: bool, weak: u64, off: f32, revision: u32 }
 
 priv const FAR: u64 = 0xFFFF_FFFF
 
@@ -225,16 +225,24 @@ fn FontDb.stand_in(mut db: FontDb, folded: str) -> str {
 }
 
 fn FontDb.accepted(db: FontDb, name: str) -> str {
-    let wishes = substitutes(db.rules, name, "en")
+    let asked = requested(db.rules, name, "en")
+    let wishes = std.mem.take(mut asked[0].values)
     let at: Option<u64> = .None
     for i in 0..wishes.len() {
         if !db.by_family.contains_str(wishes[i].text) { continue }
         if wishes[i].strong { at = .Some(i); break }
         if at.is_none() { at = .Some(i) }
     }
-    let .Some(i) = at else { return "" }
+    // For these Skia takes whatever fontconfig finds best.
+    let any = name == "sans" || name == "serif" || name == "monospace"
+    let .Some(i) = at else {
+        if !any { return "" }
+        let kind = if property_at(asked, "genericfamily") is .Some(k) && !asked[k].values.is_empty() { asked[k].values[0].text.clone() } else { "" }
+        let ranks = db.ranked(wishes, kind)
+        return if ranks.is_empty() { "" } else { fold_name(db.entries[ranks[0].entry.to_u64()].info.families[0]) }
+    }
     let found = wishes[i].text.clone()
-    if name == "sans" || name == "serif" || name == "monospace" { return found }
+    if any { return found }
     let .Some(entries) = db.by_family.get_view_str(found) else { return "" }
     let class = metric_class(name)
     for family in db.entries[entries[0].to_u64()].info.families {
@@ -260,38 +268,7 @@ fn FontDb.order_for(mut db: FontDb, lang: str) -> u64 {
     // Pages without a language have that of the browser.
     let tag = if lang.is_empty() { "en-us" } else { fold_name(lang) }
     for i in 0..db.orders.len() { if db.orders[i].lang == tag { return i } }
-    let strong: Map<str, u64> = Map.new()
-    let weak: Map<str, u64> = Map.new()
-    let wishes = substitutes(db.rules, "", tag)
-    for i in 0..wishes.len() {
-        let name = wishes[i].text
-        if wishes[i].strong { if !strong.contains_str(name) { strong.insert(name.clone(), i) } }
-        else if !weak.contains_str(name) { weak.insert(name.clone(), i) }
-    }
-    let ranks: Vec<Rank> = []
-    for i in 0..db.entries.len() {
-        if db.files[db.entries[i].file.to_u64()].web { continue }
-        let info = db.entries[i].info
-        let r = Rank { entry: i.to_u32(), strong: FAR, weak: FAR, off: 0.0, revision: info.revision }
-        for family in info.families {
-            let f = fold_name(family)
-            r.strong = std.num.min(r.strong, strong.lookup_str(f) ?? FAR)
-            r.weak = std.num.min(r.weak, weak.lookup_str(f) ?? FAR)
-        }
-        // Symbol fonts last, then upright before slanted, then by weight, then by width.
-        if info.symbol { r.off += 1000000.0 }
-        if info.slant != .Normal { r.off += 100000.0 }
-        r.off += std.f32.max(0.0, system_weight_rank(400.0, info.weight_min, info.weight_max)) * 100.0
-        r.off += std.f32.min(99.0, css_stretch_rank(100.0, info.stretch_min, info.stretch_max) / 20.0)
-        ranks.push(move r)
-    }
-    ranks.sort_by { a, b =>
-        if a.strong != b.strong { a.strong.cmp(b.strong) }
-        else if a.weak != b.weak { a.weak.cmp(b.weak) }
-        else if a.off != b.off { if a.off < b.off { .Less } else { .Greater } }
-        else if a.revision != b.revision { b.revision.cmp(a.revision) }
-        else { a.entry.cmp(b.entry) }
-    }
+    let ranks = db.ranked(substitutes(db.rules, "", tag), "")
     let faces: Vec<u32> = []
     // The best font for the language comes right after the strong families.
     let sample = letter_of(tag)
@@ -312,6 +289,55 @@ fn FontDb.order_for(mut db: FontDb, lang: str) -> u64 {
     }
     db.orders.push(Order { lang: move tag, faces: move faces })
     db.orders.len() - 1
+}
+
+/// The kind of a font, which fontconfig 2.17 and later read from its name.
+priv fn kind_of(families: Vec<str>) -> str {
+    for f in families {
+        let name = fold_name(f)
+        if name.contains("mono") { return "monospace" }
+        if name.contains("sans") { return "sans-serif" }
+        if name.contains("serif") { return "serif" }
+    }
+    ""
+}
+
+/// The installed faces, those of the wished families first, then those of a kind if one is asked for.
+priv fn FontDb.ranked(db: FontDb, wishes: Vec<FamilyWish>, kind: str) -> Vec<Rank> {
+    let strong: Map<str, u64> = Map.new()
+    let weak: Map<str, u64> = Map.new()
+    for i in 0..wishes.len() {
+        let name = wishes[i].text
+        if wishes[i].strong { if !strong.contains_str(name) { strong.insert(name.clone(), i) } }
+        else if !weak.contains_str(name) { weak.insert(name.clone(), i) }
+    }
+    let ranks: Vec<Rank> = []
+    for i in 0..db.entries.len() {
+        if db.files[db.entries[i].file.to_u64()].web { continue }
+        let info = db.entries[i].info
+        let r = Rank { entry: i.to_u32(), strong: FAR, other: !kind.is_empty() && kind_of(info.families) != kind, weak: FAR, off: 0.0, revision: info.revision }
+        for family in info.families {
+            let f = fold_name(family)
+            r.strong = std.num.min(r.strong, strong.lookup_str(f) ?? FAR)
+            r.weak = std.num.min(r.weak, weak.lookup_str(f) ?? FAR)
+        }
+        // Symbol fonts last, before them those not made for a size of 12, then upright before slanted, then by weight, then by width.
+        if info.symbol { r.off += 1000000.0 }
+        for a in info.axes { if a.tag == 0x6F70737A && (a.min > 12.0 || a.max < 12.0) { r.off += 500000.0 } }
+        if info.slant != .Normal { r.off += 100000.0 }
+        r.off += std.f32.max(0.0, system_weight_rank(400.0, info.weight_min, info.weight_max)) * 100.0
+        r.off += std.f32.min(99.0, css_stretch_rank(100.0, info.stretch_min, info.stretch_max) / 20.0)
+        ranks.push(move r)
+    }
+    ranks.sort_by { a, b =>
+        if a.strong != b.strong { a.strong.cmp(b.strong) }
+        else if a.other != b.other { if b.other { .Less } else { .Greater } }
+        else if a.weak != b.weak { a.weak.cmp(b.weak) }
+        else if a.off != b.off { if a.off < b.off { .Less } else { .Greater } }
+        else if a.revision != b.revision { b.revision.cmp(a.revision) }
+        else { a.entry.cmp(b.entry) }
+    }
+    ranks
 }
 
 /// A letter that a font for this language has and others don't.
