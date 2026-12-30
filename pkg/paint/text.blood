@@ -590,8 +590,8 @@ priv fn underline(mut p: Painter, mut db: fonts.FontDb, v: View, run: fonts.Run,
     match d.d.style {
         .Double => band.1 += px + 1.0
         .Dotted | .Dashed => {
-            let whole = std.f32.floor(px + 0.5)
-            let mid = std.f32.floor(top * v.scale + max2(px / 2.0, 0.5)) - y * v.scale
+            let (at, whole) = dash_middle(top * v.scale,px)
+            let mid = std.f32.floor(at) - y * v.scale
             band = (mid - whole / 2.0, mid + whole / 2.0)
         }
         .Wavy => {
@@ -620,10 +620,6 @@ priv fn underline(mut p: Painter, mut db: fonts.FontDb, v: View, run: fonts.Run,
     }
 }
 
-priv fn wave_center(top: f32, height: f32, side: f32) -> f32 {
-    if side > 0.0 { top + height + 1.5 } else if side < 0.0 { top - height - 0.5 } else { top + 0.5 }
-}
-
 /// A propagated strike uses the decorating font's ascent even where
 /// the text below it changes size. The fragment still supplies the top.
 priv fn strike_top(top:f32,ascent:f32,thickness:f32,scale:f32) -> f32 {
@@ -631,24 +627,22 @@ priv fn strike_top(top:f32,ascent:f32,thickness:f32,scale:f32) -> f32 {
     std.f32.floor(top*scale+0.5)/scale + ascent*2.0/3.0 - thickness/2.0
 }
 
-/// Small square dots have a fixed period. Distributing fractional gaps
-/// makes them progressively blurrier towards the end of a long line.
-priv fn decoration_gap(width:f32,dash:f32,nominal:f32,square:bool) -> f32 {
-    if square { nominal } else { best_gap(width,dash,nominal,false) }
-}
+/// Solid lines start on the nearest pixel.
+priv fn decoration_top(y:f32,scale:f32) -> f32 { std.f32.floor(y*scale+0.5)/scale }
 
-/// Stroke-pattern underlines truncate their starting device point;
-/// solid fills, overlines and strikes snap to the nearest pixel instead.
-priv fn decoration_top(y:f32,scale:f32,style:css.LineStyle,side:f32) -> f32 {
-    let bias:f32 = if side > 0.0 && (style is .Dotted | .Dashed) { 0.0 } else { 0.5 }
-    std.f32.floor(y*scale+bias)/scale
+/// The middle of a dashed or dotted line, and what its dashes are measured by, in device pixels.
+/// Its real thickness goes around a whole or a half pixel.
+priv fn dash_middle(y:f32,t:f32) -> (f32,f32) {
+    let unit = max2(std.f32.floor(t+0.5),1.0)
+    let mid = std.f32.floor(y+max2(t/2.0,0.5))
+    (if unit % 2.0 == 1.0 { mid+0.5 } else { mid },unit)
 }
 
 /// One decoration line with its top at `y`. `side` is the direction a second line goes.
 priv fn deco_line(mut p: Painter, v: View, d: DecoLine, x: f32, y: f32, w: f32, t: f32, color: base.Color, side: f32) {
     if color.a == 0 || w <= 0.0 { return }
     let h = line_height_px(t, v.scale)
-    let top = decoration_top(y,v.scale,d.d.style,side)
+    let top = decoration_top(y,v.scale)
     match d.d.style {
         .Solid => p.c.fill_rect(rect(x, top, w, h), color)
         .Double => {
@@ -657,21 +651,21 @@ priv fn deco_line(mut p: Painter, v: View, d: DecoLine, x: f32, y: f32, w: f32, 
             p.c.fill_rect(rect(x, if side == 0.0 { top + h + 1.0 / v.scale } else { far }, w, h), color)
         }
         .Dotted | .Dashed => {
-            let unit = max2(std.f32.floor(t * v.scale + 0.5), 1.0) / v.scale
+            let (mid, whole) = dash_middle(y * v.scale,t * v.scale)
+            let center = mid / v.scale
+            let unit = whole / v.scale
             let dotted = d.d.style is .Dotted
-            let size = if dotted { (unit, unit) } else if unit * v.scale >= 3.0 { (unit * 2.0, unit) } else { (unit * 3.0, unit * 2.0) }
+            let round = dotted && whole > 3.0
             let left = std.f32.floor(x*v.scale)/v.scale
-            let width = std.f32.floor(w*v.scale)/v.scale
-            let round = dotted && unit*v.scale > 3.0
-            let gap = decoration_gap(width,size.0,size.1,dotted && !round)
+            let width = std.f32.floor((x+w)*v.scale)/v.scale - left
+            let size = if round { (unit, if width < 2.0 * unit { width } else { best_gap(width,unit,unit,false) }) }
+                else { dash_pattern(width,dash_sizes(unit,dotted,v.scale),dotted,false) ?? (width,0.0) }
             let q = raster.Path.new()
-            let step = size.0 + gap
+            let step = size.0 + size.1
             let at = max2(std.f32.floor((p.cull.x - left) / step), 0.0) * step
-            let center = top + h / 2.0
-            let thickness = if dotted { t } else { h }
             while q.pts.len() < 500_000 && at+step > at && at < width && at < p.cull.right() - left && step > 0.0 {
-                if round { add_ellipse(mut q, left + at + t / 2.0, center, t / 2.0, t / 2.0) }
-                else { q.rect(rect(left + at, center - thickness / 2.0, min2(size.0, width - at), thickness)) }
+                if round { add_ellipse(mut q, left + at + unit / 2.0, center, t / 2.0, t / 2.0) }
+                else { q.rect(rect(left + at, center - t / 2.0, min2(size.0, width - at), t)) }
                 at += step
             }
             p.c.fill(q, .NonZero, .Solid(color), .SrcOver)
@@ -679,7 +673,7 @@ priv fn deco_line(mut p: Painter, v: View, d: DecoLine, x: f32, y: f32, w: f32, 
         .Wavy => {
             let wave = (1.0 + 2.0 * std.f32.floor(2.0 * t * v.scale + 1.0)) / v.scale
             let cp = (0.5 + std.f32.floor(3.0 * t * v.scale + 1.0)) / v.scale
-            let mid = wave_center(top,h,side)
+            let mid = y + side * (t + 1.0 / v.scale) + 0.5 / v.scale
             let q = raster.Path.new()
             let at = x + max2(std.f32.floor((p.cull.x - x) / wave) - 1.0, 0.0) * wave
             q.move_to(at, mid)
