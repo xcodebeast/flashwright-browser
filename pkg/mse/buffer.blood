@@ -1,0 +1,232 @@
+/// One `SourceBuffer`: its parser and the coded frame processing of the specification, as Chromium does it.
+namespace mse
+
+/// One kind of a source buffer: sound or pictures.
+pub struct Line {
+    pub lane: Lane
+    pub video: bool
+    track: u32 = 0
+    config: u32 = 0
+    /// It waits for a picture that stands alone.
+    waits: bool = true
+    last_dts: Option<i64> = .None
+    last_dur: i64 = 0
+}
+
+/// What the decoder has to be told, in this order.
+pub enum Told {
+    Config { video: bool, number: u32, track: Track }
+    Drop { video: bool, ids: Vec<u32> }
+    Keep { video: bool, piece: Piece, data: Vec<u8> }
+}
+
+pub struct Buffer {
+    pub parser: Parser
+    pub sequence: bool = false
+    pub offset: i64 = 0
+    pub window_from: i64 = 0
+    pub window_to: i64 = i64.MAX
+    pub lines: Vec<Line> = []
+    /// An initialization segment has come.
+    pub started: bool = false
+    pub told: Vec<Told> = []
+    /// `Init` durations nobody has looked at.
+    pub lasts: Vec<Option<i64>> = []
+    group_start: Option<i64> = .None
+    group_end: i64 = 0
+    /// The next packet begins a coded frame group.
+    fresh: bool = true
+}
+
+/// Chromium's limits, in bytes.
+pub const SOUND_ROOM: u64 = 12 * 1024 * 1024
+pub const PICTURE_ROOM: u64 = 150 * 1024 * 1024
+
+pub fn Buffer.new(kind: Container, move codecs: Vec<Codec>) -> Buffer {
+    let b = Buffer { parser: Parser { kind, expect: move codecs } }
+    b.sequence = kind.untimed()
+    b
+}
+/// `changeType`: what is buffered stays.
+pub fn Buffer.change(mut b: Buffer, kind: Container, move codecs: Vec<Codec>) {
+    b.parser = Parser { kind, expect: move codecs }
+    b.started = false
+    b.break_off()
+    if kind.untimed() { b.set_sequence(true) }
+}
+pub fn Buffer.set_sequence(mut b: Buffer, on: bool) {
+    if on { b.group_start = .Some(b.group_end) }
+    b.sequence = on
+}
+pub fn Buffer.set_offset(mut b: Buffer, to: i64) {
+    b.offset = to
+    if b.sequence { b.group_start = .Some(to) }
+}
+/// `abort`, and what an error does.
+pub fn Buffer.reset(mut b: Buffer) {
+    b.parser.reset()
+    if b.sequence { b.group_start = .Some(b.group_end) }
+    b.break_off()
+}
+fn Buffer.break_off(mut b: Buffer) {
+    b.fresh = true
+    for l in mut b.lines { l.waits = true; l.last_dts = .None; l.last_dur = 0 }
+}
+
+/// Take in more bytes. `ids` numbers what is kept.
+pub fn Buffer.append(mut b: Buffer, bytes: [u8], mut ids: u32) fails { Bad } {
+    let found = b.parser.push(bytes)?
+    for f in move found {
+        match move f {
+            .Init { tracks, duration } => { b.start(move tracks)?; b.lasts.push(duration) }
+            .Packets(list) => b.process(move list, mut ids)
+        }
+    }
+}
+
+fn Buffer.start(mut b: Buffer, move tracks: Vec<Track>) fails { Bad } {
+    for t in tracks {
+        if !b.parser.expect.contains(t.codec) { fail Bad { why: "${if t.codec.is_video() { "Video" } else { "Audio" }} stream codec ${t.codec.text()} doesn't match SourceBuffer codecs." } }
+    }
+    for c in b.parser.expect { if !tracks.any({ t => t.codec == c }) { fail Bad { why: "Initialization segment misses expected ${c.text()} track." } } }
+    for t in move tracks {
+        let video = t.codec.is_video()
+        let k = b.lines.find_index({ l => l.video == video }) ?? b.lines.len()
+        if k == b.lines.len() { b.lines.push(Line { video, lane: Lane { limit: if video { PICTURE_ROOM } else { SOUND_ROOM } } }) }
+        b.lines[k].track = t.id
+        b.lines[k].config += 1
+        let number = b.lines[k].config
+        b.told.push(.Config { video, number, track: move t })
+    }
+    b.started = true
+    // Packets of a new initialization segment start with one that stands alone.
+    for l in mut b.lines { l.waits = true }
+}
+
+struct Batch { list: Vec<Piece> = [], data: Vec<Vec<u8>> = [] }
+/// Hand what one line has collected to its lane.
+fn Buffer.flush(mut b: Buffer, k: u64, mut batch: Batch) {
+    if batch.list.is_empty() { return }
+    let list = std.mem.take(mut batch.list)
+    let data = std.mem.take(mut batch.data)
+    let video = b.lines[k].video
+    b.lines[k].lane.add(list.clone())
+    let gone = std.mem.take(mut b.lines[k].lane.dropped)
+    let i: u64 = 0
+    for d in move data {
+        if !gone.contains(list[i].id) { b.told.push(.Keep { video, piece: list[i], data: move d }) }
+        i += 1
+    }
+    if !gone.is_empty() { b.told.push(.Drop { video, ids: move gone }) }
+}
+
+fn Buffer.process(mut b: Buffer, move packets: Vec<Packet>, mut ids: u32) {
+    // By the time of decoding, sound first where that's the same.
+    let kinds = packets.map({ p => b.lines.find_index({ l => l.track == p.track }) ?? u64.MAX })
+    let order: Vec<u64> = []
+    for i in 0..packets.len() { if kinds[i] != u64.MAX { order.push(i) } }
+    let sound = b.lines.map({ l => !l.video })
+    order.sort_by({ (x: u64, y: u64) -> Ordering =>
+        if packets[x].dts != packets[y].dts { packets[x].dts.cmp(packets[y].dts) } else if kinds[x] != kinds[y] { if sound[kinds[x]] { .Less } else { .Greater } } else { x.cmp(y) }
+    })
+    if b.parser.kind.untimed() && !order.is_empty() {
+        // Their times count from their own beginning: what comes follows on what was there.
+        let first = packets[order[0]].dts
+        b.offset = (b.group_start ?? b.group_end) - first
+        b.group_start = .None
+    }
+    let batches: Vec<Batch> = []
+    for _ in 0..b.lines.len() { batches.push(Batch {}) }
+    for i in order {
+        let p: view Packet = packets[i]
+        let k = kinds[i]
+        let again = true
+        while again {
+            again = false
+            let pts = p.pts
+            let dts = p.dts
+            let dur = p.dur
+            if b.sequence && b.group_start is .Some(g) {
+                b.offset = g - pts
+                b.group_end = g
+                b.group_start = .None
+                b.fresh = true
+                for l in mut b.lines { l.waits = true; l.last_dts = .None }
+            }
+            pts += b.offset
+            dts += b.offset
+            if b.lines[k].last_dts is .Some(last) && (dts < last || dts - last > 2 * b.lines[k].last_dur) {
+                if b.sequence { b.group_start = .Some(b.group_end) }
+                b.break_off()
+                again = true
+                continue
+            }
+            let end = pts + dur
+            if !b.lines[k].video {
+                // Sound can be cut anywhere.
+                if pts < b.window_from && end > b.window_from { dts += b.window_from - pts; pts = b.window_from; dur = end - pts }
+                if pts < b.window_to && end > b.window_to { dur = b.window_to - pts; end = b.window_to }
+            }
+            if pts < b.window_from || end > b.window_to { b.lines[k].waits = true; continue }
+            if b.lines[k].waits {
+                if !p.key { continue }
+                b.lines[k].waits = false
+            }
+            if b.fresh {
+                b.fresh = false
+                for j in 0..b.lines.len() { b.flush(j, mut batches[j]); b.lines[j].lane.begin(pts) }
+            }
+            b.lines[k].last_dts = .Some(dts)
+            b.lines[k].last_dur = p.dur
+            b.group_end = std.num.max(b.group_end, end)
+            ids += 1
+            let n = batches[k].list.len()
+            let group = if p.key { pts } else if n > 0 { batches[k].list[n - 1].group } else { b.lines[k].lane.newest_group() }
+            batches[k].list.push(Piece { id: ids, pts, dts, dur, key: p.key, config: b.lines[k].config, size: p.data.len(), group })
+            batches[k].data.push(p.data.clone())
+        }
+    }
+    for j in 0..b.lines.len() { b.flush(j, mut batches[j]) }
+    if b.parser.kind.untimed() { b.offset = b.group_end }
+}
+fn Lane.newest_group(l: Lane) -> i64 {
+    let r = l.at ?? return 0
+    let n = l.ranges[r].list.len()
+    if n > 0 { l.ranges[r].list[n - 1].group } else { 0 }
+}
+
+/// `buffered`: where every line has something. `ended`: the shorter ones count as going on up to the end.
+pub fn Buffer.spans(b: Buffer, ended: bool) -> Vec<(i64, i64)> { meet(b.lines.map({ l => l.lane.spans() }), ended) }
+pub fn meet(move lists: Vec<Vec<(i64, i64)>>, ended: bool) -> Vec<(i64, i64)> {
+    if lists.is_empty() { return [] }
+    let end: i64 = 0
+    for l in lists { if l.len() > 0 { end = std.num.max(end, l[l.len() - 1].1) } }
+    let out: Vec<(i64, i64)> = [(0, end)]
+    for l in mut lists {
+        let n = l.len()
+        if ended && n > 0 { l[n - 1].1 = end }
+        let both: Vec<(i64, i64)> = []
+        for a in out { for x in l {
+            let from = std.num.max(a.0, x.0)
+            let to = std.num.min(a.1, x.1)
+            if from < to { both.push((from, to)) }
+        } }
+        out = move both
+    }
+    move out
+}
+pub fn Buffer.remove(mut b: Buffer, from: i64, to: i64, whole: i64) {
+    for i in 0..b.lines.len() { b.lines[i].lane.remove(from, to, whole); b.tell_dropped(i) }
+}
+/// Whether `more` bytes have room while `now` plays, after making some.
+pub fn Buffer.make_room(mut b: Buffer, more: u64, now: i64) -> bool {
+    let enough = true
+    for i in 0..b.lines.len() { if !b.lines[i].lane.make_room(more, now) { enough = false }; b.tell_dropped(i) }
+    enough
+}
+fn Buffer.tell_dropped(mut b: Buffer, i: u64) {
+    let gone = std.mem.take(mut b.lines[i].lane.dropped)
+    if !gone.is_empty() { b.told.push(.Drop { video: b.lines[i].video, ids: move gone }) }
+}
+/// The highest time a kept picture or sound begins at.
+pub fn Buffer.highest(b: Buffer) -> i64 { let t: i64 = 0; for l in b.lines { t = std.num.max(t, l.lane.highest()) }; t }

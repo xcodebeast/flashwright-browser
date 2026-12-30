@@ -1,0 +1,90 @@
+/// `MediaSource.isTypeSupported`, as Chromium answers.
+namespace mse
+
+/// What a type stands for, or nothing when it isn't supported. `video/mp2t` may leave its codecs out, but not to add a buffer.
+pub fn parse_type(text: str) -> Option<(Container, Vec<Codec>)> {
+    let semi = text.find(";") ?? text.len()
+    let kind = text[..semi].trim().lower()
+    let list = codecs_of(text[semi..])
+    let container: Container = match kind {
+        "video/mp4" | "audio/mp4" => .Mp4, "video/webm" | "audio/webm" => .Webm, "audio/mpeg" => .Mp3, "audio/aac" => .Adts, "video/mp2t" => .Ts
+        _ => return .None
+    }
+    if container is .Mp3 | .Adts { return if list.is_empty() { .Some((container, [if container is .Mp3 { .Mp3 } else { .Aac }])) } else { .None } }
+    if list.is_empty() { return if container is .Ts { .Some((container, [])) } else { .None } }
+    let out: Vec<Codec> = []
+    for item in list.split(",") {
+        let c = codec_of(item.trim(), container)?
+        if c.is_video() && kind.starts_with("audio/") { return .None }
+        if !out.contains(c) { out.push(c) }
+    }
+    .Some((container, move out))
+}
+
+priv fn codec_of(c: str, k: Container) -> Option<Codec> {
+    let p = c.split(".")
+    let family: view str = p[0]
+    let mp4 = k is .Mp4
+    match family {
+        "avc1" | "avc3" if k is .Mp4 | .Ts => if p.len() == 2 && avc_ok(p[1]) { .Some(.H264) } else { .None }
+        "vp8" if k is .Webm => if p.len() == 1 { .Some(.Vp8) } else { .None }
+        "vp9" if k is .Webm => if p.len() == 1 { .Some(.Vp9) } else { .None }
+        "vp09" if k is .Mp4 | .Webm => if vp9_ok(p) { .Some(.Vp9) } else { .None }
+        "av01" if k is .Mp4 | .Webm => if av1_ok(p) { .Some(.Av1) } else { .None }
+        "mp4a" if k is .Mp4 => if c is "mp4a.67" | "mp4a.40.2" | "mp4a.40.02" | "mp4a.40.5" | "mp4a.40.05" | "mp4a.40.29" { .Some(.Aac) } else { .None }
+        "mp4a" if k is .Ts => if c is "mp4a.67" | "mp4a.40.2" | "mp4a.40.02" | "mp4a.40.5" | "mp4a.40.05" | "mp4a.40.29" { .Some(.Aac) } else if c is "mp4a.69" | "mp4a.6B" { .Some(.Mp3) } else { .None }
+        "mp3" if k is .Ts => if p.len() == 1 { .Some(.Mp3) } else { .None }
+        "opus" | "Opus" => if p.len() == 1 && (mp4 || k is .Webm) { .Some(.Opus) } else { .None }
+        "flac" | "fLaC" => if p.len() == 1 && mp4 { .Some(.Flac) } else { .None }
+        "vorbis" => if p.len() == 1 && k is .Webm { .Some(.Vorbis) } else { .None }
+        _ => .None
+    }
+}
+priv fn hexes(s: str) -> Option<u32> {
+    let v: u32 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let d = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None }
+        v = v << 4 | d.to_u32()
+    }
+    .Some(v)
+}
+/// Six digits of profile, constraints and level. Whether the level exists is not asked.
+priv fn avc_ok(s: str) -> bool {
+    if s.len() != 6 { return false }
+    let v = hexes(s) ?? return false
+    (v >> 16) is 0x42 | 0x4D | 0x58 | 0x64 | 0x6E | 0x7A | 0xF4
+}
+priv fn number(s: str, digits: u64) -> Option<u32> {
+    if s.len() != digits { return .None }
+    let v = (try std.num.parse_u64(s)).ok()?
+    .Some(v.to_u32())
+}
+priv fn vp9_ok(p: [str]) -> bool {
+    if p.len() < 4 || p.len() > 9 { return false }
+    for i in 1..p.len() { if number(p[i], 2) is .None { return false } }
+    let profile = number(p[1], 2) ?? 9
+    let level = number(p[2], 2) ?? 0
+    let depth = number(p[3], 2) ?? 0
+    profile <= 3 && level is 10 | 11 | 20 | 21 | 30 | 31 | 40 | 41 | 50 | 51 | 52 | 60 | 61 | 62 && depth is 8 | 10 | 12
+}
+priv fn av1_ok(p: [str]) -> bool {
+    if p.len() < 4 { return false }
+    let profile = number(p[1], 1) ?? return false
+    let tier: view str = p[2]
+    if profile > 2 || tier.len() != 3 || !(tier.byte(2) is 'M' | 'H') { return false }
+    let level = number(tier[..2], 2) ?? return false
+    level <= 31 && number(p[3], 2) is .Some(8 | 10 | 12)
+}
+
+/// The value of `codecs` among a type's parameters.
+priv fn codecs_of(params: str) -> str {
+    let at = params.lower().find("codecs=") ?? return ""
+    let v = params[at + 7..].trim()
+    if v.starts_with("\"") {
+        let rest = v[1..]
+        return own(rest[..rest.find("\"") ?? rest.len()].trim())
+    }
+    own(v[..v.find(";") ?? v.len()].trim())
+}
+priv fn own(s: str) -> str { let o = ""; o.push(s); o }

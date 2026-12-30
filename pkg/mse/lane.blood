@@ -1,0 +1,215 @@
+/// What is buffered of one kind, as Chromium's `SourceBufferStream` keeps it.
+namespace mse
+
+/// A packet that is kept; its bytes are with the decoder.
+@derive(Copy)
+pub struct Piece {
+    pub id: u32
+    pub pts: i64
+    pub dts: i64
+    pub dur: i64
+    pub key: bool
+    /// Which of the configurations it needs.
+    pub config: u32
+    pub size: u64
+    /// When the picture shows on which it and all up to the next such picture depend.
+    pub group: i64
+}
+/// Pieces in the order of decoding, without a gap between them.
+pub struct Range { from: i64, list: Vec<Piece> }
+
+/// What Chromium counts for a packet besides its bytes.
+priv const OVERHEAD: u64 = 104
+
+fn Range.last_group(r: Range) -> u64 {
+    let i = r.list.len()
+    while i > 0 { i -= 1; if r.list[i].key { return i } }
+    0
+}
+/// When the last picture begins, and when it's over.
+fn Range.last(r: Range) -> (i64, i64) {
+    let best = r.from
+    let end = r.from
+    for i in r.last_group()..r.list.len() { if r.list[i].pts >= best { best = r.list[i].pts; end = r.list[i].pts + std.num.max(r.list[i].dur, 1) } }
+    (best, end)
+}
+/// The first key piece that shows at `t` or later.
+fn Range.key_from(r: Range, t: i64) -> u64 {
+    for i in 0..r.list.len() { if r.list[i].key && r.list[i].pts >= t { return i } }
+    r.list.len()
+}
+
+pub struct Lane {
+    pub ranges: Vec<Range> = []
+    /// Packets that are gone since somebody looked.
+    pub dropped: Vec<u32> = []
+    pub limit: u64
+    pub used: u64 = 0
+    /// Where the pieces of this coded frame group go. Nothing: into a range of their own.
+    priv at: Option<u64> = .None
+    /// When a group begins that has no piece yet.
+    priv start: Option<i64> = .None
+    /// The latest piece of the group so far.
+    priv high: Option<i64> = .None
+    priv last_dts: Option<i64> = .None
+    /// The longest step from one piece to the next.
+    priv step: i64 = 0
+}
+
+/// How large a gap still counts as none.
+fn Lane.fudge(l: Lane) -> i64 { 2 * if l.step > 0 { l.step } else { 125_000 } }
+fn Lane.belongs(l: Lane, i: u64, t: i64) -> bool {
+    let last = l.ranges[i].last().0
+    l.ranges[i].from <= t && t <= last + l.fudge()
+}
+
+/// Pieces that come now don't follow on those before.
+pub fn Lane.begin(mut l: Lane, pts: i64) {
+    l.start = .Some(pts)
+    l.high = .None
+    l.last_dts = .None
+    l.at = .None
+    for i in 0..l.ranges.len() { if l.belongs(i, pts) { l.at = .Some(i) } }
+}
+
+pub fn Lane.add(mut l: Lane, move list: Vec<Piece>) {
+    if list.is_empty() { return }
+    for p in list {
+        l.step = std.num.max(l.step, p.dur)
+        if l.last_dts is .Some(d) { l.step = std.num.max(l.step, p.dts - d) }
+        l.last_dts = .Some(p.dts)
+    }
+    let (from, to) = (list[0].pts, list[0].pts + list[0].dur)
+    let high = from
+    for p in list { from = std.num.min(from, p.pts); to = std.num.max(to, p.pts + p.dur); high = std.num.max(high, p.pts) }
+    if l.start is .Some(s) && from < s { l.begin(from) }
+    // What the group has shown so far stays, also when it's a step further than the next piece.
+    let cut = if l.high is .Some(h) { std.num.min(h + 1, from) } else { from }
+    l.clear(cut, to, l.high)
+    for p in list { l.used += p.size + OVERHEAD }
+    let start = l.start
+    l.start = .None
+    l.high = .Some(if l.high is .Some(h) { std.num.max(h, high) } else { high })
+    let i: u64 = 0
+    if l.at is .Some(k) {
+        i = k
+        l.ranges[i].list.append_move(move list)
+    } else {
+        // A group that was interrupted goes on with a picture that stands alone.
+        let first: u64 = 0
+        if start is .None {
+            first = list.find_index({ p => p.key }) ?? list.len()
+            for p in list[..first] { l.dropped.push(p.id); l.used -= p.size + OVERHEAD }
+            if first == list.len() { return }
+        }
+        let rest = list[first..].to_vec()
+        let from = if start is .Some(s) { std.num.min(s, rest[0].pts) } else { rest[0].pts }
+        while i < l.ranges.len() && l.ranges[i].from <= from { i += 1 }
+        let _ = try l.ranges.insert(i, Range { from, list: move rest })
+        l.at = .Some(i)
+    }
+    if i + 1 < l.ranges.len() && l.ranges[i + 1].from <= l.ranges[i].last().0 + l.fudge() {
+        let next = l.ranges.remove(i + 1) catch { NotFound {} => return }
+        l.ranges[i].list.append_move(move next.list)
+    }
+}
+
+/// Take out what shows from `from` on and before `to`, and what can't be decoded without it. `after`: only what is later than this.
+fn Lane.clear(mut l: Lane, from: i64, to: i64, after: Option<i64>) {
+    let i: u64 = 0
+    while i < l.ranges.len() {
+        if l.ranges[i].from >= to || l.ranges[i].last().1 <= from { i += 1; continue }
+        // The part behind it stays, from the first picture that stands alone.
+        let k = l.ranges[i].key_from(to)
+        if k < l.ranges[i].list.len() && k > 0 {
+            let tail = l.ranges[i].list[k..].to_vec()
+            l.ranges[i].list.truncate(k)
+            let start = std.num.max(to, l.ranges[i].from)
+            if l.at == .Some(i) && l.high is .Some(h) && h >= tail[0].pts { l.at = .Some(i + 1) } else if l.at is .Some(a) && a > i { l.at = .Some(a + 1) }
+            let _ = try l.ranges.insert(i + 1, Range { from: std.num.min(start, tail[0].pts), list: move tail })
+        } else if k == 0 { i += 1; continue }
+        // In the order of decoding, everything from the first piece that is hit.
+        let n = l.ranges[i].list.len()
+        let hit = n
+        for j in 0..n {
+            let t = l.ranges[i].list[j].pts
+            if t >= from && t < to && (after is .None || t > (after ?? 0)) { hit = j; break }
+        }
+        for p in l.ranges[i].list[hit..] { l.dropped.push(p.id); l.used -= p.size + OVERHEAD }
+        l.ranges[i].list.truncate(hit)
+        if hit > 0 { i += 1; continue }
+        let _ = try l.ranges.remove(i)
+        if l.at is .Some(a) { l.at = if a == i { .None } else if a > i { .Some(a - 1) } else { .Some(a) } }
+    }
+}
+
+/// `SourceBuffer.remove`. `whole`: the duration, up to which it goes when no picture that stands alone comes after `to`.
+pub fn Lane.remove(mut l: Lane, from: i64, to: i64, whole: i64) {
+    let end = whole
+    for r in l.ranges {
+        let k = r.key_from(to)
+        if k < r.list.len() { end = std.num.min(end, r.list[k].pts); break }
+    }
+    l.clear(from, std.num.max(end, to), .None)
+}
+
+/// Make room for `more` bytes while `now` plays. Whether there is enough.
+pub fn Lane.make_room(mut l: Lane, more: u64, now: i64) -> bool {
+    if l.used + more <= l.limit { return true }
+    // What has played, from the front.
+    while l.used + more > l.limit && !l.ranges.is_empty() {
+        let n = l.ranges[0].key_from(l.ranges[0].list[0].pts + 1)
+        let list: view Vec<Piece> = l.ranges[0].list
+        let over = if n < list.len() { list[n].pts <= now } else { l.ranges[0].last().1 <= now && l.at != .Some(0) }
+        if !over { break }
+        l.forget(0, 0, n)
+    }
+    // What was appended long ago for later, from the back.
+    while l.used + more > l.limit && !l.ranges.is_empty() {
+        let i = l.ranges.len() - 1
+        let from = l.ranges[i].last_group()
+        if l.at == .Some(i) || l.ranges[i].list[from].pts <= now { break }
+        let n = l.ranges[i].list.len()
+        l.forget(i, from, n)
+    }
+    l.used + more <= l.limit
+}
+fn Lane.forget(mut l: Lane, i: u64, from: u64, to: u64) {
+    for p in l.ranges[i].list[from..to] { l.dropped.push(p.id); l.used -= p.size + OVERHEAD }
+    if from > 0 { l.ranges[i].list.truncate(from); return }
+    let rest = l.ranges[i].list[to..].to_vec()
+    if !rest.is_empty() { l.ranges[i].from = rest[0].pts; l.ranges[i].list = move rest; return }
+    let _ = try l.ranges.remove(i)
+    if l.at is .Some(a) { l.at = if a == i { .None } else if a > i { .Some(a - 1) } else { .Some(a) } }
+}
+
+pub fn Lane.spans(l: Lane) -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = []
+    for r in l.ranges { if !r.list.is_empty() { add_time(mut out, r.from, r.last().1) } }
+    move out
+}
+priv fn add_time(mut out: Vec<(i64, i64)>, from: i64, to: i64) {
+    let n = out.len()
+    if n > 0 && from <= out[n - 1].1 { out[n - 1].1 = std.num.max(out[n - 1].1, to) } else if to > from { out.push((from, to)) }
+}
+/// The highest time a kept piece begins at.
+pub fn Lane.highest(l: Lane) -> i64 { if l.ranges.is_empty() { 0 } else { l.ranges[l.ranges.len() - 1].last().0 } }
+/// The configuration of what shows at `t`.
+pub fn Lane.config_at(l: Lane, t: i64) -> Option<u32> {
+    let found: Option<u32> = .None
+    for r in l.ranges {
+        if r.list.is_empty() || r.from > t && found is .Some(_) { break }
+        for p in r.list { if p.key { if p.pts <= t || found is .None { found = .Some(p.config) } else { break } } }
+    }
+    found
+}
+/// Where the pieces around `t` are all there up to, or nothing when there's a gap at `t`.
+pub fn Lane.reaches(l: Lane, t: i64) -> Option<i64> {
+    let slack = l.fudge()
+    for r in l.ranges {
+        if r.list.is_empty() { continue }
+        let end = r.last().1
+        if std.num.max(r.from - slack, 0) <= t && t < end { return .Some(end) }
+    }
+    .None
+}
