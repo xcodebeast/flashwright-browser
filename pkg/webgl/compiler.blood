@@ -3,9 +3,9 @@
 namespace webgl
 
 priv struct Param { name: str, v: Val, read: bool, write: bool }
-priv struct Func { name: str, v: Val, params: Vec<Param>, body: u64, early: bool = false }
+priv struct Func { name: str, v: Val, params: Vec<Param>, body: u64, early: bool = false, seen: bool = false }
 priv struct Local { name: str, v: Val }
-priv struct Record { name:str, fields:Vec<Local> = [], n:u32 = 0 }
+priv struct Record { name:str, fields:Vec<Local> = [], n:u32 = 0, level:u32 = 1 }
 /// A value read through a subscript that isn't constant, and where a write to it has to go.
 @derive(Copy)
 priv struct Indexed { from:Val, temp:Val, index:u32, steps:Steps }
@@ -37,9 +37,22 @@ struct C {
     loop_mask: u32 = 0
     body_mask: u32 = 0
     in_switch: bool = false
-    /// Default precision of float and int.
+    /// Default precision of float and int, and the samplers that have one.
     float: u8 = 0
     int: u8 = 3
+    samplers: Vec<u32> = [35678,35680]
+    rules: Rules = Rules {}
+    /// Outside of functions.
+    top: bool = true
+    /// The functions being lowered, for recursion.
+    calls: Vec<u32> = []
+    /// The next block is a function's, whose parameters are of the same scope.
+    body: bool = false
+    /// Loops around, and whether something in one of them has to be a constant and wasn't yet: `loop_best`.
+    loops: u32 = 0
+    unsure: bool = false
+    /// 1 for `gl_FragColor` and 2 for `gl_FragData`.
+    colors: u8 = 0
 }
 fn C.peek(p: C) -> view str { tok(p.t,p.i) }
 fn C.eat(mut p: C, k: str) -> bool {
@@ -61,18 +74,28 @@ fn C.take(mut p: C) -> str fails { Bad } {
     p.i += 1
     p.t[p.i-1].clone()
 }
-/// Words that no program may use.
-priv fn reserved(k: str) -> bool {
-    k is "goto" | "union" | "enum" | "typedef" | "template" | "this" | "class" | "sizeof" | "namespace" | "using" | "extern" | "external" | "static"
-        | "inline" | "noinline" | "volatile" | "public" | "interface" | "long" | "short" | "double" | "unsigned" | "superp" | "asm" | "packed"
-        | "coherent" | "restrict" | "readonly" | "writeonly" | "resource" | "noperspective" | "patch" | "sample" | "subroutine" | "common"
-        | "partition" | "active" | "filter" | "input" | "output" | "half" | "fixed" | "cast"
-}
+/// A name that the program gives something.
 fn C.name(mut p: C) -> str fails { Bad } {
     let k = p.peek()
-    if k.is_empty() || !letter(k.byte(0)) || p.kind(k) != 0 { fail p.unexpected() }
-    if p.es3 && reserved(k) { p.i += 1; fail Bad { why:"Illegal use of reserved word",at:base.own(tok(p.t,p.i-1)) } }
+    if k.is_empty() || !letter(k.byte(0)) || keyword(k,p.es3) || p.type_name(k) != 0 { fail p.unexpected() }
+    let why = if reserved(k,p.es3) { "Illegal use of reserved word" }
+        else if k.starts_with("gl_") { "identifiers starting with \"gl_\" are reserved" }
+        else if k.starts_with("webgl_") || k.starts_with("_webgl_") { "identifiers starting with \"webgl_\" and \"_webgl_\" are reserved" }
+        else if k.contains("__") { "identifiers containing two consecutive underscores (__) are reserved as possible future keywords" }
+        else { "" }
+    if !why.is_empty() { p.i += 1; fail Bad { why:base.own(why),at:base.own(tok(p.t,p.i-1)) } }
     p.take()?
+}
+/// The enum of a type that the language has.
+fn C.type_name(p: C, k: str) -> u32 { if !p.es3 && !old_type(k) { 0 } else { gl_type(k) } }
+/// The variable of that name.
+fn C.find(p: C, name: str) -> Option<Val> {
+    let i = p.locals.len()
+    while i > p.frame { i -= 1; if p.locals[i].name == name { return .Some(p.locals[i].v) } }
+    i = std.num.min(p.globals,p.frame)
+    while i > 0 { i -= 1; if p.locals[i].name == name { return .Some(p.locals[i].v) } }
+    for v in p.s.vars { if v.name == name { return .Some(v.v) } }
+    .None
 }
 fn C.enter(mut p: C) fails { Bad } {
     p.depth += 1
@@ -90,6 +113,11 @@ fn C.skip(mut p: C, l: str, r: str) fails { Bad } {
 }
 fn C.lookup(mut p: C, name: str) -> Val fails { Bad } {
     p.steps -= (p.locals.len()-p.frame).to_i64()/4 + p.s.vars.len().to_i64()/4
+    if name.starts_with("gl_Frag") {
+        if name == "gl_FragColor" { p.colors |= 1 } else if name == "gl_FragData" { p.colors |= 2 }
+        if p.colors == 3 { fail Bad { why:"cannot use both gl_FragData and gl_FragColor",at:base.own(name) } }
+    }
+    if name == "gl_DepthRange" { p.s.ranged = true }
     let i = p.locals.len()
     while i > p.frame {
         i -= 1
@@ -106,9 +134,10 @@ fn C.lookup(mut p: C, name: str) -> Val fails { Bad } {
             return p.s.vars[j].v
         }
     }
+    if !p.es3 && (name == "gl_MaxVertexOutputVectors" || name == "gl_MaxFragmentInputVectors" || name.ends_with("TexelOffset")) { fail Bad { why:"undeclared identifier",at:base.own(name) } }
     let limit: u32 = match name {
         "gl_MaxVertexAttribs" | "gl_MaxTextureImageUnits" | "gl_MaxVertexTextureImageUnits" | "gl_MaxVaryingVectors" => 16
-        "gl_MaxVertexUniformVectors" | "gl_MaxFragmentUniformVectors" => 256
+        "gl_MaxVertexUniformVectors" | "gl_MaxFragmentUniformVectors" => 4096
         "gl_MaxCombinedTextureImageUnits" => 32
         "gl_MaxVertexOutputVectors" => 16
         "gl_MaxFragmentInputVectors" => 15
@@ -125,7 +154,7 @@ fn C.lookup(mut p: C, name: str) -> Val fails { Bad } {
 
 /// Qualifiers that change nothing here but the precision. Gives whether `const` was among them, and `flat`.
 @derive(Copy)
-priv struct Quals { constant: bool = false, flat: bool = false, prec: u8 = 0 }
+priv struct Quals { constant: bool = false, flat: bool = false, invariant: bool = false, prec: u8 = 0 }
 fn C.qual(mut p: C) -> Quals {
     let q = Quals {}
     loop {
@@ -133,8 +162,9 @@ fn C.qual(mut p: C) -> Quals {
         else if p.eat("lowp") { q.prec = 1 }
         else if p.eat("mediump") { q.prec = 2 }
         else if p.eat("highp") { q.prec = 3 }
-        else if p.eat("flat") { q.flat = true }
-        else if !(p.eat("invariant") || p.eat("smooth") || p.eat("centroid")) { return q }
+        else if p.eat("invariant") { q.invariant = true }
+        else if p.es3 && p.eat("flat") { q.flat = true }
+        else if !(p.es3 && (p.eat("smooth") || p.eat("centroid"))) { return q }
     }
 }
 /// `[n]` or `[]`, which has count 0.
@@ -143,18 +173,30 @@ fn C.dims(mut p: C, mut v: Val) fails { Bad } {
     if v.array { fail Bad { why:"cannot declare arrays of arrays",at:"[]" } }
     v.array = true
     v.count = 0
-    if p.eat("]") { return }
+    if p.es3 && p.eat("]") { return }
     let n = p.cond()?
     p.need("]")?
     if !whole(n.kind) || n.n != 1 || !p.fixed(n) { fail Bad { why:"array size must be a constant integer expression" } }
     let count = p.s.seed[n.r(0)].to_bits()
     if count.to_i32() <= 0 { fail Bad { why:if count == 0 { "array size must be greater than zero" } else { "array size must be a positive integer" } } }
-    if count > 4096 { fail Bad { why:"array size too large" } }
+    if count > 65536 { fail Bad { why:"array size too large" } }
     v.count = count
 }
+/// The type of a declaration after its qualifiers. What needs a precision has one, from them or by default.
+fn C.type(mut p: C, q: Quals) -> Val fails { Bad } {
+    let v = p.bare_type()?
+    let numbers = v.record == 0 && (v.kind == FLOAT || whole(v.kind))
+    let picks = v.record == 0 && is_sampler(v.kind)
+    if q.prec != 0 {
+        if !numbers && !picks { fail Bad { why:"illegal type for precision qualifier",at:"precision" } }
+        v.prec = q.prec
+    } else if picks && !p.samplers.contains(v.kind) || numbers && v.prec == 0 {
+        fail Bad { why:"No precision specified for (${if picks { "sampler" } else { "float" }})",at:base.own(tok(p.t,p.i-1)) }
+    }
+    v
+}
 /// A type name or a struct, and its array length.
-fn C.type(mut p: C) -> Val fails { Bad } {
-    let q = p.qual()
+fn C.bare_type(mut p: C) -> Val fails { Bad } {
     let v = Val { at:0,n:0 }
     if p.eat("struct") { v = p.structure()? }
     else {
@@ -162,15 +204,15 @@ fn C.type(mut p: C) -> Val fails { Bad } {
         if name != "void" {
             let k = p.kind(name)
             if k == 0 {
-                if reserved(name) { fail Bad { why:"Illegal use of reserved word",at:move name } }
-                if !letter(name.byte(0)) { p.i -= 1; fail p.unexpected() }
+                if reserved(name,p.es3) { fail Bad { why:"Illegal use of reserved word",at:move name } }
+                if !letter(name.byte(0)) || keyword(name,p.es3) { p.i -= 1; fail p.unexpected() }
                 fail Bad { why:"undeclared identifier",at:move name }
             }
             v = p.shape(k)
-            v.prec = if q.prec != 0 { q.prec } else if v.kind == FLOAT { p.float } else if whole(v.kind) { p.int } else { 0 }
+            v.prec = if v.kind == FLOAT { p.float } else if whole(v.kind) { p.int } else { 0 }
         }
     }
-    p.dims(mut v)?
+    if p.es3 { p.dims(mut v)? }
     v
 }
 fn C.structure(mut p: C) -> Val fails { Bad } {
@@ -178,7 +220,14 @@ fn C.structure(mut p: C) -> Val fails { Bad } {
     p.need("{")?
     let record = Record { name:move name }
     while !p.eat("}") {
-        let ty = p.type()?
+        let q = p.qual()
+        if q.constant || q.flat || q.invariant { fail Bad { why:"invalid qualifier on struct member",at:"struct" } }
+        if p.peek() == "struct" { p.i += 1; fail Bad { why:"Embedded struct definitions are not allowed",at:"struct" } }
+        let ty = p.type(q)?
+        if ty.record != 0 {
+            record.level = std.num.max(record.level,p.records[ty.record-1].level+1)
+            if record.level > 4 { fail Bad { why:"Reference of struct type ${p.records[ty.record-1].name} exceeds maximum allowed nesting level of 4",at:base.own(record.name) } }
+        }
         if ty.kind == 0 && ty.record == 0 { fail Bad { why:"illegal use of type 'void'",at:"void" } }
         loop {
             let field = p.name()?
@@ -197,10 +246,16 @@ fn C.structure(mut p: C) -> Val fails { Bad } {
     if record.n == 0 { fail Bad { why:"empty structure" } }
     if p.records.len() >= 256 { fail Bad { why:"struct limit" } }
     let n = record.n
+    let name = record.name.clone()
     p.records.push(move record)
-    Val { at:0,n,record:p.records.len().to_u32() }
+    let at = p.records.len().to_u32()
+    if !name.is_empty() { p.bind(name,Val { at:0,n,kind:STRUCT,record:at })? }
+    Val { at:0,n,record:at }
 }
+/// `Val.kind` of a name that is a struct itself.
+priv const STRUCT: u32 = 1
 fn C.bind(mut p: C, name: str, v: Val) fails { Bad } {
+    if p.top && (p.named.contains(name) || p.s.vars.any({ x => x.name == name })) { fail Bad { why:"redefinition",at:base.own(name) } }
     for i in p.scope..p.locals.len() { if p.locals[i].name == name { fail Bad { why:"redefinition",at:base.own(name) } } }
     p.locals.push(Local { name:base.own(name),v })
 }
@@ -211,8 +266,16 @@ fn C.declare(mut p: C, ty: Val, storage: u32, loc: i32, q: Quals) fails { Bad } 
     let v = ty
     if v.kind == 0 && v.record == 0 { fail Bad { why:"illegal use of type 'void'",at:move name } }
     p.dims(mut v)?
+    if q.flat && storage != 3 || q.invariant && storage != 3 && storage != 4 { fail Bad { why:"invalid qualifier",at:move name } }
+    p.fits(v,storage,q,name)?
     if p.eat("=") {
+        if storage != 0 { fail Bad { why:"cannot initialize this type of qualifier",at:move name } }
+        if v.array && !p.es3 { fail Bad { why:"cannot initialize arrays",at:move name } }
+        let from = p.i
         let value = p.assignment()?
+        if p.top { if p.es3 && !p.fixed(value) { fail p.no_constant() }; p.global_value(from,p.i)? }
+        if !p.es3 && p.holds_array(v) { fail Bad { why:"undefined operation for structs containing arrays",at:"=" } }
+        if q.constant && !p.fixed(value) { fail Bad { why:"assigning non-constant to '${p.say(v)}'",at:"=" } }
         if v.array && v.count == 0 && value.array { v.count = value.count }
         if !same_type(v,value) { fail p.convert(v,value) }
         if q.constant && p.fixed(value) {
@@ -246,11 +309,28 @@ fn C.declare(mut p: C, ty: Val, storage: u32, loc: i32, q: Quals) fails { Bad } 
         if v.record != 0 || v.cols > 1 || v.kind == BOOL { fail Bad { why:"cannot be used as a fragment output",at:move name } }
         if loc <= 0 && !p.s.vars.any({ x => x.kind/100000 == 4 && x.loc <= 0 }) { p.s.output = v.at; p.s.output_kind = v.kind }
     }
+    for x in p.s.vars { if x.name == name { fail Bad { why:"redefinition",at:base.own(name) } } }
+    for x in p.locals { if x.name == name { fail Bad { why:"redefinition",at:base.own(name) } } }
+    if p.named.contains(name) { fail Bad { why:"redefinition",at:base.own(name) } }
     v.lv = storage == 4 || (storage == 3 && p.s.vertex)
     v.why = if storage == 1 { 1 } else { 2 }
     if storage == 3 && p.s.vertex { p.emit(.Fill,v.at,0,v.total(),0)? }
     let kind = if v.record != 0 { 60000+v.record-1 } else { enum_of(v) }
-    p.s.vars.push(Var { name:move name,v,kind:storage*100000+kind,loc,flat:q.flat || whole(v.kind) })
+    let shape = if storage == 1 || storage == 3 { p.signature(v,storage == 1) } else { "" }
+    p.s.vars.push(Var { name:move name,v,kind:storage*100000+kind,loc,flat:q.flat || whole(v.kind),invariant:q.invariant || p.s.invariant && p.s.vertex,shape:move shape })
+}
+/// Whether something of that type can be a variable of that sort.
+fn C.fits(p: C, v: Val, storage: u32, q: Quals, name: str) fails { Bad } {
+    let bad = match storage {
+        0 => if p.holds_sampler(v) { "samplers must be uniform" } else { "" }
+        1 => ""
+        2 => if v.record != 0 || v.kind == BOOL || is_sampler(v.kind) || !p.es3 && whole(v.kind) { "cannot be bool, or a structure, or an integer" } else if v.array { "cannot declare arrays of this qualifier" } else { "" }
+        3 => if v.kind == BOOL || p.holds_sampler(v) || !p.es3 && (whole(v.kind) || v.record != 0) { "cannot be bool, or a structure, or an integer" }
+            else if v.record != 0 && p.s.vertex && v.array { "cannot declare arrays of structs of this qualifier" }
+            else if whole(v.kind) && !q.flat { "must use 'flat' interpolation here" } else { "" }
+        _ => if v.array && v.count == 0 { "implicitly sized array" } else { "" }
+    }
+    if bad != "" { fail Bad { why:base.own(bad),at:base.own(name) } }
 }
 /// Whether a declaration starts here rather than a constructor or another expression.
 fn C.declares(p: C) -> bool {
@@ -267,9 +347,9 @@ fn C.declares(p: C) -> bool {
 }
 fn C.local(mut p: C) fails { Bad } {
     let q = p.qual()
-    let ty = p.type()?
-    if ty.prec == 0 { ty.prec = q.prec }
+    let ty = p.type(q)?
     if p.peek() == ";" { return }
+    if p.eat(",") {}
     loop {
         p.declare(ty,0,-1,q)?
         if !p.eat(",") { return }
@@ -278,8 +358,10 @@ fn C.local(mut p: C) fails { Bad } {
 fn C.precision(mut p: C) fails { Bad } {
     let q = p.qual()
     let ty = p.take()?
-    if ty == "float" { p.float = q.prec }
-    if ty == "int" { p.int = q.prec }
+    let k = p.type_name(ty)
+    if q.prec == 0 { fail Bad { why:"syntax error",at:move ty } }
+    if k == FLOAT { p.float = q.prec } else if k == INT { p.int = q.prec }
+    else if is_sampler(k) { p.samplers.push(k) } else { fail Bad { why:"illegal type argument for default precision qualifier",at:move ty } }
     p.need(";")?
 }
 
@@ -289,7 +371,7 @@ fn C.precision(mut p: C) fails { Bad } {
 fn C.truthy(mut p: C) -> u32 fails { Bad } {
     let v = if p.declares() {
         let q = p.qual()
-        let ty = p.type()?
+        let ty = p.type(q)?
         let name = p.name()?
         p.need("=")?
         let value = p.assignment()?
@@ -342,10 +424,14 @@ fn C.stmt(mut p: C) fails { Bad } {
     let mark = p.locals.len()
     let scope = p.scope
     if p.eat("{") {
-        p.scope = mark
+        let (float,int,samplers) = (p.float,p.int,p.samplers.len())
+        if p.body { p.body = false } else { p.scope = mark }
         while !p.eat("}") { p.stmt()? }
         p.locals.truncate(mark)
         p.scope = scope
+        p.float = float
+        p.int = int
+        p.samplers.truncate(samplers)
     } else if p.eat("if") {
         p.need("(")?
         let cond = p.truthy()?
@@ -364,7 +450,7 @@ fn C.stmt(mut p: C) fails { Bad } {
             p.guarded(no)?
         }
         p.rejoin(prev)?
-    } else if p.eat("switch") { p.switched(mark)? }
+    } else if p.es3 && p.eat("switch") { p.switched(mark)? }
     else if p.peek() == "break" || p.peek() == "continue" {
         let out = p.take()? == "break"
         if p.loop_mask == 0 || (!out && p.in_switch && p.body_mask == p.loop_mask) {
@@ -374,7 +460,8 @@ fn C.stmt(mut p: C) fails { Bad } {
         p.emit(.Sel,p.body_mask,p.mask,0,p.body_mask)?
         p.mask = 0
         p.need(";")?
-    } else if p.peek() == "for" || p.peek() == "while" { p.loop_best(mark)? }
+    } else if !p.es3 && p.peek() is "while" | "do" { p.i += 1; fail Bad { why:"This type of loop is not allowed",at:base.own(tok(p.t,p.i-1)) } }
+    else if p.peek() == "for" || p.peek() == "while" { p.loop_best(mark)? }
     else if p.eat("do") {
         let prev = p.mask
         let active = p.fresh(.Mov,prev)?
@@ -488,11 +575,14 @@ fn C.looped(mut p: C, mark: u64) fails { Bad } {
     let init = p.take()? == "for"
     let scope = p.scope
     p.scope = mark
+    if init && !p.es3 { p.counted()? }
     p.need("(")?
     if init {
         if p.peek() != ";" { if p.declares() { p.local()? } else { let _ = p.expression()? } }
         p.need(";")?
     }
+    let counter = p.locals.len()
+    if init && !p.es3 { counter -= 1; p.locals[counter].v.lv = false; p.locals[counter].v.why = COUNTER }
     let prev = p.mask
     let active = p.fresh(.Mov,prev)?
     let top = p.s.code.len().to_u32()
@@ -516,6 +606,7 @@ fn C.looped(mut p: C, mark: u64) fails { Bad } {
     if init {
         let end = p.i
         p.i = step
+        if counter < p.locals.len() { p.locals[counter].v.lv = true }
         if p.peek() != ")" { let _ = p.expression()? }
         p.need(")")?
         p.i = end
@@ -544,8 +635,15 @@ fn C.invoke(mut p: C, name: str, args: [Val]) -> Option<Val> fails { Bad } {
         if fits { found = i }
     }
     if found == 0xffffffff { return .None }
-    let i = found
-    if p.funcs[i].body == 0 { fail Bad { why:"function has no body",at:base.own(name) } }
+    if p.funcs[found].body == 0 { fail Bad { why:"function has no body",at:base.own(name) } }
+    if p.calls.contains(found) { fail Bad { why:"Recursive function call in the following call chain: $name",at:base.own(name) } }
+    p.calls.push(found)
+    let out = p.run(found,name,args)?
+    p.calls.truncate(p.calls.len()-1)
+    .Some(out)
+}
+fn C.run(mut p: C, i: u32, name: str, args: [Val]) -> Val fails { Bad } {
+    p.funcs[i].seen = true
     p.enter()?
     let back = p.i
     let saved = p.mask
@@ -587,6 +685,7 @@ fn C.invoke(mut p: C, name: str, args: [Val]) -> Option<Val> fails { Bad } {
     p.in_switch = false
     p.live = if p.early { p.fresh(.Mov,saved)? } else { 1 }
     p.mask = if p.early { p.live } else { saved }
+    p.body = true
     p.stmt()?
     let after: Vec<Val> = []
     for j in 0..args.len() { after.push(p.locals[mark+j].v) }
@@ -605,7 +704,37 @@ fn C.invoke(mut p: C, name: str, args: [Val]) -> Option<Val> fails { Bad } {
     p.depth -= 1
     result.lv = false
     result.why = 0
-    .Some(result)
+    result
+}
+/// The functions that `main` doesn't reach: what is wrong with them counts, and nothing else.
+fn C.others(mut p: C) fails { Bad } {
+    let (code,seed,steps,lookups,budget) = (p.s.code.len(),p.s.seed.len(),p.s.steps.len(),p.s.lookups.len(),p.steps)
+    let used: Vec<bool> = []
+    for v in p.s.vars { used.push(v.used) }
+    for i in 0u32..p.funcs.len().to_u32() {
+        if p.funcs[i].seen || p.funcs[i].body == 0 { continue }
+        p.steps = 1000000
+        let args: Vec<Val> = []
+        for j in 0..p.funcs[i].params.len() {
+            let v = p.room(p.funcs[i].params[j].v)?
+            v.lv = true
+            args.push(v)
+        }
+        let name = p.funcs[i].name.clone()
+        p.calls = [i]
+        match try p.run(i,name,args) {
+            .Ok(_) => {}
+            // Too long for this check.
+            .Err(e) => { if p.steps >= 0 { fail move e }; return }
+        }
+        p.s.code.truncate(code)
+        p.s.steps.truncate(steps)
+        p.s.lookups.truncate(lookups)
+    }
+    p.s.seed.truncate(seed)
+    p.known.truncate(seed)
+    for i in 0..used.len() { p.s.vars[i].used = used[i] }
+    p.steps = budget
 }
 /// After the name and `(`.
 fn C.function(mut p: C, ty: Val, move name: str) fails { Bad } {
@@ -619,10 +748,12 @@ fn C.function(mut p: C, ty: Val, move name: str) fails { Bad } {
                 if p.eat("out") { read = false; write = true }
                 else if p.eat("inout") { write = true }
                 else { let _ = p.eat("in") }
-                let v = p.type()?
-                if v.prec == 0 { v.prec = q.prec }
+                let v = p.type(q)?
                 let arg = if p.peek() is "," | ")" | "[" { "" } else { p.name()? }
                 p.dims(mut v)?
+                if arg != "" && f.params.any({ x => x.name == arg }) { fail Bad { why:"redefinition",at:move arg } }
+                if write && is_sampler(v.kind) { fail Bad { why:"samplers cannot be output parameters",at:move arg } }
+                if write && q.constant { fail Bad { why:"qualifier not allowed on function parameter",at:move arg } }
                 if v.n == 0 || v.count == 0 { fail Bad { why:"illegal use of type 'void'",at:move arg } }
                 f.params.push(Param { name:move arg,v,read,write })
                 if !p.eat(",") { break }
@@ -643,6 +774,7 @@ fn C.function(mut p: C, ty: Val, move name: str) fails { Bad } {
             if k+2 != p.i { f.early = true; break }
         }
     }
+    p.declared(f)?
     let at = p.funcs.len().to_u32()
     let key = f.name.clone()
     p.funcs.push(move f)
@@ -650,11 +782,51 @@ fn C.function(mut p: C, ty: Val, move name: str) fails { Bad } {
     list.push(at)
     p.named.insert(move key,move list)
 }
+/// Whether another function of the name goes with this one.
+fn C.declared(p: C, f: Func) fails { Bad } {
+    if f.name == "main" && (!f.params.is_empty() || f.v.n != 0) { fail Bad { why:if f.v.n != 0 { "main function cannot return a value" } else { "function cannot take any parameter(s)" },at:"main" } }
+    if !p.es3 && (f.v.array || p.holds_array(f.v)) { fail Bad { why:"structures containing arrays can't be function return values",at:base.own(f.name) } }
+    if p.es3 && built_in(f.name) { fail Bad { why:"Name of a built-in function cannot be redeclared as function",at:base.own(f.name) } }
+    if p.locals.any({ x => x.name == f.name }) || p.s.vars.any({ x => x.name == f.name }) { fail Bad { why:"redefinition",at:base.own(f.name) } }
+    let .Some(others) = p.named.get_view(f.name) else { return }
+    for k in 0..others.len() {
+        let o: view Func = p.funcs[others[k]]
+        if o.params.len() != f.params.len() { continue }
+        let same = true
+        let alike = true
+        for j in 0..f.params.len() {
+            if !same_type(o.params[j].v,f.params[j].v) { same = false; break }
+            if o.params[j].read != f.params[j].read || o.params[j].write != f.params[j].write { alike = false }
+        }
+        if !same { continue }
+        if !same_type(o.v,f.v) { fail Bad { why:"function must have the same return type in all of its declarations",at:base.own(f.name) } }
+        if !alike { fail Bad { why:"function must have the same parameter qualifiers in all of its declarations",at:base.own(f.name) } }
+        if o.body != 0 && f.body != 0 { fail Bad { why:"function already has a body",at:base.own(f.name) } }
+        if !p.es3 && o.body == 0 && f.body == 0 { fail Bad { why:"duplicate function prototype declarations are not allowed",at:base.own(f.name) } }
+    }
+}
+/// `invariant a, b;`
+fn C.keep(mut p: C) fails { Bad } {
+    loop {
+        let name = p.take()?
+        match name {
+            "gl_Position" | "gl_FragCoord" => p.s.fixed |= 1
+            "gl_PointSize" | "gl_PointCoord" => p.s.fixed |= 2
+            _ => {
+                let found = false
+                for j in 0..p.s.vars.len() { if p.s.vars[j].name == name && p.s.vars[j].kind/100000 >= 3 { p.s.vars[j].invariant = true; found = true } }
+                if !found { fail Bad { why:"undeclared identifier declared as invariant",at:move name } }
+            }
+        }
+        if !p.eat(",") { break }
+    }
+    p.need(";")?
+}
 fn C.global(mut p: C) fails { Bad } {
     if p.eat(";") { return }
     if p.eat("precision") { p.precision()?; return }
     let loc: i32 = -1
-    if p.eat("layout") {
+    if p.es3 && p.eat("layout") {
         p.need("(")?
         while !p.eat(")") {
             if p.eat("location") {
@@ -667,11 +839,12 @@ fn C.global(mut p: C) fails { Bad } {
         }
     }
     let q = p.qual()
-    let storage: u32 = if p.eat("uniform") { 1 } else if p.eat("attribute") { 2 } else if p.eat("varying") { 3 }
+    let storage: u32 = if p.eat("uniform") { 1 } else if !p.es3 && p.s.vertex && p.eat("attribute") { 2 } else if !p.es3 && p.eat("varying") { 3 }
+        else if !p.es3 { 0 }
         else if p.eat("in") { if p.s.vertex { 2 } else { 3 } }
         else if p.eat("out") { if p.s.vertex { 3 } else { 4 } } else { 0 }
     let r = p.qual()
-    q = Quals { constant:q.constant || r.constant,flat:q.flat || r.flat,prec:if r.prec != 0 { r.prec } else { q.prec } }
+    q = Quals { constant:q.constant || r.constant,flat:q.flat || r.flat,invariant:q.invariant || r.invariant,prec:if r.prec != 0 { r.prec } else { q.prec } }
     if storage == 1 {
         if p.eat(";") { return }
         if tok(p.t,p.i+1) == "{" && p.peek() != "struct" {
@@ -681,14 +854,11 @@ fn C.global(mut p: C) fails { Bad } {
             return
         }
     }
-    // `invariant gl_Position;`
-    if storage == 0 && p.kind(p.peek()) == 0 && p.peek() != "struct" && p.peek() != "void" && tok(p.t,p.i+1) == ";" {
-        p.i += 2
-        return
-    }
-    let ty = p.type()?
-    if q.prec != 0 { ty.prec = q.prec }
+    if q.invariant && storage == 0 { p.keep()?; return }
+    let ty = p.type(q)?
     if p.eat(";") { return }
+    // `float, a;` declares only `a`.
+    if p.eat(",") {}
     if tok(p.t,p.i+1) == "(" && storage == 0 {
         let name = p.name()?
         p.i += 1
@@ -734,8 +904,10 @@ fn C.program(mut p: C) fails { Bad } {
     p.frame = 0
     p.globals = 0
     while p.i < p.t.len() { p.global()? }
+    p.top = false
     p.globals = p.locals.len()
     if p.invoke("main",[])? is .None { p.i = 0; fail Bad { why:"Missing main()" } }
+    p.others()?
     p.leaves()?
 }
 /// Reflection names each leaf of a struct, through structs in structs and their arrays.
@@ -758,14 +930,16 @@ fn C.leaves(mut p: C) fails { Bad } {
         }
     }
 }
+/// Compiles for WebGL 2 with every extension.
+priv fn compile(src: str, vertex: bool) -> Stage fails { Failed } { compile_for(src,vertex,Rules {})? }
 /// Compiles, or says what is wrong the way Chrome does.
-priv fn compile(src: str, vertex: bool) -> Stage fails { Failed } {
+priv fn compile_for(src: str, vertex: bool, rules: Rules) -> Stage fails { Failed } {
     let line: u32 = 1
-    let program = match try preprocess(src,mut line) {
+    let program = match try preprocess(src,mut line,rules) {
         .Ok(v) => v
         .Err(e) => { fail Failed { log:report(e,line) } }
     }
-    let p = C { t:move program.t,lines:move program.lines,es3:program.es3,s:Stage { vertex } }
+    let p = C { t:move program.t,lines:move program.lines,es3:program.es3,rules:Rules { extensions:program.extensions,..rules },s:Stage { vertex,es3:program.es3,invariant:program.invariant } }
     match try p.program() {
         .Ok(_) => {}
         .Err(e) => {
@@ -781,15 +955,9 @@ priv struct Failed { log: str }
 priv fn report(e: Bad, line: u32) -> str { "ERROR: 0:$line: '${e.at}' : ${e.why}\n\0" }
 
 fn C.kind(p: C, name: str) -> u32 {
-    let k = gl_type(name)
-    if k != 0 { return k }
-    // A variable may hide the name of a struct, which nobody does.
-    let j = p.records.len()
-    while j > 0 {
-        j -= 1
-        if p.records[j].name == name && !name.is_empty() { return 60000+j.to_u32() }
-    }
-    0
+    let k = p.type_name(name)
+    if k != 0 || name.is_empty() || !p.records.any({ x => x.name == name }) { return k }
+    if p.find(name) is .Some(v) && v.kind == STRUCT { 59999+v.record } else { 0 }
 }
 fn C.shape(p: C, kind: u32) -> Val {
     if kind >= 60000 { return Val { at:0,n:p.records[kind-60000].n,record:kind-59999 } }
@@ -805,7 +973,8 @@ fn C.block(mut p: C, name: str) fails { Bad } {
     let rec = Record { name:"" }
     while !p.eat("}") {
         if p.eat("layout") { p.need("(")?; p.skip("(",")")? }
-        let ty = p.type()?
+        let q = p.qual()
+        let ty = p.type(q)?
         if is_sampler(ty.kind) || (ty.kind == 0 && ty.record == 0) { fail Bad { why:"opaque types can't be members of a block",at:base.own(name) } }
         loop {
             let field = p.name()?

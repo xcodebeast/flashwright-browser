@@ -17,6 +17,8 @@ pub struct Context {
     pub lost: bool = false
     error: u32 = 0
     indices32: bool = false
+    /// Flashwright: `EXT_*` of the extensions that the page turned on.
+    extensions: u32 = 0
     state: State = State {}
     target: Target = Target {}
     shaders: Vec<Shader> = [Shader {}]
@@ -28,6 +30,9 @@ pub struct Context {
     counters: Counters = Counters {}
     frames: Frames = Frames {}
     tex: Textures = Textures {}
+    /// Flashwright: READ_BUFFER and DRAW_BUFFER0 of the canvas.
+    reads: u32 = 1029
+    draws: u32 = 1029
     array: u32 = 0
     other: [u32;5] = [0;5]
     ubo: u32 = 0
@@ -37,8 +42,8 @@ pub struct Context {
     generic: [[f32;4];16] = [[0.0,0.0,0.0,1.0];16]
     /// Generic attributes that were given as integers: their bits.
     whole: [bool;16] = [false;16]
-    /// Extensions: floats can be drawn on.
-    float_color: bool = false
+    /// Flashwright: and unsigned.
+    unsigned: [bool;16] = [false;16]
     bytes: u64 = 0
     fuel: i64 = 150000000
     /// Flashwright: draws that wait for the C renderer.
@@ -56,7 +61,7 @@ pub struct Context {
     pub warned_draw_cut_off: bool = false
 }
 /// Flashwright: `ref_id` names its storage in the batch, when that has it (`used`).
-priv struct Buffer { data: Vec<u8> = [], usage: u32 = 35044, target: u32 = 0, ref_id: u32 = 0, used: bool = false }
+priv struct Buffer { data: Vec<u8> = [], usage: u32 = 35044, target: u32 = 0, ref_id: u32 = 0, used: bool = false, dead: bool = false }
 @derive(Copy)
 priv struct Attribute {
     enabled: bool = false
@@ -80,6 +85,9 @@ priv struct Stencil {
     value: u32 = 0
     read: u32 = 255
     write: u32 = 255
+    /// Flashwright: the masks as they were given.
+    asked_read: u32 = 0xffffffff
+    asked_write: u32 = 0xffffffff
     fail_op: u32 = 7680
     zfail: u32 = 7680
     pass_op: u32 = 7680
@@ -159,15 +167,11 @@ pub fn Context.memory(g: Context) -> u64 { g.bytes + g.target.w.to_u64()*g.targe
 pub fn Context.resize(mut g: Context, width: u32, height: u32) {
     drop_canvas(mut g)
     g.blank = false
-    let w = std.num.max(1u32,width)
-    let h = std.num.max(1u32,height)
+    let w = std.num.min(MOST_WIDE,std.num.max(1u32,width))
+    let h = std.num.min(MOST_WIDE,std.num.max(1u32,height))
+    // Flashwright: as Chromium without enough memory, it gets smaller until it fits.
+    while w.to_u64()*h.to_u64() > 16777216 { w = std.num.max(1u32,w/2); h = std.num.max(1u32,h/2) }
     let n = w.to_u64()*h.to_u64()
-    if w > 16384 || h > 16384 || n > 16777216 {
-        g.target = Target {}
-        g.lost = true
-        g.error = 37442
-        return
-    }
     let t = Target { w,h,opaque:!g.settings.alpha,smooth:g.settings.antialias,color:Vec.filled(n*4,0) }
     if g.settings.depth { t.depth = Vec.filled(n,1.0) }
     if g.settings.stencil { t.stencil = Vec.filled(n,0) }
@@ -176,10 +180,26 @@ pub fn Context.resize(mut g: Context, width: u32, height: u32) {
 }
 pub fn Context.dirty(g: Context) -> bool { g.target.dirty }
 pub fn Context.presented(mut g: Context) { g.target.dirty = false }
-/// Flashwright: the page's picture has the canvas now. Unless its context preserves them, the pixels are gone for the page.
+/// Flashwright: a frame has shown the canvas. Unless its context preserves them, the pixels are gone for the page.
 pub fn Context.composited(mut g: Context) { g.blank = !g.settings.preserve }
-pub fn Context.present(g: Context, mut pixels: [u8]) {
-    if !g.target.dirty || pixels.len() != g.target.color.len() { return }
+/// Flashwright: whether the pixels are gone, as nothing was drawn since the last frame showed them.
+pub fn Context.gone(g: Context) -> bool { g.blank }
+pub fn Context.present(g: Context, mut pixels: [u8], width: u32, height: u32) {
+    if !g.target.dirty { return }
+    if width != g.target.w || height != g.target.h {
+        // Flashwright: a canvas larger than any drawing buffer shows a stretched one.
+        for y in 0..height.to_u64() {
+            let v = g.target.h.to_u64()-1-y*g.target.h.to_u64()/height.to_u64()
+            for x in 0..width.to_u64() {
+                let i = (v*g.target.w.to_u64()+x*g.target.w.to_u64()/width.to_u64())*4
+                let j = (y*width.to_u64()+x)*4
+                let a = if g.settings.premultiplied || !g.settings.alpha { 255u32 } else { g.target.color[i+3].to_u32() }
+                for k in 0..3 { pixels[j+k] = ((g.target.color[i+k].to_u32()*a+127)/255).to_u8() }
+                pixels[j+3] = g.target.color[i+3]
+            }
+        }
+        return
+    }
     let row = g.target.w.to_u64()*4
     let src: [u8] = g.target.color
     for y in 0..g.target.h.to_u64() {

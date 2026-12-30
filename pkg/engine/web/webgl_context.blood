@@ -15,6 +15,9 @@ priv struct GLDrawing {
     wrapper: js.Value
     state: webgl.Context
     objects: Map<u64,js.Value> = Map.new()
+    /// Flashwright: the last task that drew, and the frame it was in.
+    turn: u64 = 0
+    frame: u64 = 0
 }
 priv fn trace_gl(g: GLDrawing, mut m: Trace) {
     m.value(g.wrapper)
@@ -162,15 +165,31 @@ priv fn gl_show(mut s: Slots, r: Ref, deadline: u64, pool: Option<webgl.Pool>) -
             if pool is .Some(p) { webgl.flush(mut c.gl[0].state,p) }
             if c.gl[0].state.dirty() {
                 let state: view webgl.Context = c.gl[0].state
-                c.surface.edit_pixels() { mut px => state.present(mut px) }
+                let wide = c.surface.w
+                let high = c.surface.h
+                c.surface.edit_pixels() { mut px => state.present(mut px,wide,high) }
                 c.gl[0].state.presented()
             }
         }
     }
     if drawn { gl_spent(mut s,r) } else { 0 }
 }
+/// Flashwright: before a task draws on a canvas or looks at it. The frame after the task that drew has shown it, which takes its
+/// pixels away unless they are preserved. What a frame's own callbacks draw is shown when they are done.
+priv fn gl_turn(mut rt: js.Runtime, r: Ref, draws: bool) {
+    let turn = rt.host.canvases.turn
+    if r.cls != CLS_CANVAS_RENDERING_CONTEXT2_D || gl_of(rt,r).turn == turn { return }
+    let slot = rt.host.page_now().saturating_sub(rt.host.scheduler.epoch)/std.num.max(1u64,rt.host.o.frame_ns)
+    let frame = slot*2+(if rt.host.canvases.framing { 0u64 } else { 1u64 })
+    let shown = gl_of(rt,r).turn != 0 && frame > gl_of(rt,r).frame && connected(rt.host.doc,rt.host.slots.canvas_rendering_context2_d.at[r.ix].node)
+    edit_cv(mut rt.host.slots,r) { mut c =>
+        if shown && !c.gl[0].state.gone() { c.gl[0].state.composited() }
+        if draws { c.gl[0].turn = turn; c.gl[0].frame = frame }
+    }
+}
 priv fn gl_run(mut rt: js.Runtime, r: Ref, name: str, args: webgl.Args) -> webgl.Reply {
     let drawing = webgl.draws(name) || name == "clear"
+    if drawing || webgl.looks(name) { gl_turn(mut rt,r,drawing || name.starts_with("clearBuffer") || name == "blitFramebuffer") }
     let start = if drawing { now() } else { 0 }
     // Flashwright: the first draw of a page starts the thread that draws.
     if drawing && rt.host.gl_pool is .Some(p) && p.asks() { rt.host.io.send(.Drawing) }

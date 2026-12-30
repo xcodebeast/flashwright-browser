@@ -5,7 +5,7 @@ namespace webgl
 priv struct Bad { why: str, at: str = "" }
 priv struct Tok { s: str, line: u32 }
 /// The program after preprocessing, one line number for each token.
-priv struct Tokens { t: Vec<str> = [], lines: Vec<u32> = [], es3: bool = false }
+priv struct Tokens { t: Vec<str> = [], lines: Vec<u32> = [], es3: bool = false, extensions: u32 = 0, invariant: bool = false }
 priv struct Macro { args: Vec<str> = [], body: Vec<str> = [], call: bool = false }
 priv struct PP {
     defs: Map<str,Macro> = Map.new()
@@ -175,14 +175,33 @@ priv fn pp_expr(t: [str], mut i: u64, min: u32, depth: u32) -> i32 fails { Bad }
     x
 }
 
+priv const EXTENSIONS: [str;3] = ["GL_OES_standard_derivatives","GL_EXT_frag_depth","GL_EXT_shader_texture_lod"]
+/// Names that directives can't define or undefine.
+priv fn macro_name(p: PP, k: str) fails { Bad } {
+    if k.is_empty() || !letter(k.byte(0)) { fail Bad { why:"unexpected token in #define",at:base.own(k) } }
+    if k.starts_with("GL_") || k == "defined" { fail Bad { why:"macro name is reserved",at:base.own(k) } }
+    if k is "__LINE__" | "__FILE__" | "__VERSION__" { fail Bad { why:"predefined macro redefined",at:base.own(k) } }
+}
+/// `#extension name : behavior`
+priv fn extension(mut p: Tokens, t: [str], rules: Rules, began: bool) fails { Bad } {
+    let name: view str = tok(t,2)
+    let how: view str = tok(t,4)
+    if name.is_empty() || !letter(name.byte(0)) || tok(t,3) != ":" || t.len() != 5 { fail Bad { why:"invalid extension directive",at:base.own(name) } }
+    if !(how is "require" | "enable" | "warn" | "disable") { fail Bad { why:"behavior '$how' is invalid",at:base.own(name) } }
+    if began && p.es3 { fail Bad { why:"extension directive must occur before any non-preprocessor tokens in ESSL3",at:base.own(name) } }
+    let on = how is "require" | "enable"
+    if name == "all" { if on { fail Bad { why:"extension cannot have '$how' behavior",at:"all" } }; return }
+    let bit = if p.es3 || !name.starts_with("GL_") { 0 } else { extension_bit(name) & rules.extensions }
+    if bit == 0 { if how == "require" { fail Bad { why:"extension is not supported",at:base.own(name) } }; return }
+    if how == "disable" { p.extensions &= ~bit } else { p.extensions |= bit }
+}
 /// `line` stays at the line of an error.
-priv fn preprocess(src: str, mut line: u32) -> Tokens fails { Bad } {
+priv fn preprocess(src: str, mut line: u32, rules: Rules) -> Tokens fails { Bad } {
     if src.len() > 1048576 { fail Bad { why:"source limit" } }
     let p = PP {}
     let budget = p.budget
-    for name in ["GL_ES","GL_FRAGMENT_PRECISION_HIGH","GL_OES_standard_derivatives","GL_EXT_shader_texture_lod"] {
-        p.defs.insert(base.own(name),Macro { body:["1"] })
-    }
+    for name in ["GL_ES","GL_FRAGMENT_PRECISION_HIGH"] { p.defs.insert(base.own(name),Macro { body:["1"] }) }
+    for name in EXTENSIONS { if (extension_bit(name) & rules.extensions) != 0 { p.defs.insert(base.own(name),Macro { body:["1"] }) } }
     p.defs.insert("__VERSION__",Macro { body:["100"] })
     let program = Tokens {}
     let out: Vec<Tok> = []
@@ -195,6 +214,9 @@ priv fn preprocess(src: str, mut line: u32) -> Tokens fails { Bad } {
     let next: u32 = 1
     let lines = src.split("\n")
     let at: u64 = 0
+    // Something other than directives came before, and how many of those.
+    let began = false
+    let directives: u32 = 0
     while at < lines.len() {
         line = next
         let text = base.own(lines[at])
@@ -210,6 +232,7 @@ priv fn preprocess(src: str, mut line: u32) -> Tokens fails { Bad } {
         let call = false
         let t = lex(text,mut p.block,mut call)?
         if tok(t,0) != "#" {
+            if !t.is_empty() { began = true }
             if active {
                 for s in t {
                     if s is "$$" | "@" | "\"" | "'" | "`" | "\\" | "#" { fail Bad { why:"invalid character",at:base.own(s) } }
@@ -222,6 +245,9 @@ priv fn preprocess(src: str, mut line: u32) -> Tokens fails { Bad } {
         pending.clear()
         let cmd: view str = tok(t,1)
         let k: view str = tok(t,2)
+        if active && !(cmd is "error" | "pragma") {
+            for s in t[1..] { if s is "$$" | "@" | "\"" | "'" | "`" | "\\" { fail Bad { why:"invalid character",at:base.own(s) } } }
+        }
         if cmd == "if" || cmd == "ifdef" || cmd == "ifndef" || cmd == "elif" {
             if cmd == "elif" {
                 if parents.is_empty() { fail Bad { why:"unexpected #elif found without a matching #if",at:"elif" } }
@@ -252,14 +278,22 @@ priv fn preprocess(src: str, mut line: u32) -> Tokens fails { Bad } {
             let _ = taken.pop() ?? false
             let _ = opened.pop() ?? 0
         } else if active {
+            if !(cmd is "" | "error" | "pragma" | "extension" | "version" | "line" | "undef" | "define") { fail Bad { why:"invalid directive name",at:base.own(cmd) } }
+            if cmd == "pragma" && k == "STDGL" && tok(t,3) == "invariant" && tok(t,5) == "all" { program.invariant = true }
+            if cmd == "extension" { extension(mut program,t,rules,began)? }
             if cmd == "error" { fail Bad { why:base.own(text[(text.find("error") ?? 0)+5..]) } }
             if cmd == "version" {
+                if began || directives != 0 || k == "300" && line != 1 { fail Bad { why:"#version directive must occur before anything else, except for comments and white space",at:"version" } }
+                if !(k == "100" && t.len() == 3 || k == "300" && rules.two && t.len() == 4 && t[3] == "es") { fail Bad { why:"client/version number not supported",at:base.own(k) } }
+                if k == "300" { for name in EXTENSIONS { let _ = p.defs.remove(name) } }
                 p.defs.insert("__VERSION__",Macro { body:[base.own(k)] })
                 program.es3 = k == "300"
             }
+            directives += 1
             if cmd == "line" { next = std.num.parse_u32(k) ?? next }
-            if cmd == "undef" { let _ = p.defs.remove(k) }
+            if cmd == "undef" { macro_name(p,k)?; let _ = p.defs.remove(k) }
             if cmd == "define" {
+                macro_name(p,k)?
                 let m = Macro { call }
                 let j: u64 = 3
                 if call {
@@ -272,6 +306,7 @@ priv fn preprocess(src: str, mut line: u32) -> Tokens fails { Bad } {
                     j += 1
                 }
                 while j < t.len() { m.body.push(t[j].clone()); j += 1 }
+                if p.defs.get_view(k) is .Some(old) && (old.call != m.call || old.args != m.args || old.body != m.body) { fail Bad { why:"macro redefined",at:base.own(k) } }
                 p.defs.insert(base.own(k),move m)
             }
         }

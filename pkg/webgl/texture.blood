@@ -7,6 +7,9 @@ priv struct Level {
     h: u32 = 0
     d: u32 = 1
     format: Format = Format {}
+    /// Flashwright: the internal format and the type of the data it was made with.
+    internal: u32 = 0
+    kind: u32 = 5121
     rgba: Vec<u8> = []
     fp: Vec<f32> = []
     depth: Vec<f32> = []
@@ -24,6 +27,7 @@ priv struct Texture {
     whole: u32 = 0
     /// Flashwright: the batch reads it or draws on it.
     used: bool = false
+    dead: bool = false
 }
 priv struct Textures {
     samplers: Vec<Sampler> = [Sampler {}]
@@ -35,6 +39,8 @@ priv struct Textures {
     float_linear: bool = false
     flip: bool = false
     premul: bool = false
+    /// Flashwright: UNPACK_COLORSPACE_CONVERSION_WEBGL is its default.
+    converts: bool = true
     pack: u32 = 4
     unpack: u32 = 4
     row_length: u32 = 0
@@ -109,7 +115,7 @@ priv fn blend4(a: [f32;4], b: [f32;4], f: f32) -> [f32;4] {
 
 
 priv fn allocate(mut l: Level, w: u32, h: u32, d: u32, format: Format, mut bytes: u64) -> bool {
-    if w > 8192 || h > 8192 || d > 256 { return false }
+    if w > MOST_WIDE || h > MOST_WIDE || d > MOST_LAYERS { return false }
     let n = w.to_u64()*h.to_u64()*d.to_u64()
     let need = n*(match format.store { 0 => 4u64, 3 => if format.stencil { 5u64 } else { 4u64 }, _ => 16u64 })
     let used = bytes-level_bytes(l)
@@ -140,7 +146,7 @@ priv fn image(mut st: Textures, i: u32, name: str, a: Args, mut bytes: u64) -> u
     let w = u[off]
     let h = u[off+1]
     let d: u32 = if three { u[off+2] } else { 1 }
-    if w > 8192 || h > 8192 || d > 256 { return 1281 }
+    if w > MOST_WIDE || h > MOST_WIDE || d > MOST_LAYERS { return 1281 }
     let x: u32 = if sub { u[2] } else { 0 }
     let y: u32 = if sub { u[3] } else { 0 }
     let z: u32 = if sub && three { u[4] } else { 0 }
@@ -172,6 +178,8 @@ priv fn image(mut st: Textures, i: u32, name: str, a: Args, mut bytes: u64) -> u
         // Integers go with integers and depth with depth.
         if (format.store == 4) != (fmt is 36244 | 33320 | 36248 | 36249) || (format.store == 3) != (fmt == 6402 || fmt == 34041) { return 1282 }
         if !allocate(mut st.textures[i].levels[key],w,h,d,format,mut bytes) { return 1285 }
+        st.textures[i].levels[key].internal = u[2]
+        st.textures[i].levels[key].kind = kind
     }
     if a.storage || w == 0 || h == 0 || d == 0 { return 0 }
     let width = st.textures[i].levels[key].w
@@ -243,6 +251,8 @@ priv fn mip(mut t: Texture, mut bytes: u64, storage: bool, levels: u32) -> u32 {
             let nd = if volume { std.num.max(1u32,d/2) } else { d }
             let out = Level {}
             if !allocate(mut out,nw,nh,nd,t.levels[prev].format,mut bytes) { return 1285 }
+            out.internal = t.levels[prev].internal
+            out.kind = t.levels[prev].kind
             let format = t.levels[prev].format
             if !storage && !volume && w%2 == 0 && h%2 == 0 && format.store == 0 && !format.srgb { halve(t.levels[prev],mut out) }
             else if !storage {
@@ -280,7 +290,7 @@ priv fn pixel_store(mut g: Context, key: u32, x: u32) -> Reply {
         3330 => g.tex.pack_row = x
         3331 => g.tex.pack_rows = x
         3332 => g.tex.pack_pixels = x
-        37443 => {}
+        37443 => g.tex.converts = x != 0
         _ => return error(mut g,1280)
     }
     .Void
@@ -296,8 +306,7 @@ priv fn tex_call(mut g: Context, name: str, a: Args) -> Reply {
     if name == "deleteTexture" {
         let i = a.id[0]
         if i != 0 && i < g.tex.textures.len() {
-            g.bytes -= texture_bytes(g.tex.textures[i])
-            g.tex.textures[i] = Texture {}
+            discard(mut g,TEXTURE,i)
             for unit in 0..32 {
                 for slot in 0..4 {
                     if g.tex.units[unit][slot] == i { g.tex.units[unit][slot] = 0 }
@@ -345,20 +354,30 @@ priv fn tex_call(mut g: Context, name: str, a: Args) -> Reply {
         }
         if code != 0 { return error(mut g,code) }
     } else if name == "texStorage2D" || name == "texStorage3D" {
-        if u[1] == 0 || u[1] > 14 || u[3] == 0 || u[4] == 0 { return error(mut g,1281) }
-        if g.tex.textures[i].immutable { return error(mut g,1282) }
         let d: u32 = if name == "texStorage2D" { 1 } else { u[5] }
+        if (name == "texStorage2D") != (slot < 2) || slot == 1 && k != 34067 { return error(mut g,1280) }
+        if u[1].to_i32() <= 0 || u[3].to_i32() <= 0 || u[4].to_i32() <= 0 || d.to_i32() <= 0 { return error(mut g,1281) }
+        // Only sizes have storage: no plain RGBA.
         let .Some(format) = format_of(u[2],0) else { return error(mut g,1280) }
+        if u[2] is 6402 | 6403 | 6406 | 6407 | 6408 | 6409 | 6410 | 33319 | 34041 | 35904 | 35906 | 32993 { return error(mut g,1280) }
+        let most: u32 = if slot == 2 { MOST_DEEP } else { MOST_WIDE }
+        if u[3] > most || u[4] > most || d > MOST_LAYERS || slot == 1 && u[3] != u[4] { return error(mut g,1281) }
+        let steps: u32 = 1
+        let longest = std.num.max(u[3],std.num.max(u[4],if slot == 2 { d } else { 1 }))
+        while (longest>>steps) != 0 { steps += 1 }
+        if u[1] > steps || g.tex.textures[i].immutable || slot == 2 && format.store == 3 { return error(mut g,1282) }
         let faces: u32 = if k == 34067 { 6 } else { 1 }
         for j in 0u32..faces {
             if g.tex.textures[i].levels.len() <= j { g.tex.textures[i].levels.push(Level {}) }
             if !allocate(mut g.tex.textures[i].levels[j],u[3],u[4],d,format,mut g.bytes) { return error(mut g,1285) }
+            g.tex.textures[i].levels[j].internal = u[2]
         }
         let code = mip(mut g.tex.textures[i],mut g.bytes,true,u[1])
         if code != 0 { return error(mut g,code) }
         g.tex.textures[i].immutable = true
     } else if name == "generateMipmap" {
-        if !g.tex.textures[i].levels.is_empty() && g.tex.textures[i].levels[0].format.store >= 3 { return error(mut g,1282) }
+        if slot == 1 && k != 34067 { return error(mut g,1280) }
+        if !can_shrink(g,g.tex.textures[i]) { return error(mut g,1282) }
         let code = mip(mut g.tex.textures[i],mut g.bytes,false,14)
         if code != 0 { return error(mut g,code) }
     } else if name == "getTexParameter" {
@@ -368,7 +387,6 @@ priv fn tex_call(mut g: Context, name: str, a: Args) -> Reply {
             33085 => return .Int(t.max_level.to_i32())
             0x912f => return .Bool(t.immutable)
             0x82df => return .Int(if t.immutable { t.chain.to_i32() } else { 0 })
-            0x84fe => return .Float(1.0)
             _ => {}
         }
         return parameter_of(mut g,t.with,u[1])
@@ -376,7 +394,6 @@ priv fn tex_call(mut g: Context, name: str, a: Args) -> Reply {
         match u[1] {
             33084 => g.tex.textures[i].base_level = std.num.min(u[2],1000)
             33085 => g.tex.textures[i].max_level = u[2]
-            0x84fe => {}
             _ => {
                 let s = g.tex.textures[i].with
                 let code = set_parameter(mut s,u[1],u[2],a.f[2])

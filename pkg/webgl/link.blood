@@ -8,8 +8,8 @@ priv struct Shader {
     stage: Stage = Stage { vertex:false }
 }
 
-priv fn compile_shader(mut s: Shader) {
-    match try compile(s.source,s.vertex) {
+priv fn compile_shader(mut s: Shader, rules: Rules = Rules {}) {
+    match try compile_for(s.source,s.vertex,rules) {
         .Ok(v) => { s.stage = move v; s.log = ""; s.compiled = true }
         .Err(e) => { s.log = e.log.clone(); s.compiled = false }
     }
@@ -32,6 +32,8 @@ priv struct Entry {
 priv struct Program {
     vs: u32 = 0
     fs: u32 = 0
+    /// Flashwright: deleted, but in use.
+    dead: bool = false
     linked: bool = false
     valid: bool = false
     log: str = ""
@@ -55,6 +57,8 @@ priv struct Program {
     ranges: Vec<u32> = []
     /// Flashwright: each sampler as stage, register and slot.
     samplers: Vec<u32> = []
+    /// Flashwright: the family each of them reads, 0 for comparisons of depth.
+    sampled: Vec<u32> = []
 }
 priv fn find_entry(table: [Entry], name: str) -> i32 {
     for i in 0..table.len() {
@@ -78,12 +82,24 @@ priv fn add_uniforms(mut p: Program, s: Stage) fails { Bad } {
         }
     }
 }
+/// What both shaders declare has to be the same in both.
+priv fn agree(vs: Stage, fs: Stage) fails { Bad } {
+    if vs.es3 != fs.es3 { fail Bad { why:"Versions of the linked shaders have to match." } }
+    if !vs.es3 && (fs.fixed & ~vs.fixed) != 0 { fail Bad { why:"gl_FragCoord and gl_PointCoord can only be declared invariant if gl_Position and gl_PointSize are." } }
+    for f in fs.vars {
+        if f.kind/100000 != 1 || f.shape.is_empty() { continue }
+        for v in vs.vars { if v.kind/100000 == 1 && v.name == f.name && v.shape != f.shape { fail Bad { why:"Types or precisions for uniform '${f.name}' differ between VERTEX and FRAGMENT shaders." } } }
+    }
+}
 priv fn link_stages(mut p: Program, shaders: [Shader]) fails { Bad } {
     if p.vs == 0 || p.fs == 0 || !shaders[p.vs].compiled || !shaders[p.fs].compiled {
         fail Bad { why:"both shader stages must compile" }
     }
     let vs: view Stage = shaders[p.vs].stage
     let fs: view Stage = shaders[p.fs].stage
+    agree(vs,fs)?
+    limits(vs)?
+    limits(fs)?
     p.blocks.clear()
     link_feedback(mut p,vs)?
     p.attrs.clear()
@@ -116,7 +132,9 @@ priv fn link_stages(mut p: Program, shaders: [Shader]) fails { Bad } {
         if p.components + f.v.total() > 64 { fail Bad { why:"too many varying components" } }
         let found = false
         for v in vs.vars {
-            if v.name == f.name && v.kind == f.kind && v.v.count == f.v.count {
+            if v.name == f.name && v.shape == f.shape && v.v.count == f.v.count {
+                if v.flat != f.flat { fail Bad { why:"Interpolation types for ${f.name} differ between VERTEX and FRAGMENT shaders." } }
+                if !vs.es3 && v.invariant != f.invariant { fail Bad { why:"Invariance for ${f.name} differs between VERTEX and FRAGMENT shaders." } }
                 p.vary.push(Entry { name:f.name.clone(),kind:v.kind%100000,n:v.v.n,count:v.v.count,flat:f.flat,loc:p.components,vs:v.v.at,fs:f.v.at })
                 p.components += v.v.total()
                 found = true

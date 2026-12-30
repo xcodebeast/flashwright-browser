@@ -379,7 +379,7 @@ static void line(Batch *b, Thread *t, Bin *bins, const Draw *d, const float *p, 
 }
 static void point(Batch *b, Thread *t, Bin *bins, const Draw *d, const float *p) {
     if (whole(p, V_OUT) & 127) return;
-    float size = p[V_SIZE] >= 1 ? p[V_SIZE] : 1; if (size > 64) size = 64;
+    float size = p[V_SIZE] >= 1 ? p[V_SIZE] : 1; if (size > 1023) size = 1023;
     int h = (int)(size * 8 + .5f); Corner a = corner(p); int x0 = a.x - h, y0 = a.y - h, x1 = a.x + h, y1 = a.y + h; Kind k = {true, true, (float)x0 * .0625f, (float)y0 * .0625f, 1 / size};
     Corner q[4] = {{x0, y0, p}, {x1, y0, p}, {x1, y1, p}, {x0, y1, p}}; setup(b, t, bins, d, q[0], q[1], q[2], k); setup(b, t, bins, d, q[0], q[2], q[3], k);
 }

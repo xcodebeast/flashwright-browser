@@ -68,6 +68,7 @@ pub fn Context.take_spent(mut g: Context) -> u64 {
 /// A call of a page whose draws `pool` takes.
 pub fn execute_native(mut g: Context, name: str, a: Args, pool: Pool) -> Reply {
     if g.lost || g.batch.refused { return execute(mut g,name,a) }
+    if early(mut g,name,a) is .Some(reply) { return reply }
     if draws(name) {
         if record_draw(mut g,name,a,pool) is .Some(reply) { return reply }
         flush(mut g,pool)
@@ -77,7 +78,7 @@ pub fn execute_native(mut g: Context, name: str, a: Args, pool: Pool) -> Reply {
         if status(g,g.frames.draw) != 36053 { return error(mut g,1286) }
         // What waits can't be drawn any other way.
         if !g.batch.served && !hop(mut g,pool,.Ask) { return execute(mut g,name,a) }
-        record_clear(mut g,a.u[0],g.state)
+        record_clear(mut g,a.u[0],writing(g,g.state))
         if full(mut g.batch) { flush(mut g,pool) }
         return .Void
     }
@@ -86,7 +87,7 @@ pub fn execute_native(mut g: Context, name: str, a: Args, pool: Pool) -> Reply {
         if !g.batch.served && !hop(mut g,pool,.Ask) { return execute(mut g,name,a) }
         let s = g.state
         let mask = match clear_values(g,name,a,mut s,draws_integers(g)) { .Ok(m) => m, .Err(code) => return error(mut g,code) }
-        if mask != 0 { record_clear(mut g,mask,s) }
+        if mask != 0 { record_clear(mut g,mask,writing(g,s)) }
         if full(mut g.batch) { flush(mut g,pool) }
         return .Void
     }
@@ -113,7 +114,11 @@ priv fn disturbs(mut g: Context, name: str, a: Args) -> bool {
             name != "bindTexture" && slot < 4 && g.tex.textures[g.tex.units[g.tex.active][slot]].used
         }
         "renderbufferStorage" | "renderbufferStorageMultisample" => g.frames.rb[g.frames.render].used
-        "linkProgram" => g.batch.programs.contains(a.id[0])
+        "linkProgram" | "deleteProgram" => g.batch.programs.contains(a.id[0])
+        "useProgram" => g.programs[g.program].dead && g.batch.programs.contains(g.program)
+        "deleteFramebuffer" => lets_go(g,a.id[0])
+        "framebufferTexture2D" | "framebufferTextureLayer" | "framebufferRenderbuffer" => lets_go(g,g.frames.draw) || lets_go(g,g.frames.read)
+        "deleteVertexArray" => true
         "getQueryParameter" | "deleteQuery" => g.batch.queries.contains(a.id[0])
         "beginQuery" => g.batch.queries.contains(a.id[1])
         "readPixels" | "blitFramebuffer" | "copyTexImage2D" | "copyTexSubImage2D" | "copyTexSubImage3D" | "loseContext" => true
@@ -249,11 +254,11 @@ priv fn attribute_words(mut g: Context) -> [u32;208] {
 /// Attributes a program reads that a draw can't take: of another family, without a buffer or, without indices, past its end.
 priv fn attributes_fit(g: Context, last: u64, instances: u64, indexed: bool) -> bool {
     for item in g.programs[g.program].attrs {
-        let int = whole(family(item.kind))
+        let kind = family(item.kind)
         for col in 0u32..cols(item.kind) {
             let loc = item.loc+col
             let a = g.vaos[g.vao].attrs[loc]
-            if (if a.enabled { a.integer } else { g.whole[loc] }) != int { return false }
+            if attribute_family(g,a,loc) != kind { return false }
             if !a.enabled { continue }
             if a.buffer == 0 { return false }
             if indexed && a.divisor == 0 { continue }
@@ -288,11 +293,14 @@ priv fn record_units(mut g: Context) -> bool {
         for x in sampler_words(if of_unit { g.tex.samplers[own] } else { Sampler {} }) { w.push(x) }
         w.push(0)
         if id == 0 { continue }
+        if !reads(g,p,i/3-1,id,own) { return false }
         let faces: u32 = if slot == 1 { 6 } else { 1 }
         for k in 0u32..3 {
             if t[k*4] != 2 || t[k*4+1] != id { continue }
             let from: view Texture = g.tex.textures[id]
             let min = if of_unit { g.tex.samplers[own].min } else { from.with.min }
+            // Without all its levels it reads as black, which is no loop.
+            if from.chain == 0 || min >= 9984 && from.chain < from.whole { continue }
             let many = if min >= 9984 { std.num.max(1u32,from.chain) } else { 1 }
             if t[k*4+2] >= from.base_level*faces && t[k*4+2] < (from.base_level+many)*faces { return false }
         }
@@ -324,13 +332,14 @@ priv fn record_values(mut g: Context) {
     g.programs[p].epoch = g.batch.epoch
 }
 
+/// Whether the call, other than draws and `clear`, uses the pixels of a target.
+pub fn looks(name: str) -> bool { name is "readPixels" | "blitFramebuffer" || name.starts_with("copyTex") || name.starts_with("clearBuffer") }
 pub fn draws(name: str) -> bool { name.starts_with("draw") && !(name is "drawBuffers" | "drawingBufferStorage") }
 /// Nothing when the C side can't draw it.
 priv fn record_draw(mut g: Context, name: str, a: Args, pool: Pool) -> Option<Reply> {
     let ranged = name == "drawRangeElements"
     let u = if ranged { [a.u[0],a.u[3],a.u[4],a.u[5],0,0,0,0,0,0,0,0] } else { a.u }
     if ranged && a.u[2] < a.u[1] { return .Some(error(mut g,1281)) }
-    if status(g,g.frames.draw) != 36053 { return .Some(error(mut g,1286)) }
     let indexed = ranged || name.starts_with("drawElements")
     let size = if indexed { component_size(u[2]) } else { 0 }
     let count = if indexed { u[1] } else { u[2] }
@@ -341,14 +350,15 @@ priv fn record_draw(mut g: Context, name: str, a: Args, pool: Pool) -> Option<Re
     if count.to_i32() < 0 || first.to_i32() < 0 || instances.to_i32() < 0 { return .Some(error(mut g,1281)) }
     if indexed && u[2] == 5125 && !g.settings.two && !g.indices32 { return .Some(error(mut g,1280)) }
     if indexed && first%size != 0 { return .Some(error(mut g,1282)) }
+    let code = unready(g)
+    if code != 0 { return .Some(error(mut g,code)) }
     let p = g.program
-    if !g.programs[p].linked { return .Some(error(mut g,1282)) }
     let index = g.vaos[g.vao].index
-    if indexed && (index == 0 || first.to_u64()+count.to_u64()*size.to_u64() > g.buffers[index].data.len()) { return .Some(error(mut g,1282)) }
+    if indexed && (index == 0 || count != 0 && first.to_u64()+count.to_u64()*size.to_u64() > g.buffers[index].data.len()) { return .Some(error(mut g,1282)) }
     if !load_blocks(mut g.programs[p],g.bindings,g.buffers) { return .Some(error(mut g,1282)) }
     if count == 0 || instances == 0 { return .Some(.Void) }
     if !attributes_fit(g,first.to_u64()+count.to_u64()-1,instances.to_u64(),indexed) { return .Some(error(mut g,1282)) }
-    if color_kind(g) is .Some(k) && k != g.programs[p].fragment.output_kind && !g.state.discard { return .Some(error(mut g,1282)) }
+    if color_kind(g) is .Some(k) && (if g.frames.draw == 0 { g.draws } else { g.frames.fb[g.frames.draw].draws }) != 0 && k != g.programs[p].fragment.output_kind && !g.state.discard { return .Some(error(mut g,1282)) }
     if g.programs[p].native == 0 && !hop(mut g,pool,.Compile) { return .None }
     if g.programs[p].native == REFUSED { return .None }
     let stream = g.streams[g.feedback]
@@ -386,7 +396,7 @@ priv fn color_kind(g: Context) -> Option<u32> {
 priv fn write_draw(mut g: Context, mode: u32, first: u32, count: u32, size: u32, index: u32, instances: u32) {
     let p = g.program
     if g.batch.units_at == 0 { let _ = record_units(mut g) }
-    let s = state_words(g.state)
+    let s = state_words(writing(g,g.state))
     if g.batch.state_at == 0 || s != g.batch.state {
         g.batch.state_at = command(mut g.batch,DATA,s)
         g.batch.state = s

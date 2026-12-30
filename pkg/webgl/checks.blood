@@ -1,0 +1,333 @@
+/// Flashwright: calls that Chromium refuses for their arguments, the version of the context or an extension that isn't on.
+namespace webgl
+
+/// The answer to a call that ends here.
+priv fn early(mut g: Context, name: str, a: Args) -> Option<Reply> {
+    let two = g.settings.two
+    let u = a.u
+    let code: u32 = match name {
+        "bindAttribLocation" | "getAttribLocation" | "getUniformLocation" | "getFragDataLocation" => return named(mut g,name,a)
+        "getUniformBlockIndex" => if plain_text(a.text,two) { 0 } else { 1281 }
+        "hint" => if u[0] == 35723 && !two && !g.on(EXT_DERIVATIVES) { 1280 } else { 0 }
+        "blendEquation" | "blendEquationSeparate" => {
+            let second = if name == "blendEquation" { u[0] } else { u[1] }
+            if (u[0] is 32775 | 32776 || second is 32775 | 32776) && !two && !g.on(EXT_MINMAX) { 1280 } else { 0 }
+        }
+        "blendFunc" => if u[1] == 776 && !two { 1280 } else { 0 }
+        "blendFuncSeparate" => if (u[1] == 776 || u[3] == 776) && !two { 1280 } else { 0 }
+        "vertexAttribPointer" => if u[0] >= 16 { 1281 } else if !two && u[2] is 5124 | 5125 | 5131 | 36255 | 33640 { 1280 } else { 0 }
+        "getVertexAttrib" => if u[0] >= 16 { 1281 } else if !two && (u[1] == 35069 || u[1] == 35070 && !g.on(EXT_INSTANCED)) { 1280 } else { 0 }
+        "enable" | "disable" | "isEnabled" => {
+            let known = u[0] is 0x0be2 | 0x0b44 | 0x0b71 | 0x0bd0 | 0x0c11 | 0x0b90 | 0x8037 | 0x809e | 0x80a0 || two && u[0] == 0x8c89
+            if !known && name == "isEnabled" { let _ = error(mut g,1280); return .Some(.Bool(false)) }
+            if known { 0 } else { 1280 }
+        }
+        "getParameter" => if asks(g,u[0]) { 0 } else { let _ = error(mut g,1280); return .Some(.Null) }
+        "pixelStorei" => if !two && !(u[0] is 3317 | 3333 | 37440 | 37441 | 37443) { 1280 } else if u[0] == 37443 && u[1] != 0 && u[1] != 37444 || u[1].to_i32() < 0 { 1281 } else { 0 }
+        "texParameteri" | "texParameterf" | "getTexParameter" => {
+            let get = name == "getTexParameter"
+            let known = u[1] is 10240 | 10241 | 10242 | 10243 || two && (u[1] is 32882 | 0x884c | 0x884d | 0x813a | 0x813b | 33084 | 33085 || get && u[1] is 0x912f | 0x82df)
+            if !known { if tex_slot(u[0]) == 4 { 0 } else { 1280 } } else if !get && u[1] is 33084 | 33085 && u[2].to_i32() < 0 { 1281 } else { 0 }
+        }
+        "renderbufferStorage" | "renderbufferStorageMultisample" => {
+            let format = u[if name == "renderbufferStorage" { 1 } else { 2 }]
+            if u[0] != 36161 { 1280 } else if g.frames.render == 0 { 1282 } else if !storable(g,format) { 1280 }
+                else if format == 34041 && name != "renderbufferStorage" { 1282 } else { 0 }
+        }
+        "getRenderbufferParameter" => if u[0] != 36161 || !(u[1] >= 36162 && u[1] <= 36164 || u[1] >= 36176 && u[1] <= 36181 || two && u[1] == 36011) { 1280 } else { 0 }
+        "getProgramParameter" => if u[1] is 35382 | 35971 | 35967 && !two || u[1] == 37297 && !g.on(EXT_PARALLEL) { 1280 } else { 0 }
+        "bindFramebuffer" | "checkFramebufferStatus" => {
+            if u[0] == 36160 || two && u[0] is 36008 | 36009 { 0 } else if name == "bindFramebuffer" { 1280 } else { let _ = error(mut g,1280); return .Some(.Int(0)) }
+        }
+        "framebufferTexture2D" | "framebufferTextureLayer" | "framebufferRenderbuffer" => attachable(g,name,a)
+        "texImage2D" | "texSubImage2D" | "texImage3D" | "texSubImage3D" | "copyTexImage2D" | "copyTexSubImage2D" | "copyTexSubImage3D" => uploads(g,name,a)
+        "drawBuffers" => draw_buffers(g,a)
+        "readBuffer" => if !(u[0] is 0 | 1029 || u[0] >= 36064 && u[0] < 36080) { 1280 } else if (u[0] >= 36064) != (g.frames.read != 0) && u[0] != 0 || u[0] > 36067 { 1282 } else { 0 }
+        "invalidateFramebuffer" | "invalidateSubFramebuffer" => invalidates(g,name,a)
+        "readPixels" | "blitFramebuffer" => if (name == "readPixels" || (u[8] & 16384) != 0) && !legible(g) { 1282 } else { 0 }
+        "linkProgram" => { let s = g.streams[g.feedback]; if s.active && a.id[0] == g.program { 1282 } else { 0 } }
+        "useProgram" => { let s = g.streams[g.feedback]; if s.active && !s.paused { 1282 } else { 0 } }
+        _ => 0
+    }
+    if code == 0 { return .None }
+    .Some(error(mut g,code))
+}
+fn Context.on(g: Context, bit: u32) -> bool { (g.extensions & bit) != 0 }
+
+/// The characters GLSL ES has. WebGL 2 lets any into comments, but names keep to these.
+priv fn plain_text(s: str, two: bool) -> bool {
+    let bytes: [u8] = s
+    for c in bytes { if c > 126 || c < 32 && (c < 9 || c > 13) || c is '"' | '$' | '`' | '@' | '\'' || c == '\\' && !two { return false } }
+    true
+}
+/// Names of attributes, uniforms and results.
+priv fn named(mut g: Context, name: str, a: Args) -> Option<Reply> {
+    let nothing: Reply = match name { "getUniformLocation" => .Null, "bindAttribLocation" => .Void, _ => .Int(-1) }
+    let i = a.id[0]
+    if i == 0 || i >= g.programs.len() { let _ = error(mut g,1281); return .Some(move nothing) }
+    if a.text.len() > (if g.settings.two { 1024u64 } else { 256u64 }) || !plain_text(a.text,g.settings.two) { let _ = error(mut g,1281); return .Some(move nothing) }
+    if a.text.starts_with("gl_") || a.text.starts_with("webgl_") || a.text.starts_with("_webgl_") {
+        if name == "bindAttribLocation" { let _ = error(mut g,1282) }
+        return .Some(move nothing)
+    }
+    if name != "bindAttribLocation" && !g.programs[i].linked { let _ = error(mut g,1282); return .Some(move nothing) }
+    .None
+}
+/// Whether the context answers `getParameter` for this. `parameter` finds the rest.
+priv fn asks(g: Context, k: u32) -> bool {
+    if k is 37445 | 37446 { return g.on(EXT_RENDERER) }
+    if g.settings.two { return true }
+    if k == 0x85b5 { return g.on(EXT_VAO) }
+    if k == 0x8b8b { return g.on(EXT_DERIVATIVES) }
+    !(k is 0x8073 | 0x88ff | 0x8cdf | 0x8824 | 0x8d57 | 0x8d6b | 0x84fd | 0x0cf2 | 0x0cf3 | 0x0cf4 | 0x0d02 | 0x0d03 | 0x0d04 | 0x806d | 0x806e | 0x8919 | 0x8c89
+        | 0x8e25 | 0x8c8f | 0x8e23 | 0x8e24 | 0x8c80 | 0x8c8b | 0x8c8a | 0x8904 | 0x8905 | 0x0c02 | 0x80e8 | 0x80e9 | 0x8b49 | 0x8b4a | 0x8b4b | 0x9122 | 0x9125 | 0x9111
+        | 36662 | 36663 | 35053 | 35055 | 0x8caa | 0x806a | 0x8c1d || k >= 0x8a28 && k <= 0x8a34 || k >= 0x8825 && k <= 0x8834)
+}
+/// The formats of renderbuffers.
+priv fn storable(g: Context, format: u32) -> bool {
+    if format is 32854 | 32855 | 36194 | 33189 | 36168 | 34041 { return true }
+    if !g.settings.two { return format == 34836 && g.on(EXT_COLOR_FLOAT) || format == 34842 && g.on(EXT_COLOR_HALF) }
+    if format is 34842 | 33325 | 33327 { return g.on(EXT_COLOR_FLOAT) || g.on(EXT_COLOR_HALF) }
+    if format is 34836 | 33326 | 33328 | 35898 { return g.on(EXT_COLOR_FLOAT) }
+    format is 33321 | 33323 | 32849 | 32856 | 32857 | 36975 | 35907 | 33190 | 36012 | 35056 | 36013 | 33329 | 33330 | 33331 | 33332 | 33333 | 33334
+        | 33335 | 33336 | 33337 | 33338 | 33339 | 33340 | 36238 | 36220 | 36232 | 36214 | 36226 | 36208
+}
+/// Whether a framebuffer can draw on a texture of this internal format, whose data had this type.
+priv fn renderable(g: Context, internal: u32, kind: u32) -> bool {
+    if kind == 5126 && internal is 6407 | 6408 { return internal == 6408 && (g.on(EXT_COLOR_FLOAT) || g.on(EXT_FLOAT)) }
+    if kind == 36193 && internal is 6407 | 6408 { return internal == 6408 && (g.on(EXT_COLOR_HALF) || g.on(EXT_HALF)) }
+    internal is 6407 | 6408 | 35906 || g.settings.two && !(internal is 34041 | 33189 | 33190 | 36012 | 35056 | 36013) && storable(g,internal)
+}
+
+priv fn attachable(g: Context, name: str, a: Args) -> u32 {
+    let u = a.u
+    let two = g.settings.two
+    if u[0] != 36160 && !(two && u[0] is 36008 | 36009) { return 1280 }
+    let point = u[1]
+    if !(point is 36064 | 36096 | 36128 | 33306) && !(two && point > 36064 && point < 36080) { return 1280 }
+    let fb = if u[0] == 36008 { g.frames.read } else { g.frames.draw }
+    if name == "framebufferRenderbuffer" {
+        if u[2] != 36161 { return 1280 }
+        if fb == 0 || a.attachment != 0 && !g.frames.rb[a.attachment].bound { return 1282 }
+        return 0
+    }
+    if name == "framebufferTextureLayer" {
+        if fb == 0 { return 1282 }
+        if a.id[2] == 0 { return 0 }
+        let t = g.tex.textures[a.id[2]].target
+        if t != 32879 && t != 35866 { return 1282 }
+        let level = u[3]
+        let layer = u[4].to_i32()
+        return if layer < 0 || level.to_i32() < 0 || level > (if t == 32879 { 11u32 } else { 13u32 }) || u[4] >= (if t == 32879 { MOST_DEEP } else { MOST_LAYERS }) { 1281 } else { 0 }
+    }
+    let face = u[2] >= 34069 && u[2] <= 34074
+    if u[2] != 3553 && !face { return 1280 }
+    if a.attachment != 0 {
+        if g.tex.textures[a.attachment].target != (if face { 34067u32 } else { 3553u32 }) { return 1282 }
+        if u[4] != 0 && !two || u[4].to_i32() < 0 || u[4] > 13 { return 1281 }
+    }
+    if fb == 0 { 1282 } else { 0 }
+}
+
+/// The largest sizes of textures.
+priv const MOST_WIDE: u32 = 8192
+priv const MOST_DEEP: u32 = 2048
+priv const MOST_LAYERS: u32 = 2048
+/// And of points.
+priv const MOST_POINT: f32 = 1023.0
+
+priv fn draw_buffers(g: Context, a: Args) -> u32 {
+    let n = a.values.len()
+    if g.frames.draw == 0 { return if n != 1 || !(wrapped(a.values[0]) is 0 | 1029) { if n == 1 && !(wrapped(a.values[0]) >= 36064 && wrapped(a.values[0]) < 36080) { 1280 } else { 1282 } } else { 0 } }
+    if n > 4 { return 1281 }
+    for i in 0..n {
+        let x = wrapped(a.values[i])
+        if x != 0 && x != 36064+i.to_u32() { return if x == 1029 || x >= 36064 && x < 36080 { 1282 } else { 1280 } }
+    }
+    0
+}
+priv fn invalidates(g: Context, name: str, a: Args) -> u32 {
+    if !(a.u[0] is 36160 | 36008 | 36009) { return 1280 }
+    if name == "invalidateSubFramebuffer" && (a.u[4].to_i32() < 0 || a.u[5].to_i32() < 0) { return 1281 }
+    let own = (if a.u[0] == 36008 { g.frames.read } else { g.frames.draw }) == 0
+    for v in a.values {
+        let x = wrapped(v)
+        let known = if own { x is 6144 | 6145 | 6146 } else { x is 36096 | 36128 | 33306 || x >= 36064 && x < 36068 }
+        if !known { return if !own && x >= 36068 && x < 36080 { 1282 } else { 1280 } }
+    }
+    0
+}
+
+/// Whether the framebuffer has a colour to read.
+priv fn legible(g: Context) -> bool {
+    let fb = g.frames.read
+    if status(g,fb) != 36053 { return true }
+    if fb == 0 { g.reads != 0 } else { g.frames.fb[fb].reads == 36064 && g.frames.fb[fb].color.id != 0 }
+}
+/// The state with which draws and `clear` write: none of the colours when DRAW_BUFFER0 is NONE.
+priv fn writing(g: Context, s: State) -> State {
+    let to = if g.frames.draw == 0 { g.draws } else { g.frames.fb[g.frames.draw].draws }
+    let out = s
+    if to == 0 { out.rgba = [false;4] }
+    out
+}
+/// The error of a call that gives a texture an image, or 0.
+priv fn uploads(g: Context, name: str, a: Args) -> u32 {
+    let u = a.u
+    let two = g.settings.two
+    let three = name.ends_with("3D")
+    let copy = name.starts_with("copy")
+    let sub = name != "texImage2D" && name != "texImage3D" && name != "copyTexImage2D"
+    let slot = tex_slot(u[0])
+    // A cube is given by its faces.
+    if slot == 4 || u[0] == 34067 || three != (slot > 1) || slot > 1 && !two { return 1280 }
+    let level = u[1]
+    let most: u32 = if slot == 2 { MOST_DEEP } else { MOST_WIDE }
+    if level.to_i32() < 0 || level > (if slot == 2 { 11u32 } else { 13u32 }) { return 1281 }
+    let i = g.tex.units[g.tex.active][slot]
+    let at: u32 = if copy { if three { 7 } else if sub { 6 } else { 5 } } else if sub { if three { 5 } else { 4 } } else { 3 }
+    let w = u[at]
+    let h = u[at+1]
+    let d: u32 = if three && !copy { u[at+2] } else { 1 }
+    if copy {
+        if status(g,g.frames.read) == 36053 && !legible(g) { return 1282 }
+        if !sub {
+            let known = u[2] is 6406 | 6407 | 6408 | 6409 | 6410 || two && (u[2] is 6403 || u[2] >= 32849 && format_of(u[2],0) is .Some(_))
+            if !known { return 1280 }
+        }
+    } else {
+        let f = if sub { at+2+on(three) } else { at+3+on(three) }
+        let code = agrees(g,if sub { 0 } else { u[2] },u[f],u[f+1],a.source)
+        if code != 0 { return code }
+        if !two && level != 0 && u[f] is 6402 | 34041 { return 1282 }
+        if !two && u[f] is 6402 | 34041 && (slot != 0 || sub || !a.storage) { return 1282 }
+    }
+    if w.to_i32() < 0 || h.to_i32() < 0 || d.to_i32() < 0 { return 1281 }
+    if !sub {
+        let limit = std.num.max(1u32,most>>level)
+        if w > limit || h > limit || d > (if slot == 2 { limit } else { MOST_LAYERS }) { return 1281 }
+        if slot == 1 && w != h { return 1281 }
+        if !two && level > 0 && ((w & w.wrapping_sub(1)) != 0 || (h & h.wrapping_sub(1)) != 0) { return 1281 }
+        if u[if copy { 7 } else { at+2+on(three) }] != 0 { return 1281 }
+    }
+    if i == 0 { return 1282 }
+    if !sub { return 0 }
+    // Parts of an image go to one that is there, in a way its format takes.
+    for k in 2u32..(if three { 5u32 } else { 4u32 }) { if u[k].to_i32() < 0 { return 1281 } }
+    let t: view Texture = g.tex.textures[i]
+    let key = level_key(u[0],level)
+    if key >= t.levels.len() || t.levels[key].internal == 0 { return 1282 }
+    let l: view Level = t.levels[key]
+    if u[2]+w > l.w || u[3]+h > l.h || three && u[4]+d > l.d { return 1281 }
+    if copy { return 0 }
+    let f = at+2+on(three)
+    if !two || l.internal == u[f] && l.format.store != 3 { return if l.internal != u[f] || l.kind != u[f+1] && !(two && l.kind == 5121 && loads(l.internal,u[f],u[f+1])) { 1282 } else { 0 } }
+    if loads(l.internal,u[f],u[f+1]) { 0 } else { 1282 }
+}
+/// Whether an internal format, a format and a type exist and belong together. `internal` 0 is for parts of an image.
+priv fn agrees(g: Context, internal: u32, format: u32, kind: u32, picture: bool) -> u32 {
+    let two = g.settings.two
+    let depth = two || g.on(EXT_DEPTH)
+    if internal != 0 && !first_format(internal,depth) && !(two && internal >= 32849 && format_of(internal,0) is .Some(_)) { return 1281 }
+    if !first_format(format,depth) && !(two && format is 6403 | 33319 | 36244 | 33320 | 36248 | 36249) { return 1280 }
+    let types = kind is 5121 | 33635 | 32819 | 32820 || kind == 5126 && (two || g.on(EXT_FLOAT)) || kind == 36193 && !two && g.on(EXT_HALF) ||
+        depth && kind is 5123 | 5125 | 34042 || two && kind is 5120 | 5122 | 5124 | 5131 | 33640 | 35899 | 35902 | 36269
+    if !types { return 1280 }
+    if internal == 0 { return 0 }
+    if picture && format is 6402 | 34041 { return 1282 }
+    if !two && internal != format { return 1282 }
+    if loads(internal,format,kind) { 0 } else { 1282 }
+}
+/// The table of GLES 3.0 for `texImage2D`, with what the extensions of WebGL 1 add.
+priv fn loads(internal: u32, format: u32, kind: u32) -> bool {
+    match internal {
+        6408 => format == 6408 && kind is 5121 | 32819 | 32820 | 5126 | 36193
+        6407 => format == 6407 && kind is 5121 | 33635 | 5126 | 36193
+        6406 | 6409 | 6410 => format == internal && kind is 5121 | 5126 | 36193
+        6402 => format == 6402 && kind is 5123 | 5125
+        34041 => format == 34041 && kind == 34042
+        33321 => format == 6403 && kind == 5121
+        36756 => format == 6403 && kind == 5120
+        33325 => format == 6403 && kind is 5131 | 5126
+        33326 => format == 6403 && kind == 5126
+        33323 => format == 33319 && kind == 5121
+        36757 => format == 33319 && kind == 5120
+        33327 => format == 33319 && kind is 5131 | 5126
+        33328 => format == 33319 && kind == 5126
+        32849 | 35905 => format == 6407 && kind == 5121
+        36194 => format == 6407 && kind is 5121 | 33635
+        36758 => format == 6407 && kind == 5120
+        35898 => format == 6407 && kind is 35899 | 5131 | 5126
+        35901 => format == 6407 && kind is 35902 | 5131 | 5126
+        34843 => format == 6407 && kind is 5131 | 5126
+        34837 => format == 6407 && kind == 5126
+        32856 | 35907 => format == 6408 && kind == 5121
+        36759 => format == 6408 && kind == 5120
+        32855 => format == 6408 && kind is 5121 | 32820 | 33640
+        32854 => format == 6408 && kind is 5121 | 32819
+        32857 => format == 6408 && kind == 33640
+        34842 => format == 6408 && kind is 5131 | 5126
+        34836 => format == 6408 && kind == 5126
+        33189 => format == 6402 && kind is 5123 | 5125
+        33190 => format == 6402 && kind == 5125
+        36012 => format == 6402 && kind == 5126
+        35056 => format == 34041 && kind == 34042
+        36013 => format == 34041 && kind == 36269
+        36975 => format == 36249 && kind == 33640
+        33329 | 33335 | 36239 | 36238 => format == whole_format(internal) && kind == 5120
+        33330 | 33336 | 36221 | 36220 => format == whole_format(internal) && kind == 5121
+        33331 | 33337 | 36233 | 36232 => format == whole_format(internal) && kind == 5122
+        33332 | 33338 | 36215 | 36214 => format == whole_format(internal) && kind == 5123
+        33333 | 33339 | 36227 | 36226 => format == whole_format(internal) && kind == 5124
+        33334 | 33340 | 36209 | 36208 => format == whole_format(internal) && kind == 5125
+        _ => false
+    }
+}
+priv fn first_format(f: u32, depth: bool) -> bool { f is 6406 | 6407 | 6408 | 6409 | 6410 || depth && f is 6402 | 34041 }
+priv fn whole_format(internal: u32) -> u32 {
+    match (format_of(internal,0) ?? Format {}).channels { 1 => 36244, 2 => 33320, 3 => 36248, _ => 36249 }
+}
+/// Whether `generateMipmap` takes the texture.
+priv fn can_shrink(g: Context, t: Texture) -> bool {
+    let faces: u32 = if t.target == 34067 { 6 } else { 1 }
+    let first = t.base_level*faces
+    if first+faces > t.levels.len() { return false }
+    let l: view Level = t.levels[first]
+    if l.w == 0 || l.h == 0 || l.format.store >= 3 { return false }
+    if !g.settings.two && ((l.w & (l.w-1)) != 0 || (l.h & (l.h-1)) != 0) { return false }
+    for i in 1u32..faces { if t.levels[first+i].w != l.w || t.levels[first+i].h != l.h || t.levels[first+i].internal != l.internal { return false } }
+    if l.internal is 6406 | 6407 | 6408 | 6409 | 6410 { return true }
+    // Sizes that can be drawn on and filtered.
+    !(l.internal is 35905 | 35901 | 36756 | 36757 | 36758 | 36759 | 34843 | 34837) && (l.format.store == 0 || l.format.store == 2 || g.tex.float_linear)
+}
+
+/// The family of what an attribute gives.
+priv fn attribute_family(g: Context, a: Attribute, loc: u32) -> u32 {
+    if a.enabled { return if !a.integer { FLOAT } else if a.kind is 5121 | 5123 | 5125 { UINT } else { INT } }
+    if !g.whole[loc] { FLOAT } else if g.unsigned[loc] { UINT } else { INT }
+}
+/// Whether sampler `i` of a program can read a texture as it is now.
+priv fn reads(g: Context, p: u32, i: u64, id: u32, own: u32) -> bool {
+    let t: view Texture = g.tex.textures[id]
+    let first = t.base_level*(if t.target == 34067 { 6u32 } else { 1u32 })
+    if first >= t.levels.len() || t.levels[first].w == 0 { return true }
+    let f = t.levels[first].format
+    let mode = if own != 0 && own < g.tex.samplers.len() { g.tex.samplers[own].mode } else { t.with.mode }
+    g.programs[p].sampled[i] == (if f.store == 3 && mode != 0 { 0u32 } else { f.kind })
+}
+/// What is missing for any draw, whatever its numbers are, or 0.
+priv fn unready(g: Context) -> u32 {
+    let fb = g.frames.draw
+    if status(g,fb) != 36053 { return 1286 }
+    let v: view Vao = g.vaos[g.vao]
+    for a in v.attrs { if a.enabled && a.buffer == 0 { return 1282 } }
+    if !g.programs[g.program].linked { return 1282 }
+    let s: view State = g.state
+    let front = s.front
+    let back = s.back
+    if s.stencil && (front.value != back.value || front.read != back.read || front.write != back.write) {
+        let has = if fb == 0 { g.settings.stencil } else { g.frames.fb[fb].stencil.id != 0 }
+        if has { return 1282 }
+    }
+    0
+}
