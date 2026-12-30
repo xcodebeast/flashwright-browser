@@ -177,3 +177,51 @@ test "what the next frame clears away is not drawn" {
     }) }
     assert !told.is_empty() && !told.contains(false)
 }
+
+priv fn set_words(mut s: Stage, name: str, bits: [u32]) {
+    for v in s.vars { if v.name == name { for i in 0u32..std.num.min(bits.len().to_u32(),v.v.total()) { s.seed[v.v.at+i] = as_bits(bits[i]) } } }
+}
+priv fn set_floats(mut s: Stage, name: str, list: [f32]) {
+    let raw: Vec<u32> = []
+    for x in list { raw.push(x.to_bits()) }
+    set_words(mut s,name,raw)
+}
+/// Every case in a vertex shader, whose output transform feedback keeps to the last bit.
+test "compiled shaders give what Chrome gives" {
+    let head = "precision highp float;flat out vec4 o;uniform vec4 u;uniform ivec4 iu;uniform uvec4 uu;uniform mat4 m4;uniform mat3 m3;uniform mat2 m2;uniform float arr[4];uniform mat2x3 m23;\n"
+    let wrong = provide { std.tasks.PoolTasks, Native } { with_native(true,{ pool =>
+        let wrong = ""
+        let r = Rig.new(2)
+        let _ = r.call("createBuffer",[],pool)
+        for case in GLSL_CASES {
+            let p = r.program("$head$GLSL_BEFORE void main(){vec4 r=vec4(0.);\n${case.1}\no=r;gl_Position=vec4(0.);}","flat in vec4 o;out vec4 c;void main(){c=o;}")
+            r.g.programs[p].requested = ["o"]
+            link(mut r.g.programs[p],r.g.shaders)
+            if !r.g.programs[p].linked { wrong.push("${case.0}: ${r.g.programs[p].log}\n"); continue }
+            r.g.program = p
+            let b = Args { id:[0,0,1] }
+            b.u[0] = 0x8c8e
+            let _ = execute_with_pool(mut r.g,"bindBufferBase",b,pool)
+            r.floats(0x8c8e,[0.0f32,0.0,0.0,0.0],pool)
+            set_floats(mut r.g.programs[p].vertex,"u",[0.3f32,-1.7,2.5,-0.6])
+            set_words(mut r.g.programs[p].vertex,"iu",[7,0xfffffffd,2147483647,40])
+            set_words(mut r.g.programs[p].vertex,"uu",[4294967295,3,65537,17])
+            set_floats(mut r.g.programs[p].vertex,"arr",[11.0f32,12.0,13.0,14.0])
+            set_floats(mut r.g.programs[p].vertex,"m4",[2.0f32,1.0,0.0,3.0,-1.0,4.0,2.0,0.0,1.0,0.0,5.0,1.0,0.0,2.0,1.0,3.0])
+            set_floats(mut r.g.programs[p].vertex,"m3",[2.0f32,0.0,1.0,-1.0,3.0,2.0,1.0,1.0,4.0])
+            set_floats(mut r.g.programs[p].vertex,"m2",[3.0f32,1.0,-2.0,4.0])
+            set_floats(mut r.g.programs[p].vertex,"m23",[1.0f32,2.0,3.0,4.0,5.0,6.0])
+            let _ = r.call("beginTransformFeedback",[0],pool)
+            let _ = r.call("drawArrays",[0,0,1],pool)
+            let _ = r.call("endTransformFeedback",[],pool)
+            if r.g.error != 0 || r.g.programs[p].native == REFUSED { wrong.push("${case.0}: error ${r.g.error}\n"); r.g.error = 0; continue }
+            for i in 0u32..4 {
+                let got = std.f32.from_bits(bits(r.g.buffers[1].data,(i*4).to_u64(),4))
+                let want = case.2[i]
+                if got != want && !((got-want).abs() <= std.num.max(0.0001f32,want.abs()*0.00001)) { wrong.push("${case.0}[$i]: $got, not $want\n") }
+            }
+        }
+        wrong
+    }) }
+    assert wrong == ""
+}
