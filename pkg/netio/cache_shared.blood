@@ -1,0 +1,112 @@
+/// One HTTP cache for the pages of a browser context, though each has a process of its own: a folder that
+/// belongs to the context alone. What is in the folder counts. A page may answer from memory only while the
+/// file it came from is still there, so a page that replaces or clears something does it for all of them.
+/// There is no folder until a second page can use it: files cost time that a single page has no use for.
+namespace net
+
+/// Which file an entry in memory is the copy of.
+@derive(Copy, Eq)
+priv struct FileMark { inode: u64, changed: i64 }
+
+/// Start to share, or go to another folder. `fresh`: what this page has isn't for there.
+priv fn share_http(mut io: Io, dir: str, fresh: bool) needs { std.sys.Fs } {
+    if dir.is_empty() || fresh {
+        io.cache = Cache.new(io.config.cache_bytes, io.config.cache_dir)
+        io.permissions = []
+        io.withdrawn = []
+    }
+    if io.cache.shared == dir { return }
+    io.cache.shared = net.own(dir)
+    if dir.is_empty() { return }
+    let s = io.cache.head
+    while s != NONE {
+        let si = s.to_u64()
+        s = io.cache.slots[si].next
+        if move (std.mem.replace(mut io.cache.slots[si].keep, .None)) is .Some(k) { io.cache.slots[si].keep = .Some(shared_write(dir, move k)) }
+    }
+    for p in io.permissions { permission_write(dir, p) }
+}
+
+/// The page clears the cache. The front process has already given the context another folder, or none.
+priv fn clear_http(mut io: Io) {
+    let dir = io.cache.shared.clone()
+    io.cache = Cache.new(io.config.cache_bytes, io.config.cache_dir)
+    io.cache.shared = move dir
+    io.permissions = []
+    io.withdrawn = []
+}
+
+priv fn shared_name(text: str) -> str { std.enc.hex_32(std.hash.blake3(text)) }
+priv fn shared_folder(dir: str, url: str) -> str { std.path.join(dir, shared_name(url)) }
+priv fn shared_path(dir: str, url: str, partition: str) -> str { std.path.join(shared_folder(dir, url), shared_name(partition)) }
+
+priv fn shared_mark(path: str) -> Option<FileMark> needs { std.sys.Fs } {
+    let s = std.sys.Fs.stat(path) ?? return .None
+    .Some(FileMark { inode: s.inode, changed: s.changed.ns })
+}
+
+priv fn shared_write(dir: str, move k: CacheKeep) -> CacheKeep needs { std.sys.Fs } {
+    let item = move k
+    let data = std.bytes.of_str(std.json.encode(item.meta))
+    data.push_byte('\n')
+    data.push_bytes(item.bytes)
+    let path = shared_path(dir, item.meta.url, item.meta.partition)
+    // Only below the context's own folder: once that is gone, so is what was to be shared.
+    let _ = try std.sys.Fs.create_dir(shared_folder(dir, item.meta.url))
+    item.file = if (try std.sys.Fs.write_atomic(path, data)).is_ok() { shared_mark(path) } else { .None }
+    move item
+}
+
+/// The entry of `found`, when its file is still the one it came from, or else what the folder has.
+priv fn shared_find(dir: str, move found: Option<CacheKeep>, url: str, partition: str, sent: Vec<Header>, limit: u64) -> Option<CacheKeep> needs { std.sys.Fs } {
+    if move found is .Some(k) {
+        if k.file.is_some() && shared_mark(shared_path(dir, k.meta.url, k.meta.partition)) == k.file { return .Some(move k) }
+    }
+    let path = shared_path(dir, url, partition)
+    // Looked at first: if the file is replaced in between, the entry is only taken for older than it is.
+    let mark = shared_mark(path) ?? return .None
+    let blob = std.sys.Fs.read_regular_bounded_nofollow(path, limit.saturating_add(524288)) ?? return .None
+    let raw = std.bytes.Bytes.into_vec(move blob)
+    let n = std.bytes.find_byte(raw, 0, raw.len(), '\n')
+    if n >= raw.len() { return .None }
+    let meta = std.json.decode<Metadata>(std.bytes.to_str(raw.view_of()[0..n]) ?? "") ?? return .None
+    if meta.url != url || meta.partition != partition || !matches_vary(meta, sent) { return .None }
+    .Some(CacheKeep { meta: move meta, bytes: raw.slice(n + 1, raw.len()), file: .Some(mark) })
+}
+
+priv fn shared_remove(dir: str, url: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree(shared_folder(dir, url)) }
+
+priv fn permission_path(dir: str, top: str, origin: str, url: str, credentials: bool) -> str {
+    std.path.join(dir, "cors-${shared_name("$top\n$origin\n$url\n$credentials")}")
+}
+
+priv fn permission_write(dir: str, p: PreflightPermission) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.write_atomic(permission_path(dir, p.top, p.origin, p.url, p.credentials), std.bytes.of_str(std.json.encode(p)))
+}
+
+/// After the answer to a preflight, which may have come with a permission to keep.
+priv fn share_permission(mut io: Io, j: u64) needs { std.sys.Fs } {
+    if io.cache.shared.is_empty() || io.permissions.is_empty() { return }
+    let p: view PreflightPermission = io.permissions[io.permissions.len() - 1]
+    if p.url != io.jobs[j].url.text { return }
+    let path = permission_path(io.cache.shared, p.top, p.origin, p.url, p.credentials)
+    permission_write(io.cache.shared, p)
+    io.withdrawn.retain { w => w != path }
+}
+
+/// The context's permissions for this request. One that this page saw fail doesn't count.
+priv fn shared_permissions(io: Io, j: u64, origin: str) -> Vec<PreflightPermission> needs { std.sys.Fs } {
+    let out: Vec<PreflightPermission> = []
+    for credentials in [false, true] {
+        let path = permission_path(io.cache.shared, io.jobs[j].req.top, origin, io.jobs[j].url.text, credentials)
+        if io.withdrawn.contains(path) { let _ = try std.sys.Fs.remove(path); continue }
+        let blob = std.sys.Fs.read_regular_bounded_nofollow(path, 65536) ?? continue
+        if (try std.json.decode<PreflightPermission>(std.bytes.to_str(blob.view_of()) ?? "")) is .Ok(p) { out.push(p.clone()) }
+    }
+    out
+}
+
+priv fn withdraw_permission(mut io: Io, top: str, origin: str, url: str) {
+    if io.cache.shared.is_empty() { return }
+    for credentials in [false, true] { io.withdrawn.push(permission_path(io.cache.shared, top, origin, url, credentials)) }
+}

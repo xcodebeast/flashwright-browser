@@ -92,12 +92,37 @@ priv fn odd_number(x: f64) -> str {
     if x != x { "NaN" } else if x == 0.0 && 1.0 / x < 0.0 { "-0" } else if x.is_finite() { "" } else if x > 0.0 { "Infinity" } else { "-Infinity" }
 }
 
+/// Flashwright: string `v` as JSON. An unpaired surrogate is an escape, which UTF-8 text can't hold.
+priv fn push_text(mut rt: js.Runtime, v: js.Value, mut out: std.bytes.Bytes) {
+    let c = rt.chars(v)
+    if c.wide { js.json.quote(mut out, rt.units(c)) } else { js.json.quote_latin1(mut out, rt.narrow(c)) }
+}
+
+priv fn text_json(mut rt: js.Runtime, v: js.Value) -> str {
+    let out = std.bytes.Bytes.with_capacity(rt.str_len(v).to_u64() + 2)
+    push_text(mut rt, v, mut out)
+    out.to_str() ?? "\"\""
+}
+
+/// Flashwright: whether a command has a surrogate as an escape. Clients write pairs as UTF-8, so it stands alone, and
+/// `std.json` would replace it.
+priv fn has_surrogate(b: [u8]) -> bool {
+    let i: u64 = 0
+    while i + 5 < b.len() {
+        i = std.bytes.find_byte(b, i, b.len(), '\\')
+        if i + 5 >= b.len() { return false }
+        if b[i + 1] == 'u' && (b[i + 2] | 32) == 'd' && !(b[i + 3] >= '0' && b[i + 3] <= '7') { return true }
+        i += 2
+    }
+    false
+}
+
 /// A `Runtime.RemoteObject`. Objects are put in `b` under the id written here.
 priv fn remote(mut rt: js.Runtime, v: js.Value, ctx: u32, mut b: Book) -> str {
     if v.is_undefined() { return "{\"type\":\"undefined\"}" }
     if v.is_null() { return "{\"type\":\"object\",\"subtype\":\"null\",\"value\":null}" }
     if v.is_bool() { return "{\"type\":\"boolean\",\"value\":${v == js.TRUE}}" }
-    if v.is_string() { return "{\"type\":\"string\",\"value\":${q(rt.to_utf8(v))}}" }
+    if v.is_string() { return "{\"type\":\"string\",\"value\":${text_json(mut rt, v)}}" }
     if v.is_number() {
         let x = v.as_num()
         let odd = odd_number(x)
@@ -216,7 +241,7 @@ priv fn preview_value(mut rt: js.Runtime, v: js.Value) -> str {
 priv fn by_value(mut rt: js.Runtime, v: js.Value, mut out: std.bytes.Bytes, depth: u32, mut most: u32) fails { CdpError } {
     most = std.num.max(most, depth)
     if depth > 1000 || out.len() > 536_870_912 { fail cdp_fail("Object reference chain is too long") }
-    if v.is_string() { std.json.push_str(mut out, rt.to_utf8(v)); return }
+    if v.is_string() { push_text(mut rt, v, mut out); return }
     if v.is_number() { let x = v.as_num(); out.push_str(if x.is_finite() { num(x) } else { "null" }); return }
     if v.is_bool() { out.push_str(if v == js.TRUE { "true" } else { "false" }); return }
     if v.is_bigint() || v.is_symbol() { fail cdp_fail("Object couldn't be returned by value") }
@@ -312,13 +337,13 @@ priv fn call_frames(stack: str) -> str {
 
 /// `full` for events, which show what the thrown thing has; answers to `Runtime.evaluate` do so for
 /// anything but errors.
-priv fn exception_json(mut rt: js.Runtime, v: js.Value, ctx: u32, n: u64, promise: bool, mut b: Book, full: bool = false) -> str {
+priv fn exception_json(mut rt: js.Runtime, v: js.Value, ctx: u32, n: u64, promise: bool, mut b: Book, full: bool = false, muted: bool = false) -> str {
     let error = rt.class_of(v) == js.CLASS_ERROR
     let stack = if error { rt.format_uncaught(v) } else { "" }
     let frames: Vec<str> = []
     for line in stack.lines() { let f = call_frame(line); if f != "" { frames.push(f) } }
-    let object = remote(mut rt, v, ctx, mut b)
-    if v.is_object() && (full || !error) { object = with_preview(mut rt, v, object) }
+    let object = if muted { "" } else { remote(mut rt, v, ctx, mut b) }
+    if !muted && v.is_object() && (full || !error) { object = with_preview(mut rt, v, object) }
     let row: u64 = 0
     let col: u64 = 0
     let place = ""
@@ -334,8 +359,8 @@ priv fn exception_json(mut rt: js.Runtime, v: js.Value, ctx: u32, n: u64, promis
     }
     let url = if place == "" { "" } else { ",\"url\":${q(place)}" }
     let trace = if frames.is_empty() { "" } else { ",\"stackTrace\":{\"callFrames\":[${std.text.join(frames, ",")}]}" }
-    let what = if promise && error && !full { let class = shown_class(mut rt, v); let t = error_text(mut rt, v, class); " ${t[..t.find("\n") ?? t.len()]}" } else { "" }
-    "{\"exceptionId\":$n,\"text\":${q("Uncaught${if promise { " (in promise)" } else { "" }}$what")},\"lineNumber\":$row,\"columnNumber\":$col,\"scriptId\":\"0\"$url$trace,\"exception\":$object,\"executionContextId\":$ctx}"
+    let what = if muted && !error { " ${rt.describe(v)}" } else if (muted || promise && !full) && error { let class = shown_class(mut rt, v); let t = error_text(mut rt, v, class); " ${t[..t.find("\n") ?? t.len()]}" } else { "" }
+    "{\"exceptionId\":$n,\"text\":${q("Uncaught${if promise { " (in promise)" } else { "" }}$what")},\"lineNumber\":$row,\"columnNumber\":$col,\"scriptId\":\"0\"$url$trace${if muted { "" } else { ",\"exception\":$object" }},\"executionContextId\":$ctx}"
 }
 
 priv fn from_json(mut rt: js.Runtime, v: std.json.Value) -> js.Value {
@@ -362,13 +387,20 @@ priv fn from_json(mut rt: js.Runtime, v: std.json.Value) -> js.Value {
 }
 
 /// A `Runtime.CallArgument`. Objects were looked up before the heap was opened.
-priv enum Arg { Plain(std.json.Value), Odd(str), Held(js.Root), Missing }
+/// Flashwright: `Text` is one of a command whose JSON the page's heap reads itself.
+priv enum Arg { Plain(std.json.Value), Odd(str), Held(js.Root), Missing, Text { command: Vec<u8>, at: u32 } }
 
 priv fn arg_value(mut rt: js.Runtime, a: Arg) -> js.Value {
     match a {
         .Missing => js.UNDEFINED
         .Held(r) => rt.rooted(r)
         .Plain(v) => from_json(mut rt, v)
+        .Text { command, at } => {
+            let v = rt.parse_json(command) ?? return js.UNDEFINED
+            for key in ["params", "arguments"] { v = rt.get_str(v, key) ?? return js.UNDEFINED }
+            v = rt.get(v, js.Key.index(at)) ?? return js.UNDEFINED
+            rt.get_str(v, "value") ?? js.UNDEFINED
+        }
         .Odd(s) => match s {
             "NaN" => js.NAN, "-0" => js.Value.num(-0.0), "Infinity" => js.Value.num(std.f64.INFINITY), "-Infinity" => js.Value.num(-std.f64.INFINITY)
             _ => {

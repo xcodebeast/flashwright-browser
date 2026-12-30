@@ -189,7 +189,7 @@ A package may offer more. Changing one of these signatures needs every caller fi
 
 `web` caches styles and layout with the document version they were computed for. A script that reads geometry gets a fresh layout only when something changed.
 
-**User agent.** The default is `Mozilla/5.0 (…) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36 blood-browser/0.1`. The compatibility part is there because sites choose their scripts by it: with an unknown browser they serve bundles for browsers of ten years ago, or a notice to upgrade. Our own name stays in it, and the client hints name only us. We don't imitate Chrome beyond that (no `window.chrome`, for example). `--user-agent` changes it.
+**User agent.** The default is `Mozilla/5.0 (…) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 blood-browser/0.1`. The compatibility part is there because sites choose their scripts by it: with an unknown browser they serve bundles for browsers of ten years ago, or a notice to upgrade. Our own name stays in it, and the client hints name only us. We don't imitate Chrome beyond that (no `window.chrome`, for example). `--user-agent` changes it.
 
 ## JavaScript engine (`pkg/engine/js`)
 

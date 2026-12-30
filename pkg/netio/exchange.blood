@@ -102,15 +102,16 @@ pub fn Io.job_send(mut io: Io, j: u32) needs { std.sys.Fs, std.sys.Net, std.sys.
     if io.jobs[ji].page is .Some(page) {
         let rel = site_rel(page, io.jobs[ji].url)
         if rel > io.jobs[ji].rel { io.jobs[ji].rel = rel }
-        if rel != .Same && io.jobs[ji].req.mode == .NoCors && io.jobs[ji].req.redirect != .Follow && io.jobs[ji].req.dest == .Fetch {
+        let guarded = !io.config.any_origin
+        if guarded && rel != .Same && io.jobs[ji].req.mode == .NoCors && io.jobs[ji].req.redirect != .Follow && io.jobs[ji].req.dest == .Fetch {
             io.job_fail(j,.Cors,"Cross-origin no-cors requires redirect follow")
             return
         }
-        if rel != .Same && io.jobs[ji].req.mode == .SameOrigin { io.job_fail(j, .Cors, "$host is not the page's own origin"); return }
-        if (rel != .Same || io.jobs[ji].tainted) && io.jobs[ji].req.mode == .Cors { io.jobs[ji].cors = true }
+        if guarded && rel != .Same && io.jobs[ji].req.mode == .SameOrigin { io.job_fail(j, .Cors, "$host is not the page's own origin"); return }
+        if guarded && (rel != .Same || io.jobs[ji].tainted) && io.jobs[ji].req.mode == .Cors { io.jobs[ji].cors = true }
     }
     if blocks_mixed_content(io.jobs[ji].req.mode, io.jobs[ji].req.dest, io.jobs[ji].page, io.jobs[ji].url, io.jobs[ji].req.chain) {
-        io.job_fail(j, .Blocked, "Mixed Content: the page at '${io.jobs[ji].req.referrer}' was loaded over HTTPS, but requested an insecure resource '${io.jobs[ji].url.text}'. This request has been blocked; the content must be served over HTTPS.")
+        io.job_fail(j, .Blocked, "${MIXED_CONTENT}the page at '${io.jobs[ji].req.referrer}' was loaded over HTTPS, but requested an insecure resource '${io.jobs[ji].url.text}'. This request has been blocked; the content must be served over HTTPS.")
         return
     }
     io.jobs[ji].status = 0
@@ -174,6 +175,7 @@ pub fn Io.job_origin(io: Io, ji: u64) -> str {
     let .Some(page) = io.jobs[ji].page else { return "" }
     // Module scripts, fonts and what has a `crossorigin` attribute carry their origin even at home, as in Chrome.
     let named = io.jobs[ji].req.mode == .Cors && !(io.jobs[ji].req.dest is .Fetch | .Xhr)
+    if io.config.any_origin && io.jobs[ji].req.dest is .Fetch | .Xhr { return "" }
     if io.jobs[ji].cors || named || (io.jobs[ji].method != "GET" && io.jobs[ji].method != "HEAD") {
         return if io.jobs[ji].tainted { "null" } else { origin_of(page) }
     }
@@ -301,9 +303,10 @@ priv fn Io.sent_headers(io: Io, ji: u64, protocol: str) -> Vec<Header> {
 pub fn Io.job_fail(mut io: Io, j: u32, kind: net.ErrorKind, message: str, csp_blocked: bool = false) needs { std.sys.Net, std.sys.Poll } {
     let ji = j.to_u64()
     if io.jobs[ji].phase == .Free { return }
-    if io.jobs[ji].cors && kind != .Aborted && !io.permissions.is_empty() {
+    if io.jobs[ji].cors && kind != .Aborted && !(io.permissions.is_empty() && io.cache.shared.is_empty()) {
         let origin = io.job_origin(ji)
         forget_permission(mut io.permissions,io.jobs[ji].req.top,origin,io.jobs[ji].url.text)
+        withdraw_permission(mut io,io.jobs[ji].req.top,origin,io.jobs[ji].url.text)
     }
     let sent: Vec<net.Header> = if io.jobs[ji].req.inspect && !io.jobs[ji].sent.is_empty() && kind != .Aborted { io.sent_headers(ji, "http/1.1") } else { [] }
     io.job_detach(j)
@@ -340,6 +343,7 @@ pub fn Io.job_head(mut io: Io, j: u32, status: u16, reason: str, headers: Vec<ne
     if io.jobs[ji].preflight {
         match io.preflight_answer(ji, status, headers) {
             .None => {
+                share_permission(mut io,ji)
                 io.jobs[ji].conn = NONE
                 io.jobs[ji].preflight = false
                 io.job_queue(j)
@@ -358,6 +362,8 @@ pub fn Io.job_head(mut io: Io, j: u32, status: u16, reason: str, headers: Vec<ne
     let moved = status == 301 || status == 302 || status == 303 || status == 307 || status == 308
     if moved && io.jobs[ji].req.redirect != .Manual && header_get(headers, "location") is .Some(loc) && !loc.is_empty() {
         let to = net.own(loc)
+        // Flashwright: Chrome shows clients the answer that a service worker's script isn't taken from.
+        if io.jobs[ji].req.redirect == .Error && io.jobs[ji].req.dest == .Worker { io.emit_head(ji, status, reason, headers, protocol) }
         if io.jobs[ji].req.redirect == .Error { io.job_fail(j, .TooManyRedirects, "the server redirected, which the request forbids"); return false }
         if io.jobs[ji].cors {
             if cors_refusal(headers, io.job_origin(ji), io.jobs[ji].req.credentials) is .Some(why) { io.job_fail(j, .Cors, why); return false }
@@ -408,7 +414,7 @@ pub fn Io.job_head(mut io: Io, j: u32, status: u16, reason: str, headers: Vec<ne
 }
 
 /// Whether what the page gets is a CORS-opaque answer.
-priv fn Io.job_opaque(io: Io, ji: u64) -> bool { io.jobs[ji].req.mode == .NoCors && io.jobs[ji].rel != .Same }
+priv fn Io.job_opaque(io: Io, ji: u64) -> bool { !io.config.any_origin && io.jobs[ji].req.mode == .NoCors && io.jobs[ji].rel != .Same }
 
 pub fn Io.emit_head(io: Io, ji: u64, status: u16, reason: str, headers: Vec<net.Header>, protocol: str) {
     let list: Vec<net.Header> = []
@@ -433,19 +439,7 @@ pub fn Io.emit_head(io: Io, ji: u64, status: u16, reason: str, headers: Vec<net.
         wire = .Some(WireHeaders { sent: move sent, revalidated, peer: move peer,
             received: if revalidated { io.jobs[ji].validation_headers.clone() } else { headers.clone() } })
     }
-    let timing: Vec<TransferClock> = []
-    let index = io.jobs[ji].conn
-    if io.config.trace_transport && index < io.conns.len_linear() && protocol != "cache" {
-        let c: view Conn = io.conns[index]
-        let j: view Job = io.jobs[ji]
-        let resumed = !c.inner.is_empty() && c.inner[0].session.info().resumed
-        timing.push(TransferClock {
-            queued: j.queued_ns, opening: c.opening_ns, resolved: c.resolved_ns
-            connected: c.connected_ns, ready: c.ready_ns, sent: j.sent_ns, received: io.now
-            rank: request_rank(j.req), group: j.group, socket: (c.gen.to_u64() << 32) | index.to_u64()
-            parallel: j.parallel, reused: j.reused, resumed, cross: j.rel is .Cross, hops: j.hops
-        })
-    }
+    let timing = io.transfer_clock(ji, protocol)
     // The final hop may have a reduced source or a different policy. Pass
     // the filtered result even for a cache hit, including an explicit "".
     let referrer: Option<str> = .None
@@ -524,6 +518,20 @@ pub fn Io.job_end(mut io: Io, j: u32) needs { std.sys.Fs, std.sys.Net, std.sys.P
     io.job_free(j)
 }
 
+priv fn Io.transfer_clock(io: Io, ji: u64, protocol: str) -> Vec<TransferClock> {
+    let index = io.jobs[ji].conn
+    if !io.config.trace_transport || index >= io.conns.len_linear() || protocol == "cache" { return [] }
+    let c: view Conn = io.conns[index]
+    let j: view Job = io.jobs[ji]
+    let resumed = !c.inner.is_empty() && c.inner[0].session.info().resumed
+    [TransferClock {
+        queued: j.queued_ns, opening: c.opening_ns, resolved: c.resolved_ns
+        connected: c.connected_ns, ready: c.ready_ns, sent: j.sent_ns, received: io.now
+        rank: request_rank(j.req), group: j.group, socket: (c.gen.to_u64() << 32) | index.to_u64()
+        parallel: j.parallel, reused: j.reused, resumed, cross: j.rel is .Cross, hops: j.hops
+    }]
+}
+
 priv fn Io.job_redirect(mut io: Io, j: u32, status: u16, location: str, reason: str, headers: Vec<Header>, protocol: str) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
     let ji = j.to_u64()
     io.jobs[ji].hops += 1
@@ -564,7 +572,7 @@ priv fn Io.job_redirect(mut io: Io, j: u32, status: u16, location: str, reason: 
             dropped_body: next_req.chain.dropped_body || m != next_req.method, hops: io.jobs[ji].hops, rel: io.jobs[ji].rel, tainted: io.jobs[ji].tainted,
             cors: io.jobs[ji].cors, end_ns: io.jobs[ji].end_ns }
         let head = Head {
-            status, status_text: net.own(reason), url: io.jobs[ji].url.text.clone(), headers: headers.clone()
+            timing: io.transfer_clock(ji, protocol), status, status_text: net.own(reason), url: io.jobs[ji].url.text.clone(), headers: headers.clone()
             redirected: io.jobs[ji].hops > 1, protocol: net.own(protocol), hop: [move next_req], cookies: io.jobs[ji].cookies
         }
         io.emit(.Head { id: io.jobs[ji].id, head: move head })

@@ -1,0 +1,53 @@
+/// The front process's side of what the pages of a context share (`shared_state.blood` of the engine). It
+/// keeps the latest text of every key, in the order they came, for the pages still to open.
+namespace app
+
+/// More than a page's own caches and files may hold.
+priv const SHARED_BYTES: u64 = 402_653_184
+
+priv struct SharedStore {
+    items: Map<str, str> = Map.new()
+    bytes: u64 = 0
+}
+
+priv fn share_frame(key: str, body: str) -> str { "{\"op\":\"share\",\"key\":${q(key)},\"body\":${q(body)}}" }
+
+/// Before an answer: the client may close this page, or open the next, as soon as it has it.
+priv fn publish_shared(mut c: Cdp, mut p: web.Page) {
+    if p.host.shared.out.is_empty() { return }
+    for change in std.mem.take(mut p.host.shared.out) { c.tell_front(share_frame(change.0, change.1)) }
+}
+
+priv fn SharedStore.put(mut s: SharedStore, key: str, body: str) -> bool {
+    if s.items.shift_remove(key) is .Some(old) { s.bytes -= key.len() + old.len() }
+    if body.is_empty() {
+        let below = "$key\n"
+        for name in s.items.keys() {
+            if !name.starts_with(below) { continue }
+            if s.items.shift_remove(name) is .Some(old) { s.bytes -= name.len() + old.len() }
+        }
+        return true
+    }
+    let size = key.len() + body.len()
+    if s.bytes + size > SHARED_BYTES { return false }
+    s.bytes += size
+    s.items.insert(base.own(key), base.own(body))
+    true
+}
+
+priv fn share_state(mut f: Front, ctx: u64, from: u64, v: std.json.Value) needs { std.sys.Poll, Sys } {
+    let key = j_str(v, "key")
+    let body = j_str(v, "body")
+    if !f.contexts[ctx].shared.put(key, body) { return }
+    let msg = share_frame(key, body)
+    for i in 0..f.targets.len() {
+        if i != from && f.targets[i].live && f.targets[i].ctx == f.contexts[ctx].id && host_of(f, i) != host_of(f, from) { control(mut f, i, msg) }
+    }
+}
+
+priv fn send_shared(mut f: Front, ctx: u64, t: u64) needs { std.sys.Poll, Sys } {
+    if f.contexts[ctx].shared.items.is_empty() { return }
+    let all: Vec<str> = []
+    f.contexts[ctx].shared.items.for_each { key, body => all.push(share_frame(key, body)) }
+    for msg in all { control(mut f, t, msg) }
+}

@@ -37,6 +37,8 @@ pub struct Showing {
     title: str = ""
     /// User-entered state for non-sensitive controls, saved before a document leaves.
     form: Vec<FormState> = []
+    /// Flashwright: the document's referrer. Loading it again by a step through the history sends this one.
+    from: str = ""
 }
 
 priv struct FormState {
@@ -316,11 +318,18 @@ priv fn journal_address(mut h: Host, doc: u32, url: str) {
 priv fn journal_write(mut h: Host, url: str, state: Option<WireGraph>, replace: bool) {
     let doc = h.at
     let context = context_of(h, doc)
-    let e = Showing { context, url: base.own(url), doc, manual: h.view.manual_scroll }
+    let e = Showing { context, url: base.own(url), doc, manual: h.view.manual_scroll, from: h.view.referrer.clone() }
     if state is .Some(g) { e.has_state = true; e.state = g.clone() }
     let j = take_journal(mut h, doc)
     if j.entry(context, j.at).is_none() { j.first.push(Showing { context, url: h.doc.url.clone(), doc }) }
-    if replace { j.set_entry(move e) } else { j.push_entry(move e) }
+    if replace { j.set_entry(move e) } else {
+        if j.entry(context, j.at) is .Some(old) && old.doc == doc && old.from != e.from {
+            let now = old.to_owned()
+            now.from = e.from.clone()
+            j.set_entry(move now)
+        }
+        j.push_entry(move e)
+    }
     put_journal(mut h, doc, move j)
 }
 
@@ -464,8 +473,9 @@ priv fn journal_scroll(mut h: Host) {
     let p = h.view.scroll
     let manual = h.view.manual_scroll
     let j = take_journal(mut h, h.at)
-    if j.entry(context, j.at) is .Some(e) && e.url == h.doc.url && e.doc == h.at && (e.scroll != p || e.manual != manual) {
+    if j.entry(context, j.at) is .Some(e) && e.url == h.doc.url && e.doc == h.at && (e.scroll != p || e.manual != manual || e.from != h.view.referrer) {
         let now = e.to_owned()
+        now.from = h.view.referrer.clone()
         now.scroll = p
         now.manual = manual
         j.set_entry(move now)
@@ -503,7 +513,8 @@ priv fn arrive_at(mut p: Page, doc: u32, e: Showing) {
         p.host.doc.base_url = move from
         p.host.set_content(text, e.url)
     } else {
-        p.host.view.refresh = .Some((0.0, e.url.clone(), navigation_source(p.host)))
+        // Its policy has been applied to `from` already.
+        p.host.view.refresh = .Some((0.0, e.url.clone(), NavigationSource { doc: p.host.at, url: e.from.clone(), policy: "unsafe-url" }))
         p.host.view.arrival = .Traverse
     }
     p.host.enter(back)

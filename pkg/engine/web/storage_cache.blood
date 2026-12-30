@@ -17,6 +17,8 @@ priv struct CacheItem {
     request: Vec<net.Header>
     vary: Vec<str>
     response: SavedResponse
+    /// Its name among the pages of the context: shared_state.blood.
+    stamp: str = ""
 }
 priv struct SavedResponse {
     status: u16
@@ -78,6 +80,7 @@ pub fn CacheStorage_open(mut rt: js.Runtime, value: js.Value) -> js.Value fails 
         id = rt.host.services.caches.len().to_u32()
         if id >= 512 { fail dom_error(mut rt,"QuotaExceededError","Too many caches") }
         rt.host.services.caches.push(ObjectCache { origin:move origin,name:name.clone() })
+        share_cache(mut rt.host,id)
     }
     // Each open gets a new wrapper over the same backing collection.
     let h = add_cache(mut rt,Cache { id })
@@ -88,6 +91,7 @@ pub fn CacheStorage_delete(mut rt: js.Runtime, value: js.Value) -> js.Value fail
     let id = object_cache_id(rt,name)
     if id == NO_SLOT { return js.FALSE }
     rt.host.services.caches[id].live = false
+    share_cache_gone(mut rt.host,id)
     js.TRUE
 }
 pub fn CacheStorage_keys(mut rt: js.Runtime) -> js.Value {
@@ -182,15 +186,18 @@ pub fn Cache_match_all(mut rt: js.Runtime, this: Handle, request: Option<Request
 pub fn Cache_keys(mut rt: js.Runtime, this: Handle, request: Option<RequestInfo>, opts: CacheQueryOptions) -> js.Value fails { js.Throw } {
     cache_list(mut rt,this,request,opts,true)?
 }
-priv fn cache_remove(mut store: ObjectCache, q: CacheKey, opts: CacheQueryOptions) -> bool {
-    let n = store.entries.len()
-    store.entries.retain { entry => !cache_entry_matches(entry,q,opts) }
-    store.entries.len() != n
+priv fn cache_remove(mut h: Host, id: u32, q: CacheKey, opts: CacheQueryOptions) -> bool {
+    let gone: Vec<str> = []
+    for e in h.services.caches[id].entries { if cache_entry_matches(e,q,opts) { gone.push(e.stamp.clone()) } }
+    if gone.is_empty() { return false }
+    h.services.caches[id].entries.retain { entry => !cache_entry_matches(entry,q,opts) }
+    for stamp in gone { share_entry_gone(mut h,id,stamp) }
+    true
 }
 pub fn Cache_delete(mut rt: js.Runtime, this: Handle, request: RequestInfo, opts: CacheQueryOptions) -> js.Value fails { js.Throw } {
     let id = rt.host.slots.cache.at[this.ix].id
     let q = cache_key(mut rt,request)?
-    js.Value.bool(cache_remove(mut rt.host.services.caches[id],q,opts))
+    js.Value.bool(cache_remove(mut rt.host,id,q,opts))
 }
 priv fn cache_commit(mut rt: js.Runtime, dest: Handle, move batch: Vec<CacheItem>) fails { js.Throw } {
     let id = rt.host.slots.cache.at[dest.ix].id
@@ -216,8 +223,10 @@ priv fn cache_commit(mut rt: js.Runtime, dest: Handle, move batch: Vec<CacheItem
     }
     for e in move batch {
         let q = CacheKey {url:e.url.clone(),method:"GET",headers:e.request.clone()}
-        let _ = cache_remove(mut rt.host.services.caches[id],q,CacheQueryOptions {})
-        rt.host.services.caches[id].entries.push(move e)
+        let _ = cache_remove(mut rt.host,id,q,CacheQueryOptions {})
+        let entry = move e
+        if rt.host.services.caches[id].live { share_entry(mut rt.host,id,mut entry) }
+        rt.host.services.caches[id].entries.push(move entry)
     }
 }
 pub fn Cache_put(mut rt: js.Runtime, this: Handle, request: RequestInfo, response: Handle) -> js.Value fails { js.Throw } {

@@ -70,7 +70,8 @@ priv fn unsafe_names(req: Request) -> Vec<str> {
     let total:u64 = 0
     for h in req.headers {
         let n = net.lower(h.name)
-        if !header_ok(h) || header_reserved(n) { continue }
+        // Flashwright: only a browser sets `sec-` headers. A client that intercepts sends them back.
+        if !header_ok(h) || header_reserved(n) || n.starts_with("sec-") { continue }
         if safe_size(req,n,h.value) is .Some(size) {
             total = total.saturating_add(size)
             if !maybe.contains(n) { maybe.push(move n) }
@@ -86,6 +87,7 @@ priv fn unsafe_names(req: Request) -> Vec<str> {
 /// Page-local permissions; these are never persisted in the HTTP cache.
 /// Never share an opaque origin, or reuse a credentialless grant for a
 /// credentialed request. Keep the table bounded even with arbitrary URLs.
+@derive(std.Json)
 priv struct PreflightPermission {
     top: str
     origin: str
@@ -106,13 +108,14 @@ priv fn permission_covers(p: PreflightPermission, method: str, unsafe: Vec<str>,
     true
 }
 
-pub fn Io.needs_preflight(io: Io, j: u64) -> bool {
+pub fn Io.needs_preflight(io: Io, j: u64) -> bool needs { std.sys.Fs } {
     let names = unsafe_names(io.jobs[j].req)
     let forced = io.jobs[j].req.force_preflight
     if !forced && simple_method(io.jobs[j].method) && names.is_empty() { return false }
     let origin = io.job_origin(j)
     if origin.is_empty() || origin == "null" { return true }
-    for p in io.permissions {
+    let known = if io.cache.shared.is_empty() { io.permissions.clone() } else { shared_permissions(io,j,origin) }
+    for p in known {
         if p.until <= io.now || p.origin != origin || p.top != io.jobs[j].req.top || p.url != io.jobs[j].url.text { continue }
         if permission_covers(p,io.jobs[j].method,names,io.jobs[j].req.credentials,forced) { return false }
     }
@@ -214,7 +217,7 @@ priv fn opaque_refused(status:u16,fields:Vec<Header>) -> bool {
 pub fn Io.check_opaque(mut io:Io,j:u32,status:u16,fields:Vec<Header>) -> bool needs { std.sys.Net,std.sys.Poll } {
     let i = j.to_u64()
     // A preflight that the page's side makes itself (`probe`) is judged by its CORS headers alone.
-    if io.jobs[i].req.probe.is_some() { return true }
+    if io.jobs[i].req.probe.is_some() || io.config.any_origin { return true }
     if io.jobs[i].req.mode != .NoCors || io.jobs[i].req.dest is .Document | .Frame { return true }
     if corp_refused(io.jobs[i].req.mode,io.jobs[i].page,io.jobs[i].url,fields) {
         io.job_fail(j,.Blocked,"Blocked by Cross-Origin-Resource-Policy")
@@ -251,9 +254,9 @@ pub fn inspector_cross(req: Request) -> bool {
 /// A mocked response must pass the same access checks as a response
 /// from the network. The debugger sees the full headers, the script only
 /// the exposed subset. Internal OPTIONS grants are checked on the I/O job.
-pub fn inspector_filter(req: Request, mut h: Head) -> bool {
+pub fn inspector_filter(req: Request, mut h: Head, any_origin: bool = false) -> bool {
     if req.probe.is_some() || !(req.dest is .Fetch | .Xhr) { return true }
-    let cross = inspector_cross(req)
+    let cross = !any_origin && inspector_cross(req)
     if cross && req.mode == .SameOrigin { return false }
     if cross && req.mode == .Cors {
         if cors_refusal(h.headers, inspector_origin(req), req.credentials).is_some() { return false }

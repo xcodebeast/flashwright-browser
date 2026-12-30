@@ -43,6 +43,7 @@ priv struct NetLog {
     kept: u64 = 0
     reads: Vec<BodyRead> = []
     extra: Vec<net.Header> = []
+    hints: Vec<net.Header> = net.default_hints()
     user_agent: str = ""
     language: str = ""
     reload: net.CacheMode = .Default
@@ -63,9 +64,9 @@ priv fn net_error(k: net.ErrorKind, message: str) -> str {
     if k is .Protocol && message == "Service worker failed to respond" { return "net::ERR_FAILED" }
     match k {
         .BadUrl => "net::ERR_INVALID_URL", .Dns => "net::ERR_NAME_NOT_RESOLVED", .Connect => "net::ERR_CONNECTION_REFUSED"
-        .Tls => "net::ERR_SSL_PROTOCOL_ERROR", .Certificate => "net::ERR_CERT_AUTHORITY_INVALID", .Proxy => "net::ERR_PROXY_CONNECTION_FAILED", .ProxyAuth => "net::ERR_PROXY_AUTH_REQUESTED"
+        .Tls => "net::ERR_SSL_PROTOCOL_ERROR", .Certificate => "net::ERR_CERT_AUTHORITY_INVALID", .Proxy => if message.contains("SOCKS") { "net::ERR_SOCKS_CONNECTION_FAILED" } else { "net::ERR_PROXY_CONNECTION_FAILED" }, .ProxyAuth => "net::ERR_PROXY_AUTH_REQUESTED"
         .Protocol => "net::ERR_EMPTY_RESPONSE", .Timeout => "net::ERR_TIMED_OUT", .TooLarge => "net::ERR_INSUFFICIENT_RESOURCES"
-        .TooManyRedirects => "net::ERR_TOO_MANY_REDIRECTS", .Blocked => if message.contains("port") { "net::ERR_UNSAFE_PORT" } else { "net::ERR_BLOCKED_BY_CLIENT" }, .Cors => "net::ERR_FAILED"
+        .TooManyRedirects => "net::ERR_TOO_MANY_REDIRECTS", .Blocked => if message.starts_with(net.MIXED_CONTENT) { "" } else if message.contains("port") { "net::ERR_UNSAFE_PORT" } else { "net::ERR_BLOCKED_BY_CLIENT" }, .Cors => "net::ERR_FAILED"
         .Aborted => if message.starts_with("net::") { base.own(message) } else { "net::ERR_ABORTED" }
         .NotFound => "net::ERR_FILE_NOT_FOUND"
     }
@@ -111,12 +112,13 @@ priv fn shown_body(r: net.Request) -> Vec<u8> {
 priv fn request_json(c: Cdp, r: net.Request, most: u64 = std.u64.MAX, whole: bool = false) -> str {
     let hs: Vec<net.Header> = r.headers.clone()
     if !hs.any({ x => std.text.eq_ignore_ascii_case(x.name, "accept") }) { put_header(mut hs, "Accept", net.accept_for(r.dest)) }
-    if r.probe.is_none() && r.dest is .Fetch | .Xhr && ((r.mode == .Cors && net.inspector_cross(r)) || !(r.method is "GET" | "HEAD")) {
+    if r.probe.is_none() && !c.config.switches.any_origin && r.dest is .Fetch | .Xhr && ((r.mode == .Cors && net.inspector_cross(r)) || !(r.method is "GET" | "HEAD")) {
         put_header(mut hs, "Origin", net.inspector_origin(r))
-    }
+    } else if r.mode == .Cors && r.dest is .Font | .Script | .Style | .Image | .Media { put_header(mut hs, "Origin", net.inspector_origin(r)) }
     let referer = net.inspector_referer(r)
     if referer != "" { put_header(mut hs, "Referer", referer) }
     put_header(mut hs, "User-Agent", c.agent())
+    if r.probe.is_none() && !c.net.hints.is_empty() && takes_hints(r.url) { for h in c.net.hints { put_header(mut hs, h.name, h.value) } }
     if r.dest is .Document | .Frame { put_header(mut hs, "Upgrade-Insecure-Requests", "1") }
     for h in c.net.extra { put_header(mut hs, h.name, h.value) }
     let post = ""
@@ -129,6 +131,18 @@ priv fn request_json(c: Cdp, r: net.Request, most: u64 = std.u64.MAX, whole: boo
     let cut = r.url.find("#") ?? r.url.len()
     let hash = if cut < r.url.len() { ",\"urlFragment\":${q(r.url[cut..])}" } else if r.fragment != "" { ",\"urlFragment\":${q(r.fragment)}" } else { "" }
     "{\"url\":${q(r.url[..cut])}$hash,\"method\":${q(r.method)},\"headers\":${headers_json(hs)}$post,\"mixedContentType\":\"none\",\"initialPriority\":\"${if r.dest is .Document { "VeryHigh" } else { "Medium" }}\",\"referrerPolicy\":\"strict-origin-when-cross-origin\",\"isSameSite\":true}"
+}
+
+/// Flashwright: what the I/O thread measured, as milliseconds since it got the request. A connection that was there
+/// before the request has no phases of its own, as in Chrome.
+priv fn since(t: net.TransferClock, ns: u64) -> str { num(ns.saturating_sub(t.queued).to_f64() / 1_000_000.0) }
+priv fn transfer_timing(t: net.TransferClock, secure: bool) -> str {
+    let fresh = !t.reused && t.ready > t.queued
+    let dns = if fresh { "\"dnsStart\":${since(t, t.opening)},\"dnsEnd\":${since(t, t.resolved)},\"connectStart\":${since(t, t.resolved)},\"connectEnd\":${since(t, t.ready)}" } else { "\"dnsStart\":-1,\"dnsEnd\":-1,\"connectStart\":-1,\"connectEnd\":-1" }
+    let tls = if fresh && secure { "\"sslStart\":${since(t, t.connected)},\"sslEnd\":${since(t, t.ready)}" } else { "\"sslStart\":-1,\"sslEnd\":-1" }
+    let sent = since(t, t.sent)
+    let received = since(t, t.received)
+    ",\"timing\":{\"requestTime\":${num(t.queued.to_f64() / 1_000_000_000.0)},\"proxyStart\":-1,\"proxyEnd\":-1,$dns,$tls,\"workerStart\":-1,\"workerReady\":-1,\"workerFetchStart\":-1,\"workerRespondWithSettled\":-1,\"sendStart\":$sent,\"sendEnd\":$sent,\"pushStart\":0,\"pushEnd\":0,\"receiveHeadersStart\":$received,\"receiveHeadersEnd\":$received}"
 }
 
 priv fn response_json(h: net.Head, size: u64, started: f64) -> str {
@@ -147,11 +161,10 @@ priv fn response_json(h: net.Head, size: u64, started: f64) -> str {
     let secure = h.url.starts_with("https:")
     let fields = if h.wire is .Some(w) { joined_headers(w.received, ", ") } else if h.protocol == "data" { "{\"Content-Type\":${q(kind)}}" } else { joined_headers(h.headers, ", ") }
     let peer = if local { "" } else { "\"remoteIPAddress\":${q(ip)},\"remotePort\":$port," }
-    // Request and headers are measured on the same monotonic clock.
-    // Unknown transport subphases are -1, not made-up DNS or TLS times.
-    let elapsed = num((mono() - started) * 1000.0)
-    let timing = if local || started == 0.0 { "" } else {
-        ",\"timing\":{\"requestTime\":${num(started)},\"proxyStart\":-1,\"proxyEnd\":-1,\"dnsStart\":-1,\"dnsEnd\":-1,\"connectStart\":-1,\"connectEnd\":-1,\"sslStart\":-1,\"sslEnd\":-1,\"workerStart\":-1,\"workerReady\":-1,\"workerFetchStart\":-1,\"workerRespondWithSettled\":-1,\"sendStart\":-1,\"sendEnd\":-1,\"pushStart\":0,\"pushEnd\":0,\"receiveHeadersStart\":$elapsed,\"receiveHeadersEnd\":$elapsed}"
+    let timing = if local || started == 0.0 { "" } else if !h.timing.is_empty() { transfer_timing(h.timing[0], secure) } else {
+        // Unknown transport subphases are -1, not made-up DNS or TLS times.
+        let elapsed = num((mono() - started) * 1000.0)
+        ",\"timing\":{\"requestTime\":${num(started)},\"proxyStart\":-1,\"proxyEnd\":-1,\"dnsStart\":-1,\"dnsEnd\":-1,\"connectStart\":-1,\"connectEnd\":-1,\"sslStart\":-1,\"sslEnd\":-1,\"workerStart\":-1,\"workerReady\":-1,\"workerFetchStart\":-1,\"workerRespondWithSettled\":-1,\"sendStart\":$elapsed,\"sendEnd\":$elapsed,\"pushStart\":0,\"pushEnd\":0,\"receiveHeadersStart\":$elapsed,\"receiveHeadersEnd\":$elapsed}"
     }
     let detail = ""
     if secure && h.wire is .Some(w) && !w.peer.is_empty() {
@@ -307,7 +320,7 @@ priv fn net_notes(mut c: Cdp, mut p: web.Page) {
                 let error = net_error(kind, message)
                 log_failure(mut c, id.raw, kind, message, error, p.host.io.now_ms())
                 request_failed(mut c, id.raw, error, kind is .Aborted && error == "net::ERR_ABORTED", "$kind: $message")
-                if c.nav is .Some(n) && n.req == id.raw { nav_failed(mut c, mut p, error) }
+                if c.nav is .Some(n) && n.req == id.raw { nav_failed(mut c, mut p, if error == "" { "net::ERR_BLOCKED_BY_CLIENT" } else { error }) }
                 else { finish_frame_request(mut c, mut p, id, .None) }
             }
         }
@@ -588,7 +601,7 @@ priv fn request_failed(mut c: Cdp, raw: u64, error: str, canceled: bool, detail:
     let name = r.id.clone()
     let kind = r.kind.clone()
     edit(mut c.net.reqs, raw, { mut x => x.failed = true })
-    let why = if error is "net::ERR_BLOCKED_BY_CLIENT" | "net::ERR_BLOCKED_BY_CLIENT.Inspector" { ",\"blockedReason\":\"inspector\"" } else { "" }
+    let why = if error is "net::ERR_BLOCKED_BY_CLIENT" | "net::ERR_BLOCKED_BY_CLIENT.Inspector" { ",\"blockedReason\":\"inspector\"" } else if error == "" { ",\"blockedReason\":\"mixed-content\"" } else { "" }
     if !detail.is_empty() { why = "$why,\"detail\":${q(detail)}" }
     let home = c.request_home(raw)
     c.emit_in(home, .Network, "Network.loadingFailed", "{\"requestId\":\"$name\",\"timestamp\":${num(mono())},\"type\":\"$kind\",\"errorText\":${q(error)},\"canceled\":$canceled$why}")
@@ -631,6 +644,7 @@ priv fn network_command(mut c: Cdp, mut p: web.Page, session: u32, method: str, 
             c.net.user_agent = j_str(v, "userAgent")
             c.net.language = j_str(v, "acceptLanguage")
             set_agent(mut p, c.agent(), c.net.language, j_str(v, "platform"))
+            if c.driver.session == 0 { set_hints(mut c, mut p, c.net.user_agent.clone(), j_at(v, "userAgentMetadata")) }
             send_headers(c, p)
         }
         "Network.overrideNetworkState" => {
