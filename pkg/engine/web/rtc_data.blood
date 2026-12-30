@@ -1,0 +1,185 @@
+/// Flashwright: data channels.
+namespace web
+
+/// As much as may wait to be sent.
+priv const CHANNEL_ROOM: u64 = 16_777_216
+
+pub struct RTCDataChannel {
+    priv call: js.Value = js.NULL
+    priv id: Option<u32> = .None
+    priv label: str = ""
+    priv protocol: str = ""
+    priv ordered: bool = true
+    /// 0: reliable, 1: `limit` more tries, 2: tries for `limit` ms.
+    priv kind: u8 = 0
+    priv limit: u32 = 0
+    priv negotiated: bool = false
+    priv state: RTCDataChannelState = .Connecting
+    priv blob: bool = false
+    priv buffered: u64 = 0
+    priv low: u64 = 0
+    /// The C side knows it.
+    priv told: bool = false
+    priv sent: (u64, u64) = (0, 0)
+    priv got: (u64, u64) = (0, 0)
+}
+pub fn RTCDataChannel.trace(d: RTCDataChannel, mut m: Trace) { m.value(d.call) }
+
+priv fn channel_fire(mut rt: js.Runtime, d: Handle, name: str) { let _ = fire_event(mut rt, Ref { cls: CLS_RTC_DATA_CHANNEL, ix: d.ix }, name, false, false, false) }
+priv fn new_channel(mut rt: js.Runtime, c: Handle, move x: RTCDataChannel) -> Handle {
+    x.call = call_value(mut rt, c)
+    let d = add_rtc_data_channel(mut rt, move x)
+    let v = wrap_rtc_data_channel(mut rt, d)
+    rt.host.slots.rtc_peer_connection.at[c.ix].channels.push(v)
+    d
+}
+pub fn RTCPeerConnection_create_data_channel(mut rt: js.Runtime, this: Handle, label: str, o: RTCDataChannelInit) -> Handle fails { js.Throw } {
+    let start = "Failed to execute 'createDataChannel' on 'RTCPeerConnection':"
+    if call_closed(rt, this) { fail call_shut(mut rt, "createDataChannel") }
+    if o.max_packet_life_time is .Some(_) && o.max_retransmits is .Some(_) { fail rt.type_error("$start RTCDataChannel cannot have both max retransmits and max lifetime") }
+    if label.len() > 65535 { fail rt.type_error("$start RTCDataChannel cannot have a label longer than 65535 bytes") }
+    if o.protocol.len() > 65535 { fail rt.type_error("$start RTCDataChannel cannot have a protocol longer than 65535 bytes") }
+    if o.negotiated && o.id is .None { fail rt.type_error("$start id must be set if negotiated is true") }
+    let id: Option<u32> = if o.negotiated && o.id is .Some(k) { .Some(k.to_u32()) } else { .None }
+    if id == .Some(65535) { fail rt.type_error("$start RTCDataChannel cannot have id 65535") }
+    if id is .Some(k) && channel_taken(rt, this, k) { fail dom_error(mut rt, "OperationError", "$start RTCDataChannel creation failed") }
+    let kind: u8 = 0
+    let limit: u32 = 0
+    if o.max_retransmits is .Some(n) { kind = 1; limit = n.to_u32() }
+    if o.max_packet_life_time is .Some(n) { kind = 2; limit = n.to_u32() }
+    let d = new_channel(mut rt, this, RTCDataChannel { id, label: base.own(label), protocol: base.own(o.protocol), ordered: o.ordered, kind, limit, negotiated: o.negotiated })
+    rt.host.slots.rtc_peer_connection.at[this.ix].data = true
+    let x: view RTCPeerConnection = rt.host.slots.rtc_peer_connection.at[this.ix]
+    if x.data_line is .Some(_) && x.sctp_port != 0 && x.local_now is .Some(_) { channel_tell(mut rt, this, d) }
+    call_check(mut rt, this)
+    d
+}
+priv fn channel_taken(rt: js.Runtime, c: Handle, id: u32) -> bool { rt.host.slots.rtc_peer_connection.at[c.ix].channels.any({ v => rt.host.slots.rtc_data_channel.at[value_handle(rt, v).ix].id == .Some(id) }) }
+/// Both sides have a line for data: the channels that wait can go.
+priv fn call_sctp(mut rt: js.Runtime, c: Handle) {
+    if rt.host.slots.rtc_peer_connection.at[c.ix].sctp_port == 0 { return }
+    for v in rt.host.slots.rtc_peer_connection.at[c.ix].channels.clone() { channel_tell(mut rt, c, value_handle(rt, v)) }
+}
+priv fn channel_tell(mut rt: js.Runtime, c: Handle, d: Handle) {
+    if rt.host.slots.rtc_data_channel.at[d.ix].told || !(rt.host.slots.rtc_data_channel.at[d.ix].state is .Connecting) { return }
+    if rt.host.slots.rtc_data_channel.at[d.ix].id is .None {
+        // Even numbers for the DTLS client, so that both can choose at once.
+        let k: u32 = if rt.host.slots.rtc_peer_connection.at[c.ix].client { 0 } else { 1 }
+        while channel_taken(rt, c, k) { k += 2 }
+        rt.host.slots.rtc_data_channel.at[d.ix].id = .Some(k)
+    }
+    rt.host.slots.rtc_data_channel.at[d.ix].told = true
+    let x: view RTCDataChannel = rt.host.slots.rtc_data_channel.at[d.ix]
+    let b = wire_begin(TO_DC_OPEN, rt.host.slots.rtc_peer_connection.at[c.ix].wire)
+    b.push_u32_le(x.id ?? 0)
+    b.push_byte(if x.ordered { 1 } else { 0 })
+    b.push_byte(x.kind)
+    b.push_u32_le(x.limit)
+    b.push_byte(if x.negotiated { 1 } else { 0 })
+    wire_text(mut b, x.label)
+    wire_text(mut b, x.protocol)
+    wire_send(mut rt.host, move b)
+}
+priv fn channel_shut(mut rt: js.Runtime, d: Handle) {
+    if rt.host.slots.rtc_data_channel.at[d.ix].state is .Closed { return }
+    let c = value_handle(rt, rt.host.slots.rtc_data_channel.at[d.ix].call)
+    let v = wrap_rtc_data_channel(mut rt, d)
+    let keep = rt.root(v)
+    if !(rt.host.slots.rtc_data_channel.at[d.ix].state is .Connecting) { rt.host.slots.rtc_peer_connection.at[c.ix].closed_channels += 1 }
+    rt.host.slots.rtc_peer_connection.at[c.ix].channels.retain { x => x.bits != v.bits }
+    rt.host.slots.rtc_data_channel.at[d.ix].state = .Closed
+    channel_fire(mut rt, d, "close")
+    rt.unroot(keep)
+}
+priv fn channel_message(mut rt: js.Runtime, d: Handle, op: u8, mut w: WireIn) {
+    let state = rt.host.slots.rtc_data_channel.at[d.ix].state
+    match op {
+        FROM_DC_OPEN => if state is .Connecting {
+            let c = value_handle(rt, rt.host.slots.rtc_data_channel.at[d.ix].call)
+            rt.host.slots.rtc_peer_connection.at[c.ix].opened_channels += 1
+            rt.host.slots.rtc_data_channel.at[d.ix].state = .Open
+            channel_fire(mut rt, d, "open")
+        }
+        FROM_DC_MESSAGE => {
+            if !(state is .Open) { return }
+            let binary = w.u8() != 0
+            let bytes = w.rest()
+            let had = rt.host.slots.rtc_data_channel.at[d.ix].got
+            rt.host.slots.rtc_data_channel.at[d.ix].got = (had.0 + 1, had.1 + bytes.len())
+            let data = if !binary { rt.str(std.text.from_utf8_lossy(bytes)) } else if rt.host.slots.rtc_data_channel.at[d.ix].blob {
+                let blob = add_blob(mut rt, Blob { data: move bytes })
+                wrap_blob(mut rt, blob)
+            } else { rt.bytes_object(move bytes, false) ?? js.NULL }
+            let e = MessageEvent_new(mut rt, "message", MessageEventInit { data })
+            let _ = dispatch_event(mut rt, Ref { cls: CLS_RTC_DATA_CHANNEL, ix: d.ix }, e, true)
+        }
+        FROM_DC_CLOSED => {
+            // The other side closed it.
+            if state is .Open { rt.host.slots.rtc_data_channel.at[d.ix].state = .Closing; channel_fire(mut rt, d, "closing") }
+            channel_shut(mut rt, d)
+        }
+        FROM_DC_DRAINED => {
+            let was = rt.host.slots.rtc_data_channel.at[d.ix].buffered
+            let left = was.saturating_sub(w.u32().to_u64())
+            rt.host.slots.rtc_data_channel.at[d.ix].buffered = left
+            let low = rt.host.slots.rtc_data_channel.at[d.ix].low
+            if was > low && left <= low { channel_fire(mut rt, d, "bufferedamountlow") }
+        }
+        _ => {}
+    }
+}
+
+pub fn RTCDataChannel_label(rt: js.Runtime, this: Handle) -> str { rt.host.slots.rtc_data_channel.at[this.ix].label.clone() }
+pub fn RTCDataChannel_ordered(rt: js.Runtime, this: Handle) -> bool { rt.host.slots.rtc_data_channel.at[this.ix].ordered }
+pub fn RTCDataChannel_max_packet_life_time(rt: js.Runtime, this: Handle) -> Option<u16> { let d: view RTCDataChannel = rt.host.slots.rtc_data_channel.at[this.ix]; if d.kind == 2 { .Some(d.limit.to_u16()) } else { .None } }
+pub fn RTCDataChannel_max_retransmits(rt: js.Runtime, this: Handle) -> Option<u16> { let d: view RTCDataChannel = rt.host.slots.rtc_data_channel.at[this.ix]; if d.kind == 1 { .Some(d.limit.to_u16()) } else { .None } }
+pub fn RTCDataChannel_protocol(rt: js.Runtime, this: Handle) -> str { rt.host.slots.rtc_data_channel.at[this.ix].protocol.clone() }
+pub fn RTCDataChannel_negotiated(rt: js.Runtime, this: Handle) -> bool { rt.host.slots.rtc_data_channel.at[this.ix].negotiated }
+pub fn RTCDataChannel_id(rt: js.Runtime, this: Handle) -> Option<u16> { if rt.host.slots.rtc_data_channel.at[this.ix].id is .Some(k) { .Some(k.to_u16()) } else { .None } }
+pub fn RTCDataChannel_ready_state(rt: js.Runtime, this: Handle) -> RTCDataChannelState { rt.host.slots.rtc_data_channel.at[this.ix].state }
+pub fn RTCDataChannel_buffered_amount(rt: js.Runtime, this: Handle) -> u32 { rt.host.slots.rtc_data_channel.at[this.ix].buffered.to_u32() }
+pub fn RTCDataChannel_buffered_amount_low_threshold(rt: js.Runtime, this: Handle) -> u32 { rt.host.slots.rtc_data_channel.at[this.ix].low.to_u32() }
+pub fn RTCDataChannel_set_buffered_amount_low_threshold(mut rt: js.Runtime, this: Handle, v: u32) { rt.host.slots.rtc_data_channel.at[this.ix].low = v.to_u64() }
+pub fn RTCDataChannel_reliable(rt: js.Runtime, this: Handle) -> bool { let d: view RTCDataChannel = rt.host.slots.rtc_data_channel.at[this.ix]; d.ordered && d.kind == 0 }
+pub fn RTCDataChannel_binary_type(rt: js.Runtime, this: Handle) -> str { if rt.host.slots.rtc_data_channel.at[this.ix].blob { "blob" } else { "arraybuffer" } }
+pub fn RTCDataChannel_set_binary_type(mut rt: js.Runtime, this: Handle, v: str) { if v is "blob" | "arraybuffer" { rt.host.slots.rtc_data_channel.at[this.ix].blob = v == "blob" } }
+
+pub fn RTCDataChannel_send(mut rt: js.Runtime, this: Handle, data: js.Value) fails { js.Throw } {
+    let start = "Failed to execute 'send' on 'RTCDataChannel':"
+    let r = unwrap(rt, data)
+    let binary = true
+    let bytes = if r.cls == CLS_BLOB || r.cls == CLS_FILE { rt.host.slots.blob.at[r.ix].data.clone() }
+        else if web.bind.is_buffer(rt, data, "BufferSource") { source_bytes(mut rt, data)? }
+        else { binary = false; std.bytes.of_str(rt.to_text(data)?) }
+    if !(rt.host.slots.rtc_data_channel.at[this.ix].state is .Open) { fail dom_error(mut rt, "InvalidStateError", "$start RTCDataChannel.readyState is not 'open'") }
+    let c = value_handle(rt, rt.host.slots.rtc_data_channel.at[this.ix].call)
+    let n = bytes.len()
+    if n > std.num.min(MAX_MESSAGE, rt.host.slots.rtc_peer_connection.at[c.ix].max_message) { fail rt.type_error("$start Trying to send message larger than max-message-size") }
+    let waits = rt.host.slots.rtc_data_channel.at[this.ix].buffered
+    if waits + n > CHANNEL_ROOM { fail dom_error(mut rt, "OperationError", "$start RTCDataChannel send queue is full") }
+    rt.host.slots.rtc_data_channel.at[this.ix].buffered = waits + n
+    let had = rt.host.slots.rtc_data_channel.at[this.ix].sent
+    rt.host.slots.rtc_data_channel.at[this.ix].sent = (had.0 + 1, had.1 + n)
+    let b = wire_begin(TO_DC_SEND, rt.host.slots.rtc_peer_connection.at[c.ix].wire)
+    b.push_u32_le(rt.host.slots.rtc_data_channel.at[this.ix].id ?? 0)
+    b.push_byte(if binary { 1 } else { 0 })
+    b.push_bytes(bytes)
+    wire_send(mut rt.host, move b)
+}
+pub fn RTCDataChannel_close(mut rt: js.Runtime, this: Handle) {
+    if rt.host.slots.rtc_data_channel.at[this.ix].state is .Closing | .Closed { return }
+    rt.host.slots.rtc_data_channel.at[this.ix].state = .Closing
+    let c = value_handle(rt, rt.host.slots.rtc_data_channel.at[this.ix].call)
+    if !rt.host.slots.rtc_data_channel.at[this.ix].told { call_do(mut rt, c, .Shut); return }
+    let b = wire_begin(TO_DC_CLOSE, rt.host.slots.rtc_peer_connection.at[c.ix].wire)
+    b.push_u32_le(rt.host.slots.rtc_data_channel.at[this.ix].id ?? 0)
+    wire_send(mut rt.host, move b)
+}
+
+pub fn RTCDataChannelEvent_new(mut rt: js.Runtime, name: str, init: RTCDataChannelEventInit) -> Handle {
+    let h = new_event(mut rt, CLS_RTC_DATA_CHANNEL_EVENT, name, init.base)
+    let v = wrap_rtc_data_channel(mut rt, init.channel)
+    event_field(mut rt, h, "channel", v)
+    h
+}
+pub fn RTCDataChannelEvent_channel(mut rt: js.Runtime, this: Handle) -> Handle { let v = field_or(mut rt, this, "channel", js.NULL); value_handle(rt, v) }

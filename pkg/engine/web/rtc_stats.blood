@@ -1,0 +1,278 @@
+/// Flashwright: `getStats`. What the C side has counted, under Chromium's names; what it doesn't count isn't there.
+namespace web
+
+/// Who asked, and the track that the answer is about.
+priv struct StatsWait { token: u32, promise: js.Root, track: js.Value = js.NULL }
+
+pub struct RTCStatsReport { priv items: Vec<(str, js.Value)> = [] }
+pub fn RTCStatsReport.trace(r: RTCStatsReport, mut m: Trace) { for i in r.items { m.value(i.1) } }
+pub fn RTCStatsReport_pair_at(rt: js.Runtime, this: Handle, i: u32) -> Option<(str, js.Value)> {
+    let r: view RTCStatsReport = rt.host.slots.rtc_stats_report.at[this.ix]
+    if i.to_u64() >= r.items.len() { return .None }
+    .Some((r.items[i].0.clone(), r.items[i].1))
+}
+pub fn RTCStatsReport_size(rt: js.Runtime, this: Handle) -> u32 { rt.host.slots.rtc_stats_report.at[this.ix].items.len().to_u32() }
+pub fn RTCStatsReport_has(rt: js.Runtime, this: Handle, key: str) -> bool { rt.host.slots.rtc_stats_report.at[this.ix].items.any({ i => i.0 == key }) }
+pub fn RTCStatsReport_get(rt: js.Runtime, this: Handle, key: str) -> js.Value {
+    for i in rt.host.slots.rtc_stats_report.at[this.ix].items { if i.0 == key { return i.1 } }
+    js.UNDEFINED
+}
+
+priv fn stats_ask(mut rt: js.Runtime, c: Handle, track: js.Value) -> js.Value {
+    let p = rt.new_promise()
+    let promise = rt.root(p)
+    let token = wire_token(mut rt.host)
+    let wait = StatsWait { token, promise, track }
+    if call_closed(rt, c) || !rt.host.slots.rtc_peer_connection.at[c.ix].opened { stats_empty(mut rt, c, wait); return p }
+    rt.host.slots.rtc_peer_connection.at[c.ix].stats.push(wait)
+    let b = wire_begin(TO_STATS, rt.host.slots.rtc_peer_connection.at[c.ix].wire)
+    b.push_u32_le(token)
+    wire_send(mut rt.host, move b)
+    p
+}
+pub fn RTCPeerConnection_get_stats(mut rt: js.Runtime, this: Handle, selector: js.Value) -> js.Value fails { js.Throw } {
+    if selector.is_nullish() { return stats_ask(mut rt, this, js.NULL) }
+    let r = unwrap(rt, selector)
+    let start = "Failed to execute 'getStats' on 'RTCPeerConnection':"
+    if r.is_none() || !(r.cls == CLS_MEDIA_STREAM_TRACK || r.cls == CLS_CANVAS_CAPTURE_MEDIA_STREAM_TRACK) { fail rt.type_error("$start parameter 1 is not of type 'MediaStreamTrack'.") }
+    let count: u32 = 0
+    for t in RTCPeerConnection_get_transceivers(rt, this) {
+        let l: view RTCRtpTransceiver = rt.host.slots.rtc_rtp_transceiver.at[t.ix]
+        if rt.host.slots.rtc_rtp_sender.at[value_handle(rt, l.sender).ix].track.bits == selector.bits { count += 1 }
+        if rt.host.slots.rtc_rtp_receiver.at[value_handle(rt, l.receiver).ix].track.bits == selector.bits { count += 1 }
+    }
+    if count == 0 { fail dom_error(mut rt, "InvalidAccessError", "$start There is no sender or receiver for the track.") }
+    if count > 1 { fail dom_error(mut rt, "InvalidAccessError", "$start There are more than one sender or receiver for the track.") }
+    stats_ask(mut rt, this, selector)
+}
+pub fn RTCRtpSender_get_stats(mut rt: js.Runtime, this: Handle) -> js.Value {
+    let line = rt.host.slots.rtc_rtp_sender.at[this.ix].line
+    let c = line_call(rt, line)
+    let v = wrap_rtc_rtp_sender(mut rt, this)
+    stats_ask(mut rt, c, v)
+}
+pub fn RTCRtpReceiver_get_stats(mut rt: js.Runtime, this: Handle) -> js.Value {
+    let line = rt.host.slots.rtc_rtp_receiver.at[this.ix].line
+    let c = line_call(rt, line)
+    let v = wrap_rtc_rtp_receiver(mut rt, this)
+    stats_ask(mut rt, c, v)
+}
+
+/// One entry, which the report keeps.
+priv fn stat(mut rt: js.Runtime, r: Handle, id: str, kind: str) -> js.Value {
+    let o = rt.new_object()
+    rt.host.slots.rtc_stats_report.at[r.ix].items.push((base.own(id), o))
+    win_text(mut rt, o, "id", id)
+    put_num(mut rt, o, "timestamp", Performance_time_origin(rt) + Performance_now(rt))
+    win_text(mut rt, o, "type", kind)
+    o
+}
+priv fn stats_empty(mut rt: js.Runtime, c: Handle, wait: StatsWait) { stats_give(mut rt, c, wait, .None) }
+priv fn stats_came(mut rt: js.Runtime, c: Handle, mut w: WireIn) {
+    let token = w.u32()
+    let k = rt.host.slots.rtc_peer_connection.at[c.ix].stats.find_index({ s => s.token == token }) ?? return
+    let wait = rt.host.slots.rtc_peer_connection.at[c.ix].stats.remove(k) catch { NotFound {} => return }
+    stats_give(mut rt, c, wait, .Some(WireIn { bytes: w.bytes.clone(), at: w.at }))
+}
+priv fn stats_give(mut rt: js.Runtime, c: Handle, wait: StatsWait, move w: Option<WireIn>) {
+    let r = add_rtc_stats_report(mut rt, RTCStatsReport {})
+    let v = wrap_rtc_stats_report(mut rt, r)
+    let keep = rt.root(v)
+    let all = wait.track.is_nullish()
+    if all {
+        let o = stat(mut rt, r, "P", "peer-connection")
+        put_num(mut rt, o, "dataChannelsClosed", rt.host.slots.rtc_peer_connection.at[c.ix].closed_channels.to_f64())
+        put_num(mut rt, o, "dataChannelsOpened", rt.host.slots.rtc_peer_connection.at[c.ix].opened_channels.to_f64())
+        for v in rt.host.slots.rtc_peer_connection.at[c.ix].channels.clone() { stat_channel(mut rt, r, value_handle(rt, v)) }
+    }
+    if move w is .Some(w) {
+        let w = move w
+        let up = rt.host.slots.rtc_peer_connection.at[c.ix].dtls_object.is_object()
+        stat_transport(mut rt, r, c, mut w, up)
+        for _ in 0..w.u32() { stat_sender(mut rt, r, c, mut w, wait.track) }
+        for _ in 0..w.u32() { stat_receiver(mut rt, r, c, mut w, wait.track) }
+    }
+    let p = rt.rooted(wait.promise)
+    settle_later(mut rt, p, v, true)
+    rt.unroot(wait.promise)
+    rt.unroot(keep)
+}
+priv fn stat_channel(mut rt: js.Runtime, r: Handle, d: Handle) {
+    let o = stat(mut rt, r, "D${d.ix}", "data-channel")
+    let x = rt.host.slots.rtc_data_channel.at[d.ix].clone()
+    put_num(mut rt, o, "bytesReceived", x.got.1.to_f64())
+    put_num(mut rt, o, "bytesSent", x.sent.1.to_f64())
+    if x.id is .Some(k) { put_num(mut rt, o, "dataChannelIdentifier", k.to_f64()) }
+    win_text(mut rt, o, "label", x.label)
+    put_num(mut rt, o, "messagesReceived", x.got.0.to_f64())
+    put_num(mut rt, o, "messagesSent", x.sent.0.to_f64())
+    win_text(mut rt, o, "protocol", x.protocol)
+    win_text(mut rt, o, "state", RTCDataChannelState.text(x.state))
+}
+priv fn stat_candidate(mut rt: js.Runtime, r: Handle, text: str, remote: bool) -> Option<str> {
+    let a = sdp.candidate(text)?
+    let id = "I${a.foundation}${if remote { "R" } else { "L" }}${a.port}"
+    let o = stat(mut rt, r, id, if remote { "remote-candidate" } else { "local-candidate" })
+    win_text(mut rt, o, "address", a.address)
+    win_text(mut rt, o, "candidateType", a.kind)
+    win_text(mut rt, o, "foundation", a.foundation)
+    win_text(mut rt, o, "ip", a.address)
+    win_put(mut rt, o, "isRemote", if remote { js.TRUE } else { js.FALSE })
+    put_num(mut rt, o, "port", a.port.to_f64())
+    put_num(mut rt, o, "priority", a.priority.to_f64())
+    win_text(mut rt, o, "protocol", a.protocol)
+    if !remote && a.kind == "relay" { win_text(mut rt, o, "relayProtocol", "udp") }
+    win_text(mut rt, o, "transportId", "T01")
+    .Some(id)
+}
+priv fn stat_transport(mut rt: js.Runtime, r: Handle, c: Handle, mut w: WireIn, up: bool) {
+    let local = w.text()
+    let remote = w.text()
+    let rtt = w.f64()
+    let n: Vec<f64> = []
+    for _ in 0..8 { n.push(w.f64()) }
+    if !up { return }
+    let pair = ""
+    let a = stat_candidate(mut rt, r, local, false)
+    let b = stat_candidate(mut rt, r, remote, true)
+    if a is .Some(a) && b is .Some(b) {
+        pair = "CP${a[1..]}_${b[1..]}"
+        let o = stat(mut rt, r, pair, "candidate-pair")
+        put_num(mut rt, o, "bytesReceived", n[0])
+        put_num(mut rt, o, "bytesSent", n[1])
+        if rtt > 0.0 { put_num(mut rt, o, "currentRoundTripTime", rtt) }
+        win_text(mut rt, o, "localCandidateId", a)
+        win_put(mut rt, o, "nominated", js.TRUE)
+        put_num(mut rt, o, "packetsReceived", n[2])
+        put_num(mut rt, o, "packetsSent", n[3])
+        win_text(mut rt, o, "remoteCandidateId", b)
+        win_text(mut rt, o, "state", "succeeded")
+        win_text(mut rt, o, "transportId", "T01")
+        win_put(mut rt, o, "writable", js.TRUE)
+    }
+    let o = stat(mut rt, r, "T01", "transport")
+    put_num(mut rt, o, "bytesReceived", n[0])
+    put_num(mut rt, o, "bytesSent", n[1])
+    win_text(mut rt, o, "dtlsRole", if rt.host.slots.rtc_peer_connection.at[c.ix].client { "client" } else { "server" })
+    win_text(mut rt, o, "dtlsState", RTCDtlsTransportState.text(rt.host.slots.rtc_peer_connection.at[c.ix].dtls))
+    let ufrag = rt.host.slots.rtc_peer_connection.at[c.ix].ufrag.clone()
+    win_text(mut rt, o, "iceLocalUsernameFragment", ufrag)
+    win_text(mut rt, o, "iceState", RTCIceConnectionState.text(rt.host.slots.rtc_peer_connection.at[c.ix].ice))
+    put_num(mut rt, o, "packetsReceived", n[2])
+    put_num(mut rt, o, "packetsSent", n[3])
+    if !pair.is_empty() { win_text(mut rt, o, "selectedCandidatePairId", pair) }
+}
+priv fn stat_codec(mut rt: js.Runtime, r: Handle, picture: bool, pt: u32, out: bool) -> str {
+    let id = "C${if out { "O" } else { "I" }}T01_$pt"
+    if RTCStatsReport_has(rt, r, id) { return id }
+    let o = stat(mut rt, r, id, "codec")
+    if !picture { put_num(mut rt, o, "channels", 2.0) }
+    put_num(mut rt, o, "clockRate", if picture { 90000.0 } else { 48000.0 })
+    win_text(mut rt, o, "mimeType", if picture { "video/VP8" } else { "audio/opus" })
+    put_num(mut rt, o, "payloadType", pt.to_f64())
+    if !picture { win_text(mut rt, o, "sdpFmtpLine", "minptime=10;useinbandfec=1") }
+    win_text(mut rt, o, "transportId", "T01")
+    id
+}
+/// What all entries about one direction of a line start with.
+priv fn stat_rtp(mut rt: js.Runtime, r: Handle, id: str, kind: str, codec: str, picture: bool, ssrc: u32) -> js.Value {
+    let o = stat(mut rt, r, id, kind)
+    win_text(mut rt, o, "codecId", codec)
+    win_text(mut rt, o, "kind", if picture { "video" } else { "audio" })
+    win_text(mut rt, o, "mediaType", if picture { "video" } else { "audio" })
+    put_num(mut rt, o, "ssrc", ssrc.to_f64())
+    win_text(mut rt, o, "transportId", "T01")
+    o
+}
+priv fn stat_sender(mut rt: js.Runtime, r: Handle, c: Handle, mut w: WireIn, only: js.Value) {
+    let ssrc = w.u32()
+    let picture = w.u8() != 0
+    let n: Vec<f64> = []
+    for _ in 0..15 { n.push(w.f64()) }
+    for t in RTCPeerConnection_get_transceivers(rt, c) {
+        let sender = rt.host.slots.rtc_rtp_transceiver.at[t.ix].sender
+        let s = rt.host.slots.rtc_rtp_sender.at[value_handle(rt, sender).ix].clone()
+        if s.ssrc != ssrc || !(only.is_nullish() || only.bits == sender.bits || only.bits == s.track.bits) { continue }
+        let mid = rt.host.slots.rtc_rtp_transceiver.at[t.ix].mid.clone() ?? ""
+        let codec = stat_codec(mut rt, r, picture, rt.host.slots.rtc_rtp_transceiver.at[t.ix].pt, true)
+        let letter = if picture { "V" } else { "A" }
+        let source = "S$letter${t.ix}"
+        let id = "OT01$letter$ssrc"
+        if s.track.is_object() {
+            let track = value_handle(rt, s.track)
+            let o = stat(mut rt, r, source, "media-source")
+            win_text(mut rt, o, "kind", if picture { "video" } else { "audio" })
+            let name = rt.host.slots.media_stream_track.at[track.ix].id.clone()
+            win_text(mut rt, o, "trackIdentifier", name)
+            if picture { put_num(mut rt, o, "frames", n[2]); put_num(mut rt, o, "height", n[8]); put_num(mut rt, o, "width", n[7]) }
+            else { put_num(mut rt, o, "audioLevel", n[12]); put_num(mut rt, o, "totalAudioEnergy", n[13]); put_num(mut rt, o, "totalSamplesDuration", n[14]) }
+        }
+        let o = stat_rtp(mut rt, r, id, "outbound-rtp", codec, picture, ssrc)
+        put_num(mut rt, o, "bytesSent", n[1])
+        put_num(mut rt, o, "packetsSent", n[0])
+        win_put(mut rt, o, "active", if s.active { js.TRUE } else { js.FALSE })
+        if picture {
+            put_num(mut rt, o, "frameHeight", n[8])
+            put_num(mut rt, o, "frameWidth", n[7])
+            put_num(mut rt, o, "framesEncoded", n[2])
+            put_num(mut rt, o, "framesSent", n[2])
+            put_num(mut rt, o, "keyFramesEncoded", n[3])
+        }
+        if s.track.is_object() { win_text(mut rt, o, "mediaSourceId", source) }
+        win_text(mut rt, o, "mid", mid)
+        put_num(mut rt, o, "nackCount", n[5])
+        if picture { put_num(mut rt, o, "pliCount", n[4]) }
+        put_num(mut rt, o, "retransmittedPacketsSent", n[6])
+        // Only once the other side has reported.
+        if n[9] > 0.0 {
+            let far = "RI$letter$ssrc"
+            win_text(mut rt, o, "remoteId", far)
+            let o = stat_rtp(mut rt, r, far, "remote-inbound-rtp", codec, picture, ssrc)
+            put_num(mut rt, o, "fractionLost", n[11])
+            win_text(mut rt, o, "localId", id)
+            put_num(mut rt, o, "packetsLost", n[10])
+            put_num(mut rt, o, "roundTripTime", n[9])
+        }
+    }
+}
+priv fn stat_receiver(mut rt: js.Runtime, r: Handle, c: Handle, mut w: WireIn, only: js.Value) {
+    let number = w.u32()
+    let ssrc = w.u32()
+    let picture = w.u8() != 0
+    let n: Vec<f64> = []
+    for _ in 0..16 { n.push(w.f64()) }
+    // Nothing has come yet.
+    if n[0] == 0.0 { return }
+    for t in RTCPeerConnection_get_transceivers(rt, c) {
+        let receiver = rt.host.slots.rtc_rtp_transceiver.at[t.ix].receiver
+        let x = value_handle(rt, receiver)
+        let track = rt.host.slots.rtc_rtp_receiver.at[x.ix].track
+        if rt.host.slots.rtc_rtp_receiver.at[x.ix].number != number || !(only.is_nullish() || only.bits == receiver.bits || only.bits == track.bits) { continue }
+        let mid = rt.host.slots.rtc_rtp_transceiver.at[t.ix].mid.clone() ?? ""
+        let codec = stat_codec(mut rt, r, picture, rt.host.slots.rtc_rtp_transceiver.at[t.ix].pt, false)
+        let o = stat_rtp(mut rt, r, "IT01${if picture { "V" } else { "A" }}$ssrc", "inbound-rtp", codec, picture, ssrc)
+        put_num(mut rt, o, "jitter", n[3])
+        put_num(mut rt, o, "packetsLost", n[2])
+        put_num(mut rt, o, "packetsReceived", n[0])
+        put_num(mut rt, o, "bytesReceived", n[1])
+        if picture {
+            put_num(mut rt, o, "frameHeight", n[15])
+            put_num(mut rt, o, "frameWidth", n[14])
+            put_num(mut rt, o, "framesDecoded", n[10])
+            put_num(mut rt, o, "keyFramesDecoded", n[11])
+            put_num(mut rt, o, "nackCount", n[13])
+            put_num(mut rt, o, "pliCount", n[12])
+        } else {
+            put_num(mut rt, o, "audioLevel", n[4])
+            put_num(mut rt, o, "concealedSamples", n[8])
+            put_num(mut rt, o, "jitterBufferDelay", n[9])
+            put_num(mut rt, o, "jitterBufferEmittedCount", n[7])
+            put_num(mut rt, o, "totalAudioEnergy", n[5])
+            put_num(mut rt, o, "totalSamplesDuration", n[6])
+            put_num(mut rt, o, "totalSamplesReceived", n[7])
+        }
+        win_text(mut rt, o, "mid", mid)
+        let name = rt.host.slots.media_stream_track.at[value_handle(rt, track).ix].id.clone()
+        win_text(mut rt, o, "trackIdentifier", name)
+    }
+}
