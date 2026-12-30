@@ -259,3 +259,39 @@ test "fragment uniform expressions run once per draw and varying branches still 
         assert m.r[s.output].lane(0) == (if scale == 4.0 { 7.0 } else { 5.0 })
     }
 }
+
+priv fn counted_loops(stop: str) -> str {
+    """
+        precision highp float;
+        uniform float t;
+        float map(float x) { float d = x; for (int i = 0; i < 4; i++) { float f = float(i); if (f != 2.) d += sin(t + f * 1.7) * x; } return d; }
+        void main() {
+            float s = 0.;
+            float a[3]; a[0] = 1.; a[1] = 2.; a[2] = gl_FragCoord.x;
+            for (float k = 3.; k > 0.; k -= 1.5) { s += map(k); $stop }
+            for (int j = 2; j >= 0; --j) { for (int i = 0; i < 2; i++) s += a[j] * float(i + 1); $stop }
+            gl_FragColor = vec4(s);
+        }
+        """
+}
+test "loops with a known number of passes are unrolled, and give what they gave" {
+    // The same sum, unrolled and, with a `break` that is never taken, not.
+    let given: Vec<f32> = []
+    let jumps: Vec<u64> = []
+    for stop in ["","if (s > 1e9) break;"] {
+        let s = compile(counted_loops(stop),false)?
+        let n: u64 = 0
+        for c in s.code { if c.op is .Repeat { n += 1 } }
+        jumps.push(n)
+        let m = machine(s)
+        for v in s.vars { if v.name == "t" { m.r[v.v.at] = splat(0.4) } }
+        m.r[6] = splat(5.5)
+        let fuel: i64 = 100000
+        assert run(mut m,s,Textures {},mut fuel)
+        given.push(m.r[s.output].lane(0))
+    }
+    assert jumps[0] == 0 && jumps[1] == 2
+    assert (given[0]-given[1]).abs() < 0.0001 && given[0] > 20.0
+    // What goes wrong is what went wrong before: a counter isn't a constant expression.
+    assert (try compile("#version 300 es\nprecision highp float; out vec4 c; void main() { for (int i = 1; i < 3; i++) { float a[i]; a[0] = 1.; c = vec4(a[0]); } }",false)) is .Err(_)
+}

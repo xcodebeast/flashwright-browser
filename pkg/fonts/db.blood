@@ -40,6 +40,13 @@ priv struct Face {
     ascent_override: f32 = -1.0
     descent_override: f32 = -1.0
     gap_override: f32 = -1.0
+    /// Flashwright: for a letter that none of the page's fonts has.
+    stand_in: bool = false
+    /// Flashwright: a web font with its hints at the sizes in use.
+    sizes: Vec<TtSize> = []
+    /// The same for one without hints: one autofitter, once needed, and advances by glyph and size.
+    fitter: Vec<Fitter> = []
+    fitted: Map<(u32, u32), f32> = Map.new()
 }
 
 pub struct FontDb {
@@ -65,6 +72,13 @@ pub struct FontDb {
     pub version: u64
     /// What each of the last steps of `version` changed.
     priv log: Vec<Step> = []
+    /// Flashwright: see `set_device_scale`.
+    priv fine_screen: bool = false
+    /// Flashwright: see `set_rules`. The installed family by the name asked for, and the fallbacks by language.
+    priv rules: Vec<base.FontRule> = []
+    priv stand_ins: Map<str, str> = Map.new()
+    priv orders: Vec<Order> = []
+    priv stripes: bool = false
 }
 
 /// A step of `FontDb.version`: an `@font-face` family in one document, the bytes of one file, or anything (neither).
@@ -72,7 +86,7 @@ priv struct Step { version: u64, scope: u32 = 0, family: str = "", file: Option<
 
 /// The fallback found earlier for a character no named family has.
 @derive(Copy)
-priv struct Miss { stack: u32, ch: u32, face: u32 }
+priv struct Miss { stack: u32, ch: u32, face: u32, order: u64 = 0 }
 
 pub fn FontDb.new() -> FontDb {
     FontDb {
@@ -130,6 +144,8 @@ priv fn FontDb.index_bytes(mut db: FontDb, path: str, bytes: [u8], gap: IndexGap
         }
     }
     db.files[file.to_u64()].bad = !any
+    db.stand_ins = Map.new()
+    db.orders.clear()
     db_changed(mut db)
     file
 }
@@ -236,18 +252,17 @@ priv fn db_ready(mut db: FontDb, f: FaceId) -> bool {
     db.faces[i].font = move font
     db.faces[i].parsed = true
     db.faces[i].plans.clear()
+    db.faces[i].sizes.clear()
+    db.faces[i].fitter.clear()
+    db.faces[i].fitted.clear()
     db.faces[i].font.ok
 }
 
 /// The face for these settings, made once.
-priv fn db_face(mut db: FontDb, entry: u32, bold: bool, italic: bool, coords: Vec<f32>) -> FaceId {
-    db_instance(mut db, entry, bold, italic, coords, .None)
-}
-
-priv fn db_instance(mut db: FontDb, entry: u32, bold: bool, italic: bool, coords: Vec<f32>, rule: Option<u32>) -> FaceId {
+priv fn db_instance(mut db: FontDb, entry: u32, bold: bool, italic: bool, coords: Vec<f32>, rule: Option<u32>, stand_in: bool = false) -> FaceId {
     for i in 0..db.faces.len() {
         let f = db.faces[i]
-        if f.entry == entry && f.rule == rule && f.synth_bold == bold && f.synth_italic == italic && same_coords(f.coords, coords) {
+        if f.entry == entry && f.rule == rule && f.stand_in == stand_in && f.synth_bold == bold && f.synth_italic == italic && same_coords(f.coords, coords) {
             return FaceId { ix: i.to_u32() }
         }
     }
@@ -255,7 +270,7 @@ priv fn db_instance(mut db: FontDb, entry: u32, bold: bool, italic: bool, coords
     let file = e.file
     let at = e.base
     db.faces.push(Face {
-        entry, file, rule, base: at, synth_bold: bold, synth_italic: italic, coords: coords.clone()
+        entry, file, rule, stand_in, base: at, synth_bold: bold, synth_italic: italic, coords: coords.clone()
         parsed: false, font: no_font(), plans: []
     })
     let i = db.faces.len() - 1
@@ -297,8 +312,8 @@ pub fn FontDb.synth(db: FontDb, f: FaceId) -> (bool, bool) {
 }
 
 /// Vertical metrics, rounded the way Chrome rounds them on Linux with subpixel positioning:
-/// ascent and descent round independently. Moving a pixel from ascent to
-/// descent preserves line height but moves every glyph off its baseline.
+/// ascent and descent round independently.
+/// Flashwright: in device pixels. On a dense screen a descent that would be rounded down takes a pixel from the ascent.
 pub fn FontDb.metrics(mut db: FontDb, f: FaceId, size: f32) -> Metrics {
     let i = f.ix.to_u64()
     if i >= db.faces.len() {
@@ -317,8 +332,12 @@ pub fn FontDb.metrics(mut db: FontDb, f: FaceId, size: f32) -> Metrics {
     let a = if face.ascent_override >= 0.0 { face.ascent_override * size } else { um.ascent.to_f32() * k }
     let d = if face.descent_override >= 0.0 { face.descent_override * size } else { 0.0 - um.descent.to_f32() * k }
     let gap = if face.gap_override >= 0.0 { face.gap_override * size } else { um.line_gap.to_f32() * k }
-    let asc = std.f32.round(a)
-    let desc = std.f32.round(d)
+    let asc = whole(a)
+    let desc = whole(d)
+    if desc < d && asc >= 1.0 && db.hinting(f) is .None {
+        desc += 1.0
+        asc -= 1.0
+    }
     if a < 3.0 || a + d < 2.0 {
         // Rounding would put every baseline of a tiny font in the same place.
         asc = a
@@ -330,7 +349,11 @@ pub fn FontDb.metrics(mut db: FontDb, f: FaceId, size: f32) -> Metrics {
     if ok {
         let data = db.files[face.file.to_u64()].data.view_of()
         let g = glyph_for(data, face.font, '0')
-        if g != 0 { zero = scale_advance(units_advance(data, face.font, g), advance_scale(size, face.font.upem)) }
+        if g != 0 { zero = nominal_advance(units_advance(data, face.font, g), db.widths(f, size / face.size_adjust)) }
+        if xh <= 0.0 && db.hinting(f) is .Slight && !face.synth_italic {
+            // Flashwright: Chrome measures a letter then, whose height is whole pixels once it's fitted: from 3/8 on it's rounded up.
+            xh = (glyph_top(data, face.font, 'o') * k + 0.625).floor()
+        }
         if xh <= 0.0 { xh = glyph_top(data, face.font, 'x') * k }
         if ch <= 0.0 { ch = glyph_top(data, face.font, 'H') * k }
     }
@@ -390,6 +413,7 @@ priv fn font_outline(d: [u8], f: Font, g: u32, k: f32, mut out: raster.Path) {
 pub fn FontDb.advance(mut db: FontDb, f: FaceId, glyph: u32, size: f32) -> f32 {
     if !db_ready(mut db, f) { return size * 0.5 }
     let face = db.faces[f.ix.to_u64()]
+    if db.hinting(f) is .Full { return nominal_advance(units_advance(db.files[face.file.to_u64()].data, face.font, glyph), db.widths(f, size)) }
     units_advance(db.files[face.file.to_u64()].data, face.font, glyph) * size * face.size_adjust / face.font.upem.to_f32()
 }
 
@@ -469,6 +493,8 @@ pub fn FontDb.into_installed(move db: FontDb) -> Option<FontDb> {
     clean.by_family = move db.by_family
     clean.by_full = move db.by_full
     clean.by_path = move db.by_path
+    clean.rules = move db.rules
+    clean.stripes = db.stripes
     clean.version = 1
     .Some(move clean)
 }

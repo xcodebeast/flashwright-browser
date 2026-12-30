@@ -1,0 +1,220 @@
+/// Flashwright: the parts of sliders, progress bars, meters and date fields that the page draws itself, such as
+/// `::-webkit-slider-thumb`, placed as Chrome's built-in style places them.
+namespace paint
+
+/// Starts a part with an opacity, filters or a transform of its own; `reach` is all that's painted in it. `.None` for one that
+/// doesn't show, otherwise whether it's a layer. `close_part` ends it.
+priv fn open_part(mut p: Painter, v: View, id: u32, r: base.Rect, reach: base.Rect) -> Option<bool> {
+    let s = v.css.pool[id]
+    if s.display is .None || s.opacity <= 0.0 { return .None }
+    save(mut p)
+    if s.transform.len() > 0 {
+        let m = box_transform(v.css,s,r)
+        if invert(m).is_none() { restore(mut p); return .None }
+        concat(mut p,m)
+    }
+    let layer = s.opacity < 1.0 || !s.filters.is_empty()
+    if layer {
+        clip_rect(mut p,grow(reach,2.0+filter_reach(s)))
+        p.c.push_layer(s.opacity,.SrcOver,filters_of(p,v,s.filters,r))
+    }
+    .Some(layer)
+}
+
+priv fn close_part(mut p: Painter, layer: bool) {
+    if layer { p.c.pop_layer() }
+    restore(mut p)
+}
+
+/// The border box of a part with its background, border, shadows and outline. `fill` is for one without a colour of its own.
+priv fn part_box(mut p: Painter, mut db: fonts.FontDb, v: View, id: u32, whole: base.Rect, fill: base.Color = base.TRANSPARENT) {
+    let s = v.css.pool[id]
+    if !visible(v.css.texts[s.text]) { return }
+    let r = snap(whole,v.scale)
+    let pad: [f32; 4] = [0.0; 4]
+    let line: [f32; 4] = [0.0; 4]
+    for i in 0u64..4 {
+        line[i] = border_width(v,id,i)
+        pad[i] = v.css.part_edge(id,i,whole.w)-line[i]
+    }
+    let shape = radii(v.css,s,whole,r)
+    let box = BgBox { r, border: edges_of(line), padding: edges_of(pad), shape }
+    if fill.a > 0 && !v.css.says(id,css.prop.BACKGROUND_COLOR) { fill_box(mut p,shape,fill) }
+    paint_box(mut p,mut db,v,s,box,has_background(s),has_border(s),NONE)
+    if has_outline(s) { outline_box(mut p,v.scale,s,shape) }
+}
+
+priv fn edges_of(e: [f32; 4]) -> base.Edges { base.Edges { t: e[0], r: e[1], b: e[2], l: e[3] } }
+
+/// Inside the border and padding of a part.
+priv fn part_inside(v: View, id: u32, r: base.Rect) -> base.Rect {
+    let e: [f32; 4] = [0.0; 4]
+    for i in 0u64..4 { e[i] = v.css.part_edge(id,i,r.w) }
+    inset(r,edges_of(e))
+}
+
+/// Paints the control if the page draws a part of it, and says whether it did.
+priv fn styled_parts(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32, name: base.Atom, ts: css.TextStyle) -> bool {
+    let n = v.tree.boxes[b].node
+    let s = style(v,b)
+    if name == base.atom.INPUT {
+        // Without the native look the thumb still shows.
+        if !s.appearance_none && v.css.part(n,.SliderTrack).is_none() { return false }
+        styled_slider(mut p,mut db,v,b,ts)
+        return true
+    }
+    if !v.css.parts { return false }
+    let area = content_box(v,b)
+    let rtl = ts.direction is .Rtl
+    if name == base.atom.PROGRESS {
+        if !s.appearance_none && !framed_by_page(v,b,false) { return false }
+        let bar = v.css.part(n,.ProgressBar)
+        let value = v.css.part(n,.ProgressValue)
+        if bar.is_none() && value.is_none() { return false }
+        let at = if v.doc.has_attr(n,base.atom.VALUE) { measure(v.doc,n,false).0 } else { 0.0 }
+        gauge(mut p,mut db,v,bar,value,area,at,rtl,.None,rgb(128,128,128),rgb(0,128,0))
+        return true
+    }
+    let got = measure(v.doc,n,true)
+    let bar = v.css.part(n,.MeterBar)
+    let value = v.css.part(n,match got.1 { 0 => css.Pseudo.MeterGood, 1 => .MeterFair, _ => .MeterPoor })
+    if bar.is_none() && value.is_none() { return false }
+    let native = !s.appearance_none && !framed_by_page(v,b,false)
+    // The middle half, and a height of its own around the same middle.
+    let half = area.h/2.0
+    let h = if bar is .Some(id) { v.css.part_size(id,true,half,half) } else { half }
+    let line = rect(area.x,area.y+(area.h-h)/2.0,area.w,h)
+    let level = match got.1 {
+        0 => if ts.dark { rgb(116,179,116) } else { rgb(16,124,16) }
+        1 => if ts.dark { rgb(242,200,18) } else { rgb(255,185,0) }
+        _ => if ts.dark { rgb(233,143,109) } else { rgb(216,59,1) }
+    }
+    gauge(mut p,mut db,v,bar,value,line,got.0,rtl,if native { .None } else { .Some(got.1) },if ts.dark { grey(59,255) } else { grey(239,255) },level)
+    true
+}
+
+/// A bar and the filled part of it. Without the page's own colours they have `under` and `over`, or the old shading of
+/// meters for how good the value is.
+priv fn gauge(mut p: Painter, mut db: fonts.FontDb, v: View, bar: Option<u32>, value: Option<u32>, area: base.Rect, at: f32, rtl: bool,
+              shaded: Option<u64>, under: base.Color, over: base.Color) {
+    let whole = area
+    let layer = false
+    let inside = area
+    let round = plain(snap(area,v.scale))
+    if bar is .Some(id) {
+        whole.w = v.css.part_size(id,false,area.w,area.w)
+        whole.h = v.css.part_size(id,true,area.h,area.h)
+        if rtl { whole.x = area.right()-whole.w }
+        layer = match open_part(mut p,v,id,whole,own_ink(v.css.pool[id],whole)) { .Some(x) => x, .None => return }
+        if shaded.is_some() && !v.css.says(id,css.prop.BACKGROUND_COLOR) { shading(mut p,v,whole,3) }
+        part_box(mut p,mut db,v,id,whole,if shaded.is_some() { base.TRANSPARENT } else { under })
+        inside = part_inside(v,id,whole)
+        round = part_hole(v,id,whole)
+    } else if shaded.is_some() { shading(mut p,v,whole,3) } else { fill_box(mut p,round,under) }
+    if at > 0.0 {
+        save(mut p)
+        // The bar of a meter always cuts off what sticks out.
+        let cut = if bar is .Some(id) { clips_overflow(v.css.pool[id]) } else { false }
+        if shaded.is_some() || cut { clip_shape(mut p,round) }
+        let done = rect(if rtl { inside.right()-inside.w*at } else { inside.x },inside.y,inside.w*at,inside.h)
+        if value is .Some(id) {
+            done.h = v.css.part_size(id,true,inside.h,inside.h)
+            if open_part(mut p,v,id,done,own_ink(v.css.pool[id],done)) is .Some(top) {
+                if shaded is .Some(k) && !v.css.says(id,css.prop.BACKGROUND_COLOR) { shading(mut p,v,done,k) }
+                part_box(mut p,mut db,v,id,done,if shaded.is_some() { base.TRANSPARENT } else { over })
+                close_part(mut p,top)
+            }
+        } else if shaded is .Some(k) { shading(mut p,v,done,k) } else { fill_box(mut p,plain(snap(done,v.scale)),over) }
+        restore(mut p)
+    }
+    if bar.is_some() { close_part(mut p,layer) }
+}
+
+/// Inside the border of a part, where what sticks out of it is cut off.
+priv fn part_hole(v: View, id: u32, r: base.Rect) -> RBox {
+    shrink(radii(v.css,v.css.pool[id],r,snap(r,v.scale)),
+        edges_of([border_width(v,id,0),border_width(v,id,1),border_width(v,id,2),border_width(v,id,3)]))
+}
+
+priv fn border_width(v: View, id: u32, side: u64) -> f32 {
+    let b = v.css.pool[id].border[side]
+    if b.style is .None | .Hidden { 0.0 } else { b.width }
+}
+
+priv fn clip_shape(mut p: Painter, b: RBox) {
+    clip_rect(mut p,b.r)
+    if b.rx != [0.0; 4] { p.c.clip_path(path(b),.NonZero) }
+}
+
+/// A slider whose track or thumb the page draws, or one without its native look.
+priv fn styled_slider(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32, ts: css.TextStyle) {
+    let n = v.tree.boxes[b].node
+    let native = !style(v,b).appearance_none
+    let rtl = ts.direction is .Rtl
+    let area = content_box(v,b)
+    let track = v.css.part(n,.SliderTrack)
+    let own = v.css.thumb_part(n)
+    let line = area
+    line.h = v.css.slider_track(n,area.h)
+    let top: f32 = 0.0
+    let below: f32 = 0.0
+    if track is .Some(id) {
+        top = v.css.part_margin(id,0,area.w)
+        below = v.css.part_margin(id,2,area.w)
+        line.x += v.css.part_margin(id,3,area.w)
+        line.w = max2(line.w-v.css.part_margin(id,3,area.w)-v.css.part_margin(id,1,area.w),0.0)
+    }
+    line.y += (area.h-line.h-top-below)/2.0+top
+    let inside = if track is .Some(id) { part_inside(v,id,line) } else { line }
+    let thumb = rect(inside.x,inside.y,16.0,16.0)
+    let before: f32 = 0.0
+    let after: f32 = 0.0
+    if own is .Some(id) {
+        thumb.w = v.css.part_size(id,false,inside.w,v.css.part_edge(id,1,0.0)+v.css.part_edge(id,3,0.0))
+        thumb.h = v.css.part_size(id,true,inside.h,v.css.part_edge(id,0,0.0)+v.css.part_edge(id,2,0.0))
+        thumb.y += v.css.part_margin(id,0,inside.w)
+        before = v.css.part_margin(id,3,inside.w)
+        after = v.css.part_margin(id,1,inside.w)
+    }
+    // Its margins move it, and take nothing from its way.
+    let way = (inside.w-thumb.w)*slid(v,n)
+    thumb.x = if rtl { inside.right()-after-thumb.w-way } else { inside.x+before+way }
+    let look = look_of(v,n,ts)
+    let k = if look.state != 3 { readable(look,grey(239,255)) } else { look }
+    if native { slider(mut p,look,snap(border_box(v,b),v.scale),area,slid(v,n),v.scale,rtl) }
+    let layer: Option<bool> = .None
+    if track is .Some(id) {
+        let reach = own_ink(v.css.pool[id],line).union(if own is .Some(x) { grow(own_ink(v.css.pool[x],thumb),thumb.w+thumb.h) } else { thumb })
+        layer = open_part(mut p,v,id,line,reach)
+        if layer.is_none() { return }
+        part_box(mut p,mut db,v,id,line)
+        if clips_overflow(v.css.pool[id]) { clip_shape(mut p,part_hole(v,id,line)) }
+    }
+    if own is .Some(id) {
+        if open_part(mut p,v,id,thumb,own_ink(v.css.pool[id],thumb)) is .Some(top) {
+            part_box(mut p,mut db,v,id,thumb)
+            close_part(mut p,top)
+        }
+    } else { slider_dot(mut p,k,snap(thumb,v.scale),v.scale) }
+    if layer is .Some(x) { close_part(mut p,x) }
+}
+
+/// The picker's icon at the end of `area`, unless the page has another picture or none.
+priv fn paint_picker(mut p: Painter, mut db: fonts.FontDb, v: View, n: base.NodeId, icon: css.Picker, area: base.Rect, time: bool, dark: bool) {
+    let r = rect(area.right()-icon.w,area.y+(area.h-icon.h)/2.0,icon.w,icon.h)
+    let picture = inset(r,edges_of(icon.pad))
+    let .Some(id) = v.css.part(n,.PickerIndicator) else { picker_icon(mut p,picture,v.scale,time,dark); return }
+    let .Some(layer) = open_part(mut p,v,id,r,own_ink(v.css.pool[id],r)) else { return }
+    part_box(mut p,mut db,v,id,r)
+    if !v.css.says(id,css.prop.BACKGROUND_IMAGE) && visible(v.css.texts[v.css.pool[id].text]) { picker_icon(mut p,picture,v.scale,time,dark) }
+    close_part(mut p,layer)
+}
+
+/// How far past its box a slider's thumb can be, with its shadow.
+priv fn thumb_reach(st: css.Styles, n: base.NodeId) -> f32 {
+    let .Some(id) = st.thumb_part(n) else { return 0.0 }
+    let edges = st.part_edge(id,0,0.0)+st.part_edge(id,2,0.0)
+    let r = rect(0.0,0.0,st.part_size(id,false,std.f32.NAN,edges),st.part_size(id,true,std.f32.NAN,edges))
+    let ink = own_ink(st.pool[id],r)
+    r.w+r.h+max2(ink.w-r.w,ink.h-r.h)+abs1(st.part_margin(id,0,0.0))
+}

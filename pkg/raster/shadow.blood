@@ -115,6 +115,47 @@ priv fn corner_area(k: Kernel, wx0: i32, wy0: i32, wx1: i32, wy1: i32, x0: f32, 
     if x <= 0 || y <= 0 { 0 } else { x.to_u64() * y.to_u64() }
 }
 
+/// Flashwright: what a rounded corner takes from the blur of a square one, for every pixel around it. The top left corner is
+/// at the start of a pixel; the others are its mirror images, and boxes that look alike share it.
+struct CornerPatch { sigma: f32, w: f32, h: f32, r: i32, cols: i32, rows: i32, v: Vec<f32> }
+
+/// The one for this corner, made if need be. `NONE_MADE` where a corner has no curve, `NOT_WHOLE` when it can't be shared.
+priv const NONE_MADE: u32 = 0xFFFF_FFFF
+priv const NOT_WHOLE: u32 = 0xFFFF_FFFE
+
+priv fn Canvas.corner_patch(mut c: Canvas, k: Kernel, sigma: f32, w: f32, h: f32) -> u32 {
+    if w == 0.0 || h == 0.0 { return NONE_MADE }
+    for i in 0..c.corners.len() {
+        let p: view CornerPatch = c.corners[i]
+        if p.sigma == sigma && p.w == w && p.h == h { return i.to_u32() }
+    }
+    if c.corners.len() >= 32 || w > 4096.0 || h > 4096.0 { return NOT_WHOLE }
+    let cols = to_px(w.ceil()) + 2 * k.r
+    let rows = to_px(h.ceil()) + 2 * k.r
+    if cols.to_u64() * rows.to_u64() > 65536 { return NOT_WHOLE }
+    let p = CornerPatch { sigma, w, h, r: k.r, cols, rows, v: Vec.with_capacity(cols.to_u64() * rows.to_u64()) }
+    let row: Vec<f32> = Vec.filled(cols.to_u64(), 0.0)
+    for y in 0..rows {
+        for i in 0..row.len() { row[i] = 0.0 }
+        wedge(k, mut row, 0 - k.r, y - k.r, 0.0, 0.0, 1.0, 1.0, base.Size { w, h }, corner_stride(k))
+        for x in row { p.v.push(x) }
+    }
+    c.corners.push(move p)
+    c.corners.len().to_u32() - 1
+}
+
+/// Takes row `y` of the corner at `x0`, `y0` off `row`, which starts at `origin`. `right`, `low`: it's on that side of the box.
+priv fn CornerPatch.take(p: CornerPatch, mut row: [f32], origin: i32, y: i32, x0: i32, y0: i32, right: bool, low: bool) {
+    let j = (if low { y0 - 1 - y } else { y - y0 }) + p.r
+    if j < 0 || j >= p.rows { return }
+    let at = (j * p.cols).to_i64()
+    let first = (if right { x0 + p.r - p.cols } else { x0 - p.r }) - origin
+    for i in imax(first, 0)..imin(first + p.cols, row.len().to_i32()) {
+        let k = if right { p.cols - 1 - (i - first) } else { i - first }
+        row[i.to_u64()] += p.v[(at + k.to_i64()).to_u64()]
+    }
+}
+
 priv fn box_shadow(mut c: Canvas, shape: Path, sigma: f32, color: base.Color) -> bool {
     let m = c.m
     let rs = Radii.default()
@@ -147,6 +188,11 @@ priv fn box_shadow(mut c: Canvas, shape: Path, sigma: f32, color: base.Color) ->
         cols.push(255.0 * (k.cdf(b.x1 - x) - k.cdf(b.x0 - x)))
     }
     let row: Vec<f32> = Vec.filled(n, 0.0)
+    let shared = [NOT_WHOLE; 4]
+    let whole = is_whole(a.x) && is_whole(a.y) && is_whole(z.x) && is_whole(z.y) && m.a > 0.0 && m.d > 0.0
+    let sizes = [rs.tl, rs.tr, rs.bl, rs.br]
+    if whole { for i in 0u64..4 { shared[i] = c.corner_patch(k, sigma, sizes[i].w * m.a, sizes[i].h * m.d) } }
+    let at = [to_px((a.x + 0.5).floor()), to_px((a.y + 0.5).floor()), to_px((z.x + 0.5).floor()), to_px((z.y + 0.5).floor())]
     let ink = Ink { sh: Shader { kind: .Solid, solid: premul(color) }, tex: Texture {}, alpha: 255, blend: .SrcOver }
     let none = no_image()
     c.touch(x0, y0, x1, y1)
@@ -157,10 +203,15 @@ priv fn box_shadow(mut c: Canvas, shape: Path, sigma: f32, color: base.Color) ->
         let v = k.cdf(b.y1 - y.to_f32()) - k.cdf(b.y0 - y.to_f32())
         if v < 0.001 { continue }
         for i in 0..n { row[i] = cols[i] * v }
-        wedge(k, mut row, x0, y, a.x, a.y, m.a, m.d, rs.tl, stride)
-        wedge(k, mut row, x0, y, z.x, a.y, -m.a, m.d, rs.tr, stride)
-        wedge(k, mut row, x0, y, a.x, z.y, m.a, -m.d, rs.bl, stride)
-        wedge(k, mut row, x0, y, z.x, z.y, -m.a, -m.d, rs.br, stride)
+        for i in 0u64..4 {
+            let (right, low) = (i % 2 == 1, i > 1)
+            if shared[i] == NONE_MADE { continue }
+            if shared[i] != NOT_WHOLE {
+                c.corners[shared[i]].take(mut row, x0, y, if right { at[2] } else { at[0] }, if low { at[3] } else { at[1] }, right, low)
+                continue
+            }
+            wedge(k, mut row, x0, y, if right { z.x } else { a.x }, if low { z.y } else { a.y }, if right { -m.a } else { m.a }, if low { -m.d } else { m.d }, sizes[i], stride)
+        }
         for i in 0..n { c.scan.cov[i] = (row[i] + 0.5).to_u8() }
         c.scan.runs.clear()
         c.scan.runs.push(Run { x0: 0, x1: n.to_u32(), v: FROM_COV })

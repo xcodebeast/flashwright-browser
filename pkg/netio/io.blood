@@ -132,6 +132,8 @@ pub linear struct Io {
     next: u64
     net_in: std.bytes.Bytes
     quit: bool
+    /// Flashwright: leave the loop, see `Io.turn`.
+    draws: bool = false
     /// Flashwright: 0 until a page plays something.
     media: u64 = 0
 }
@@ -213,18 +215,33 @@ pub fn run(config: net.Config, cmds: std.sync.Channel<net.Cmd>, events: std.sync
 /// `bell` is for a page that waits on a poller of its own.
 pub fn run_cycle(config: net.Config, cmds: std.sync.Channel<net.Cmd>, events: std.sync.Sink<net.Event>, boot: std.sync.Channel<net.Boot>, move bell: Option<net.Bell>) -> bool
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, Media } {
+    let .Some(io) = open_cycle(config, cmds, events, boot, move bell) else { return false }
+    while io.turn(cmds) {}
+    let stopped = io.quit
+    io.close()
+    stopped
+}
+
+/// Flashwright: `run_cycle` in steps, for a caller that has a thread to start in between. Nothing when there is no network; then the page is over.
+pub fn open_cycle(config: net.Config, cmds: std.sync.Channel<net.Cmd>, events: std.sync.Sink<net.Event>, boot: std.sync.Channel<net.Boot>, move bell: Option<net.Bell>) -> Option<Io>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process } {
     match move (try io_open(config, events, boot)) {
         .Ok(io) => {
             let left = io
             net.drop_bell(std.mem.replace(mut left.bell, move bell))
-            io_loop(mut left, cmds)
-            let stopped = left.quit
-            left.close()
-            stopped
+            .Some(move left)
         }
-        .Err(e) => { refuse_all(cmds, events, bell, "$e"); net.drop_bell(move bell); false }
+        .Err(e) => { refuse_all(cmds, events, bell, "$e"); net.drop_bell(move bell); .None }
     }
 }
+/// Answers commands. True when the page asks for a thread to draw, false when it is over.
+pub fn Io.turn(mut io: Io, cmds: std.sync.Channel<net.Cmd>) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, Media } {
+    io.draws = false
+    io_loop(mut io, cmds)
+    io.draws && !io.quit
+}
+pub fn Io.stopped(io: Io) -> bool { io.quit }
 
 /// The date a page sees. Fixing it changes nothing about TLS or connections.
 priv fn page_ms(config: net.Config) -> f64 needs { std.sys.Clock } {
@@ -355,6 +372,7 @@ priv fn io_loop(mut io: Io, cmds: std.sync.Channel<net.Cmd>)
         }
         if io.quit { return }
         if io.now >= io.next { io.tick() }
+        if io.draws { return }
     }
 }
 
@@ -454,7 +472,7 @@ priv fn Io.request_fonts(mut io: Io, id: ReqId, until: u64) needs { std.sys.Fs }
     let w = Watch {}
     let files = list_fonts(io.config, mut w)
     if !w.valid { w.entries = [] }
-    io.emit(.Fonts { id, files: move files, watch: move w.entries, index: move index })
+    io.emit(.Fonts { id, files: move files, watch: move w.entries, index: move index, rules: move w.rules })
 }
 
 priv fn Io.command(mut io: Io, move c: net.Cmd)
@@ -548,6 +566,7 @@ priv fn Io.command(mut io: Io, move c: net.Cmd)
             io.config.insecure = ignore
         }
         .SetHeaders(h) => { io.config.headers = move h }
+        .Drawing => { io.draws = true }
         .Media { .. } => {}
         .SetHints(h) => { io.config.hints = move h }
         .Quit => { io.quit = true }

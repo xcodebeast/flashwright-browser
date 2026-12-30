@@ -1,0 +1,356 @@
+/// Outlines around everything an element covers, and focus rings, as Chromium's `OutlinePainter` draws them.
+namespace paint
+
+/// `outline-style: auto`.
+priv fn has_ring(v: View, b: u32) -> bool {
+    resolved(v.css, v.tree.boxes[b].style, css.prop.OUTLINE_STYLE) is .Some(css.Val.Kw(css.kw.AUTO))
+}
+
+/// Rectangles inside another one don't change the shape.
+priv fn add_piece(mut out: Vec<base.Rect>, r: base.Rect, ring: bool) {
+    if ring && r.is_empty() { return }
+    for x in out { if within(r, x) { return } }
+    out.push(r)
+}
+
+/// What sticks out of a box, for a focus ring: its children, their children and the text of its lines.
+priv fn add_overflow(v: View, b: u32, placed: bool, depth: u32, mut out: Vec<base.Rect>) {
+    if depth > MAX_DEPTH || out.len() > 256 || clips(v, b) { return }
+    let c = v.tree.boxes[b].first
+    while c != NONE {
+        let x: view layout.LBox = v.tree.boxes[c]
+        let away = !(x.kind is .Text) && style(v, c).position is .Absolute | .Fixed
+        if !(x.kind is .Text | .Marker | .Break | .WordBreak) && (!away || placed) {
+            if !(x.kind is .Inline) { add_piece(mut out, snap(border_box(v, c), v.scale), true) }
+            add_overflow(v, c, placed, depth + 1, mut out)
+        }
+        c = x.next
+    }
+    let ox = v.scene.at[b].x - v.tree.boxes[b].scroll_x
+    let oy = v.scene.at[b].y - v.tree.boxes[b].scroll_y
+    for l in v.tree.boxes[b].lines_from..v.tree.boxes[b].lines_to {
+        for f in v.tree.lines[l].from..v.tree.lines[l].to {
+            let fr = v.tree.frags[f]
+            if fr.run != NONE && v.tree.boxes[fr.box].parent == b { add_piece(mut out, snap(rect(ox + fr.x, oy + fr.y, fr.w, fr.h), v.scale), true) }
+        }
+    }
+}
+
+/// The pieces of an inline element on each line, with the boxes in it, which can be higher than its text.
+priv fn inline_pieces(v: View, b: u32, ring: bool) -> Vec<base.Rect> {
+    let out: Vec<base.Rect> = []
+    let owner = v.tree.boxes[b].parent
+    while owner != NONE && v.tree.boxes[owner].kind is .Inline { owner = v.tree.boxes[owner].parent }
+    if owner == NONE { return out }
+    let ox = v.scene.at[owner].x - v.tree.boxes[owner].scroll_x
+    let oy = v.scene.at[owner].y - v.tree.boxes[owner].scroll_y
+    for l in v.tree.boxes[owner].lines_from..v.tree.boxes[owner].lines_to {
+        for f in v.tree.lines[l].from..v.tree.lines[l].to {
+            let fr = v.tree.frags[f]
+            let k = v.tree.boxes[fr.box].kind
+            if fr.box == b { add_piece(mut out, snap(rect(ox + fr.x, oy + fr.y, fr.w, fr.h), v.scale), ring); continue }
+            if k is .Text | .Break | .WordBreak | .Inline { continue }
+            let up = v.tree.boxes[fr.box].parent
+            while up != b && up != NONE && v.tree.boxes[up].kind is .Inline { up = v.tree.boxes[up].parent }
+            if up != b { continue }
+            add_piece(mut out, snap(border_box(v, fr.box), v.scale), ring)
+            if ring { add_overflow(v, fr.box, false, 0, mut out) }
+        }
+    }
+    out
+}
+
+priv fn paint_outline(mut p: Painter, v: View, b: u32) {
+    if p.text_mask { return }
+    let k = v.tree.boxes[b].kind
+    if k is .Viewport | .Text | .Marker { return }
+    if v.tree.boxes[b].node.is_none() && v.tree.boxes[b].pseudo is .None { return }
+    let s = style(v, b)
+    if !has_outline(s) || !visible(text_style(v, b)) { return }
+    let ring = has_ring(v, b)
+    let inline = k is .Inline
+    let pieces: Vec<base.Rect> = []
+    let whole = border_box(v, b)
+    if inline { pieces = inline_pieces(v, b, ring) } else {
+        pieces.push(snap(whole, v.scale))
+        if ring { add_overflow(v, b, v.tree.boxes[b].node.is_some() && v.doc.is_element(v.tree.boxes[b].node, base.atom.A), 0, mut pieces) }
+    }
+    if pieces.is_empty() { return }
+    let first = pieces[0]
+    if inline { whole = first }
+    // Whole pixels, cut off.
+    let offset = s.outline_offset.trunc()
+    let shape = radii(v.css, s, whole, first)
+    if ring { paint_ring(mut p, v, b, pieces, shape, offset); return }
+    let one = true
+    for r in pieces { if !within(r, first) { one = false } }
+    if one { outline_box(mut p, v.scale, s, shape); return }
+    let w = snap_width(s.outline.width, v.scale)
+    let steps = union_edge(pieces, offset, w)
+    let inner = shifted(steps, 0.0 - w)
+    let kind = s.outline.style
+    if kind is .Dashed | .Dotted {
+        let side = css.BorderSide { width: w, style: kind, color: s.outline.color }
+        for walk in steps { dash_steps(mut p, walk, w, side, v.scale) }
+        return
+    }
+    let q = raster.Path.new()
+    let curved = is_round(shape)
+    let fat = spread(shape, offset + w)
+    let slim = spread(shape, offset)
+    add_steps(steps, if curved { .Some((fat, slim)) } else { .None }, mut q)
+    if kind is .Double && w >= 3.0 {
+        let third = std.f32.round(w / 3.0)
+        add_steps(shifted(steps, 0.0 - third), if curved { .Some((spread(shape, offset + w - third), spread(shape, offset + third))) } else { .None }, mut q)
+        add_steps(shifted(steps, third - w), if curved { .Some((spread(shape, offset + third), spread(shape, offset + w - third))) } else { .None }, mut q)
+    }
+    add_steps(inner, if curved { .Some((slim, fat)) } else { .None }, mut q)
+    p.c.fill(q, .EvenOdd, .Solid(s.outline.color), .SrcOver)
+}
+
+/// Two rings, one of them light, so that one always shows: a pixel and a half around the edge.
+priv fn paint_ring(mut p: Painter, v: View, b: u32, pieces: Vec<base.Rect>, shape: RBox, asked: f32) {
+    let e = snapped_border(v, b)
+    let thin = min2(min2(e.t, e.r), min2(e.b, e.l))
+    // It takes one pixel of the border, if there is one.
+    let offset = asked - min2(thin, 1.0)
+    let corner = ring_corner(v, b, shape, offset)
+    let ts = text_style(v, b)
+    let under = if ts.dark { grey(16, 255) } else { base.WHITE }
+    let wide = corner
+    for i in 0u64..4 {
+        let more = clamp3(min2(corner.rx[i], corner.ry[i]) - 3.0, 0.0, 1.0)
+        wide.rx[i] += more
+        wide.ry[i] += more
+    }
+    ring_line(mut p, pieces, offset + 1.0, wide, under)
+    ring_line(mut p, pieces, offset, corner, style(v, b).outline.color)
+}
+
+/// The corners of a focus ring: those of the page if it rounded the box, else the native control's, else three pixels.
+priv fn ring_corner(v: View, b: u32, shape: RBox, offset: f32) -> RBox {
+    let native = native_frame(v, b)
+    if is_round(shape) && !native {
+        let out = spread(shape, offset)
+        for i in 0u64..4 { out.rx[i] = max2(out.rx[i], 3.0); out.ry[i] = max2(out.ry[i], 3.0) }
+        return out
+    }
+    let r: f32 = 3.0
+    if native {
+        let radio = v.doc.is_element(v.tree.boxes[b].node, base.atom.INPUT) && is_word(attr(v.doc, v.tree.boxes[b].node, "type"), "radio")
+        r = if radio { max2(shape.r.w, shape.r.h) / 2.0 } else { 2.0 }
+    }
+    RBox { r: shape.r, rx: [r; 4], ry: [r; 4] }
+}
+
+/// A line two pixels wide along the edge of the pieces, each grown by `offset`.
+priv fn ring_line(mut p: Painter, pieces: Vec<base.Rect>, offset: f32, corner: RBox, color: base.Color) {
+    let steps = union_edge(pieces, offset, 0.0)
+    if steps.is_empty() { return }
+    if steps.len() == 1 && steps[0].len() == 4 {
+        let c = corner
+        c.r = ltrb(steps[0][0].x, steps[0][0].y, steps[0][2].x, steps[0][2].y)
+        c = fit(c)
+        let outer = RBox { r: grow(c.r, 1.0), rx: c.rx, ry: c.ry }
+        for i in 0u64..4 { outer.rx[i] += 1.0; outer.ry[i] += 1.0 }
+        if sees(p, outer.r) { fill_ring(mut p, outer, shrink(c, even_edges(1.0)), color, false) }
+        return
+    }
+    let same = true
+    for i in 0u64..4 { if corner.rx[i] != corner.rx[0] || corner.ry[i] != corner.rx[0] { same = false } }
+    let q = raster.Path.new()
+    if same { round_steps(steps, corner.rx[0], mut q) } else { add_steps(steps, .Some((corner, corner)), mut q) }
+    p.c.stroke(q, raster.Stroke { width: 2.0 }, .Solid(color), .SrcOver)
+}
+
+/// The edge of the area that rectangles cover together, each grown by `offset` and then by `more`: walks along its
+/// corners with the area on the right. Two corners in a row are always on one level line, up or across.
+priv fn union_edge(pieces: Vec<base.Rect>, offset: f32, more: f32) -> Vec<Vec<base.Point>> {
+    let xs: Vec<f32> = []
+    let ys: Vec<f32> = []
+    let list: Vec<base.Rect> = []
+    for r in pieces {
+        let dx = max2(offset, 0.0 - (r.w / 2.0).floor()) + more
+        let dy = max2(offset, 0.0 - (r.h / 2.0).floor()) + more
+        let g = ltrb(r.x - dx, r.y - dy, r.right() + dx, r.bottom() + dy)
+        if g.is_empty() { continue }
+        list.push(g)
+        for x in [g.x, g.right()] { if !xs.contains(x) { xs.push(x) } }
+        for y in [g.y, g.bottom()] { if !ys.contains(y) { ys.push(y) } }
+    }
+    xs.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    ys.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let w = xs.len()
+    let h = ys.len()
+    let full: Vec<bool> = Vec.filled((w + 1) * (h + 1), false)
+    for g in list {
+        for j in 0..h { if ys[j] >= g.y && ys[j] < g.bottom() {
+            for i in 0..w { if xs[i] >= g.x && xs[i] < g.right() { full[(j + 1) * (w + 1) + i + 1] = true } }
+        } }
+    }
+    // For each crossing the ways out: right, down, left and up, along the edge of a covered cell.
+    let ways: Vec<u32> = Vec.filled(w * h, 0)
+    for j in 0..h { for i in 0..w {
+        // The cells around the crossing.
+        let nw = full[j * (w + 1) + i]
+        let ne = full[j * (w + 1) + i + 1]
+        let sw = full[(j + 1) * (w + 1) + i]
+        let se = full[(j + 1) * (w + 1) + i + 1]
+        let k: u32 = 0
+        if se && !ne { k |= 1 }
+        if sw && !se { k |= 2 }
+        if nw && !sw { k |= 4 }
+        if ne && !nw { k |= 8 }
+        ways[j * w + i] = k
+    } }
+    let out: Vec<Vec<base.Point>> = []
+    for start in 0..ways.len() {
+        while ways[start] != 0 {
+            let walk: Vec<base.Point> = []
+            let at = start
+            let from: u32 = 4
+            loop {
+                // At a crossing of two edges turn right, to stay with this area.
+                let to: u32 = 0
+                if from < 4 { to = (from + 1) % 4 }
+                let tries: u32 = 0
+                while ways[at] & (1u32 << to) == 0 && tries < 4 { to = (to + 3) % 4; tries += 1 }
+                if tries == 4 { break }
+                if to != from { walk.push(base.Point { x: xs[at % w], y: ys[at / w] }) }
+                ways[at] ^= 1u32 << to
+                at = match to { 0 => at + 1, 1 => at + w, 2 => at - 1, _ => at - w }
+                from = to
+                if at == start { break }
+            }
+            // The last line may go on in the first.
+            let n = walk.len()
+            if n > 4 && (walk[0].x == walk[1].x && walk[n - 1].x == walk[0].x || walk[0].y == walk[1].y && walk[n - 1].y == walk[0].y) { walk = walk[1..].to_vec() }
+            if walk.len() >= 4 { out.push(move walk) }
+        }
+    }
+    out
+}
+
+/// -1, 0 or 1.
+priv fn way(a: f32, b: f32) -> f32 { if b > a { 1.0 } else if b < a { -1.0 } else { 0.0 } }
+
+/// The same walks with the area `by` bigger on every side.
+priv fn shifted(steps: Vec<Vec<base.Point>>, by: f32) -> Vec<Vec<base.Point>> {
+    let out: Vec<Vec<base.Point>> = []
+    for walk in steps {
+        let n = walk.len()
+        let next: Vec<base.Point> = Vec.with_capacity(n)
+        for i in 0..n {
+            let a = walk[(i + n - 1) % n]
+            let c = walk[i]
+            let b = walk[(i + 1) % n]
+            // Outside is on the left of both lines.
+            let x = c.x + by * (way(a.y, c.y) + way(c.y, b.y))
+            let y = c.y - by * (way(a.x, c.x) + way(c.x, b.x))
+            next.push(base.Point { x, y })
+        }
+        out.push(move next)
+    }
+    out
+}
+
+/// Skia's corner effect: every corner starts `r` before it, or in the middle of a short line.
+priv fn round_steps(steps: Vec<Vec<base.Point>>, r: f32, mut q: raster.Path) {
+    for walk in steps {
+        let n = walk.len()
+        for i in 0..n {
+            let a = walk[i]
+            let b = walk[(i + 1) % n]
+            let c = walk[(i + 2) % n]
+            let near = corner_step(a, b, r)
+            let far = corner_step(b, c, r)
+            if i == 0 { q.move_to(a.x + near.x, a.y + near.y) }
+            q.line_to(b.x - near.x, b.y - near.y)
+            q.quad_to(b.x, b.y, b.x + far.x, b.y + far.y)
+        }
+        q.close()
+    }
+}
+
+priv fn corner_step(a: base.Point, b: base.Point, r: f32) -> base.Point {
+    let len = (b.x - a.x).abs() + (b.y - a.y).abs()
+    let k = if len <= r * 2.0 { 0.5 } else { r / len }
+    base.Point { x: (b.x - a.x) * k, y: (b.y - a.y) * k }
+}
+
+/// The walks as a path. `corners`: the radii where the area turns outwards, and where it turns inwards.
+priv fn add_steps(steps: Vec<Vec<base.Point>>, corners: Option<(RBox, RBox)>, mut q: raster.Path) {
+    for walk in steps {
+        let n = walk.len()
+        for i in 0..n {
+            let a = walk[(i + n - 1) % n]
+            let c = walk[i]
+            let b = walk[(i + 1) % n]
+            let (before, after) = if corners is .Some(k) {
+                let one = corner_size(k, a, c, b)
+                (cut(one, a, c, corner_size(k, walk[(i + n - 2) % n], a, c)), cut(one, c, b, corner_size(k, c, b, walk[(i + 2) % n])))
+            } else { (0.0f32, 0.0f32) }
+            let sx = c.x - before * way(a.x, c.x)
+            let sy = c.y - before * way(a.y, c.y)
+            if i == 0 { q.move_to(sx, sy) } else { q.line_to(sx, sy) }
+            if before > 0.0 && after > 0.0 {
+                let ex = c.x + after * way(c.x, b.x)
+                let ey = c.y + after * way(c.y, b.y)
+                q.cubic_to(sx + (c.x - sx) * KAPPA, sy + (c.y - sy) * KAPPA, ex + (c.x - ex) * KAPPA, ey + (c.y - ey) * KAPPA, ex, ey)
+            }
+        }
+        q.close()
+    }
+}
+
+/// Which corner of a box the turn at `c` is like.
+priv fn corner_size(k: (RBox, RBox), a: base.Point, c: base.Point, b: base.Point) -> (f32, f32) {
+    let right = way(a.x, c.x) * way(c.y, b.y) - way(a.y, c.y) * way(c.x, b.x) > 0.0
+    let dx = way(a.x, c.x) + way(c.x, b.x)
+    let dy = way(a.y, c.y) + way(c.y, b.y)
+    // Top left 0, then clockwise. A turn inwards is the opposite of the corner outside it.
+    let i: u64 = if right { if dx > 0.0 { if dy < 0.0 { 0 } else { 1 } } else if dy > 0.0 { 2 } else { 3 } }
+        else if dx > 0.0 { if dy < 0.0 { 2 } else { 3 } } else if dy > 0.0 { 0 } else { 1 }
+    if right { (k.0.rx[i], k.0.ry[i]) } else { (k.1.rx[i], k.1.ry[i]) }
+}
+
+/// How much of the line from `a` to `c` one of its corners takes. Two that don't fit share it.
+priv fn cut(one: (f32, f32), a: base.Point, c: base.Point, other: (f32, f32)) -> f32 {
+    let across = a.y == c.y
+    let len = (c.x - a.x).abs() + (c.y - a.y).abs()
+    let r = if across { one.0 } else { one.1 }
+    let o = if across { other.0 } else { other.1 }
+    if r + o > len { (r * len / (r + o)).floor() } else { r }
+}
+
+/// Dashes or dots along the lines of a walk, inside it. Each line has its own from corner to corner.
+priv fn dash_steps(mut p: Painter, walk: Vec<base.Point>, w: f32, side: css.BorderSide, scale: f32) {
+    let n = walk.len()
+    let inner = shifted([walk.clone()], 0.0 - w)
+    let ring = raster.Path.new()
+    add_steps([walk.clone()], .None, mut ring)
+    add_steps(inner, .None, mut ring)
+    save(mut p)
+    p.c.clip_path(ring, .EvenOdd)
+    for i in 0..n {
+        let a = walk[i]
+        let b = walk[(i + 1) % n]
+        let c = inner[0][i]
+        let d = inner[0][(i + 1) % n]
+        let r = ltrb(min2(min2(a.x, b.x), min2(c.x, d.x)), min2(min2(a.y, b.y), min2(c.y, d.y)), max2(max2(a.x, b.x), max2(c.x, d.x)), max2(max2(a.y, b.y), max2(c.y, d.y)))
+        if sees(p, r) { dash_line(mut p, r, a.y == b.y, w, side, scale) }
+    }
+    restore(mut p)
+}
+
+test "the edge around rectangles that touch, nest and stand apart" {
+    let l = union_edge([rect(0.0, 10.0, 20.0, 10.0), rect(0.0, 0.0, 5.0, 20.0), rect(1.0, 11.0, 2.0, 2.0)], 0.0, 0.0)
+    assert l.len() == 1
+    let at: Vec<(f32, f32)> = []
+    for p in l[0] { at.push((p.x, p.y)) }
+    assert at == [(0.0, 0.0), (5.0, 0.0), (5.0, 10.0), (20.0, 10.0), (20.0, 20.0), (0.0, 20.0)]
+    let wide = shifted(l, 1.0)
+    assert (wide[0][0].x, wide[0][0].y) == (-1.0, -1.0) && (wide[0][2].x, wide[0][2].y) == (6.0, 9.0) && (wide[0][4].x, wide[0][4].y) == (21.0, 21.0)
+    assert union_edge([rect(0.0, 0.0, 5.0, 5.0), rect(9.0, 0.0, 5.0, 5.0)], 0.0, 0.0).len() == 2
+    assert union_edge([rect(0.0, 0.0, 5.0, 5.0), rect(9.0, 0.0, 5.0, 5.0)], 2.0, 0.0).len() == 1
+}

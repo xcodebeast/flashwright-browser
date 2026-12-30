@@ -1,0 +1,298 @@
+namespace paint
+
+// Flashwright: form controls as Chromium's `NativeThemeBase` draws them: the same shapes, sizes and colours.
+
+@derive(Copy)
+priv struct Look {
+    /// 0 at rest, 1 under the mouse, 2 pressed, 3 disabled.
+    state: u64
+    dark: bool
+    /// From `accent-color`, opaque.
+    accent: Option<base.Color>
+}
+
+priv fn look_of(v: View, n: base.NodeId, ts: css.TextStyle) -> Look {
+    let flags = v.doc.at(n).flags
+    let state: u64 = if css.disabled(v.doc,n) { 3 } else if flags & dom.F_ACTIVE != 0 { 2 } else if flags & dom.F_HOVER != 0 { 1 } else { 0 }
+    Look { state, dark: ts.dark, accent: accent_color(v,n,ts) }
+}
+
+priv fn grey(v: u8, a: u8) -> base.Color { base.Color { r: v, g: v, b: v, a } }
+
+priv fn edge_color(k: Look) -> base.Color {
+    if k.dark { return grey([133u8,172,110,98][k.state],255) }
+    if k.state == 3 { grey(118,77) } else { grey([118u8,79,141][k.state],255) }
+}
+
+/// The unfilled part of a slider, and the face of a button.
+priv fn face_color(k: Look, button: bool) -> base.Color {
+    if k.dark { return grey(if button { [107u8,123,97,54][k.state] } else { [59u8,59,59,54][k.state] },255) }
+    if k.state == 3 { grey(239,77) } else { grey([239u8,229,245][k.state],255) }
+}
+
+/// Inside a field, a checkbox or a radio button.
+priv fn paper_color(k: Look) -> base.Color {
+    if k.dark { grey(59,255) } else { grey(255,if k.state == 3 { 153 } else { 255 }) }
+}
+
+priv fn track_edge(k: Look) -> base.Color {
+    let c = edge_color(k)
+    if !k.dark && k.state != 3 { c.a = 128 }
+    c
+}
+
+priv fn accent_of(k: Look, slider: bool) -> base.Color {
+    if k.state == 3 { return if k.dark { grey(117,255) } else if slider { grey(203,255) } else { grey(118,77) } }
+    if k.accent is .Some(c) {
+        if k.state == 0 { return c }
+        return lighten(c,if (k.state == 2) != k.dark { 0.11 } else { -0.11 })
+    }
+    if k.dark { [rgb(153,200,255),rgb(209,230,255),rgb(97,169,255)][k.state] } else { [rgb(0,117,255),rgb(0,92,200),rgb(55,147,255)][k.state] }
+}
+
+/// The colour with its HSL lightness moved by `by`.
+priv fn lighten(c: base.Color, by: f32) -> base.Color {
+    let r = c.r.to_f32()/255.0
+    let g = c.g.to_f32()/255.0
+    let b = c.b.to_f32()/255.0
+    let l = (max2(r,max2(g,b))+min2(r,min2(g,b)))/2.0
+    let to = clamp3(l+by,0.0,1.0)
+    let room = 1.0-abs1(2.0*l-1.0)
+    let k = if room > 0.0 { (1.0-abs1(2.0*to-1.0))/room } else { 0.0 }
+    base.Color { r: unit_byte(to+(r-l)*k), g: unit_byte(to+(g-l)*k), b: unit_byte(to+(b-l)*k), a: c.a }
+}
+priv fn unit_byte(v: f32) -> u8 { std.f32.round(clamp3(v,0.0,1.0)*255.0).to_u8() }
+
+priv fn brightness(c: base.Color) -> f32 {
+    0.2126*linear_light(c.r)+0.7152*linear_light(c.g)+0.0722*linear_light(c.b)
+}
+priv fn linear_light(v: u8) -> f32 {
+    let x = v.to_f32()/255.0
+    if x <= 0.04045 { x/12.92 } else { std.f32.pow((x+0.055)/1.055,2.4) }
+}
+priv fn contrast_ratio(a: base.Color, b: base.Color) -> f32 {
+    let x = brightness(a)
+    let y = brightness(b)
+    (max2(x,y)+0.05)/(min2(x,y)+0.05)
+}
+
+/// A page's accent colour that hardly shows beside white takes the dark version of the control, and the other way round.
+priv fn readable(look: Look, light: base.Color) -> Look {
+    let k = look
+    if k.accent is .Some(c) {
+        let day = contrast_ratio(c,light)
+        let night = contrast_ratio(c,grey(59,255))
+        if k.dark && night < 3.0 && night < day { k.dark = false }
+        else if !k.dark && day < 3.0 && day < night { k.dark = true }
+    }
+    k
+}
+
+/// What Chromium puts under the translucent fill of a disabled control.
+priv fn veil(mut p: Painter, k: Look, box: RBox) { if k.state == 3 && !k.dark { fill_box(mut p,box,grey(169,51)) } }
+
+/// A line of `width` along the inside of `r`, whose middle has corners of `radius`.
+priv fn rim(mut p: Painter, r: base.Rect, radius: f32, width: f32, color: base.Color) {
+    p.c.stroke(path(rounded(grow(r,-width/2.0),radius)),raster.Stroke { width },.Solid(color),.SrcOver)
+}
+
+priv fn push_frame(mut p: Painter, k: Look, r: base.Rect, scale: f32) {
+    if r.w*scale < 5.0 || r.h*scale < 5.0 { p.c.fill_rect(r,face_color(k,true)); return }
+    let line = max2(std.f32.floor(scale),1.0)/scale
+    let radius = max2(std.f32.floor(2.0*scale),1.0)/scale
+    let body = rounded(grow(r,-line/2.0),radius)
+    veil(mut p,k,body)
+    fill_box(mut p,body,face_color(k,true))
+    rim(mut p,r,radius,line,if k.dark { face_color(k,true) } else { edge_color(k) })
+}
+
+/// Part of `r`, counted in device pixels.
+priv fn cells(r: base.Rect, scale: f32, x: f32, y: f32, w: f32, h: f32) -> base.Rect { rect(r.x+x/scale,r.y+y/scale,w/scale,h/scale) }
+
+/// The frame of a text field or menu. Unlike all others its line isn't anti-aliased: a pixel is in it or not.
+priv fn field_frame(mut p: Painter, k: Look, r: base.Rect, scale: f32, filled: bool) {
+    let line = max2(std.f32.floor(scale),1.0)
+    let radius = max2(std.f32.floor(2.0*scale),1.0)
+    let w = std.f32.round(r.w*scale)
+    let h = std.f32.round(r.h*scale)
+    let outer = radius+line/2.0
+    let inner = radius-line/2.0
+    let edge = edge_color(k)
+    if filled {
+        let body = rounded(grow(r,-line/2.0/scale),radius/scale)
+        veil(mut p,k,body)
+        fill_box(mut p,body,paper_color(k))
+    }
+    let dots = scale_of(p.m)
+    if dots > 1.001 && p.m.b == 0.0 && p.m.c == 0.0 && p.m.a > 0.0 && p.m.d > 0.0 { hard_rim(mut p,r,radius/scale,line/scale,dots,edge); return }
+    let corner = min2(std.f32.ceil(outer),std.f32.floor(min2(w,h)/2.0))
+    for j in 0..corner.to_u32() {
+        let y = j.to_f32()
+        let dy = outer-y-0.5
+        let from: f32 = 0.0
+        while from < corner && (outer-from-0.5)*(outer-from-0.5)+dy*dy > outer*outer { from += 1.0 }
+        let to = from
+        while to < corner && in_rim(outer-to-0.5,dy,inner,line,radius) { to += 1.0 }
+        // In the rows of the line itself it goes all the way.
+        let whole = y < line
+        for top in [y,h-1.0-y] {
+            if whole { p.c.fill_rect(cells(r,scale,from,top,w-2.0*from,1.0),edge) }
+            else {
+                p.c.fill_rect(cells(r,scale,from,top,to-from,1.0),edge)
+                p.c.fill_rect(cells(r,scale,w-to,top,to-from,1.0),edge)
+            }
+        }
+    }
+    p.c.fill_rect(cells(r,scale,0.0,corner,line,h-2.0*corner),edge)
+    p.c.fill_rect(cells(r,scale,w-line,corner,line,h-2.0*corner),edge)
+}
+
+/// A line of `width` along the inside of `r`, without soft edges.
+priv fn hard_rim(mut p: Painter, r: base.Rect, radius: f32, width: f32, dots: f32, color: base.Color) {
+    let far = map_rect(p.m,r)
+    let near = grow(far,0.0 - width * dots)
+    let q = raster.Path.new()
+    hard_box(mut q,far,(radius + width / 2.0) * dots,false)
+    if !near.is_empty() { hard_box(mut q,near,max2((radius - width / 2.0) * dots,0.0),true) }
+    hard_fill(mut p,q,color)
+}
+
+/// A box with round corners of one or two parabolas each, which is what a line around it becomes (SkStroke.cpp).
+priv fn hard_box(mut q: raster.Path, r: base.Rect, radius: f32, back: bool) {
+    let corners: [(f32, f32, f32, f32); 4] = [(r.x,r.y,1.0,1.0),(r.right(),r.y,-1.0,1.0),(r.right(),r.bottom(),-1.0,-1.0),(r.x,r.bottom(),1.0,-1.0)]
+    let whole = radius * 0.060_66 <= 0.25
+    for i in 0u64..4 {
+        let k = if back { 3 - i } else { i }
+        let (x, y, dx, dy) = corners[k]
+        // Every other corner starts at its upright side.
+        let steep = (k % 2 == 0) != back
+        let at: [(f32, f32); 5] = if whole { [(0.0,1.0),(0.0,0.0),(1.0,0.0),(1.0,0.0),(1.0,0.0)] }
+            else { [(0.0,1.0),(0.0,0.585_786_4),(0.292_893_2,0.292_893_2),(0.585_786_4,0.0),(1.0,0.0)] }
+        let pts: [base.Point; 5] = [base.Point { x,y };5]
+        for j in 0u64..5 {
+            let (u, v) = if steep { at[j] } else { (at[j].1,at[j].0) }
+            pts[j] = base.Point { x: x + dx * radius * u,y: y + dy * radius * v }
+        }
+        if i == 0 { q.move_to(pts[0].x,pts[0].y) } else { q.line_to(pts[0].x,pts[0].y) }
+        if radius <= 0.0 { continue }
+        q.quad_to(pts[1].x,pts[1].y,pts[2].x,pts[2].y)
+        if !whole { q.quad_to(pts[3].x,pts[3].y,pts[4].x,pts[4].y) }
+    }
+    q.close()
+}
+
+/// A straight line a pixel wide, without soft edges.
+priv fn hard_line(mut p: Painter, x0: f32, y0: f32, x1: f32, y1: f32, color: base.Color) {
+    let len = std.f32.sqrt((x1-x0)*(x1-x0)+(y1-y0)*(y1-y0))
+    if !(len > 0.0) { return }
+    let (nx, ny) = ((y1-y0)/len*0.5,(x0-x1)/len*0.5)
+    let q = raster.Path.new()
+    q.move_to(x0+nx,y0+ny)
+    q.line_to(x1+nx,y1+ny)
+    q.line_to(x1-nx,y1-ny)
+    q.line_to(x0-nx,y0-ny)
+    q.close()
+    hard_fill(mut p,q.transformed(p.m),color)
+}
+
+/// `q` in device pixels. The painter's transform has no turn or slant.
+priv fn hard_fill(mut p: Painter, q: raster.Path, color: base.Color) {
+    for s in q.hard_spans() {
+        let x = (s.from.to_f32() - p.m.e) / p.m.a
+        let y = (s.top.to_f32() - p.m.f) / p.m.d
+        p.c.fill_rect(rect(x,y,(s.to - s.from).to_f32() / p.m.a,(s.bottom - s.top).to_f32() / p.m.d),color)
+    }
+}
+
+/// Whether the line of a field's corner still covers a pixel this far from the corner's centre.
+priv fn in_rim(dx: f32, dy: f32, inner: f32, line: f32, radius: f32) -> bool {
+    // Skia walks a line of one pixel instead of filling it, which takes two more pixels in this one corner.
+    let r = if line == 1.0 && radius == 3.0 { 2.2 } else { inner }
+    dx > radius-line/2.0 || dy > radius-line/2.0 || dx*dx+dy*dy >= r*r
+}
+
+/// A checkbox or radio button, in the largest square that fits.
+priv fn tick(mut p: Painter, look: Look, whole: base.Rect, scale: f32, radio: bool, checked: bool, mixed: bool) {
+    let marked = checked || mixed && !radio
+    let k = if checked && look.state != 3 { readable(look,base.WHITE) } else { look }
+    // Chromium measures it in whole pixels before it scales the drawing.
+    let wide = std.f32.floor(std.f32.round(whole.w*scale)/scale)
+    let high = std.f32.floor(std.f32.round(whole.h*scale)/scale)
+    let w = min2(wide,high)
+    let r = rect(whole.x+(wide-w)/2.0,whole.y+(high-w)/2.0,w,w)
+    let accent = accent_of(k,false)
+    let edge = if checked { accent } else { edge_color(k) }
+    if w <= 2.0 { p.c.fill_rect(r,edge); return }
+    let radius = if radio { max2(wide,high)/2.0 } else { 2.0 }
+    let body = rounded(grow(r,-0.2),radius)
+    veil(mut p,k,body)
+    let paper = paper_color(k)
+    fill_box(mut p,body,paper)
+    if radio || !marked { rim(mut p,r,radius,1.0,edge) }
+    if !marked { return }
+    if radio { fill_box(mut p,rounded(grow(r,-w*0.2),radius),accent); return }
+    fill_box(mut p,rounded(r,radius),accent)
+    if mixed {
+        let dash = rect(r.x+2.5*w/13.0,r.y+5.5*w/13.0,w*8.0/13.0,w*2.0/13.0)
+        fill_box(mut p,rounded(dash,radius),paper)
+        return
+    }
+    let q = raster.Path.new()
+    q.move_to(r.x+w*0.2,r.y+w*0.5)
+    q.line_to(r.x+w*0.4,r.y+w*0.7)
+    q.line_to(r.x+w*0.8,r.y+w*0.2)
+    p.c.stroke(q,raster.Stroke { width: w*0.16 },.Solid(paper),.SrcOver)
+}
+
+/// The bar of a slider or progress bar, `done` of which is in the accent colour.
+priv fn bar(mut p: Painter, k: Look, r: base.Rect, done: base.Rect, scale: f32, slider: bool) {
+    let shape = rounded(r,max2(r.w,r.h)/2.0)
+    fill_box(mut p,shape,face_color(k,false))
+    save(mut p)
+    if slider { clip_rect(mut p,done); fill_box(mut p,shape,accent_of(k,true)) }
+    else { p.c.clip_path(path(shape),.NonZero); p.c.fill_rect(done,accent_of(k,false)) }
+    restore(mut p)
+    rim(mut p,r,shape.rx[0],max2(std.f32.floor(scale),1.0)/scale,track_edge(k))
+}
+
+/// `at` is how far the thumb is from the start of its way, 0 to 1.
+priv fn slider(mut p: Painter, look: Look, r: base.Rect, inside: base.Rect, at: f32, scale: f32, rtl: bool) {
+    let k = if look.state != 3 { readable(look,grey(239,255)) } else { look }
+    let way = max2(inside.w-16.0,0.0)*at
+    let thumb = snap(rect(if rtl { inside.right()-16.0-way } else { inside.x+way },inside.y+(inside.h-16.0)/2.0,16.0,16.0),scale)
+    let mid = r.y+r.h/2.0
+    let line = rect(r.x+1.0/scale,max2(r.y,mid-4.0),r.w-2.0/scale,min2(r.h,8.0))
+    let end = thumb.x+4.0
+    bar(mut p,k,line,if rtl { rect(end,line.y,r.right()-end,line.h) } else { rect(r.x,line.y,end-r.x,line.h) },scale,true)
+    slider_dot(mut p,k,thumb,scale)
+}
+
+priv fn slider_dot(mut p: Painter, k: Look, thumb: base.Rect, scale: f32) {
+    fill_box(mut p,rounded(grow(thumb,-0.5/scale),8.0),accent_of(k,true))
+}
+
+/// A progress bar; without a value it's a fifth of the way long.
+priv fn progress(mut p: Painter, look: Look, r: base.Rect, value: Option<f32>, scale: f32, rtl: bool) {
+    let k = readable(look,grey(239,255))
+    let line = rect(r.x,r.y+r.h/4.0,r.w,r.h/2.0)
+    let len = std.f32.floor(r.w*(value ?? 0.2)*scale)
+    if len > 0.0 { len = max2(len,2.0)/scale }
+    let done = rect(if rtl { r.right()-len } else { r.x },line.y,len,line.h)
+    bar(mut p,k,line,done,scale,false)
+}
+
+/// The arrow of a menu, two device pixels thick at any scale.
+priv fn menu_arrow(mut p: Painter, r: base.Rect, scale: f32, rtl: bool, color: base.Color) {
+    let line = max2(std.f32.floor(scale),1.0)
+    let size = 8.0*scale
+    let cell = 15.0*scale
+    let left = std.f32.floor(if rtl { r.x*scale+line+(cell-size)/2.0 } else { r.right()*scale-line-(cell+size)/2.0 })
+    let w = std.f32.floor(size)
+    let h = std.f32.floor(w/2.0)
+    let top = std.f32.round(r.y*scale)+std.f32.floor(std.f32.round(r.h*scale)/2.0)-std.f32.floor(h/2.0)
+    let q = raster.Path.new()
+    q.move_to(left/scale,top/scale)
+    q.line_to((left+std.f32.floor(w/2.0))/scale,(top+h)/scale)
+    q.line_to((left+w)/scale,top/scale)
+    p.c.stroke(q,raster.Stroke { width: 2.0/scale },.Solid(color),.SrcOver)
+}

@@ -1,0 +1,169 @@
+/// Flashwright: the C renderer in `c/` and what goes to it. Only the thread that answers a page's `Pool` calls C.
+/// `record.blood` writes the batches it draws.
+namespace webgl
+
+pub shareable extern service Native {
+    /// Threads that share the work besides the one that calls, none of them before there is some. 0 on a processor it isn't for.
+    fn open(threads: u32) -> u64 = "fwgl_open";
+    fn close(session: u64) = "fwgl_close";
+    /// 0 when it can't be compiled, or when this process may not make code.
+    fn program(session: u64, words: [u32]) -> u32 = "fwgl_program";
+    fn has(session: u64, serial: u32) -> u32 = "fwgl_has";
+    /// Processor time of all threads since the last call.
+    fn spent(session: u64) -> u64 = "fwgl_spent";
+    fn begin(session: u64) = "fwgl_begin";
+    fn buffer(session: u64, id: u32, data: [u8]) = "fwgl_buffer";
+    fn texture(session: u64, id: u32, info: [u32]) = "fwgl_texture";
+    fn surface(session: u64, plain: u32, id: u32, info: [u32], mut rgba: [u8], mut fp: [f32], mut depth: [f32], mut stencil: [u8]) = "fwgl_surface";
+    fn run(session: u64, words: [u32], flags: u32, limit_ns: u64, mut counts: [u32]) -> u32 = "fwgl_run";
+    fn capture(session: u64, words: [u32], flags: u32, limit_ns: u64, mut out: [u32]) -> u32 = "fwgl_capture";
+}
+
+priv const THREADS: u32 = 4
+/// `Program.native` of one the C side refused.
+priv const REFUSED: u32 = 0xffffffff
+
+priv fn op_number(op: Op) -> u32 {
+    match op {
+        .Mov => 0, .Add => 1, .Sub => 2, .Mul => 3, .Div => 4, .Min => 5, .Max => 6, .Abs => 7
+        .Sqrt => 8, .Sel => 9, .Lt => 10, .Le => 11, .Eq => 12, .Ne => 13, .Floor => 14, .Ceil => 15
+        .Round => 16, .RoundEven => 17, .Trunc => 18, .Sin => 19, .Cos => 20, .Tan => 21, .Asin => 22, .Acos => 23
+        .Atan => 24, .Atan2 => 25, .Sinh => 26, .Cosh => 27, .Tanh => 28, .Asinh => 29, .Acosh => 30, .Atanh => 31
+        .Pow => 32, .Exp => 33, .Exp2 => 34, .Log => 35, .Log2 => 36, .IAdd => 37, .ISub => 38, .IMul => 39
+        .IDiv => 40, .UDiv => 41, .IMod => 42, .UMod => 43, .IMin => 44, .IMax => 45, .UMin => 46, .UMax => 47
+        .IAbs => 48, .ISign => 49, .ILt => 50, .ILe => 51, .ULt => 52, .ULe => 53, .IEq => 54, .INe => 55
+        .And => 56, .Or => 57, .Xor => 58, .Shl => 59, .Shr => 60, .UShr => 61, .FtoI => 62, .FtoU => 63
+        .ItoF => 64, .UtoF => 65, .Half => 66, .Unhalf => 67, .Mad => 68, .Dx => 69, .Dy => 70, .Repeat => 71
+        .Skip => 72, .Stop => 73, .Fill => 74, .Load => 75, .Store => 76, .Sample => 77, .Size => 78
+    }
+}
+priv fn on(b: bool) -> u32 { if b { 1 } else { 0 } }
+
+priv fn stage_words(mut w: Vec<u32>, s: Stage) {
+    w.push(s.per_draw.to_u32())
+    w.push(s.seed.len().to_u32())
+    for x in s.seed { w.push(x.to_bits()) }
+    w.push(s.code.len().to_u32())
+    for i in s.code { w.push(op_number(i.op)); w.push(i.dst); w.push(i.a); w.push(i.b); w.push(i.c) }
+    w.push(s.steps.len().to_u32())
+    for t in s.steps { w.push(t.count); w.push(t.stride); w.push(t.mask) }
+    w.push(s.lookups.len().to_u32())
+    for l in s.lookups {
+        for x in [l.slot,on(l.shadow),l.kind,l.unit,l.at,l.compare,l.how,l.lod,l.dx,l.dy] { w.push(x) }
+        for x in l.offset { w.push(x.to_u32()) }
+    }
+}
+/// Registers that uniforms set, as stage, first and how many. A draw's values come in this order.
+priv fn value_ranges(p: Program) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for u in p.uniforms {
+        if u.vs != 0 { out.push(0); out.push(u.vs); out.push(u.n*u.count) }
+        if u.fs != 0 { out.push(1); out.push(u.fs); out.push(u.n*u.count) }
+    }
+    for b in p.blocks {
+        if b.vs != 0 { for f in p.vertex.blocks[b.vs-1].fields { out.push(0); out.push(f.v.at); out.push(f.v.total()) } }
+        if b.fs != 0 { for f in p.fragment.blocks[b.fs-1].fields { out.push(1); out.push(f.v.at); out.push(f.v.total()) } }
+    }
+    out
+}
+priv fn program_words(p: Program, serial: u32) -> Vec<u32> {
+    let w: Vec<u32> = [serial]
+    stage_words(mut w,p.vertex)
+    stage_words(mut w,p.fragment)
+    w.push(p.fragment.output)
+    w.push(p.fragment.output_kind)
+    w.push(p.attrs.len().to_u32())
+    for a in p.attrs { let c = cols(a.kind); for x in [a.loc,a.vs,a.n/c,c,on(whole(family(a.kind)))] { w.push(x) } }
+    w.push(p.vary.len().to_u32())
+    for v in p.vary { for x in [v.vs,v.fs,v.n*v.count,on(v.flat)] { w.push(x) } }
+    w.push(p.out_words)
+    for o in p.outputs { for j in 0u32..o.n*o.count { w.push(o.vs+j) } }
+    w.push(p.ranges.len().to_u32()/3)
+    for x in p.ranges { w.push(x) }
+    w
+}
+priv fn compile_native(session: u64, mut p: Program, serial: u32) needs { Native } {
+    p.ranges = value_ranges(p)
+    p.samplers.clear()
+    for u in p.uniforms {
+        let k = sampler_kind(family(u.kind))
+        if k.slot > 3 { continue }
+        for j in 0u32..u.count { p.samplers.push(if u.vs != 0 { 0 } else { 1 }); p.samplers.push((if u.vs != 0 { u.vs } else { u.fs })+j); p.samplers.push(k.slot) }
+    }
+    p.epoch = 0
+    p.native = if Native.program(session,program_words(p,serial)) != 0 { serial } else { REFUSED }
+}
+
+priv fn surface_info(w: u32, h: u32, d: u32, f: Format, depth_bits: u32) -> [u32;8] { [w,h,d,f.store.to_u32(),f.channels,on(f.srgb),f.kind,depth_bits] }
+priv fn lend_target(session: u64, id: u32, mut t: Target) needs { Native } {
+    let info = surface_info(t.w,t.h,1,t.format,t.depth_bits)
+    Native.surface(session,1,id,info,mut t.color,mut t.fp,mut t.depth,mut t.stencil)
+}
+priv fn sampler_words(s: Sampler) -> [u32;9] { [s.wrap[0],s.wrap[1],s.wrap[2],s.min,s.mag,s.mode,s.compare,s.min_lod.to_bits(),s.max_lod.to_bits()] }
+
+/// Shows C the storage a batch uses. It stays where it is until the run is over.
+priv fn lend(session: u64, mut g: Context) needs { Native } {
+    Native.begin(session)
+    for i in g.batch.buffers { Native.buffer(session,g.buffers[i].ref_id,g.buffers[i].data) }
+    for r in g.batch.retired { Native.buffer(session,r.ref_id,r.data) }
+    for i in g.batch.textures {
+        let t: view Texture = g.tex.textures[i]
+        let info: Vec<u32> = [t.base_level,t.chain,t.whole,t.levels.len().to_u32()]
+        for x in sampler_words(t.with) { info.push(x) }
+        Native.texture(session,i,info)
+        for j in 0..g.tex.textures[i].levels.len() {
+            let f = g.tex.textures[i].levels[j].format
+            let size = surface_info(g.tex.textures[i].levels[j].w,g.tex.textures[i].levels[j].h,g.tex.textures[i].levels[j].d,f,f.depth)
+            lend_level(session,size,mut g.tex.textures[i].levels[j])
+        }
+    }
+    for i in g.batch.plain {
+        if i == 0 { lend_target(session,0,mut g.target) } else { lend_target(session,i,mut g.frames.rb[i].target) }
+    }
+}
+priv fn lend_level(session: u64, info: [u32;8], mut l: Level) needs { Native } {
+    Native.surface(session,0,0,info,mut l.rgba,mut l.fp,mut l.depth,mut l.stencil)
+}
+
+/// Runs `body` with a thread beside it that draws for the page at the other end of `server`.
+pub fn serve_beside<R>(server: Server, body: () -> R) -> R needs { std.tasks.Tasks, Native } {
+    let jobs: view std.sync.Channel<Job> = server.jobs
+    let back: view std.sync.Sink<Context> = server.back
+    scope {
+        let task = fork { serve_native(jobs,back) }
+        let r = body()
+        jobs.close()
+        std.tasks.Task.join_ok(move task)
+        r
+    }
+}
+/// Answers a page until it closes its end. The context is this thread's between a job and its answer.
+priv fn serve_native(jobs: std.sync.Channel<Job>, back: std.sync.Sink<Context>) needs { Native } {
+    let session: u64 = 0
+    let serial: u32 = 0
+    loop {
+        let job = jobs.recv() catch { std.sync.ChannelClosed {} => break }
+        if session == 0 { session = Native.open(THREADS) }
+        let flags = on(job.context.tex.float_linear)
+        match job.work {
+            _ if session == 0 => { job.context.batch.refused = true }
+            .Ask => {}
+            .Compile => { serial += 1; compile_native(session,mut job.context.programs[job.context.program],serial) }
+            _ => {
+                for i in job.context.batch.programs {
+                    let known = job.context.programs[i].native
+                    if Native.has(session,known) == 0 { compile_native(session,mut job.context.programs[i],known) }
+                }
+                lend(session,mut job.context)
+                let limit = job.context.batch.limit_ns
+                if job.work is .Capture {
+                    job.context.batch.result = Native.capture(session,job.context.batch.words,flags,limit,mut job.context.batch.counts)
+                } else { job.context.batch.result = Native.run(session,job.context.batch.words,flags,limit,mut job.context.batch.counts) }
+                job.context.batch.spent_ns += Native.spent(session)
+            }
+        }
+        let Job { context,.. } = move job
+        if move back.send(move context) is .Err(_) { break }
+    }
+    if session != 0 { Native.close(session) }
+}

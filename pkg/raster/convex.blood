@@ -1,0 +1,467 @@
+/// Flashwright: how Skia fills a shape without dents, such as a rounded box, a circle or a letter's dot: it follows the left and
+/// the right edge down together (`aaa_walk_convex_edges` in SkScan_AAAPath.cpp, SkAnalyticEdge.cpp). It takes shortcuts, like
+/// going on along an edge to the end of the row when the next one is almost as steep, so the coverage isn't the exact area.
+/// Numbers are 16.16 like Skia's.
+namespace raster
+
+priv const ONE: i64 = 65536
+priv const MOST: i64 = 2147483647
+priv const NEVER: i64 = 1125899906842624
+
+@derive(Copy)
+struct Two { x: i64 = 0, y: i64 = 0 }
+
+/// One side of the shape between two turns: the line it's at now, and for a curve how to get the next ones.
+@derive(Copy)
+struct Rim {
+    x: i64 = 0, dx: i64 = 0, ux: i64 = 0
+    y: i64 = 0, uy: i64 = 0, ly: i64 = 0
+    /// How much of a row the line goes through per pixel.
+    dy: i64 = 0
+    /// Lines to come: above 0 for a parabola, below for a cubic.
+    count: i64 = 0
+    shift: i64 = 0, down: i64 = 0
+    at: Two = Two {}, d1: Two = Two {}, d2: Two = Two {}, d3: Two = Two {}, last: Two = Two {}
+    sx: i64 = 0, sy: i64 = 0
+    up: bool = false, line: bool = false
+}
+
+/// Pixels of a row with the same coverage.
+@derive(Copy)
+struct Cell { y: u32, x0: u32, x1: u32, a: u32 }
+
+/// Coverage of the current row, when several pieces make it up.
+struct Trail { row: Vec<i64> = [], part: Vec<i64> = [], left: i64 = 0, y: i64 = 0, lo: i64 = 0, hi: i64 = 0, small: bool = false }
+
+@inline
+priv fn fixed_mul(a: i64, b: i64) -> i64 { a * b >> 16 }
+
+@inline
+priv fn floor_px(v: i64) -> i64 { v >> 16 }
+
+@inline
+priv fn ceil_px(v: i64) -> i64 { v + 65535 >> 16 }
+
+@inline
+priv fn pin(v: i64, lo: i64, hi: i64) -> i64 { if v < lo { lo } else if v > hi { hi } else { v } }
+
+@inline
+priv fn inverse(v: i64) -> i64 { if v == 0 { 0 } else { 4194304 / v } }
+
+/// `a / b` of two 26.6 numbers.
+priv fn slope_of(a: i64, b: i64) -> i64 {
+    let n = i64_abs(b)
+    if n >= 8 && n < 1024 && i64_abs(a) < 4096 { return a * (if b < 0 { 0 - inverse(n) } else { inverse(n) }) >> 6 }
+    pin(a * ONE / b, 0 - MOST, MOST)
+}
+
+priv fn Rim.lay(mut r: Rim, x0: i64, y0: i64, x1: i64, y1: i64, slope: i64, steep: i64) -> bool {
+    let (dx, dy) = (x1 - x0 >> 10, y1 - y0 >> 10)
+    if dy == 0 { return false }
+    r.x = x0; r.ux = x0; r.dx = slope
+    r.y = y0; r.uy = y0; r.ly = y1
+    r.dy = if dx == 0 || slope == 0 { MOST } else if steep < 1024 { inverse(steep) } else { i64_abs(slope_of(dy, dx)) }
+    true
+}
+
+/// The next line of a curve. False when there's none.
+fn Rim.turn(mut r: Rim) -> bool {
+    if r.count > 0 { r.turn_parabola() } else if r.count < 0 { r.turn_cubic() } else { false }
+}
+
+priv fn Rim.turn_parabola(mut r: Rim) -> bool {
+    loop {
+        r.count -= 1
+        let (nx, ny) = (r.last.x, r.last.y)
+        let (tx, ty) = (r.last.x, r.last.y)
+        let slope = MOST
+        if r.count > 0 {
+            let step = r.d1.y >> r.shift
+            nx = r.at.x + (r.d1.x >> r.shift)
+            ny = r.at.y + step
+            tx = nx
+            if i64_abs(step) >= 2 * ONE && i64_abs(r.d1.y) << 6 > i64_abs(r.d1.x) {
+                let h = ny - r.sy >> 10
+                if h != 0 { slope = slope_of(nx - r.sx >> 10, h) }
+                ty = i64_min(r.last.y, ny + 32768 >> 16 << 16)
+                tx = nx - fixed_mul(slope, ny - ty)
+            } else {
+                ty = i64_min(r.last.y, quarter(ny))
+                let h = ty - r.sy >> 10
+                if h != 0 { slope = slope_of(nx - r.sx >> 10, h) }
+            }
+            r.d1 = Two { x: r.d1.x + r.d2.x, y: r.d1.y + r.d2.y }
+        } else {
+            let h = ny - r.sy >> 10
+            if h != 0 { slope = slope_of(nx - r.sx >> 10, h) }
+        }
+        let done = slope < MOST && r.lay(r.sx, r.sy, tx, ty, slope, i64_abs(slope >> 10))
+        r.at = Two { x: nx, y: ny }
+        // A step too short to be a line leaves the start where it was.
+        if done || r.count <= 0 { r.sx = tx; r.sy = ty; return done }
+    }
+}
+
+priv fn Rim.turn_cubic(mut r: Rim) -> bool {
+    loop {
+        r.count += 1
+        let (nx, ny) = (r.last.x, r.last.y)
+        if r.count < 0 {
+            nx = r.at.x + (r.d1.x >> r.down)
+            ny = r.at.y + (r.d1.y >> r.down)
+            r.d1 = Two { x: r.d1.x + (r.d2.x >> r.shift), y: r.d1.y + (r.d2.y >> r.shift) }
+            r.d2 = Two { x: r.d2.x + r.d3.x, y: r.d2.y + r.d3.y }
+        }
+        if ny < r.at.y { ny = r.at.y }
+        let ty = quarter(ny)
+        if r.last.y < ty { ty = r.last.y; r.count = 0 }
+        let h = ty - r.sy >> 10
+        let slope = if h == 0 { MOST } else { pin((nx - r.at.x >> 10) * ONE / h, 0 - MOST, MOST) }
+        let done = h != 0 && r.lay(r.at.x, r.sy, nx, ty, slope, i64_abs(slope >> 10))
+        r.at = Two { x: nx, y: ny }
+        r.sy = ty
+        if done { return true }
+        if r.count >= 0 { return false }
+    }
+}
+
+fn Rim.go(mut r: Rim, y: i64) {
+    if y == r.y + ONE { r.x += r.dx } else if y != r.y { r.x = r.ux + fixed_mul(r.dx, y - r.uy) }
+    r.y = y
+}
+
+fn Scan.rim_line(mut s: Scan, a: base.Point, b: base.Point) {
+    let (x0, y0) = (units(a.x) << 8, quarter(units(a.y) << 8))
+    let (x1, y1) = (units(b.x) << 8, quarter(units(b.y) << 8))
+    let up = y0 > y1
+    let (ax, ay, bx, by) = if up { (x1, y1, x0, y0) } else { (x0, y0, x1, y1) }
+    let h = by - ay >> 10
+    if h == 0 { return }
+    let slope = slope_of(bx - ax >> 10, h)
+    let r = Rim { up, line: true }
+    if !s.convex && (by <= 0 || ay >= s.h.to_i64() << 16) { return }
+    if !r.lay(ax, ay, bx, by, slope, i64_abs(slope)) { return }
+    let n = s.rims.len()
+    if r.dx == 0 && n > 0 && s.rims[n - 1].line && s.rims[n - 1].dx == 0 && s.rims[n - 1].x == r.x && s.rims[n - 1].up == up {
+        let old = s.rims[n - 1]
+        if r.ly == old.uy { s.rims[n - 1].uy = r.uy; s.rims[n - 1].y = r.uy; return }
+        if i64_abs(r.uy - old.ly) < 256 { s.rims[n - 1].ly = r.ly; return }
+    }
+    s.rims.push(r)
+}
+
+/// A parabola or cubic that only goes one way, from its first differences.
+fn Scan.rim_curve(mut s: Scan, move r: Rim) {
+    r.sx = r.at.x
+    r.sy = r.at.y
+    while r.turn() {
+        if s.convex || r.ly > 0 { if s.convex || r.uy < s.h.to_i64() << 16 { s.rims.push(r) }; return }
+    }
+}
+
+/// Whether a path is one outline that always turns the same way.
+fn bulges(p: Path) -> bool {
+    let n = p.pts.len()
+    if n < 3 || n > 4096 { return false }
+    for i in 0..p.verbs.len() { if p.verbs[i] is .Move && i > 0 || p.verbs[i] is .Close && i + 1 < p.verbs.len() { return false } }
+    let first = base.Point { x: 0.0, y: 0.0 }
+    let last = first
+    let way: f32 = 0.0
+    let sides: u32 = 0
+    let flips: (u32, u32) = (0, 0)
+    let back: u32 = 0
+    for i in 1..n + 2 {
+        // Past the last point the outline closes, and its first side comes again to compare with.
+        let v = if i <= n {
+            let a = p.pts[i - 1]
+            let b = if i == n { p.pts[0] } else { p.pts[i] }
+            base.Point { x: b.x - a.x, y: b.y - a.y }
+        } else { first }
+        if v.x == 0.0 && v.y == 0.0 { continue }
+        sides += 1
+        if sides == 1 { first = v; last = v; continue }
+        if (v.x < 0.0) != (last.x < 0.0) { flips.0 += 1 }
+        if (v.y < 0.0) != (last.y < 0.0) { flips.1 += 1 }
+        if flips.0 > 3 || flips.1 > 3 { return false }
+        let turn = last.x * v.y - last.y * v.x
+        let size = (last.x.abs() + last.y.abs()) * (v.x.abs() + v.y.abs())
+        if turn.abs() <= size * 0.000001 {
+            if last.x * v.x + last.y * v.y < 0.0 { back += 1; if back > 2 { return false } }
+        } else {
+            if way == 0.0 { way = turn } else if (way < 0.0) != (turn < 0.0) { return false }
+        }
+        last = v
+    }
+    way != 0.0
+}
+
+fn Scan.emit(mut s: Scan, y: i64, x0: i64, x1: i64, a: i64) {
+    if a <= 0 || y < 0 || y >= s.h.to_i64() { return }
+    let l = i64_max(x0, 0)
+    let r = i64_min(x1, s.w.to_i64())
+    if l < r { s.cells.push(Cell { y: y.to_u32(), x0: l.to_u32(), x1: r.to_u32(), a: a.to_u32() }) }
+}
+
+/// Puts down the row that was adding up. Shapes that aren't small lose their faintest coverage.
+fn Scan.finish_row(mut s: Scan, mut pen: Trail) {
+    let i = pen.lo
+    while i < pen.hi {
+        let v = pen.row[i.to_u64()]
+        let j = i
+        while j < pen.hi && pen.row[j.to_u64()] == v { pen.row[j.to_u64()] = 0; j += 1 }
+        s.emit(pen.y, pen.left + i, pen.left + j, if pen.small { v } else if v > 247 { 255 } else if v < 8 { 0 } else { v })
+        i = j
+    }
+    pen.lo = pen.row.len().to_i64()
+    pen.hi = 0
+}
+
+/// Coverage `a` for some pixels: all there is when the piece spans the row, else added to what's there.
+priv fn Scan.lay_down(mut s: Scan, mut pen: Trail, y: i64, x0: i64, x1: i64, a: i64, whole: bool) {
+    if y != pen.y { s.finish_row(mut pen); pen.y = y }
+    if whole { s.emit(y, x0, x1, a); return }
+    let l = i64_max(x0 - pen.left, 0)
+    let r = i64_min(x1 - pen.left, pen.row.len().to_i64())
+    if l >= r { return }
+    for i in l..r { pen.row[i.to_u64()] = i64_min(pen.row[i.to_u64()] + a, 255) }
+    pen.lo = i64_min(pen.lo, l)
+    pen.hi = i64_max(pen.hi, r)
+}
+
+@inline
+priv fn some_of(a: i64, height: i64) -> i64 { a * height + 32768 >> 16 }
+
+/// Coverage left of a line that goes through the row from `a` to `b` of the same pixel.
+@inline
+priv fn slab(a: i64, b: i64) -> i64 { (a + b) / 2 >> 8 }
+
+@inline
+priv fn tip(a: i64, b: i64) -> i64 { (a >> 11) * (a >> 11) * (b >> 11) >> 8 & 255 }
+
+priv fn less(mut a: Vec<i64>, i: i64, by: i64) { a[i.to_u64()] = i64_max(a[i.to_u64()] - by, 0) }
+
+priv fn cut_right(mut a: Vec<i64>, at: i64, l: i64, r: i64, dy: i64, full: i64) {
+    let n = ceil_px(r)
+    if n == 0 { return }
+    if n == 1 { less(mut a, at, ((n << 17) - l - r >> 9) * full >> 8); return }
+    let first = ONE - l
+    let last = r - (n - 1 << 16)
+    let h = fixed_mul(first, dy)
+    less(mut a, at, fixed_mul(first, h) >> 9 & 255)
+    let v = i64_min(h + (dy >> 1), MOST)
+    for i in 1..n - 1 { less(mut a, at + i, v >> 8 & 255); v = i64_min(v + dy, MOST) }
+    less(mut a, at + n - 1, full - tip(last, dy) & 255)
+}
+
+priv fn cut_left(mut a: Vec<i64>, at: i64, l: i64, r: i64, dy: i64, full: i64) {
+    let n = ceil_px(r)
+    if n == 0 { return }
+    if n == 1 { less(mut a, at, slab(l, r) * full >> 8); return }
+    let first = ONE - l
+    let last = r - (n - 1 << 16)
+    let h = fixed_mul(last, dy)
+    less(mut a, at + n - 1, fixed_mul(last, h) >> 9 & 255)
+    let v = i64_min(h + (dy >> 1), MOST)
+    let i = n - 2
+    while i > 0 { less(mut a, at + i, v >> 8 & 255); v = i64_min(v + dy, MOST); i -= 1 }
+    less(mut a, at, full - tip(first, dy) & 255)
+}
+
+/// Pixels that the left line, the right line or both go through.
+priv fn Scan.slanted(mut s: Scan, mut pen: Trail, y: i64, ul: i64, ur: i64, ll: i64, lr: i64, ldy: i64, rdy: i64, full: i64, whole: bool) {
+    let l = floor_px(ul)
+    let n = ceil_px(lr) - l
+    if n <= 0 { return }
+    if n == 1 { s.one(mut pen, y, l, slab(ur - ul, lr - ll), full, whole); return }
+    pen.part.clear()
+    for _ in 0..n { pen.part.push(full) }
+    let to = ceil_px(ll)
+    if l + 2 == to {
+        let first = (l << 16) + ONE - ul
+        less(mut pen.part, 0, full - tip(first, ldy))
+        less(mut pen.part, 1, tip(ll - ul - first, ldy))
+    } else if l < to { cut_left(mut pen.part, 0, ul - (l << 16), ll - (l << 16), ldy, full) }
+    let from = floor_px(ur)
+    let end = ceil_px(lr)
+    if from + 2 == end {
+        let first = (from << 16) + ONE - ur
+        less(mut pen.part, n - 2, tip(first, rdy))
+        less(mut pen.part, n - 1, full - tip(lr - ur - first, rdy))
+    } else if from < end { cut_right(mut pen.part, from - l, ur - (from << 16), lr - (from << 16), rdy, full) }
+    for i in 0..n { let a = pen.part[i.to_u64()]; s.lay_down(mut pen, y, l + i, l + i + 1, a, whole) }
+}
+
+priv fn Scan.one(mut s: Scan, mut pen: Trail, y: i64, x: i64, a: i64, full: i64, whole: bool) {
+    s.lay_down(mut pen, y, x, x + 1, if whole { a } else { a * full >> 8 }, whole)
+}
+
+/// The part of a row between a left line from `ul` to `ll` and a right line from `ur` to `lr`.
+fn Scan.between(mut s: Scan, mut pen: Trail, y: i64, u0: i64, u1: i64, l0: i64, l1: i64, ldy: i64, rdy: i64, full: i64, whole: bool) {
+    if u0 > u1 { return }
+    let (ul, ll, ur, lr) = (u0, l0, u1, l1)
+    if ll > lr {
+        ll = (i64_max(i64_min(ul, ll), i64_min(ur, lr)) + i64_min(i64_max(ul, ll), i64_max(ur, lr))) / 2
+        lr = ll
+    }
+    if ul == ur && ll == lr { return }
+    if ul > ll { let t = ul; ul = ll; ll = t }
+    if ur > lr { let t = ur; ur = lr; lr = t }
+    let a = ceil_px(ll) << 16
+    let b = floor_px(ur) << 16
+    if a > b { s.slanted(mut pen, y, ul, ur, ll, lr, ldy, rdy, full, whole); return }
+    if ul < a {
+        let n = ceil_px(a - ul)
+        if n == 1 { s.one(mut pen, y, ul >> 16, slab(a - ul, a - ll), full, whole) }
+        else if n == 2 {
+            let first = a - ONE - ul
+            s.lay_down(mut pen, y, ul >> 16, (ul >> 16) + 1, tip(first, ldy), whole)
+            s.lay_down(mut pen, y, (ul >> 16) + 1, (ul >> 16) + 2, full - tip(ll - ul - first, ldy) & 255, whole)
+        } else { s.slanted(mut pen, y, ul, a, ll, a, ldy, MOST, full, whole) }
+    }
+    if a < b { s.lay_down(mut pen, y, a >> 16, b >> 16, full, whole) }
+    if lr > b {
+        let n = ceil_px(lr - b)
+        if n == 1 { s.one(mut pen, y, b >> 16, slab(ur - b, lr - b), full, whole) }
+        else if n == 2 {
+            let first = b + ONE - ur
+            s.lay_down(mut pen, y, b >> 16, (b >> 16) + 1, full - tip(first, rdy) & 255, whole)
+            s.lay_down(mut pen, y, (b >> 16) + 1, (b >> 16) + 2, tip(lr - ur - first, rdy), whole)
+        } else { s.slanted(mut pen, y, b, ur, b, lr, MOST, rdy, full, whole) }
+    }
+}
+
+/// Whether the line after `r` goes almost the same way, so that `r` may go on to the end of the row.
+priv fn smooth(r: Rim, next: Rim) -> bool {
+    if r.count < 0 {
+        return i64_abs(r.d1.x) >> 1 >= i64_abs(r.d2.x) >> r.shift && i64_abs(r.d1.y) >> 1 >= i64_abs(r.d2.y) >> r.shift &&
+            r.d1.y - (r.d2.y >> r.shift) >> r.down >= ONE
+    }
+    if r.count > 0 {
+        return i64_abs(r.d1.x) >> 1 >= i64_abs(r.d2.x) && i64_abs(r.d1.y) >> 1 >= i64_abs(r.d2.y) && r.d1.y - r.d2.y >> r.shift >= ONE
+    }
+    i64_abs(next.dx - r.dx) <= ONE && next.ly - next.uy >= ONE
+}
+
+priv fn Scan.rim(s: Scan, i: u64) -> Rim {
+    if i < s.rims.len() { s.rims[i] } else { Rim { x: NEVER, ux: NEVER, uy: NEVER, ly: NEVER } }
+}
+
+priv fn Scan.both_smooth(s: Scan, l: Rim, r: Rim, next: u64, stop: i64) -> bool {
+    let a = s.rim(next)
+    if a.uy >= stop { return false }
+    if l.ly + ONE < r.ly { return smooth(l, a) }
+    if l.ly > r.ly + ONE { return smooth(r, a) }
+    let b = s.rim(next + 1)
+    if b.uy >= stop { return false }
+    if b.ux < a.ux { smooth(l, b) && smooth(r, a) } else { smooth(l, a) && smooth(r, b) }
+}
+
+priv fn Scan.upright_row(mut s: Scan, mut pen: Trail, left: i64, rite: i64, y: i64, h: i64, whole: bool) {
+    let l = ceil_px(left)
+    let r = floor_px(rite)
+    if r < l { s.lay_down(mut pen, y, l - 1, l, some_of(255, fixed_mul(h, rite - left)), whole); return }
+    let (pl, pr) = ((l << 16) - left, rite - (r << 16))
+    if pl > 0 { s.lay_down(mut pen, y, l - 1, l, some_of(255, fixed_mul(h, pl)), whole) }
+    if l < r { s.lay_down(mut pen, y, l, r, some_of(255, h), whole) }
+    if pr > 0 { s.lay_down(mut pen, y, r, r + 1, some_of(255, fixed_mul(h, pr)), whole) }
+}
+
+/// A box piece with upright sides.
+priv fn Scan.upright_piece(mut s: Scan, mut pen: Trail, left: i64, rite: i64, y: i64, bot: i64) {
+    let t = ceil_px(y)
+    let b = floor_px(bot)
+    let (pt, pb) = ((t << 16) - y, bot - (b << 16))
+    if t > b { pt -= ONE - pb; pb = 0 }
+    if floor_px(rite) < ceil_px(left) && rite <= left { return }
+    if pt > 0 { s.upright_row(mut pen, left, rite, t - 1, pt, false) }
+    for at in i64_max(t, 0)..i64_min(b, s.h.to_i64()) { s.upright_row(mut pen, left, rite, at, ONE, true) }
+    if pb > 0 { s.upright_row(mut pen, left, rite, b, pb, false) }
+}
+
+fn Scan.sort_rims(mut s: Scan) {
+    s.rims.sort_by { a, b =>
+        if a.uy != b.uy { if a.uy < b.uy { .Less } else { .Greater } }
+        else if a.x != b.x { if a.x < b.x { .Less } else { .Greater } }
+        else if a.dx < b.dx { .Less } else if a.dx > b.dx { .Greater } else { .Equal }
+    }
+}
+
+/// Fills `cells` from `rims`. The box is the outline's, in whole pixels.
+fn Scan.walk_convex(mut s: Scan, x0: i64, y0: i64, x1: i64, y1: i64) {
+    if s.rims.len() < 2 { return }
+    s.sort_rims()
+    let stop = y1 << 16
+    let (lo, hi) = (x0 << 16, x1 << 16)
+    let wide = x1 - x0
+    let pen = Trail { left: x0 - 2, y: y0 - 1, small: !s.aside && wide <= 32 && (wide + 3 & ~3) * (y1 - y0) <= 1024 }
+    pen.row = Vec.filled((wide + 4).to_u64(), 0)
+    pen.lo = wide + 4
+    let l = s.rims[0]
+    let r = s.rims[1]
+    let next: u64 = 2
+    let y = i64_max(l.uy, r.uy)
+    loop {
+        while l.ly <= y || r.ly <= y {
+            while l.ly <= y {
+                if l.turn() { continue }
+                if s.rim(next).uy >= stop { s.finish_row(mut pen); return }
+                l = s.rim(next)
+                next += 1
+            }
+            while r.ly <= y {
+                if r.turn() { continue }
+                if s.rim(next).uy >= stop { s.finish_row(mut pen); return }
+                r = s.rim(next)
+                next += 1
+            }
+            y = i64_max(y, i64_max(l.uy, r.uy))
+        }
+        if y >= stop { break }
+        l.go(y)
+        r.go(y)
+        if l.x > r.x || l.x == r.x && l.dx > r.dx { let t = l; l = r; r = t }
+        let bot = i64_min(l.ly, r.ly)
+        if s.both_smooth(l, r, next, stop) { bot = ceil_px(bot) << 16 }
+        bot = i64_min(bot, stop)
+        let left = pin(l.x, lo, hi)
+        let rite = pin(r.x, lo, hi)
+        if l.dx == 0 && r.dx == 0 {
+            s.upright_piece(mut pen, left, rite, y, bot)
+            y = bot
+        } else {
+            // Positions go by sixteenths of a pixel.
+            left += 2048
+            rite += 2048
+            while y < bot {
+                let to = i64_min((y >> 16) + 1 << 16, bot)
+                let h = to - y
+                let a = pin(left + (if h == ONE { l.dx } else { fixed_mul(l.dx, h) }), lo + 2048, hi + 2048)
+                let b = pin(rite + (if h == ONE { r.dx } else { fixed_mul(r.dx, h) }), lo + 2048, hi + 2048)
+                s.between(mut pen, y >> 16, left >> 12 << 12, rite >> 12 << 12, a >> 12 << 12, b >> 12 << 12, l.dy, r.dy, some_of(255, h), h == ONE)
+                left = a
+                rite = b
+                y = to
+            }
+            left -= 2048
+            rite -= 2048
+        }
+        l.x = left; r.x = rite
+        l.y = y; r.y = y
+    }
+    s.finish_row(mut pen)
+}
+
+/// Adds the rows `top..end` to the band's cells.
+fn Scan.band_cells(mut s: Scan, top: u32, end: u32) {
+    while s.cell < s.cells.len() && s.cells[s.cell].y < end {
+        let c = s.cells[s.cell]
+        s.cell += 1
+        if c.y < top { continue }
+        let at = (c.y - top).to_u64() * s.stride.to_u64()
+        let marks = (c.y - top).to_u64() * s.words.to_u64()
+        let v = c.a.to_i32() << COVER_SHIFT
+        s.acc[at + c.x0.to_u64()] += v
+        s.acc[at + c.x1.to_u64()] -= v
+        for x in [c.x0, c.x1] { s.marks[marks + (x >> 9).to_u64()] |= 1 << ((x >> 3) & 63).to_u64() }
+    }
+}

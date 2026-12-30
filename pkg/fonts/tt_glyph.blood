@@ -1,0 +1,297 @@
+/// Flashwright: TrueType glyphs at one size, with their instructions run. Points are in 64ths of a device pixel, the
+/// advance is what the instructions made of it.
+namespace fonts
+
+/// A font at one size: what its `prep` made of the control values.
+priv struct TtSize {
+    size: f32
+    /// False when the instructions failed or the font turns them off here.
+    on: bool
+    tt: Tt
+    /// Whether instructions may change advances, and those asked for so far.
+    metric: bool
+    advances: Map<u32, f32> = Map.new()
+}
+
+priv const TT_SIZES: u64 = 6
+
+priv struct TtShape {
+    x: Vec<i64> = [], y: Vec<i64> = [], on: Vec<bool> = [], ends: Vec<u32> = []
+    /// Where the glyph starts and ends, then its top and bottom.
+    px: [i64; 4] = [0, 0, 0, 0], py: [i64; 4] = [0, 0, 0, 0]
+}
+
+/// Fonts with neither instructions nor programs are left to the autofitter.
+priv fn has_programs(d: [u8], t: Tables) -> bool {
+    has(t.fpgm) || has(t.prep) || t.maxp.len >= 28 && rd16(d, t.maxp.at + 26) != 0
+}
+
+/// Pixels per em in 64ths. Many fonts only have instructions for whole sizes.
+priv fn tt_pixels(d: [u8], f: Font, size: f32) -> i64 {
+    if rd16(d, f.tabs.head.at + 16) & 8 == 0 { return (size * 64.0).to_i64() }
+    px_floor(std.f32.round(size * 64.0).to_i64() + 32)
+}
+
+priv fn open_tt(d: [u8], f: Font, size: f32) -> TtSize {
+    let t = f.tabs
+    let upem = f.upem.to_i64()
+    let tt = Tt { scale: fixed_div(tt_pixels(d, f, size), upem) }
+    tt.ppem = (fixed_mul(tt.scale, upem) + 32) >> 6
+    if has(t.fvar) {
+        for i in 0..std.num.min(off16(d, t.fvar.at + 8), 64) {
+            tt.coords.push(if i < f.norm.len() { (f.norm[i] * 16384.0).to_i64() } else { 0 })
+        }
+    }
+    let m = t.maxp.at
+    let full = t.maxp.len >= 28
+    let made = if full { off16(d, m + 16) + 4 } else { 4 }
+    let none: Vec<i64> = Vec.filled(made, 0)
+    tt.zones[0] = TtZone { ox: none.clone(), oy: none.clone(), x: none.clone(), y: move none, moved: Vec.filled(made, 0), on: Vec.filled(made, false) }
+    if full {
+        tt.store = Vec.filled(off16(d, m + 18), 0)
+        tt.functions = Vec.filled(off16(d, m + 20), TtDef {})
+        tt.opcodes = Vec.filled(off16(d, m + 22), TtDef {})
+        tt.most = off16(d, m + 24) + 32
+    }
+    let n = t.cvt.len / 2
+    let delta = if f.varied && has(t.cvar) { cvar_deltas(d, f, n) } else { [] }
+    for i in 0..n {
+        let v = rdi16(d, t.cvt.at + i * 2).to_i64() * 64
+        if i < delta.len() { v += std.f32.round(delta[i] * 64.0).to_i64() }
+        tt.cvt.push(fixed_mul(v, tt.scale >> 6))
+    }
+    let on = tt_start(mut tt, d, t.fpgm, t.prep)
+    let metric = on && tt.kept.control & 4 != 0
+    TtSize { size, on, tt: move tt, metric }
+}
+
+/// What the variation settings add to the control values.
+priv fn cvar_deltas(d: [u8], f: Font, n: u64) -> Vec<f32> {
+    let t = f.tabs.cvar
+    let axes = f.norm.len()
+    let out = zeros(n)
+    if t.len < 8 || n == 0 { return out }
+    let count = rd16(d, t.at + 4)
+    let data = t.at + off16(d, t.at + 6)
+    let h = t.at + 8
+    let shared: Vec<u64> = []
+    if count & 32768 != 0 { shared = packed_indices(d, mut data, n) }
+    for _ in 0..count & 4095 {
+        let q = data
+        data += off16(d, h)
+        let tag = rd16(d, h + 2)
+        let peak = h + 4
+        // Without a peak of its own a tuple says nothing here: the table has no shared ones.
+        if tag & 32768 == 0 || data > t.at + t.len { break }
+        let middle = tag & 16384 != 0
+        h = peak + axes * (if middle { 6 } else { 2 })
+        let scalar: f32 = 1.0
+        for j in 0..axes {
+            let x = f.norm[j]
+            let y = rd_f2dot14(d, peak + j * 2)
+            if middle { scalar *= axis_factor(x, rd_f2dot14(d, peak + (axes + j) * 2), y, rd_f2dot14(d, peak + (2 * axes + j) * 2)) }
+            else if y != 0.0 { scalar *= std.f32.max(0.0, std.f32.min(1.0, x / y)) }
+        }
+        if scalar == 0.0 { continue }
+        let ids = if tag & 8192 != 0 { packed_indices(d, mut q, n) } else { shared.clone() }
+        if !ids.is_empty() && ids[0] >= n { continue }
+        let add = unpack_axis(d, mut q, ids, n)
+        for i in 0..n { out[i] += scalar * add[i] }
+    }
+    out
+}
+
+/// The font at `size` device pixels, kept for the next glyph.
+priv fn tt_size(d: [u8], mut face: Face, size: f32) -> u64 {
+    for i in 0..face.sizes.len() { if face.sizes[i].size == size { return i } }
+    if face.sizes.len() >= TT_SIZES { let _ = try face.sizes.remove(0) }
+    face.sizes.push(open_tt(d, face.font, size))
+    face.sizes.len() - 1
+}
+
+/// The outline in ems and the advance in device pixels. `.None` when the glyph has to stay as designed.
+priv fn tt_glyph(d: [u8], mut face: Face, g: u32, size: f32) -> Option<(raster.Path, f32)> {
+    let k = tt_size(d, mut face, size)
+    if !face.sizes[k].on { return .None }
+    let s = TtShape {}
+    let budget = MAX_PARTS
+    if !tt_load(d, face.font, mut face.sizes[k].tt, g, 0, mut budget, mut s) { return .None }
+    let c = Contours {}
+    for i in 0..s.x.len() {
+        c.xs.push((s.x[i] - s.px[0]).to_f32())
+        c.ys.push(s.y[i].to_f32())
+    }
+    c.on = move s.on
+    c.ends = move s.ends
+    let p = raster.Path.new()
+    contours_to_path(c, 1.0 / (64.0 * size), mut p)
+    let wide = (s.px[1] - s.px[0]).to_f32() / 64.0
+    if face.sizes[k].metric { wide = device_width(d, face.font, g, size) ?? wide }
+    .Some((move p, wide))
+}
+
+/// Widths some fonts list for whole sizes.
+priv fn device_width(d: [u8], f: Font, g: u32, size: f32) -> Option<f32> {
+    let t = f.tabs.hdmx
+    if !has(t) || size != size.floor() || size > 255.0 { return .None }
+    let step = off32(d, t.at + 4)
+    for i in 0..off16(d, t.at + 2) {
+        let r = t.at + 8 + i * step
+        if r + 2 + g.to_u64() >= t.at + t.len || step < 2 + g.to_u64() { return .None }
+        if rd8(d, r) == size.to_u32() { return .Some(rd8(d, r + 2 + g.to_u64()).to_f32()) }
+    }
+    .None
+}
+
+/// Append glyph `g`. False for a broken one.
+priv fn tt_load(d: [u8], f: Font, mut t: Tt, g: u32, depth: u32, mut budget: u32, mut out: TtShape) -> bool {
+    if depth > 32 || budget == 0 { return false }
+    budget -= 1
+    let r = glyf_at(d, f, g)
+    let empty = r.len < 10
+    let left = if empty { 0 } else { rdi16(d, r.at + 2) } - raw_lsb(d, f, g)
+    let top = if has(f.tabs.os2) { rdi16(d, f.tabs.os2.at + 68) } else { 0 }
+    let bottom = if has(f.tabs.os2) { rdi16(d, f.tabs.os2.at + 70) } else { 0 }
+    let px: [i64; 4] = [left.to_i64(), (left + raw_advance(d, f, g)).to_i64(), 0, 0]
+    let py: [i64; 4] = [0, 0, top.to_i64(), bottom.to_i64()]
+    let n = if empty { 0 } else { rdi16(d, r.at) }
+    if n < 0 { return tt_composite(d, f, mut t, g, r, px, py, depth, mut budget, mut out) }
+    let c = Contours {}
+    if n > 0 { simple_glyph(d, r, n.to_u64(), mut c) }
+    let count = c.xs.len()
+    if c.ys.len() != count || c.on.len() != count || out.x.len() + count > MAX_POINTS { return false }
+    let delta = if f.varied { glyph_deltas(d, f, g, count, c) } else { Deltas {} }
+    let varied = !delta.x.is_empty()
+    let z = TtZone { on: move c.on, ends: move c.ends }
+    for i in 0..count + 4 {
+        let x = if i < count { c.xs[i].to_i64() } else { px[i - count] }
+        let y = if i < count { c.ys[i].to_i64() } else { py[i - count] }
+        if varied {
+            let dx = delta.x[i]
+            let dy = delta.y[i]
+            // Advances go by whole units, as in the table with their variations.
+            if i >= count && has(f.tabs.hvar) { dx = std.f32.round(dx); dy = std.f32.round(dy) }
+            z.ox.push((fixed_mul(x * 64 + std.f32.round(dx * 64.0).to_i64(), t.scale) + 32) >> 6)
+            z.oy.push((fixed_mul(y * 64 + std.f32.round(dy * 64.0).to_i64(), t.scale) + 32) >> 6)
+            x += std.f32.round(dx).to_i64()
+            y += std.f32.round(dy).to_i64()
+        } else {
+            z.ox.push(fixed_mul(x, t.scale))
+            z.oy.push(fixed_mul(y, t.scale))
+        }
+        z.ux.push(x)
+        z.uy.push(y)
+    }
+    for i in 0u64..4 { out.px[i] = z.ox[count + i]; out.py[i] = z.oy[count + i] }
+    let code = if n > 0 { code_at(d, r, r.at + 10 + n.to_u64() * 2) } else { Tab {} }
+    let first = out.x.len()
+    let ends = z.ends.clone()
+    if has(code) { tt_apply(d, mut t, move z, code, false, mut out) } else {
+        for i in 0..count { out.x.push(z.ox[i]); out.y.push(z.oy[i]); out.on.push(z.on[i]) }
+        if t.kept.control & 4 != 0 { for i in 0u64..4 { out.px[i] = px_floor(out.px[i] + 32); out.py[i] = px_floor(out.py[i] + 32) } }
+    }
+    for e in ends { out.ends.push(first.to_u32() + e) }
+    true
+}
+
+priv fn code_at(d: [u8], r: Tab, at: u64) -> Tab {
+    let len = off16(d, at)
+    if at + 2 + len > r.at + r.len { Tab {} } else { Tab { at: at + 2, len } }
+}
+
+/// Run the glyph's program on points that end with the four of its box, and append what comes out.
+priv fn tt_apply(d: [u8], mut t: Tt, move z: TtZone, code: Tab, composite: bool, mut out: TtShape) {
+    let n = z.ox.len()
+    z.x = z.ox.clone()
+    z.y = z.oy.clone()
+    for i in n - 4..n { z.x[i] = px_floor(z.x[i] + 32); z.y[i] = px_floor(z.y[i] + 32) }
+    z.moved = Vec.filled(n, 0)
+    for _ in 0..4 { z.on.push(false) }
+    t.zones[1] = move z
+    t.composite = composite
+    tt_run(mut t, d, code)
+    let z: view TtZone = t.zones[1]
+    for i in 0..n - 4 { out.x.push(z.x[i]); out.y.push(z.y[i]); out.on.push(z.on[i]) }
+    if !t.upright { for i in 0u64..4 { out.px[i] = z.x[n - 4 + i]; out.py[i] = z.y[n - 4 + i] } }
+}
+
+priv fn tt_composite(d: [u8], f: Font, mut t: Tt, g: u32, r: Tab, px: [i64; 4], py: [i64; 4], depth: u32, mut budget: u32, mut out: TtShape) -> bool {
+    let start = out.x.len()
+    let start_end = out.ends.len()
+    let count = variation_count(d, r)
+    let delta = if f.varied { glyph_deltas(d, f, g, count, Contours {}) } else { Deltas {} }
+    let varied = !delta.x.is_empty()
+    for i in 0u64..4 {
+        let x = px[i] + (if varied { std.f32.round(delta.x[count + i]).to_i64() } else { 0 })
+        let y = py[i] + (if varied { std.f32.round(delta.y[count + i]).to_i64() } else { 0 })
+        out.px[i] = fixed_mul(x, t.scale)
+        out.py[i] = fixed_mul(y, t.scale)
+    }
+    let q = r.at + 10
+    let stop = r.at + r.len
+    let ix: u64 = 0
+    let flags: u32 = 0
+    while q + 4 <= stop {
+        let p = read_part(d, q)
+        q = p.next
+        flags = p.flags
+        let box = (out.px, out.py)
+        let from = out.x.len()
+        if !tt_load(d, f, mut t, p.glyph, depth + 1, mut budget, mut out) { return false }
+        // USE_MY_METRICS
+        if flags & 0x200 == 0 { out.px = box.0; out.py = box.1 }
+        if !tt_place(p, t.scale, start, from, delta.x.get(ix) ?? 0.0, delta.y.get(ix) ?? 0.0, mut out) { return false }
+        ix += 1
+        if flags & 0x20 == 0 { break }
+    }
+    if flags & 0x100 == 0 { return true }
+    let code = code_at(d, r, q)
+    if !has(code) { return true }
+    let z = TtZone {}
+    for i in start..out.x.len() { z.ox.push(out.x[i]); z.oy.push(out.y[i]); z.on.push(out.on[i]) }
+    for i in 0u64..4 { z.ox.push(out.px[i]); z.oy.push(out.py[i]) }
+    for i in start_end..out.ends.len() { z.ends.push(out.ends[i] - start.to_u32()) }
+    z.ux = z.ox.clone()
+    z.uy = z.oy.clone()
+    out.x.truncate(start)
+    out.y.truncate(start)
+    out.on.truncate(start)
+    tt_apply(d, mut t, move z, code, true, mut out)
+    true
+}
+
+/// Put the points from `from` on, which part `p` just added, in their place.
+priv fn tt_place(p: Part, scale: i64, start: u64, from: u64, dx: f32, dy: f32, mut out: TtShape) -> bool {
+    let n = out.x.len()
+    let xx = (p.xx * 65536.0).to_i64()
+    let xy = (p.xy * 65536.0).to_i64()
+    let yx = (p.yx * 65536.0).to_i64()
+    let yy = (p.yy * 65536.0).to_i64()
+    let shaped = p.flags & 0xC8 != 0
+    if shaped {
+        for i in from..n {
+            let x = out.x[i]
+            let y = out.y[i]
+            out.x[i] = w32(fixed_mul(x, xx) + fixed_mul(y, xy))
+            out.y[i] = w32(fixed_mul(x, yx) + fixed_mul(y, yy))
+        }
+    }
+    let ox: i64 = 0
+    let oy: i64 = 0
+    if p.flags & 2 != 0 {
+        let x = p.a1.to_i64()
+        let y = p.a2.to_i64()
+        if shaped && p.flags & 0x1800 == 0x800 { x = fixed_mul(x, hypot(xx, xy)); y = fixed_mul(y, hypot(yy, yx)) }
+        ox = fixed_mul(x + std.f32.round(dx).to_i64(), scale)
+        oy = fixed_mul(y + std.f32.round(dy).to_i64(), scale)
+        if p.flags & 4 != 0 { oy = px_floor(oy + 32) }
+    } else {
+        let a = start + p.a1.to_u32().to_u64()
+        let b = from + p.a2.to_u32().to_u64()
+        if a >= n || b >= n { return false }
+        ox = out.x[a] - out.x[b]
+        oy = out.y[a] - out.y[b]
+    }
+    for i in from..n { out.x[i] = w32(out.x[i] + ox); out.y[i] = w32(out.y[i] + oy) }
+    true
+}
