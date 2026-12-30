@@ -21,6 +21,7 @@ priv struct PageLayer {
     solid: base.Rect = EMPTY
     /// The layer of the box it moves with, itself unless it's only there because it's above another one.
     group: u64
+    text: bool = false
     grey: bool = false
 }
 
@@ -72,10 +73,10 @@ priv fn plan_item(mut plan: LayerPlan, mut db: fonts.FontDb, v: View, ix: u32, u
             let pinned = plan.layers[under].pinned || plan.rolls && style(v,b).position is .Fixed | .Sticky
             plan.layers.push(PageLayer { area: reach, pinned, group: at, grey: hints_transform(v,b) })
         } else {
-            let apart = !plan.dense && on_own_ground(v,b,reach)
-            at = layer_above(mut plan,v,under,reach,apart)
-            // Chromium doesn't merge what it paints on its own into a layer whose text is grey already.
-            if at == under && apart && plan.layers[under].grey && (style(v,b).position is .Sticky || v.scene.items[ix].changes_canvas) {
+            let own = part_alone(plan,mut db,v,ix,reach)
+            at = layer_above(mut plan,v,under,own)
+            // What needn't be painted together with the layer can stay out of it.
+            if at == under && (style(v,b).position is .Sticky || v.scene.items[ix].changes_canvas) && spoils_text(plan,plan.layers[under],own) {
                 at = plan.layers.len()
                 plan.layers.push(PageLayer { area: reach, pinned: plan.layers[under].pinned, group: plan.layers[under].group })
             }
@@ -91,7 +92,7 @@ priv fn plan_item(mut plan: LayerPlan, mut db: fonts.FontDb, v: View, ix: u32, u
         note_solid(mut plan.layers[at],v,b)
         let known = plan.layers.len()
         for i in 0..below { plan_item(mut plan,mut db,v,kids[i],at,depth + 1) }
-        if plan.layers.len() > known { at = layer_above(mut plan,v,at,drawn_part(plan,v,ix,false),false) }
+        if plan.layers.len() > known { at = layer_above(mut plan,v,at,PageLayer { area: drawn_part(plan,v,ix,false), group: 0 }) }
         plan.of[b] = at.to_u32()
     }
     for i in 0..count {
@@ -115,16 +116,32 @@ priv fn plan_item(mut plan: LayerPlan, mut db: fonts.FontDb, v: View, ix: u32, u
     }
 }
 
-/// Whether all that's in `reach` lies on the opaque background of box `b`.
-priv fn on_own_ground(v: View, b: u32, reach: base.Rect) -> bool {
-    let own = PageLayer { group: 0 }
-    note_solid(mut own,v,b)
-    within(snap(reach,v.scale),grow(own.solid,0.01))
+/// An item without those in it, as a layer of its own.
+priv fn part_alone(plan: LayerPlan, mut db: fonts.FontDb, v: View, ix: u32, reach: base.Rect) -> PageLayer {
+    let own = PageLayer { area: reach, group: 0 }
+    if plan.dense { return own }
+    for k in plan.boxes[ix] { note_solid(mut own,v,k) }
+    for k in plan.boxes[ix] {
+        let box = v.tree.boxes[k]
+        for l in box.lines_from..box.lines_to { for f in v.tree.lines[l].from..v.tree.lines[l].to {
+            if v.scene.layer[v.tree.frags[f].box] == ix { note_letters(mut own,mut db,v,k,f) }
+        } }
+    }
+    own
+}
+
+/// Whether text would lose its subpixels if `own` were painted into `l`. Chromium avoids that on screens with few pixels
+/// (PendingLayer::CanMerge).
+priv fn spoils_text(plan: LayerPlan, l: PageLayer, own: PageLayer) -> bool {
+    if plan.dense || l.grey == own.grey { return false }
+    let solid = most_covered(l.solid,own.solid)
+    if l.grey { own.text && !within(l.area,solid) } else { l.text && !within(own.area,solid) }
 }
 
 /// The layer for something that moves with layer `under` and is painted now: the topmost of those near it, or a new one above
-/// what it overlaps. `apart`: its text would lose its subpixels in a layer with others.
-priv fn layer_above(mut plan: LayerPlan, v: View, under: u64, reach: base.Rect, apart: bool) -> u64 {
+/// what it overlaps.
+priv fn layer_above(mut plan: LayerPlan, v: View, under: u64, own: PageLayer) -> u64 {
+    let reach = own.area
     if reach.is_empty() { return under }
     let k = plan.layers.len()
     let pinned = plan.layers[under].pinned
@@ -136,7 +153,7 @@ priv fn layer_above(mut plan: LayerPlan, v: View, under: u64, reach: base.Rect, 
         let here = if pinned && !l.pinned { over_scroll(v,reach) } else { reach }
         let group = plan.layers[under].group
         let both = l.area.union(reach)
-        if !apart && l.group == group && k != group && both.w * both.h - l.area.w * l.area.h - reach.w * reach.h <= SPARSE * plan.dots * plan.dots {
+        if !spoils_text(plan,l,own) && l.group == group && k != group && both.w * both.h - l.area.w * l.area.h - reach.w * reach.h <= SPARSE * plan.dots * plan.dots {
             plan.layers[k].area = both
             return k
         }
@@ -312,22 +329,21 @@ priv fn text_extent(mut db: fonts.FontDb, v: View, r: base.Rect, run: fonts.Run)
 /// Text that isn't all on the opaque part makes its layer grey.
 priv fn note_text(mut plan: LayerPlan, mut db: fonts.FontDb, v: View, b: u32) {
     let box = v.tree.boxes[b]
-    let ox = v.scene.at[b].x - box.scroll_x
-    let oy = v.scene.at[b].y - box.scroll_y
-    for l in box.lines_from..box.lines_to {
-        for f in v.tree.lines[l].from..v.tree.lines[l].to {
-            let fr = v.tree.frags[f]
-            if fr.run == NONE || fr.w <= 0.0 || !visible(text_style(v,fr.box)) { continue }
-            let into = plan.of[fr.box]
-            if plan.layers[into].grey { continue }
-            let r = rect(ox + fr.x,oy + fr.y,fr.w,fr.h)
-            let solid = grow(plan.layers[into].solid,0.01)
-            let run = v.tree.runs[fr.run]
-            // Far from the edges the letters needn't be looked at.
-            if within(grow(r,run.size),solid) { continue }
-            if !within(text_extent(mut db,v,r,run),solid) { plan.layers[into].grey = true }
-        }
-    }
+    for l in box.lines_from..box.lines_to { for f in v.tree.lines[l].from..v.tree.lines[l].to {
+        note_letters(mut plan.layers[plan.of[v.tree.frags[f].box]],mut db,v,b,f)
+    } }
+}
+
+priv fn note_letters(mut l: PageLayer, mut db: fonts.FontDb, v: View, b: u32, f: u32) {
+    let fr = v.tree.frags[f]
+    if fr.run == NONE || fr.w <= 0.0 || !visible(text_style(v,fr.box)) { return }
+    l.text = true
+    if l.grey { return }
+    let r = rect(v.scene.at[b].x - v.tree.boxes[b].scroll_x + fr.x,v.scene.at[b].y - v.tree.boxes[b].scroll_y + fr.y,fr.w,fr.h)
+    let solid = grow(l.solid,0.01)
+    let run = v.tree.runs[fr.run]
+    // Far from the edges the letters needn't be looked at.
+    if !within(grow(r,run.size),solid) && !within(text_extent(mut db,v,r,run),solid) { l.grey = true }
 }
 
 /// For an `opacity` on a page whose text has subpixels: draw the group on the page and mix the result with what was there.
