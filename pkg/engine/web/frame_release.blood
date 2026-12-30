@@ -11,6 +11,8 @@ priv fn stand_ins(h: Host) -> Vec<Held> {
     h.html_api.bridge.imports.for_each { key, v =>
         if !v.is_symbol() { out.push(Held { at: key.0, of: (key.1 >> 32).to_u32(), ix: key.1.to_u32(), value: v }) }
     }
+    // An observer that works for one of another document tells that one, so it has it too.
+    for t in h.html_api.bridge.twins { out.push(Held { at: t.there, of: t.doc, ix: t.ix, value: js.UNDEFINED }) }
     out
 }
 
@@ -24,7 +26,6 @@ pub fn Page.release_frames(mut p: Page, busy: Vec<u32>) {
         let v = frame_view(p.host, d)
         if d == p.host.at || d == p.top || v.gone || !v.retired || busy.contains(d) { continue }
         if p.host.leaving.any({ x => x.0 == d }) || p.host.platform.workers.any({ w => w.doc == d }) { continue }
-        if p.host.html_api.bridge.twins.any({ t => t.doc == d || t.there == d }) { continue }
         let _ = gone.insert(d)
     }
     if gone.is_empty() { return }
@@ -102,8 +103,16 @@ priv fn forget_lent(mut p: Page, d: u32) {
         let key = (x.at, peer_key(x.of, x.ix))
         let _ = p.host.html_api.bridge.imports.remove(key)
         let _ = p.host.html_api.bridge.import_roots.remove(key)
-        let _ = p.host.html_api.bridge.wrappers.remove(peer_key(d, x.value.ix()))
+        if x.value.is_object() { let _ = p.host.html_api.bridge.wrappers.remove(peer_key(d, x.value.ix())) }
     }
+    let realm = frame_view(p.host, d).scripts.realm
+    for i in 0..p.host.html_api.bridge.twins.len() {
+        let t = p.host.html_api.bridge.twins[i]
+        if t.there != d || realm == NO_SLOT || realm >= p.runtimes.len_linear() { continue }
+        let o = p.runtimes[realm].rooted(t.root)
+        let _ = p.host.html_api.bridge.wrappers.remove(peer_key(d, o.ix()))
+    }
+    p.host.html_api.bridge.twins.retain { t => t.there != d }
     let own: Vec<u64> = []
     p.host.html_api.bridge.exported.for_each { key, _ => if (key >> 32).to_u32() == d { own.push(key) } }
     for key in own { let _ = p.host.html_api.bridge.exported.remove(key) }
