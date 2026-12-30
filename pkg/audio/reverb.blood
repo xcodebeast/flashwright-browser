@@ -1,0 +1,132 @@
+/// Convolution without delay: the first 2048 samples of the response in blocks of 128, the rest in blocks of 2048.
+namespace audio
+
+priv const LONG: u64 = 2048
+
+priv struct Part { re: Vec<f64>, im: Vec<f64> }
+priv struct Stage {
+    block: u64
+    fft: Fft
+    /// For each channel of the response, its blocks.
+    response: Vec<Vec<Part>>
+    /// For each channel that comes in, its last blocks as spectra, and its last samples.
+    past: Vec<Vec<Part>>
+    recent: Vec<Vec<f32>>
+    at: u64
+}
+pub struct Reverb { pub channels: u32 = 0, near: Vec<Stage> = [], far: Vec<Stage> = [], ready: Vec<Vec<f32>> = [], fill: u64 = 0, quiet: u64 = 0, length: u64 = 0 }
+
+/// How loud a response is made, so that a room doesn't drown its sound.
+pub fn normal(response: [Vec<f32>], rate: f64) -> f64 {
+    let power: f64 = 0.0
+    let n: u64 = 0
+    for c in response { n += c.len(); for x in c { power += x.to_f64() * x.to_f64() } }
+    let rms = std.f64.sqrt(power / n.to_f64())
+    if !rms.is_finite() || rms < 0.000125 { rms = 0.000125 }
+    let s = 0.00125 / rms * 44100.0 / rate
+    if response.len() == 4 { s * 0.5 } else { s }
+}
+
+priv fn Stage.new(block: u64, response: [Vec<f32>], from: u64, to: u64, scale: f64) -> Stage {
+    let fft = Fft.new(block * 2)
+    let all: Vec<Vec<Part>> = []
+    for c in response {
+        let parts: Vec<Part> = []
+        let at = from
+        while at < std.num.min(to, c.len()) {
+            let re: Vec<f64> = Vec.filled(block * 2, 0.0)
+            let im: Vec<f64> = Vec.filled(block * 2, 0.0)
+            for i in 0..std.num.min(block, c.len() - at) { re[i] = c[at + i].to_f64() * scale / (block * 2).to_f64() }
+            fft.run(mut re, mut im)
+            parts.push(Part { re: move re, im: move im })
+            at += block
+        }
+        all.push(move parts)
+    }
+    Stage { block, fft: move fft, response: move all, past: [], recent: [], at: 0 }
+}
+/// Take the next block of an input channel, given in pieces.
+priv fn Stage.take(mut s: Stage, c: u64, at: u64, piece: [f32]) {
+    while s.past.len() <= c { s.past.push([]); s.recent.push(Vec.filled(s.block * 2, 0.0)) }
+    for i in 0..piece.len() { s.recent[c][s.block + at + i] = piece[i] }
+    if at + piece.len() < s.block { return }
+    let re: Vec<f64> = Vec.with_capacity(s.block * 2)
+    let im: Vec<f64> = Vec.filled(s.block * 2, 0.0)
+    for x in s.recent[c] { re.push(x.to_f64()) }
+    s.fft.run(mut re, mut im)
+    for i in 0..s.block { s.recent[c][i] = s.recent[c][s.block + i] }
+    let most = std.num.max(s.response[0].len(), 1)
+    let slot = s.at % most
+    if s.past[c].len() <= slot { s.past[c].push(Part { re: move re, im: move im }) } else { s.past[c][slot] = Part { re: move re, im: move im } }
+}
+/// What input `c` sounds like through response `r`, for the block just taken.
+priv fn Stage.answer(mut s: Stage, c: u64, r: u64, mut to: [f32]) {
+    let most = s.response[r].len()
+    if most == 0 { return }
+    let n = s.block * 2
+    let re: Vec<f64> = Vec.filled(n, 0.0)
+    let im: Vec<f64> = Vec.filled(n, 0.0)
+    for k in 0..std.num.min(most, s.at + 1) {
+        let slot = (s.at - k) % most
+        if slot >= s.past[c].len() { continue }
+        let x: view Part = s.past[c][slot]
+        let h: view Part = s.response[r][k]
+        // Of real signals, half of the spectrum says it all.
+        for i in 0..s.block + 1 {
+            re[i] += x.re[i] * h.re[i] - x.im[i] * h.im[i]
+            im[i] += x.re[i] * h.im[i] + x.im[i] * h.re[i]
+        }
+    }
+    for i in 1..s.block { re[n - i] = re[i]; im[n - i] = 0.0 - im[i] }
+    s.fft.back(mut re, mut im)
+    for i in 0..s.block { to[i] += re[s.block + i].to_f32() }
+}
+
+pub fn Reverb.new(response: [Vec<f32>], scale: f64) -> Reverb {
+    let n = response[0].len()
+    let far: Vec<Stage> = []
+    if n > LONG { far.push(Stage.new(LONG, response, LONG, n, scale)) }
+    Reverb { channels: response.len().to_u32(), near: [Stage.new(QUANTUM, response, 0, LONG, scale)], far: move far, length: n }
+}
+
+/// Which input goes through which response into which output.
+priv fn paths(inputs: u64, responses: u64) -> Vec<(u64, u64, u64)> {
+    match (inputs, responses) {
+        (1, 1) => [(0, 0, 0)]
+        (1, 2) => [(0, 0, 0), (0, 1, 1)]
+        (2, 1) => [(0, 0, 0), (1, 0, 1)]
+        (2, 2) => [(0, 0, 0), (1, 1, 1)]
+        (1, _) => [(0, 0, 0), (0, 1, 1), (0, 2, 0), (0, 3, 1)]
+        _ => [(0, 0, 0), (0, 1, 1), (1, 2, 0), (1, 3, 1)]
+    }
+}
+
+priv fn reverberate(mut n: Node, mut out: Bus) {
+    if n.reverb.is_empty() && !n.response.is_empty() {
+        let response = std.mem.take(mut n.response)
+        n.reverb.push(Reverb.new(response, n.scale))
+    }
+    if n.reverb.is_empty() { out.clear(1); return }
+    let ins = std.num.min(n.inp[0].channels.to_u64(), 2)
+    let ways = paths(ins, n.reverb[0].channels.to_u64())
+    let outs: u64 = 1
+    for w in ways { outs = std.num.max(outs, w.2 + 1) }
+    out.clear(outs.to_u32())
+    n.reverb[0].quiet = if n.inp[0].silent { n.reverb[0].quiet + QUANTUM } else { 0 }
+    if n.reverb[0].quiet > n.reverb[0].length + 2 * LONG { return }
+    out.silent = false
+    for c in 0..ins { n.reverb[0].near[0].take(c, 0, n.inp[0].px[c * QUANTUM..(c + 1) * QUANTUM]) }
+    for w in ways { n.reverb[0].near[0].answer(w.0, w.1, mut out.px[w.2 * QUANTUM..(w.2 + 1) * QUANTUM]) }
+    n.reverb[0].near[0].at += 1
+    if n.reverb[0].far.is_empty() { return }
+    let at = n.reverb[0].fill
+    for c in 0..std.num.min(outs, n.reverb[0].ready.len()) { for i in 0..QUANTUM { out.px[c * QUANTUM + i] += n.reverb[0].ready[c][at + i] } }
+    for c in 0..ins { n.reverb[0].far[0].take(c, at, n.inp[0].px[c * QUANTUM..(c + 1) * QUANTUM]) }
+    n.reverb[0].fill = at + QUANTUM
+    if n.reverb[0].fill < LONG { return }
+    n.reverb[0].fill = 0
+    let next: Vec<Vec<f32>> = Vec.filled(outs, Vec.filled(LONG, 0.0))
+    for w in ways { n.reverb[0].far[0].answer(w.0, w.1, mut next[w.2]) }
+    n.reverb[0].far[0].at += 1
+    n.reverb[0].ready = move next
+}

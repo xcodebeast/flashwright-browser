@@ -1,0 +1,418 @@
+namespace audio
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Destination, Gain, Oscillator, Buffer, Constant, Biquad, Iir, Delay, Compressor, Shaper, Convolver, Stereo, Panner
+    Splitter, Merger, Analyser, Script, Worklet, Listener
+    /// Sound from outside: a media element or a stream.
+    Feed
+    /// Sound that goes outside: a stream.
+    Tap
+}
+@derive(Copy, Eq, Show)
+pub enum Mode { Max, ClampedMax, Explicit }
+
+/// What only one kind of node needs hangs in a `Vec` of one, so that a node stays small.
+pub struct Node {
+    pub kind: Kind = .Gain
+    pub count: u32 = 2
+    pub mode: Mode = .Max
+    pub discrete: bool = false
+    pub params: Vec<Param> = []
+    pub inputs: Vec<Vec<(u32, u32)>> = []
+    pub inp: Vec<Bus> = []
+    pub outputs: u32 = 1
+    /// Script still has the object.
+    pub held: bool = false
+    pub used: bool = false
+    pub start: Option<f64> = .None
+    pub stop: f64 = std.f64.INFINITY
+    pub over: bool = false
+    pub osc: Vec<Osc> = []
+    pub player: Vec<Player> = []
+    pub biquad: Vec<Biquad> = []
+    pub iir: Vec<Iir> = []
+    pub delay: Vec<Delay> = []
+    pub press: Vec<Compressor> = []
+    pub shaper: Vec<Shaper> = []
+    pub reverb: Vec<Reverb> = []
+    /// What a convolver answers with, until it has to.
+    pub response: Vec<Vec<f32>> = []
+    pub scale: f64 = 1.0
+    pub panner: Vec<Panner> = []
+    pub scope: Vec<Analyser> = []
+    pub feed: Vec<Feed> = []
+    pub script: Vec<Script> = []
+}
+
+pub struct Osc { pub shape: Shape = .Sine, pub custom: bool = false, pub wave: u32 = 0, phase: f64 = 0.0, begun: bool = false }
+
+/// A buffer source. The samples belong to the page: the engine reads them where they are, by the plan made here.
+pub struct Player {
+    pub length: u64 = 0
+    pub channels: u32 = 1
+    pub rate: f64 = 0.0
+    pub has: bool = false
+    pub looping: bool = false
+    pub loop_from: f64 = 0.0
+    pub loop_to: f64 = 0.0
+    pub offset: Option<f64> = .None
+    pub duration: Option<f64> = .None
+    at: f64 = 0.0
+    begun: bool = false
+    pub from: u64 = 0
+    pub to: u64 = 0
+    pub one: Vec<u32> = []
+    pub two: Vec<u32> = []
+    pub mix: Vec<f32> = []
+}
+pub struct Biquad { pub kind: Filter = .Lowpass, last: Vec<[f64; 4]> = [] }
+pub struct Iir { pub b: Vec<f64> = [], pub a: Vec<f64> = [], xs: Vec<[f64; 32]> = [], ys: Vec<[f64; 32]> = [], at: u64 = 0 }
+pub struct Delay { pub most: f64 = 1.0, lines: Vec<Vec<f32>> = [], at: u64 = 0, heard: u64 = 0 }
+pub struct Shaper { pub curve: Vec<f32> = [], pub over: u32 = 1, up: Vec<[Fir; 2]> = [], down: Vec<[Down; 2]> = [] }
+pub struct Panner {
+    pub head: bool = false
+    pub model: Distance = .Inverse
+    pub near: f64 = 1.0
+    pub far: f64 = 10000.0
+    pub rolloff: f64 = 1.0
+    pub inner: f64 = 360.0
+    pub outer: f64 = 360.0
+    pub outer_gain: f64 = 0.0
+    ears: Vec<Ears> = []
+}
+@derive(Copy, Eq, Show)
+pub enum Distance { Linear, Inverse, Exponential }
+
+/// Sound from outside, as stereo at the context's rate. `first` is the context's frame of its first sample.
+pub struct Feed { pub wanted: bool = false, pub channels: u32 = 2, pub gain: f32 = 1.0, pub first: u64 = 0, pub left: Vec<f32> = [], pub right: Vec<f32> = [] }
+pub struct Script { pub size: u64 = 0, pub ins: u32 = 0, pub outs: u32 = 0, pub fill: u64 = 0, pub given: Vec<Vec<f32>> = [], pub said: Vec<Vec<f32>> = [], pub next: Vec<Vec<f32>> = [], pub active: bool = true }
+
+pub fn seconds(p: Param, i: u64, most: f64) -> f64 { std.f64.max(0.0, std.f64.min(most, p.at(i))) }
+
+/// The first power of two that isn't less.
+priv fn power_of_two(n: u64) -> u64 {
+    let p: u64 = 1
+    while p < n { p *= 2 }
+    p
+}
+
+/// The first frame at or after a time.
+pub fn frame_of(t: f64, rate: f64) -> u64 {
+    let x = t * rate
+    if x >= 9.0e15 { return 9_000_000_000_000_000 }
+    let r = std.f64.round(x)
+    if (x - r).abs() < 0.0001 { return r.to_u64() }
+    std.f64.ceil(x).to_u64()
+}
+
+/// Which frames of the quantum a scheduled source plays.
+priv fn Node.window(mut n: Node, frame: u64, rate: f64) -> (u64, u64) {
+    let .Some(t) = n.start else { return (0, 0) }
+    if n.over { return (0, 0) }
+    let from = frame_of(t, rate)
+    let to = if n.stop.is_finite() { std.num.max(frame_of(n.stop, rate), from) } else { u64.MAX }
+    if to <= frame { n.over = true; return (0, 0) }
+    if from >= frame + QUANTUM { return (0, 0) }
+    (from.saturating_sub(frame), std.num.min(to - frame, QUANTUM))
+}
+
+priv fn gain(mut n: Node, mut out: Bus) {
+    out.clear(n.inp[0].channels)
+    let p: view Param = n.params[0]
+    if n.inp[0].silent || !p.varies && p.one == 0.0 { return }
+    out.silent = false
+    let g = p.one.to_f32()
+    for c in 0..out.channels.to_u64() {
+        let a = c * QUANTUM
+        if p.varies { for i in 0..QUANTUM { out.px[a + i] = n.inp[0].px[a + i] * p.all[i] } }
+        else { for i in 0..QUANTUM { out.px[a + i] = n.inp[0].px[a + i] * g } }
+    }
+}
+
+priv fn constant(mut n: Node, mut out: Bus, frame: u64, rate: f64) {
+    out.clear(1)
+    let (from, to) = n.window(frame, rate)
+    if from >= to { return }
+    out.silent = false
+    for i in from..to { out.px[i] = n.params[0].at(i).to_f32() }
+}
+
+priv fn semitones(cents: f64) -> f64 { if cents == 0.0 { 1.0 } else { std.f64.exp2(cents / 1200.0) } }
+
+priv fn oscillate(mut n: Node, mut out: Bus, mut waves: Vec<Wave>, frame: u64, rate: f64) {
+    out.clear(1)
+    let (from, to) = n.window(frame, rate)
+    if from >= to { return }
+    out.silent = false
+    let w = n.osc[0].wave.to_u64()
+    let size = waves[w].size.to_f64()
+    let varies = n.params[0].varies || n.params[1].varies
+    let hz = pitch(n, 0, rate)
+    let step = hz * size / rate
+    let near = waves[w].pick(hz.abs())
+    if !n.osc[0].begun {
+        n.osc[0].begun = true
+        // It began between two frames, so the first one is already a little into the wave.
+        let late = (frame + from).to_f64() - (n.start ?? 0.0) * rate
+        if late > 0.0001 && late < 1.0 { n.osc[0].phase = late * pitch(n, from, rate) * size / rate }
+    }
+    let at = n.osc[0].phase
+    for i in from..to {
+        if varies {
+            hz = pitch(n, i, rate)
+            step = hz * size / rate
+            near = waves[w].pick(hz.abs())
+        }
+        at -= std.f64.floor(at / size) * size
+        if at >= size { at = 0.0 }
+        waves[w].ready(near)
+        out.px[i] = waves[w].read(at, step.abs(), near).to_f32()
+        at += step
+    }
+    n.osc[0].phase = at
+}
+priv fn pitch(n: Node, i: u64, rate: f64) -> f64 {
+    let hz = n.params[0].at(i) * semitones(n.params[1].at(i))
+    std.f64.max(0.0 - rate / 2.0, std.f64.min(rate / 2.0, hz))
+}
+
+/// Decide which samples each frame is made of.
+priv fn plan(mut n: Node, frame: u64, rate: f64) {
+    let (from, to) = n.window(frame, rate)
+    n.player[0].from = from
+    n.player[0].to = from
+    if from >= to || !n.player[0].has { return }
+    let speed = n.params[0].at(0) * semitones(n.params[1].at(0)) * n.player[0].rate / rate
+    if !speed.is_finite() || speed < 0.0 { speed = if speed.is_nan() { 1.0 } else { 0.0 } }
+    speed = std.f64.min(speed, 1024.0)
+    let start = n.start ?? 0.0
+    let count = n.player[0].length
+    let len = count.to_f64()
+    let bounds = loop_of(n.player[0])
+    if !n.player[0].begun {
+        n.player[0].begun = true
+        let at = std.f64.min((n.player[0].offset ?? 0.0) * n.player[0].rate, len)
+        let late = (frame + from).to_f64() - start * rate
+        if late > 0.0001 && late < 1.0 { at += late * speed }
+        n.player[0].at = at
+        if n.player[0].one.is_empty() {
+            n.player[0].one = Vec.filled(QUANTUM, 0)
+            n.player[0].two = Vec.filled(QUANTUM, 0)
+            n.player[0].mix = Vec.filled(QUANTUM, 0.0)
+        }
+    }
+    let looping = n.player[0].looping
+    let (lo, hi) = bounds
+    let at = n.player[0].at
+    if looping && at >= hi { at = std.f64.min(lo, len - 1.0) }
+    if looping && speed > hi - lo { return }
+    let i = from
+    while i < to {
+        if at >= hi {
+            if !looping { n.over = true; break }
+            at -= hi - lo
+        }
+        let a = at.to_u64()
+        if a >= count { n.over = !looping; break }
+        let x = at - a.to_f64()
+        let b = a + 1
+        if looping && b.to_f64() >= hi { b = std.f64.max(0.0, at + 1.0 - (hi - lo)).to_u64() }
+        if b >= count { b = a }
+        n.player[0].one[i] = a.to_u32()
+        n.player[0].two[i] = b.to_u32()
+        n.player[0].mix[i] = x.to_f32()
+        at += speed
+        i += 1
+    }
+    if at >= hi && !looping { n.over = true }
+    n.player[0].to = i
+    n.player[0].at = at
+}
+/// The first and the end frame of what is repeated, or of what is played at all.
+priv fn loop_of(p: Player) -> (f64, f64) {
+    let len = p.length.to_f64()
+    if !p.looping {
+        let .Some(d) = p.duration else { return (0.0, len) }
+        return (0.0, std.f64.min(len, frame_of((p.offset ?? 0.0) + d, p.rate).to_f64()))
+    }
+    if p.loop_from >= 0.0 && p.loop_to > p.loop_from { return (p.loop_from * p.rate, std.f64.min(len, p.loop_to * p.rate)) }
+    (0.0, len)
+}
+
+/// Take one channel of the planned samples out of the page's memory.
+pub fn Graph.play(mut g: Graph, node: u32, channel: u32, samples: [u8]) {
+    let i = node.to_u64()
+    let p: view Player = g.nodes[i].player[0]
+    let have = samples.len() / 4
+    let a = channel.to_u64() * QUANTUM
+    if a >= g.outs[i][0].px.len() { return }
+    for k in p.from..p.to {
+        let one = p.one[k].to_u64()
+        let two = p.two[k].to_u64()
+        if one >= have || two >= have { break }
+        let x = std.f32.from_bits(std.bytes.load_u32_le(samples, one * 4))
+        let m = p.mix[k]
+        g.outs[i][0].px[a + k] = if m == 0.0 { x } else { x + (std.f32.from_bits(std.bytes.load_u32_le(samples, two * 4)) - x) * m }
+    }
+}
+
+priv fn biquad(mut n: Node, mut out: Bus, rate: f64) {
+    let ch = n.inp[0].channels.to_u64()
+    out.clear(ch.to_u32())
+    while n.biquad[0].last.len() < ch { n.biquad[0].last.push([0.0, 0.0, 0.0, 0.0]) }
+    if n.inp[0].silent {
+        let rings = false
+        for l in n.biquad[0].last { for v in l { if v.abs() > 1.0e-9 { rings = true } } }
+        if !rings { return }
+    }
+    out.silent = false
+    let varies = false
+    for p in n.params { if p.varies { varies = true } }
+    let cs: Vec<Coefs> = []
+    for i in 0..(if varies { QUANTUM } else { 1 }) {
+        let f = std.f64.max(0.0, std.f64.min(rate / 2.0, n.params[0].at(i) * semitones(n.params[1].at(i))))
+        cs.push(coefs(n.biquad[0].kind, f / (rate / 2.0), n.params[2].at(i), n.params[3].at(i)))
+    }
+    let same = cs.len() == 1
+    for c in 0..ch {
+        let l = n.biquad[0].last[c]
+        let (x1, x2, y1, y2) = (l[0], l[1], l[2], l[3])
+        let a = c * QUANTUM
+        for i in 0..QUANTUM {
+            let k = cs[if same { 0 } else { i }]
+            let x = n.inp[0].px[a + i].to_f64()
+            let y = k.b0 * x + k.b1 * x1 + k.b2 * x2 - k.a1 * y1 - k.a2 * y2
+            x2 = x1
+            x1 = x
+            y2 = y1
+            y1 = y
+            out.px[a + i] = y.to_f32()
+        }
+        n.biquad[0].last[c] = [x1, x2, y1, y2]
+    }
+}
+
+priv fn iir(mut n: Node, mut out: Bus) {
+    let ch = n.inp[0].channels.to_u64()
+    out.clear(ch.to_u32())
+    if n.inp[0].silent && n.iir[0].xs.is_empty() { return }
+    out.silent = false
+    while n.iir[0].xs.len() < ch { n.iir[0].xs.push([0.0; 32]); n.iir[0].ys.push([0.0; 32]) }
+    let from = n.iir[0].at
+    for c in 0..ch {
+        for i in 0..QUANTUM {
+            let t = from + i
+            let x = n.inp[0].px[c * QUANTUM + i].to_f64()
+            n.iir[0].xs[c][t & 31] = x
+            let y: f64 = 0.0
+            for k in 0..n.iir[0].b.len() { y += n.iir[0].b[k] * n.iir[0].xs[c][(t + 32 - k) & 31] }
+            for k in 1..n.iir[0].a.len() { y -= n.iir[0].a[k] * n.iir[0].ys[c][(t + 32 - k) & 31] }
+            n.iir[0].ys[c][t & 31] = y
+            out.px[c * QUANTUM + i] = y.to_f32()
+        }
+    }
+    n.iir[0].at = from + QUANTUM
+}
+
+priv fn delay_write(mut n: Node, rate: f64) {
+    let ch = n.inp[0].channels.to_u64()
+    let size = power_of_two(std.f64.ceil(n.delay[0].most * rate).to_u64() + QUANTUM + 2)
+    if n.inp[0].silent && n.delay[0].lines.is_empty() { return }
+    while n.delay[0].lines.len() < ch {
+        // One channel becoming two goes on sounding on both.
+        let copy: Vec<f32> = if n.delay[0].lines.len() == 1 { n.delay[0].lines[0].clone() } else { Vec.filled(size, 0.0) }
+        n.delay[0].lines.push(move copy)
+    }
+    if !n.inp[0].silent { n.delay[0].heard = n.delay[0].at + QUANTUM }
+    let at = n.delay[0].at
+    for c in 0..n.delay[0].lines.len() {
+        let from = if c < ch { c } else { 0 }
+        for i in 0..QUANTUM { n.delay[0].lines[c][(at + i) & (size - 1)] = n.inp[0].px[from * QUANTUM + i] }
+    }
+}
+priv fn delay_read(mut n: Node, mut out: Bus, rate: f64) {
+    let ch = std.num.max(n.delay[0].lines.len(), 1)
+    out.clear(ch.to_u32())
+    let at = n.delay[0].at
+    n.delay[0].at = at + QUANTUM
+    if n.delay[0].lines.is_empty() || at > n.delay[0].heard + n.delay[0].lines[0].len() { return }
+    out.silent = false
+    let mask = n.delay[0].lines[0].len() - 1
+    for i in 0..QUANTUM {
+        let d = seconds(n.params[0], i, n.delay[0].most) * rate
+        let pos = (at + i + mask + 1).to_f64() - d
+        let a = pos.to_u64()
+        let x = (pos - a.to_f64()).to_f32()
+        for c in 0..ch {
+            let u = n.delay[0].lines[c][a & mask]
+            let v = n.delay[0].lines[c][(a + 1) & mask]
+            out.px[c * QUANTUM + i] = if x == 0.0 { u } else { u + (v - u) * x }
+        }
+    }
+}
+
+priv fn stereo(mut n: Node, mut out: Bus) {
+    out.clear(2)
+    if n.inp[0].silent { return }
+    out.silent = false
+    let two = n.inp[0].channels > 1
+    for i in 0..QUANTUM {
+        let p = n.params[0].at(i)
+        let l = n.inp[0].px[i].to_f64()
+        let r = if two { n.inp[0].px[QUANTUM + i].to_f64() } else { l }
+        let (a, b) = pan(l, r, two, p)
+        out.px[i] = a.to_f32()
+        out.px[QUANTUM + i] = b.to_f32()
+    }
+}
+/// `p` from -1, left, to 1, right.
+priv fn pan(l: f64, r: f64, two: bool, p: f64) -> (f64, f64) {
+    let x = if !two { (p + 1.0) / 2.0 } else if p <= 0.0 { p + 1.0 } else { p }
+    let c = std.f64.cos(x * std.f64.HALF_PI)
+    let s = std.f64.sin(x * std.f64.HALF_PI)
+    if !two { (l * c, l * s) } else if p <= 0.0 { (l + r * c, r * s) } else { (l * c, r + l * s) }
+}
+
+/// Keep what goes into a tap, in stereo, until it's fetched.
+priv fn take(mut n: Node, frame: u64) {
+    let have = n.feed[0].left.len()
+    if n.feed[0].first + have != frame { n.feed[0].left.clear(); n.feed[0].right.clear(); n.feed[0].first = frame }
+    let two = n.inp[0].channels > 1
+    for i in 0..QUANTUM {
+        n.feed[0].left.push(n.inp[0].px[i])
+        n.feed[0].right.push(n.inp[0].px[if two { QUANTUM + i } else { i }])
+    }
+    if have > 262_144 {
+        let gone = have - 131_072
+        let left = std.slice.to_vec(n.feed[0].left[gone..])
+        let right = std.slice.to_vec(n.feed[0].right[gone..])
+        n.feed[0].left = move left
+        n.feed[0].right = move right
+        n.feed[0].first += gone
+    }
+}
+
+priv fn feed(mut n: Node, mut out: Bus, frame: u64) {
+    let ch = std.num.max(n.feed[0].channels, 1)
+    out.clear(ch)
+    let first = n.feed[0].first
+    let have = n.feed[0].left.len()
+    if frame + QUANTUM <= first || frame >= first + have { return }
+    out.silent = false
+    for i in 0..QUANTUM {
+        let t = frame + i
+        if t < first || t - first >= have { continue }
+        out.px[i] = n.feed[0].left[t - first] * n.feed[0].gain
+        if ch > 1 { out.px[QUANTUM + i] = n.feed[0].right[t - first] * n.feed[0].gain }
+    }
+    // What was heard is let go, now and then.
+    let gone = frame + QUANTUM - std.num.min(first, frame + QUANTUM)
+    if gone > 16384 {
+        let left = std.slice.to_vec(n.feed[0].left[std.num.min(gone, have)..])
+        let right = std.slice.to_vec(n.feed[0].right[std.num.min(gone, n.feed[0].right.len())..])
+        n.feed[0].left = move left
+        n.feed[0].right = move right
+        n.feed[0].first = first + std.num.min(gone, have)
+    }
+}

@@ -1,0 +1,402 @@
+/// Flashwright: `MediaStream` and its tracks. What they carry is made in track_source.blood.
+namespace web
+
+pub struct MediaStream {
+    priv id: str = ""
+    priv tracks: Vec<(u32, js.Value)> = []
+    priv active: bool = false
+}
+pub fn MediaStream.trace(s: MediaStream, mut m: Trace) { for t in s.tracks { m.value(t.1) } }
+
+pub struct MediaStreamTrack {
+    priv picture: bool = false
+    priv id: str = ""
+    priv label: str = ""
+    priv enabled: bool = true
+    priv muted: bool = false
+    priv ended: bool = false
+    priv hint: str = ""
+    priv source: u32 = 0
+    /// What its sound or pictures come from: a node, a canvas, a connection.
+    priv keep: js.Value = js.NULL
+    priv constraints: js.Value = js.UNDEFINED
+    /// The size and rate that were asked for, where they aren't the source's.
+    priv w: u32 = 0
+    priv h: u32 = 0
+    priv fps: f64 = 0.0
+    priv processed: bool = true
+    priv streams: Vec<js.Value> = []
+}
+pub fn MediaStreamTrack.trace(t: MediaStreamTrack, mut m: Trace) {
+    m.value(t.keep)
+    m.value(t.constraints)
+    for s in t.streams { m.value(s) }
+}
+
+priv fn stream_uuid(mut rt: js.Runtime) -> str { Crypto_random_uuid(mut rt) ?? "00000000-0000-4000-8000-000000000000" }
+
+// ---- Tracks
+
+/// Make a track and its object. The source is told apart by the class of the track for a canvas.
+priv fn new_track(mut rt: js.Runtime, move t: MediaStreamTrack) -> Handle {
+    if t.id.is_empty() { t.id = stream_uuid(mut rt) }
+    let cls = if unwrap(rt, t.keep).cls == CLS_HTML_CANVAS_ELEMENT { CLS_CANVAS_CAPTURE_MEDIA_STREAM_TRACK } else { CLS_MEDIA_STREAM_TRACK }
+    let h = rt.host.slots.media_stream_track.add(move t, cls)
+    let _ = wrap_media_stream_track(mut rt, h)
+    h
+}
+pub fn MediaStreamTrack_kind(rt: js.Runtime, this: Handle) -> str { if rt.host.slots.media_stream_track.at[this.ix].picture { "video" } else { "audio" } }
+pub fn MediaStreamTrack_id(rt: js.Runtime, this: Handle) -> str { rt.host.slots.media_stream_track.at[this.ix].id.clone() }
+pub fn MediaStreamTrack_label(rt: js.Runtime, this: Handle) -> str { rt.host.slots.media_stream_track.at[this.ix].label.clone() }
+pub fn MediaStreamTrack_enabled(rt: js.Runtime, this: Handle) -> bool { rt.host.slots.media_stream_track.at[this.ix].enabled }
+pub fn MediaStreamTrack_set_enabled(mut rt: js.Runtime, this: Handle, v: bool) { rt.host.slots.media_stream_track.at[this.ix].enabled = v }
+pub fn MediaStreamTrack_muted(rt: js.Runtime, this: Handle) -> bool { rt.host.slots.media_stream_track.at[this.ix].muted }
+pub fn MediaStreamTrack_ready_state(rt: js.Runtime, this: Handle) -> MediaStreamTrackState { if rt.host.slots.media_stream_track.at[this.ix].ended { .Ended } else { .Live } }
+pub fn MediaStreamTrack_content_hint(rt: js.Runtime, this: Handle) -> str { rt.host.slots.media_stream_track.at[this.ix].hint.clone() }
+pub fn MediaStreamTrack_set_content_hint(mut rt: js.Runtime, this: Handle, v: str) {
+    let fits = if rt.host.slots.media_stream_track.at[this.ix].picture { v is "" | "motion" | "detail" | "text" } else { v is "" | "speech" | "speech-recognition" | "music" }
+    if fits { rt.host.slots.media_stream_track.at[this.ix].hint = base.own(v) }
+}
+pub fn MediaStreamTrack_clone(mut rt: js.Runtime, this: Handle) -> Handle {
+    let t: view MediaStreamTrack = rt.host.slots.media_stream_track.at[this.ix]
+    let copy = MediaStreamTrack {
+        picture: t.picture, label: t.label.clone(), enabled: t.enabled, muted: t.muted, ended: t.ended, hint: t.hint.clone(), source: t.source, keep: t.keep
+        constraints: t.constraints, w: t.w, h: t.h, fps: t.fps, processed: t.processed
+    }
+    new_track(mut rt, move copy)
+}
+pub fn MediaStreamTrack_stop(mut rt: js.Runtime, this: Handle) {
+    if rt.host.slots.media_stream_track.at[this.ix].ended { return }
+    rt.host.slots.media_stream_track.at[this.ix].ended = true
+    streams_changed(mut rt, this)
+}
+/// Its source has ended, which scripts hear about.
+priv fn end_track(mut rt: js.Runtime, t: Handle) {
+    if rt.host.slots.media_stream_track.at[t.ix].ended { return }
+    MediaStreamTrack_stop(mut rt, t)
+    let v = wrap_media_stream_track(mut rt, t)
+    event_later(mut rt, v, "ended")
+}
+priv fn mute_track(mut rt: js.Runtime, t: Handle, muted: bool) {
+    if rt.host.slots.media_stream_track.at[t.ix].muted == muted || rt.host.slots.media_stream_track.at[t.ix].ended { return }
+    rt.host.slots.media_stream_track.at[t.ix].muted = muted
+    let v = wrap_media_stream_track(mut rt, t)
+    event_later(mut rt, v, if muted { "mute" } else { "unmute" })
+}
+/// A track has ended: streams that carry it may be inactive now.
+priv fn streams_changed(mut rt: js.Runtime, t: Handle) {
+    for v in rt.host.slots.media_stream_track.at[t.ix].streams.clone() { stream_turn(mut rt, value_handle(rt, v)) }
+}
+priv fn stream_turn(mut rt: js.Runtime, s: Handle) {
+    let active = MediaStream_active(rt, s)
+    if active == rt.host.slots.media_stream.at[s.ix].active { return }
+    rt.host.slots.media_stream.at[s.ix].active = active
+    let v = wrap_media_stream(mut rt, s)
+    event_later(mut rt, v, if active { "active" } else { "inactive" })
+}
+
+priv fn put_num(mut rt: js.Runtime, o: js.Value, key: str, v: f64) { win_put(mut rt, o, key, js.Value.num(v)) }
+priv fn put_range(mut rt: js.Runtime, o: js.Value, key: str, min: f64, max: f64) {
+    let r = rt.new_object()
+    win_put(mut rt, o, key, r)
+    put_num(mut rt, r, "max", max)
+    put_num(mut rt, r, "min", min)
+}
+priv fn put_list(mut rt: js.Runtime, o: js.Value, key: str, items: [str]) {
+    let list = rt.new_array([])
+    win_put(mut rt, o, key, list)
+    for x in items { let v = rt.str(x); rt.array_push(list, v) }
+}
+priv fn put_flags(mut rt: js.Runtime, o: js.Value, key: str, items: [js.Value]) { let list = rt.new_array(items); win_put(mut rt, o, key, list) }
+
+pub fn MediaStreamTrack_get_constraints(mut rt: js.Runtime, this: Handle) -> js.Value {
+    let c = rt.host.slots.media_stream_track.at[this.ix].constraints
+    let o = rt.new_object()
+    if !c.is_object() { return o }
+    let keep = rt.root(o)
+    let keys: Vec<js.Key> = rt.own_keys(c.ix()) ?? []
+    for k in keys {
+        let v = rt.get(c, k) ?? js.UNDEFINED
+        rt.define(o, k, v)
+    }
+    rt.unroot(keep)
+    o
+}
+pub fn MediaStreamTrack_get_settings(mut rt: js.Runtime, this: Handle) -> js.Value {
+    let o = rt.new_object()
+    let t: view MediaStreamTrack = rt.host.slots.media_stream_track.at[this.ix]
+    let s = t.source
+    let (picture, processed, fps, scaled) = (t.picture, t.processed, t.fps, t.w > 0)
+    let origin = rt.host.html_api.streams.sources[s].origin
+    let device = rt.host.html_api.streams.sources[s].device.clone()
+    let keep = rt.root(o)
+    defer rt.unroot(keep)
+    if picture {
+        let (w, h) = track_size(rt.host, this.ix)
+        if w > 0 && h > 0 { put_num(mut rt, o, "aspectRatio", w.to_f64() / h.to_f64()) }
+        if origin is .Screen { win_text(mut rt, o, "cursor", "never") }
+        win_text(mut rt, o, "deviceId", device)
+        if origin is .Screen { win_text(mut rt, o, "displaySurface", "monitor") }
+        if origin is .Camera {
+            win_text(mut rt, o, "exposureMode", "manual")
+            put_num(mut rt, o, "exposureTime", 50.0)
+            put_num(mut rt, o, "focusDistance", 50.0)
+            win_text(mut rt, o, "focusMode", "manual")
+        }
+        let rate = if fps > 0.0 { fps } else { rt.host.html_api.streams.sources[s].fps }
+        if rate > 0.0 { put_num(mut rt, o, "frameRate", rate) }
+        if origin is .Camera { let g = device_group(rt.host, "camera"); win_text(mut rt, o, "groupId", g) }
+        if w > 0 { put_num(mut rt, o, "height", h.to_f64()) }
+        if origin is .Screen { win_put(mut rt, o, "logicalSurface", js.TRUE) }
+        win_text(mut rt, o, "resizeMode", if scaled || origin is .Screen { "crop-and-scale" } else { "none" })
+        if w > 0 { put_num(mut rt, o, "width", w.to_f64()) }
+        return o
+    }
+    let flag = if processed { js.TRUE } else { js.FALSE }
+    match origin {
+        .Microphone => {
+            win_put(mut rt, o, "autoGainControl", flag)
+            put_num(mut rt, o, "channelCount", if processed { 1.0 } else { 2.0 })
+            win_text(mut rt, o, "deviceId", device)
+            win_put(mut rt, o, "echoCancellation", flag)
+            let g = device_group(rt.host, "microphone")
+            win_text(mut rt, o, "groupId", g)
+            put_num(mut rt, o, "latency", 0.01)
+            win_put(mut rt, o, "noiseSuppression", flag)
+            put_num(mut rt, o, "sampleRate", if processed { 48000.0 } else { 44100.0 })
+        }
+        .Node(c, _) => {
+            put_num(mut rt, o, "channelCount", 2.0)
+            win_text(mut rt, o, "deviceId", device)
+            put_num(mut rt, o, "latency", 0.01)
+            put_num(mut rt, o, "sampleRate", rt.host.slots.base_audio_context.at[c].graph.rate)
+        }
+        .Element(i) => {
+            let (hz, wide) = (rt.host.html_api.media[i].hz.to_f64(), rt.host.html_api.media[i].wide.to_f64())
+            if hz > 0.0 { put_num(mut rt, o, "channelCount", wide) }
+            win_text(mut rt, o, "deviceId", device)
+            if hz > 0.0 { put_num(mut rt, o, "latency", 1024.0 / hz); put_num(mut rt, o, "sampleRate", hz) }
+        }
+        _ => win_text(mut rt, o, "deviceId", device)
+    }
+    put_num(mut rt, o, "sampleSize", 16.0)
+    if origin is .Microphone { win_put(mut rt, o, "voiceIsolation", js.FALSE) }
+    o
+}
+pub fn MediaStreamTrack_get_capabilities(mut rt: js.Runtime, this: Handle) -> js.Value {
+    let s = rt.host.slots.media_stream_track.at[this.ix].source
+    let device = rt.host.html_api.streams.sources[s].device.clone()
+    let origin = rt.host.html_api.streams.sources[s].origin
+    if rt.host.slots.media_stream_track.at[this.ix].picture {
+        if origin is .Camera { return camera_abilities(mut rt, device) }
+        let o = rt.new_object()
+        let keep = rt.root(o)
+        let (w, h) = track_size(rt.host, this.ix)
+        put_range(mut rt, o, "aspectRatio", 1.0 / std.f64.max(1.0, h.to_f64()), w.to_f64())
+        win_text(mut rt, o, "deviceId", device)
+        put_list(mut rt, o, "facingMode", [])
+        put_range(mut rt, o, "frameRate", 0.0, rt.host.html_api.streams.sources[s].fps)
+        put_range(mut rt, o, "height", 1.0, h.to_f64())
+        put_list(mut rt, o, "resizeMode", ["none", "crop-and-scale"])
+        put_range(mut rt, o, "width", 1.0, w.to_f64())
+        rt.unroot(keep)
+        return o
+    }
+    if origin is .Microphone { return microphone_abilities(mut rt, device) }
+    let o = rt.new_object()
+    let keep = rt.root(o)
+    put_flags(mut rt, o, "autoGainControl", [js.FALSE])
+    win_text(mut rt, o, "deviceId", device)
+    put_flags(mut rt, o, "echoCancellation", [js.FALSE])
+    put_flags(mut rt, o, "noiseSuppression", [js.FALSE])
+    put_range(mut rt, o, "sampleSize", 16.0, 16.0)
+    put_flags(mut rt, o, "voiceIsolation", [js.FALSE])
+    rt.unroot(keep)
+    o
+}
+pub fn MediaStreamTrack_apply_constraints(mut rt: js.Runtime, this: Handle, constraints: js.Value) -> js.Value fails { js.Throw } {
+    if rt.host.slots.media_stream_track.at[this.ix].picture {
+        let (width, height) = track_size(rt.host, this.ix)
+        let shape = picture_shape(mut rt, constraints, (width, height), (3840, 2160), std.f64.max(1.0, rt.host.html_api.streams.sources[rt.host.slots.media_stream_track.at[this.ix].source].fps))?
+        rt.host.slots.media_stream_track.at[this.ix].w = shape.0
+        rt.host.slots.media_stream_track.at[this.ix].h = shape.1
+        rt.host.slots.media_stream_track.at[this.ix].fps = shape.2
+    }
+    rt.host.slots.media_stream_track.at[this.ix].constraints = constraints
+    js.UNDEFINED
+}
+
+// ---- Streams
+
+priv fn new_stream(mut rt: js.Runtime, id: str, tracks: [Handle]) -> Handle {
+    let name = if id.is_empty() { stream_uuid(mut rt) } else { base.own(id) }
+    let s = add_media_stream(mut rt, MediaStream { id: name })
+    let v = wrap_media_stream(mut rt, s)
+    let keep = rt.root(v)
+    for t in tracks { stream_put(mut rt, s, t) }
+    rt.host.slots.media_stream.at[s.ix].active = MediaStream_active(rt, s)
+    rt.unroot(keep)
+    s
+}
+priv fn stream_put(mut rt: js.Runtime, s: Handle, t: Handle) {
+    if rt.host.slots.media_stream.at[s.ix].tracks.any({ x => x.0 == t.ix }) { return }
+    let v = wrap_media_stream_track(mut rt, t)
+    rt.host.slots.media_stream.at[s.ix].tracks.push((t.ix, v))
+    let of = wrap_media_stream(mut rt, s)
+    rt.host.slots.media_stream_track.at[t.ix].streams.push(of)
+}
+priv fn stream_cut(mut rt: js.Runtime, s: Handle, t: Handle) {
+    rt.host.slots.media_stream.at[s.ix].tracks.retain { x => x.0 != t.ix }
+    let of = wrap_media_stream(mut rt, s)
+    rt.host.slots.media_stream_track.at[t.ix].streams.retain { x => x.bits != of.bits }
+}
+/// The other side, or an element, gives or takes a track.
+priv fn stream_event(mut rt: js.Runtime, s: Handle, t: Handle, came: bool) {
+    if came { stream_put(mut rt, s, t) } else { stream_cut(mut rt, s, t) }
+    let v = wrap_media_stream(mut rt, s)
+    let track = wrap_media_stream_track(mut rt, t)
+    let e = new_event(mut rt, CLS_MEDIA_STREAM_TRACK_EVENT, if came { "addtrack" } else { "removetrack" }, EventInit {})
+    event_field(mut rt, e, "track", track)
+    fire_later(mut rt, v, e)
+    stream_turn(mut rt, s)
+}
+
+pub fn MediaStream_new(mut rt: js.Runtime) -> Handle { new_stream(mut rt, "", []) }
+pub fn MediaStream_new_2(mut rt: js.Runtime, from: Handle) -> Handle { let list = MediaStream_get_tracks(rt, from); new_stream(mut rt, "", list) }
+pub fn MediaStream_new_3(mut rt: js.Runtime, tracks: Vec<Handle>) -> Handle { new_stream(mut rt, "", tracks) }
+pub fn MediaStream_id(rt: js.Runtime, this: Handle) -> str { rt.host.slots.media_stream.at[this.ix].id.clone() }
+pub fn MediaStream_active(rt: js.Runtime, this: Handle) -> bool { rt.host.slots.media_stream.at[this.ix].tracks.any({ t => !rt.host.slots.media_stream_track.at[t.0].ended }) }
+priv fn tracks_of(h: Host, s: Handle, picture: bool) -> Vec<Handle> {
+    let out: Vec<Handle> = []
+    for t in h.slots.media_stream.at[s.ix].tracks { if h.slots.media_stream_track.at[t.0].picture == picture { out.push(Handle { ix: t.0 }) } }
+    out
+}
+pub fn MediaStream_get_audio_tracks(rt: js.Runtime, this: Handle) -> Vec<Handle> { tracks_of(rt.host, this, false) }
+pub fn MediaStream_get_video_tracks(rt: js.Runtime, this: Handle) -> Vec<Handle> { tracks_of(rt.host, this, true) }
+pub fn MediaStream_get_tracks(rt: js.Runtime, this: Handle) -> Vec<Handle> {
+    let out = tracks_of(rt.host, this, false)
+    for t in tracks_of(rt.host, this, true) { out.push(t) }
+    out
+}
+pub fn MediaStream_get_track_by_id(rt: js.Runtime, this: Handle, id: str) -> Handle {
+    for t in rt.host.slots.media_stream.at[this.ix].tracks { if rt.host.slots.media_stream_track.at[t.0].id == id { return Handle { ix: t.0 } } }
+    NO_HANDLE
+}
+pub fn MediaStream_add_track(mut rt: js.Runtime, this: Handle, track: Handle) { stream_put(mut rt, this, track); stream_turn(mut rt, this) }
+pub fn MediaStream_remove_track(mut rt: js.Runtime, this: Handle, track: Handle) { stream_cut(mut rt, this, track); stream_turn(mut rt, this) }
+pub fn MediaStream_clone(mut rt: js.Runtime, this: Handle) -> Handle {
+    let s = new_stream(mut rt, "", [])
+    let v = wrap_media_stream(mut rt, s)
+    let keep = rt.root(v)
+    for t in MediaStream_get_tracks(rt, this) { let c = MediaStreamTrack_clone(mut rt, t); stream_put(mut rt, s, c) }
+    rt.host.slots.media_stream.at[s.ix].active = MediaStream_active(rt, s)
+    rt.unroot(keep)
+    s
+}
+
+pub fn MediaStreamTrackEvent_new(mut rt: js.Runtime, name: str, init: MediaStreamTrackEventInit) -> Handle {
+    let h = new_event(mut rt, CLS_MEDIA_STREAM_TRACK_EVENT, name, init.base)
+    let v = wrap_media_stream_track(mut rt, init.track)
+    event_field(mut rt, h, "track", v)
+    h
+}
+pub fn MediaStreamTrackEvent_track(mut rt: js.Runtime, this: Handle) -> Handle { let v = field_or(mut rt, this, "track", js.NULL); value_handle(rt, v) }
+
+// ---- Pictures of a canvas
+
+pub fn HTMLCanvasElement_capture_stream(mut rt: js.Runtime, this: base.NodeId, rate: Option<f64>) -> Handle fails { js.Throw } {
+    let start = "Failed to execute 'captureStream' on 'HTMLCanvasElement':"
+    if rate is .Some(r) && r < 0.0 { fail dom_error(mut rt, "NotSupportedError", "$start Given frame rate is not supported.") }
+    if rt.host.canvases.nodes.lookup(cv_key(rt.host, this)) is .Some(r) && cv(rt, r).tainted { fail dom_error(mut rt, "SecurityError", "$start Canvas is not origin-clean.") }
+    let name = std.enc.base64_str(random_bytes(mut rt, 64)?, .Standard)
+    let manual = rate == .Some(0.0)
+    let fps = if rate is .Some(r) && r > 0.0 { std.f64.min(r, 60.0) } else { 60.0 }
+    let source = new_source(mut rt, TrackSource { origin: .Canvas(this), device: name.clone(), fps, manual, wanted: manual })
+    let canvas = wrap_node(mut rt, this)
+    let t = new_track(mut rt, MediaStreamTrack { picture: true, label: name, source, keep: canvas })
+    new_stream(mut rt, "", [t])
+}
+pub fn CanvasCaptureMediaStreamTrack_canvas(rt: js.Runtime, this: Handle) -> base.NodeId { unwrap(rt, rt.host.slots.media_stream_track.at[this.ix].keep).as_node() }
+pub fn CanvasCaptureMediaStreamTrack_request_frame(mut rt: js.Runtime, this: Handle) {
+    let s = rt.host.slots.media_stream_track.at[this.ix].source
+    rt.host.html_api.streams.sources[s].wanted = true
+    source_look(mut rt.host, s)
+}
+
+// ---- Sound and pictures of a media element
+
+pub fn HTMLMediaElement_capture_stream(mut rt: js.Runtime, this: base.NodeId) -> Handle fails { js.Throw } {
+    let i = media_ix(mut rt.host, this)
+    if !rt.host.html_api.media[i].url.is_empty() && media_tainted(mut rt, i) { fail dom_error(mut rt, "SecurityError", "Failed to execute 'captureStream' on 'HTMLMediaElement': Cannot capture from element with cross-origin data") }
+    if rt.host.html_api.media[i].live is .Some(s) { return MediaStream_new_2(mut rt, Handle { ix: s }) }
+    let s = new_stream(mut rt, "", [])
+    let v = wrap_media_stream(mut rt, s)
+    let root = rt.root(v)
+    rt.host.html_api.media[i].captures.push(root)
+    if rt.host.html_api.media[i].ready >= HAVE_METADATA { capture_fill(mut rt, i, s, false) }
+    s
+}
+priv fn capture_fill(mut rt: js.Runtime, i: u32, s: Handle, tell: bool) {
+    let (sound, width, fps) = (rt.host.html_api.media[i].sound, rt.host.html_api.media[i].width, rt.host.html_api.media[i].fps)
+    let element = wrap_node(mut rt, rt.host.html_api.media[i].node)
+    for picture in [false, true] {
+        if if picture { width == 0 } else { !sound } { continue }
+        let id = stream_uuid(mut rt)
+        let source = new_source(mut rt, TrackSource { origin: .Element(i), device: id.clone(), fps: if picture { fps } else { 0.0 } })
+        let t = new_track(mut rt, MediaStreamTrack { picture, id: id.clone(), label: id, source, keep: element })
+        if tell { stream_event(mut rt, s, t, true) } else { stream_put(mut rt, s, t) }
+    }
+}
+/// What element `i` plays has been opened, or has ended.
+priv fn capture_turn(mut rt: js.Runtime, i: u32, on: bool) {
+    for root in rt.host.html_api.media[i].captures.clone() {
+        let s = value_handle(rt, rt.rooted(root))
+        if on { capture_fill(mut rt, i, s, true); continue }
+        for t in MediaStream_get_tracks(rt, s) { end_track(mut rt, t); stream_event(mut rt, s, t, false) }
+    }
+}
+priv fn capture_later(mut h: Host, i: u32, on: bool) { if !h.html_api.media[i].captures.is_empty() { do_later(mut h, .Capture { element: i, on }) } }
+
+// ---- Streams and contexts
+
+pub fn AudioContext_create_media_stream_source(mut rt: js.Runtime, this: Handle, stream: Handle) -> Handle fails { js.Throw } {
+    stream_node(mut rt, this, stream, "Failed to execute 'createMediaStreamSource' on 'AudioContext':")?
+}
+pub fn MediaStreamAudioSourceNode_new(mut rt: js.Runtime, c: Handle, o: MediaStreamAudioSourceOptions) -> Handle fails { js.Throw } {
+    stream_node(mut rt, c, o.media_stream, "Failed to construct 'MediaStreamAudioSourceNode':")?
+}
+priv fn stream_node(mut rt: js.Runtime, c: Handle, stream: Handle, start: str) -> Handle fails { js.Throw } {
+    let tracks = tracks_of(rt.host, stream, false)
+    if tracks.is_empty() { fail dom_error(mut rt, "InvalidStateError", "$start MediaStream has no audio track") }
+    audio_touch(mut rt, c)
+    let h = add_node(mut rt, c, CLS_MEDIA_STREAM_AUDIO_SOURCE_NODE, audio.Node { kind: .Feed, feed: [audio.Feed {}] })
+    let v = wrap_media_stream(mut rt, stream)
+    rt.host.slots.audio_node.at[h.ix].data = v
+    // The stream may lose the track, the node keeps it.
+    let t = wrap_media_stream_track(mut rt, tracks[0])
+    rt.host.slots.audio_node.at[h.ix].port = t
+    let node = rt.host.slots.audio_node.at[h.ix].node
+    rt.host.slots.base_audio_context.at[c.ix].streams.retain { s => s.0 != node }
+    rt.host.slots.base_audio_context.at[c.ix].streams.push((node, tracks[0].ix))
+    h
+}
+pub fn MediaStreamAudioSourceNode_media_stream(rt: js.Runtime, this: Handle) -> Handle { value_handle(rt, rt.host.slots.audio_node.at[this.ix].data) }
+
+pub fn AudioContext_create_media_stream_destination(mut rt: js.Runtime, this: Handle) -> Handle fails { js.Throw } { MediaStreamAudioDestinationNode_new(mut rt, this, AudioNodeOptions {})? }
+pub fn MediaStreamAudioDestinationNode_new(mut rt: js.Runtime, c: Handle, o: AudioNodeOptions) -> Handle fails { js.Throw } {
+    audio_touch(mut rt, c)
+    let h = add_node(mut rt, c, CLS_MEDIA_STREAM_AUDIO_DESTINATION_NODE, audio.Node { kind: .Tap, count: 2, mode: .Explicit, inputs: [[]], outputs: 0, feed: [audio.Feed {}] })
+    let me = wrap_audio_node(mut rt, h)
+    let keep = rt.root(me)
+    defer rt.unroot(keep)
+    node_options(mut rt, h, o, "MediaStreamAudioDestinationNode")?
+    let node = rt.host.slots.audio_node.at[h.ix].node
+    let id = stream_uuid(mut rt)
+    let source = new_source(mut rt, TrackSource { origin: .Node(c.ix, node), device: "WebAudio-$id" })
+    let t = new_track(mut rt, MediaStreamTrack { label: "MediaStreamAudioDestinationNode", source, keep: me })
+    let s = new_stream(mut rt, "", [t])
+    let v = wrap_media_stream(mut rt, s)
+    rt.host.slots.audio_node.at[h.ix].data = v
+    h
+}
+pub fn MediaStreamAudioDestinationNode_stream(rt: js.Runtime, this: Handle) -> Handle { value_handle(rt, rt.host.slots.audio_node.at[this.ix].data) }

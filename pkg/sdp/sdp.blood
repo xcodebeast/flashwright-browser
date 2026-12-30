@@ -1,0 +1,271 @@
+/// Flashwright: session descriptions (RFC 8866, 8829), as far as calls between browsers use them.
+namespace sdp
+
+@derive(Copy, Eq, Show)
+pub enum Dir { Both, Send, Receive, Neither }
+
+pub fn Dir.of(sends: bool, receives: bool) -> Dir { if sends && receives { .Both } else if sends { .Send } else if receives { .Receive } else { .Neither } }
+pub fn Dir.sends(d: Dir) -> bool { d is .Both | .Send }
+pub fn Dir.receives(d: Dir) -> bool { d is .Both | .Receive }
+/// The same as the other side sees it.
+pub fn Dir.flip(d: Dir) -> Dir { Dir.of(d.receives(), d.sends()) }
+pub fn Dir.meet(a: Dir, b: Dir) -> Dir { Dir.of(a.sends() && b.sends(), a.receives() && b.receives()) }
+pub fn Dir.text(d: Dir) -> view str { match d { .Both => "sendrecv", .Send => "sendonly", .Receive => "recvonly", .Neither => "inactive" } }
+
+pub struct Codec { pub pt: u32 = 0, pub name: str = "", pub clock: u32 = 0, pub channels: u32 = 1, pub fmtp: str = "", pub feedback: Vec<str> = [] }
+
+pub struct Section {
+    /// audio, video or application.
+    pub kind: str = ""
+    pub mid: str = ""
+    pub rejected: bool = false
+    pub dir: Dir = .Both
+    pub ufrag: str = ""
+    pub pwd: str = ""
+    /// The certificate's SHA-256.
+    pub print: Vec<u8> = []
+    pub setup: str = ""
+    pub protocol: str = "UDP/TLS/RTP/SAVPF"
+    pub codecs: Vec<Codec> = []
+    /// The numbers of the m= line as they stand there.
+    pub formats: str = ""
+    /// Stream and track.
+    pub msids: Vec<(str, str)> = []
+    pub ssrc: u32 = 0
+    pub cname: str = ""
+    /// The number of the header extension that carries the mid, 0 without one.
+    pub mid_ext: u32 = 0
+    pub sctp_port: u32 = 0
+    pub max_message: u64 = 65536
+    pub candidates: Vec<str> = []
+}
+
+pub struct Desc {
+    pub session: u64 = 0
+    pub version: u64 = 2
+    pub sections: Vec<Section> = []
+}
+
+pub struct Bad { pub line: str, pub why: str }
+
+pub fn parse(text: str) -> Desc fails { Bad } {
+    let d = Desc {}
+    let base = Section {}
+    let n: u64 = 0
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if line.is_empty() { continue }
+        n += 1
+        if n == 1 && !line.starts_with("v=") { fail Bad { line: own(line), why: "Expect line: v=" } }
+        if line.len() < 2 || line.byte(1) != '=' { fail Bad { line: own(line), why: "Expect line: <type>=<value>" } }
+        let value = own(line[2..])
+        if line.starts_with("o=") {
+            let parts = value.split(" ")
+            if parts.len() != 6 { fail Bad { line: own(line), why: "Expects 6 fields." } }
+            d.session = std.num.parse_u64(parts[1]) ?? 0
+            d.version = std.num.parse_u64(parts[2]) ?? 0
+        } else if line.starts_with("m=") {
+            let parts = value.split(" ")
+            if parts.len() < 4 { fail Bad { line: own(line), why: "Expects at least 4 fields." } }
+            let s = base.clone()
+            s.kind = own(parts[0])
+            s.rejected = parts[1] == "0"
+            s.protocol = own(parts[2])
+            let list: Vec<str> = []
+            for i in 3..parts.len() { list.push(own(parts[i])) }
+            s.formats = std.text.join(list, " ")
+            for f in list { if s.kind != "application" { let pt = std.num.parse_u32(f) ?? continue; s.codecs.push(Codec { pt, ..known(pt) }) } }
+            if s.kind == "application" && s.protocol == "DTLS/SCTP" { s.sctp_port = std.num.parse_u32(s.formats) ?? 5000 }
+            d.sections.push(move s)
+        } else if line.starts_with("a=") {
+            let last = d.sections.len()
+            if last == 0 { attribute(mut base, value) } else { attribute(mut d.sections[last - 1], value) }
+        }
+    }
+    if n == 0 { fail Bad { line: "", why: "Expect line: v=" } }
+    d
+}
+/// What a number means without an a=rtpmap line.
+priv fn known(pt: u32) -> Codec {
+    match pt {
+        0 => Codec { name: "PCMU", clock: 8000 }
+        8 => Codec { name: "PCMA", clock: 8000 }
+        9 => Codec { name: "G722", clock: 8000 }
+        13 => Codec { name: "CN", clock: 8000 }
+        _ => Codec {}
+    }
+}
+priv fn own(s: str) -> str { "$s" }
+
+priv fn attribute(mut s: Section, line: str) {
+    let at = line.find(":") ?? line.len()
+    let key = own(line[..at])
+    let value = if at < line.len() { own(line[at + 1..].trim()) } else { "" }
+    match key {
+        "mid" => s.mid = value
+        "sendrecv" => s.dir = .Both
+        "sendonly" => s.dir = .Send
+        "recvonly" => s.dir = .Receive
+        "inactive" => s.dir = .Neither
+        "ice-ufrag" => s.ufrag = value
+        "ice-pwd" => s.pwd = value
+        "setup" => s.setup = value
+        "fingerprint" => if std.text.lower(value).starts_with("sha-256 ") { s.print = bytes_of(value[8..]) }
+        "candidate" => s.candidates.push(own(line))
+        "sctp-port" => s.sctp_port = std.num.parse_u32(value) ?? 0
+        "sctpmap" => if s.sctp_port == 0 { s.sctp_port = std.num.parse_u32(first(value)) ?? 0 }
+        "max-message-size" => s.max_message = std.num.parse_u64(value) ?? 65536
+        "extmap" => if value.ends_with(" urn:ietf:params:rtp-hdrext:sdes:mid") { s.mid_ext = std.num.parse_u32(first(first(value).replace("/", " "))) ?? 0 }
+        "msid" => {
+            let parts = value.split(" ")
+            s.msids.push((own(parts[0]), if parts.len() > 1 { own(parts[1]) } else { "" }))
+        }
+        "ssrc" => {
+            let id = std.num.parse_u32(first(value)) ?? 0
+            if s.ssrc == 0 { s.ssrc = id }
+            let rest = own(value[std.num.min(first(value).len() + 1, value.len())..])
+            if rest.starts_with("cname:") { s.cname = own(rest[6..]) }
+            if rest.starts_with("msid:") && s.msids.is_empty() { attribute(mut s, rest) }
+        }
+        "rtpmap" => {
+            let pt = std.num.parse_u32(first(value)) ?? return
+            let parts = words(value[std.num.min(first(value).len() + 1, value.len())..], "/")
+            for i in 0..s.codecs.len() {
+                if s.codecs[i].pt != pt { continue }
+                s.codecs[i].name = own(parts[0])
+                if parts.len() > 1 { s.codecs[i].clock = std.num.parse_u32(parts[1]) ?? 0 }
+                if parts.len() > 2 { s.codecs[i].channels = std.num.parse_u32(parts[2]) ?? 1 }
+            }
+        }
+        "fmtp" => {
+            let pt = std.num.parse_u32(first(value)) ?? return
+            for i in 0..s.codecs.len() { if s.codecs[i].pt == pt { s.codecs[i].fmtp = own(value[std.num.min(first(value).len() + 1, value.len())..]) } }
+        }
+        "rtcp-fb" => {
+            let pt = first(value)
+            for i in 0..s.codecs.len() { if pt == "*" || pt == "${s.codecs[i].pt}" { s.codecs[i].feedback.push(own(value[std.num.min(pt.len() + 1, value.len())..])) } }
+        }
+        _ => {}
+    }
+}
+priv fn words(s: str, by: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in s.split(by) { out.push(own(x)) }
+    move out
+}
+priv fn first(s: str) -> str { own(s[..s.find(" ") ?? s.len()]) }
+
+priv fn bytes_of(hex: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for part in hex.trim().split(":") {
+        if part.len() != 2 { return [] }
+        let a = digit(part.byte(0)) ?? return []
+        let b = digit(part.byte(1)) ?? return []
+        out.push(a * 16 + b)
+    }
+    out
+}
+priv fn digit(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    let c = b | 32
+    if c >= 'a' && c <= 'f' { .Some(c - 'a' + 10) } else { .None }
+}
+pub fn hex_of(bytes: [u8]) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.new()
+    for i in 0..bytes.len() {
+        if i > 0 { out.push_byte(':') }
+        out.push_byte(hex.byte((bytes[i] >> 4).to_u64()))
+        out.push_byte(hex.byte((bytes[i] & 15).to_u64()))
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// As Chromium writes it.
+pub fn Desc.write(d: Desc) -> str {
+    let mids: Vec<str> = []
+    let streams: Vec<str> = []
+    for s in d.sections {
+        if !s.rejected { mids.push(s.mid.clone()) }
+        for m in s.msids { if m.0 != "-" && !streams.contains(m.0) { streams.push(m.0.clone()) } }
+    }
+    let out: Vec<str> = ["v=0", "o=- ${d.session} ${d.version} IN IP4 127.0.0.1", "s=-", "t=0 0"]
+    if !mids.is_empty() { out.push("a=group:BUNDLE ${std.text.join(mids, " ")}") }
+    out.push("a=extmap-allow-mixed")
+    out.push(if streams.is_empty() { "a=msid-semantic: WMS" } else { "a=msid-semantic: WMS ${std.text.join(streams, " ")}" })
+    for s in d.sections { s.write(mut out) }
+    out.push("")
+    std.text.join(out, "\r\n")
+}
+priv fn Section.write(s: Section, mut out: Vec<str>) {
+    let app = s.kind == "application"
+    out.push("m=${s.kind} ${if s.rejected { "0" } else { "9" }} ${s.protocol} ${s.formats}")
+    out.push("c=IN IP4 0.0.0.0")
+    if !app { out.push("a=rtcp:9 IN IP4 0.0.0.0") }
+    for c in s.candidates { out.push("a=$c") }
+    if !s.ufrag.is_empty() {
+        out.push("a=ice-ufrag:${s.ufrag}")
+        out.push("a=ice-pwd:${s.pwd}")
+        out.push("a=ice-options:trickle")
+    }
+    if !s.print.is_empty() { out.push("a=fingerprint:sha-256 ${hex_of(s.print)}") }
+    if !s.setup.is_empty() { out.push("a=setup:${s.setup}") }
+    out.push("a=mid:${s.mid}")
+    if app {
+        out.push("a=sctp-port:${s.sctp_port}")
+        out.push("a=max-message-size:${s.max_message}")
+        return
+    }
+    if s.mid_ext > 0 { out.push("a=extmap:${s.mid_ext} urn:ietf:params:rtp-hdrext:sdes:mid") }
+    out.push("a=${s.dir.text()}")
+    for m in s.msids { out.push("a=msid:${m.0} ${m.1}") }
+    out.push("a=rtcp-mux")
+    out.push("a=rtcp-rsize")
+    for c in s.codecs {
+        out.push("a=rtpmap:${c.pt} ${c.name}/${c.clock}${if c.channels > 1 { "/${c.channels}" } else { "" }}")
+        for f in c.feedback { out.push("a=rtcp-fb:${c.pt} $f") }
+        if !c.fmtp.is_empty() { out.push("a=fmtp:${c.pt} ${c.fmtp}") }
+    }
+    if s.ssrc != 0 && s.dir.sends() {
+        out.push("a=ssrc:${s.ssrc} cname:${s.cname}")
+        for m in s.msids { out.push("a=ssrc:${s.ssrc} msid:${m.0} ${m.1}") }
+    }
+}
+
+/// The fields of an ICE candidate, as `RTCIceCandidate` and the statistics show them.
+pub struct Candidate {
+    pub foundation: str = ""
+    pub component: u32 = 0
+    pub protocol: str = ""
+    pub priority: u32 = 0
+    pub address: str = ""
+    pub port: u32 = 0
+    pub kind: str = ""
+    pub tcp: str = ""
+    pub related: str = ""
+    pub related_port: u32 = 0
+    pub ufrag: str = ""
+}
+pub fn candidate(text: str) -> Option<Candidate> {
+    let t = own(text.trim())
+    if t.starts_with("a=") { t = own(t[2..]) }
+    if !t.starts_with("candidate:") { return .None }
+    let p = words(t[10..], " ")
+    if p.len() < 8 { return .None }
+    let c = Candidate {
+        foundation: own(p[0]), component: std.num.parse_u32(p[1]) ?? 0, protocol: std.text.lower(p[2]), priority: std.num.parse_u32(p[3]) ?? 0
+        address: own(p[4]), port: std.num.parse_u32(p[5]) ?? 0, kind: own(p[7])
+    }
+    let i: u64 = 8
+    while i + 1 < p.len() {
+        match p[i] {
+            "raddr" => c.related = own(p[i + 1])
+            "rport" => c.related_port = std.num.parse_u32(p[i + 1]) ?? 0
+            "tcptype" => c.tcp = own(p[i + 1])
+            "ufrag" => c.ufrag = own(p[i + 1])
+            _ => {}
+        }
+        i += 2
+    }
+    .Some(c)
+}

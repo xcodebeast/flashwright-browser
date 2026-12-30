@@ -10,6 +10,10 @@ The [MIT licence](LICENSE) covers our own code. What comes from others keeps its
 | Built-in fallback font, a renamed subset of Liberation Sans | `pkg/fonts/fallback_data.blood` | [SIL Open Font License 1.1](pkg/fonts/OFL.txt) |
 | Public Suffix List | `pkg/net/suffixes.blood` | [Mozilla Public License 2.0](https://mozilla.org/MPL/2.0/); that file stays under it |
 | Blood's standard library and packages, and cryptography adapted from its TLS package | the compiled program, `pkg/webcrypto` | MIT, copyright 2026 Anomaly ([text](pkg/webcrypto/LICENSE)); [Blood's own third-party notices](packaging/blood-notices.md) |
+| FFmpeg 9.0.3 (decoders, demuxers and the WebM muxer; neither GPL nor non-free parts) | the compiled program | GNU LGPL 2.1 or later ([text](packaging/media-notices.md)) |
+| dav1d, Opus, libvpx, libsrtp, usrsctp | the compiled program | BSD ([texts](packaging/media-notices.md)) |
+| Mbed TLS | the compiled program | Apache License 2.0 ([text](packaging/media-notices.md)) |
+| libjuice, with the changes in `packaging/flashwright/media.sh` | the compiled program | Mozilla Public License 2.0 ([text](packaging/media-notices.md)) |
 | MinGW-w64 runtime | Windows executable | Public domain and ZPL-2.1 (notice below) |
 | Elementary functions after Sun's fdlibm | `pkg/engine/js/num_math.blood` | Free to use, with the notice kept in the file |
 | `pow` after Arm's optimized-routines | `pkg/engine/js/num_pow.blood` | MIT, copyright 2018 Arm Limited |

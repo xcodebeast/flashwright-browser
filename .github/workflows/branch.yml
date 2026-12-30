@@ -1,5 +1,6 @@
 name: Branch
-# Compiles a work branch for Linux x64 and runs the unit tests it changes. The program is the artifact flashwright-browser-linux-x64.
+# Compiles a work branch for Linux x64 and runs the unit tests it changes, or all of them, as main does, when the message
+# of the last commit pushed has [all tests] in it. Do that before a merge. The program is the artifact flashwright-browser-linux-x64.
 # build.yml tests all systems, on main and for releases.
 on:
   push:
@@ -51,6 +52,26 @@ jobs:
         with:
           path: compiler-cache
           key: ${{ steps.compiler.outputs.cache-primary-key }}
+      # The C libraries behind sound, video and calls.
+      - uses: actions/cache/restore@v5
+        id: media
+        with:
+          path: |
+            pkg/media/vendor
+            .media/prefix
+            .media/stamps
+          key: media-linux-x64-${{ hashFiles('packaging/flashwright/media.sh') }}
+      - name: Sound, video and calls
+        timeout-minutes: 30
+        run: test -f pkg/media/vendor/lib/libfwmedia.a || MEDIA_WORK="$PWD/.media" MEDIA_JOBS=4 packaging/flashwright/media.sh
+      - uses: actions/cache/save@v5
+        if: steps.media.outputs.cache-hit != 'true'
+        with:
+          path: |
+            pkg/media/vendor
+            .media/prefix
+            .media/stamps
+          key: ${{ steps.media.outputs.cache-primary-key }}
       # What the compiler already worked out for this branch, or for another one.
       - uses: actions/cache/restore@v5
         with:
@@ -78,8 +99,19 @@ jobs:
           name: flashwright-browser-linux-x64
           path: out/
           retention-days: 7
-      - name: Unit tests this branch changes
+      - uses: actions/cache/save@v5
+        if: always() && hashFiles('.blood/**') != ''
+        with:
+          path: .blood
+          key: store-${{ github.ref_name }}-${{ github.sha }}-${{ github.run_attempt }}
+      - name: Unit tests
+        env:
+          MESSAGE: ${{ github.event.head_commit.message }}
         run: |
+          if [[ "$MESSAGE" == *"[all tests]"* ]]; then
+            blood test --all-reaching --slowest 30
+            exit
+          fi
           mapfile -t files < <(git diff --name-only --diff-filter=AM origin/main...HEAD -- '*_tests.blood')
           # This one looks at code beside it: whether every field of `Host` is lent.
           blood test pkg/engine/web/host_lend_tests.blood pkg/engine/js/{lib_weak,perf_ic_gc,pressure,collection_pressure,checkpoint}_tests.blood "${files[@]}"
