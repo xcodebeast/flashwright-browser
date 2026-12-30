@@ -1,7 +1,7 @@
 // Compares static pages, rendered by the probe (tests/looks/probe), with Chromium, in seconds and without the whole browser.
 // node quick.mjs OUT FLASHWRIGHT_CHECKOUT PROBE [--only REGEX] [--dsf N] [--mobile]
 // The pages: those of cases.mjs after their scripts ran, with their styles written into the page, and the small ones of snippets.mjs.
-// Web fonts and pictures are left out, so Chromium renders the same page without them. Results go to OUT/quick, for crop.mjs too.
+// Web fonts, pictures and the focus are left out, so Chromium renders the same page without them. Results go to OUT/quick, for crop.mjs too.
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
@@ -17,7 +17,7 @@ rmSync(dir, { recursive: true, force: true });
 for (const d of [dir, refs, join(out, 'static')]) mkdirSync(d, { recursive: true });
 const pages = Object.entries(snippets).map(([name, html]) => ({ name: 'q-' + name, html: '<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width"><style>body{margin:4px;font:16px Arial}</style>' + html, w: 300, h: 160 }));
 const { readdirSync } = await import('node:fs');
-for (const f of readdirSync(join(out, 'static'))) if (f.endsWith('.html')) pages.push({ name: 'q-' + f.slice(0, -5), html: readFileSync(join(out, 'static', f), 'utf8'), w: 1280, h: 720 });
+for (const f of readdirSync(join(out, 'static'))) if (f.endsWith('.html')) pages.push({ name: 'q-' + f.slice(0, -5), html: readFileSync(join(out, 'static', f), 'utf8').replace(/ autofocus(="")?/g, ''), w: 1280, h: 720 });
 const list = pages.filter(p => only.test(p.name));
 let browser, page;
 for (const p of list) {
