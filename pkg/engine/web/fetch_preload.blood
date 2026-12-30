@@ -1,0 +1,67 @@
+/// Navigation preload: the request of a page load goes out while its service worker starts.
+namespace web
+
+pub struct NavigationPreloadManager { pub reg: u32 = NO_SLOT }
+
+pub fn ServiceWorkerRegistration_navigation_preload(mut rt: js.Runtime, this: Handle) -> js.Value {
+    let reg = reg_handle(rt, this)
+    let key = (1u64 << 63) | (rt.host.at.to_u64() << 32) | reg.to_u64()
+    if rt.host.services.handles.lookup(key) is .Some(root) { return rt.rooted(root) }
+    let h = add_navigation_preload_manager(mut rt, NavigationPreloadManager { reg })
+    let v = wrap_navigation_preload_manager(mut rt, h)
+    let root = rt.root(v)
+    rt.host.services.handles.insert(key, root)
+    v
+}
+
+priv fn preload_reg(mut rt: js.Runtime, this: Handle) -> u32 fails { js.Throw } {
+    let reg = rt.host.slots.navigation_preload_manager.at[this.ix].reg
+    if !(rt.host.services.registrations[reg].phase is "activating" | "activated") { fail dom_error(mut rt, "InvalidStateError", "There is no active worker") }
+    reg
+}
+
+pub fn NavigationPreloadManager_enable(mut rt: js.Runtime, this: Handle) -> js.Value fails { js.Throw } {
+    let reg = preload_reg(mut rt, this)?
+    rt.host.services.registrations[reg].preload = true
+    share_worker(mut rt.host, reg)
+    js.UNDEFINED
+}
+
+pub fn NavigationPreloadManager_disable(mut rt: js.Runtime, this: Handle) -> js.Value fails { js.Throw } {
+    let reg = preload_reg(mut rt, this)?
+    rt.host.services.registrations[reg].preload = false
+    share_worker(mut rt.host, reg)
+    js.UNDEFINED
+}
+
+pub fn NavigationPreloadManager_set_header_value(mut rt: js.Runtime, this: Handle, value: str) -> js.Value fails { js.Throw } {
+    let reg = preload_reg(mut rt, this)?
+    rt.host.services.registrations[reg].preload_value = base.own(value)
+    share_worker(mut rt.host, reg)
+    js.UNDEFINED
+}
+
+pub fn NavigationPreloadManager_get_state(mut rt: js.Runtime, this: Handle) -> js.Value {
+    let reg = rt.host.slots.navigation_preload_manager.at[this.ix].reg
+    let o = rt.new_object()
+    let value = rt.host.services.registrations[reg].preload_value.clone()
+    let on = js.Value.bool(rt.host.services.registrations[reg].preload)
+    win_put(mut rt, o, "enabled", on)
+    let text = rt.str(value)
+    win_put(mut rt, o, "headerValue", text)
+    o
+}
+
+/// The answer that `event.preloadResponse` waits for. Nobody has to take it, so its failure isn't an error.
+priv fn preload_start(mut rt: js.Runtime, reg: u32, req: net.Request) -> js.Value fails { js.Throw } {
+    let fields = service_headers(mut rt, req.headers)
+    let h = value_handle(rt, fields)
+    let value = rt.host.services.registrations[reg].preload_value.clone()
+    rt.host.slots.headers.at[h.ix].list.push(net.Header { name: "service-worker-navigation-preload", value: move value })
+    let signal = fetch_signal(mut rt, NO_HANDLE)
+    let r = add_request(mut rt, Request { url: strip_fragment(req.url), method: "GET", referrer: req.referrer.clone(), headers: fields, mode: .Navigate, credentials: .Include, redirect: .Manual, signal, destination: .Document })
+    let p = WindowOrWorkerGlobalScope_fetch(mut rt, .Request(r), RequestInit {})?
+    let ignore = stream_native(mut rt, 37, [js.UNDEFINED])
+    let _ = rt.then(p, js.UNDEFINED, ignore)
+    p
+}

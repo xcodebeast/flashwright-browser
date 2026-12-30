@@ -192,8 +192,35 @@ Rules that keep it whole: a command's function answers `Some(json)`, or `None` w
   avoids freezing unrelated windows without an independent clock.
 - **Screenshots** in WebP are lossless; a `quality` below 100 only coarsens colours.
 - **Refused with an error**: vision deficiencies, automatic dark mode, sensors, idle state, page scales other than 1, pausing in the debugger.
-- **Missing**: targets for cross-site frames (they stay in the page's target), prerendering, DevTools windows, installed web apps, WebMCP, WebRTC, WebTransport.
-- `Browser.getVersion` says `Chrome/151` because both libraries read a version there. The `User-Agent` stays the engine's own.
+- **Missing**: targets for cross-site frames (they stay in the page's target), prerendering, DevTools windows, installed web apps, WebRTC, WebTransport.
+- `Browser.getVersion` says `Chrome/159` because both libraries read a version there. The `User-Agent` stays the engine's own.
+
+## The HTTP cache of a context
+
+Each browser context has its own HTTP cache, as in Chrome. The pages of a context share it,
+from the moment a second page navigates there. `Storage.setHttpCacheSharing` with
+`{"browserContextId": "…", "enabled": true}` starts it with the first page, so that what a
+context's only page loaded stays when that page closes. With `false` the context goes back
+to the default. `Network.clearBrowserCache` empties it. The command is ours; Chrome doesn't have it.
+
+## Launch arguments that change pages
+
+These switches of Chrome do here what they do there:
+
+| Switch | Effect |
+|---|---|
+| `--disable-web-security` | Pages read other origins: fetch, frames, canvases, style sheets |
+| `--disable-blink-features=AutomationControlled` | `navigator.webdriver` is `false` |
+| `--blink-settings=imagesEnabled=false` | Images aren't asked for. As in Chrome only the last `--blink-settings` counts, and one without `primaryPointerType=4` leaves pages without a mouse for media queries |
+| `--js-flags=--expose-gc` | `gc()` |
+| `--disable-3d-apis`, `--disable-webgl`, `--disable-software-rasterizer` | No WebGL |
+| `--disable-notifications` | No `Notification` |
+| `--disable-http2` | HTTP/1.1 only |
+| `--accept-lang=de,en` | `Accept-Language` and `navigator.languages` |
+| `--force-device-scale-factor=2` | Device pixel ratio, unless a client sets one |
+| `--autoplay-policy`, `--use-fake-device-for-media-stream`, `--use-fake-ui-for-media-stream` | As in Chrome |
+
+Other switches are accepted and do nothing.
 
 ## Restrict network origins
 

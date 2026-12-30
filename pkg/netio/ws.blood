@@ -66,6 +66,15 @@ priv fn ws_extra(mut headers: Vec<(str, str)>, extra: [Header]) {
     }
 }
 
+/// Flashwright: the library refuses what URLs may hold but RFC 3986 doesn't allow, such as `{` in a query.
+priv fn plain_target(t: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(t) {
+        if b is '{' | '}' | '|' | '^' | '`' | '"' | '<' | '>' | '[' | ']' | '%' | 92 { out.push_str("-") } else { out.push_byte(b) }
+    }
+    out.to_str() ?? "/"
+}
+
 pub fn Io.ws_connected(mut io: Io, ci: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     let c = ci.to_u64()
     let i = io.conns[c].ws.to_u64()
@@ -77,13 +86,23 @@ pub fn Io.ws_connected(mut io: Io, ci: u32) needs { std.sys.Net, std.sys.Poll, s
     let rel: SiteRel = if page is .Some(p) && site_of(p.host) == site_of(u.host) && ((p.scheme == "https") == (u.scheme == "wss")) { .SameSite } else { .Cross }
     let cookie = io.jar.header(u, rel, false, io.unix)
     if !cookie.is_empty() { headers.push(("Cookie", move cookie)) }
+    headers.push(("Pragma", "no-cache"))
+    headers.push(("Cache-Control", "no-cache"))
+    headers.push(("Accept-Encoding", if u.scheme == "wss" || is_trustworthy(u) { "gzip, deflate, br, zstd" } else { "gzip, deflate" }))
     headers.push(("User-Agent", if io.config.user_agent.is_empty() { DEFAULT_USER_AGENT } else { io.config.user_agent.clone() }))
     ws_extra(mut headers, io.config.headers)
     let scratch = std.bytes.Bytes.new()
     let cfg = http.WsClientConfig { max_frame_bytes: io.config.max_body, max_message_bytes: io.config.max_body }
-    let res = try http.WsClient.connect_into(url_authority(u), url_target(u), io.sockets[i].nonce, headers, .None, cfg, mut scratch)
+    let target = url_target(u)
+    let plain = plain_target(target)
+    let res = try http.WsClient.connect_into(url_authority(u), plain, io.sockets[i].nonce, headers, .None, cfg, mut scratch)
     let .Ok(client) = move res else { io.conn_fail(ci, .Protocol, "could not construct WebSocket upgrade"); return }
     io.sockets[i].client = move client
+    if plain != target {
+        let rest = scratch.to_str() ?? ""
+        scratch = std.bytes.Bytes.new()
+        scratch.push_str("GET $target${rest["GET ".len() + plain.len()..]}")
+    }
     // The library takes a single offer. Send the list and bind the validator to
     // the peer's selection (checked against the list) when the head arrives.
     if !io.sockets[i].protocols.is_empty() {
@@ -136,7 +155,7 @@ pub fn Io.ws_read(mut io: Io, ci: u32) needs { std.sys.Net, std.sys.Poll, std.sy
             if !io.sockets[i].protocols.contains(p) { io.conn_fail(ci, .Protocol, "unoffered protocol"); return }
             let scratch = std.bytes.Bytes.new()
             let cfg = http.WsClientConfig { max_frame_bytes: io.config.max_body, max_message_bytes: io.config.max_body }
-            let client = try http.WsClient.connect_into(url_authority(u), url_target(u), io.sockets[i].nonce, [], .Some(net.own(p)), cfg, mut scratch)
+            let client = try http.WsClient.connect_into(url_authority(u), plain_target(url_target(u)), io.sockets[i].nonce, [], .Some(net.own(p)), cfg, mut scratch)
             let .Ok(cl) = move client else { io.conn_fail(ci, .Protocol, "invalid protocol"); return }
             io.sockets[i].client = move cl
         }

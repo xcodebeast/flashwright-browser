@@ -219,6 +219,7 @@ priv fn holds(rt: js.Runtime, held: [js.Root]) -> bool {
 
 priv fn runtime_events(mut c: Cdp, mut p: web.Page) {
     if !p.host.tools.drags.is_empty() { tell_drags(mut c, mut p) }
+    publish_worlds(c, mut p)
     let events = take_events(c, mut p)
     for i in 0..events.len() {
         match events[i] {
@@ -273,7 +274,7 @@ priv fn runtime_events(mut c: Cdp, mut p: web.Page) {
                 c.emit_in(f, .Network, "Network.requestWillBeSent", "{\"requestId\":\"$id\",\"loaderId\":${q(c.frames[f].loader)},\"documentURL\":${q(c.frames[f].url)},\"request\":${request_json(c, req)},\"timestamp\":$stamp,\"wallTime\":${num(p.host.io.now_ms() / 1000.0)},\"initiator\":{\"type\":\"script\"},\"redirectHasExtraInfo\":false,\"type\":\"$kind\",\"frameId\":\"${c.frames[frame_for_clients(c, f)].id}\"}")
                 c.emit_in(f, .Network, "Network.loadingFailed", "{\"requestId\":\"$id\",\"timestamp\":$stamp,\"type\":\"$kind\",\"errorText\":\"\",\"canceled\":false,\"blockedReason\":\"$why\"}")
             }
-            .Exception { doc, world, value, promise, at, .. } => {
+            .Exception { doc, world, value, promise, at, muted, .. } => {
                 let ctx = world_by_key(mut c, c.frame_of_doc(doc), world)
                 let b = Book { next: c.next_object, made: [] }
                 c.damaged = true
@@ -282,7 +283,7 @@ priv fn runtime_events(mut c: Cdp, mut p: web.Page) {
                 let h = p.open_heap(doc) ?? continue
                 if !holds(p.runtimes[h.ix], [value]) { p.close_heap(h); continue }
                 let v = p.runtimes[h.ix].rooted(value)
-                let x = exception_json(mut p.runtimes[h.ix], v, ctx, n, promise, mut b, true)
+                let x = exception_json(mut p.runtimes[h.ix], v, ctx, n, promise, mut b, true, muted)
                 p.runtimes[h.ix].unroot(value)
                 p.close_heap(h)
                 c.keep(b, doc, ctx, "")
@@ -346,6 +347,7 @@ priv fn runtime_command(mut c: Cdp, mut p: web.Page, session: u32, id: i64, meth
         "Runtime.enable" => {
             let was = false
             for i in 0..c.sess.len() { if c.sess[i].ix == session { was = c.sess[i].runtime; c.sess[i].runtime = true } }
+            for i in 0..p.host.tools.sessions.len() { if p.host.tools.sessions[i].ix == session { p.host.tools.sessions[i].runtime = true } }
             if !was {
                 for i in 0..c.worlds.len() {
                     let f = c.worlds[i].frame
@@ -361,7 +363,10 @@ priv fn runtime_command(mut c: Cdp, mut p: web.Page, session: u32, id: i64, meth
                 }
             }
         }
-        "Runtime.disable" => { for i in 0..c.sess.len() { if c.sess[i].ix == session { c.sess[i].runtime = false } } }
+        "Runtime.disable" => {
+            for i in 0..c.sess.len() { if c.sess[i].ix == session { c.sess[i].runtime = false } }
+            for i in 0..p.host.tools.sessions.len() { if p.host.tools.sessions[i].ix == session { p.host.tools.sessions[i].runtime = false } }
+        }
         "Runtime.evaluate" => {
             let ctx = world_param(c, v, "contextId")?
             let source = j_str(v, "expression")
@@ -433,7 +438,10 @@ priv fn runtime_command(mut c: Cdp, mut p: web.Page, session: u32, id: i64, meth
         }
         "Runtime.queryObjects" => return .Some(query_objects(mut c, mut p, session, v)?)
         "Runtime.setAsyncCallStackDepth" | "Runtime.setMaxCallStackSizeToCapture" | "Runtime.setCustomObjectFormatterEnabled" => {}
-        "Runtime.collectGarbage" => for f in 0..c.frames.len() { if c.frames[f].live { p.collect_garbage(c.frames[f].doc) } }
+        "Runtime.collectGarbage" => {
+            release_frames(c, mut p)
+            for f in 0..c.frames.len() { if c.frames[f].live { p.collect_garbage(c.frames[f].doc) } }
+        }
         "Runtime.terminateExecution" | "Runtime.runIfWaitingForDebugger" => {}
         _ => fail unknown(method)
     }
@@ -464,6 +472,7 @@ priv fn call_function(mut c: Cdp, mut p: web.Page, session: u32, id: i64, v: std
                 if r.ctx != ctx { fail cdp_fail("Argument should belong to the same JavaScript world as target object") }
                 args.push(.Held(r.root))
             } else if j_has(a, "unserializableValue") { args.push(.Odd(j_str(a, "unserializableValue"))) }
+            else if !c.command.is_empty() && !a.get_view("value").is_none() { args.push(.Text { command: c.command.clone(), at: i.to_u32() }) }
             else if a.get_view("value") is .Some(x) { args.push(.Plain(x.to_owned())) } else { args.push(.Missing) }
         }
     }

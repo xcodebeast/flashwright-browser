@@ -1,0 +1,119 @@
+/// Flashwright: give back the documents of frames that have gone on or gone away, as soon as a collection
+/// shows that nothing holds on to them, and what they held in the heaps of others.
+namespace web
+
+/// One stand-in: document `at` has it for object `ix` of document `of`.
+@derive(Copy)
+priv struct Held { at: u32, of: u32, ix: u32, value: js.Value }
+
+priv fn stand_ins(h: Host) -> Vec<Held> {
+    let out: Vec<Held> = []
+    h.html_api.bridge.imports.for_each { key, v =>
+        if !v.is_symbol() { out.push(Held { at: key.0, of: (key.1 >> 32).to_u32(), ix: key.1.to_u32(), value: v }) }
+    }
+    // An observer that works for one of another document tells that one, so it has it too.
+    for t in h.html_api.bridge.twins { out.push(Held { at: t.there, of: t.doc, ix: t.ix, value: js.UNDEFINED }) }
+    out
+}
+
+/// The document that an object seen from another belongs to: a window is that of its frame's present one.
+priv fn held_doc(h: Host, x: Held) -> u32 { if x.ix == 0 && x.of < h.documents() { frame_current(h, x.of) } else { x.of } }
+
+/// Release the retired documents that no script can get at. `busy` are those a client still uses. Only between tasks.
+pub fn Page.release_frames(mut p: Page, busy: Vec<u32>) {
+    let gone: Set<u32> = Set.new()
+    for d in 1..p.host.documents() {
+        let v = frame_view(p.host, d)
+        if d == p.host.at || d == p.top || v.gone || !v.retired || busy.contains(d) { continue }
+        if p.host.leaving.any({ x => x.0 == d }) || p.host.platform.workers.any({ w => w.doc == d }) { continue }
+        let _ = gone.insert(d)
+    }
+    if gone.is_empty() { return }
+    let all = stand_ins(p.host)
+    // Whatever changes in here keeps more of them, so it ends.
+    let again = true
+    while again && !gone.is_empty() {
+        again = false
+        for d in 0..p.host.documents() {
+            if gone.contains(d) || frame_view(p.host, d).gone || frame_view(p.host, d).scripts.realm == NO_SLOT { continue }
+            let asked: Vec<u32> = []
+            let watched: Vec<js.Root> = []
+            for x in all {
+                if x.at != d { continue }
+                let of = held_doc(p.host, x)
+                if !gone.contains(of) { continue }
+                // One that came to be in another way: a node that moved between documents.
+                let .Some(r) = p.host.html_api.bridge.import_roots.lookup((x.at, peer_key(x.of, x.ix))) else { let _ = gone.remove(of); again = true; continue }
+                asked.push(of)
+                watched.push(r)
+            }
+            // What only those documents have of this one doesn't count either.
+            let lent: Vec<js.Root> = []
+            for key in lent_only_to(all, d, gone) {
+                if p.host.html_api.bridge.exported.lookup(key) is .Some(r) { lent.push(r) }
+            }
+            if watched.is_empty() { continue }
+            let .Some(h) = p.open_heap(d) else { continue }
+            p.runtimes[h.ix].kept_clear()
+            let found = p.runtimes[h.ix].reaches(watched, lent)
+            p.close_heap(h)
+            for i in 0..found.len() { if found[i] && gone.remove(asked[i]) { again = true } }
+        }
+    }
+    for d in gone.items() { hollow(mut p, d) }
+    for x in all { if gone.contains(held_doc(p.host, x)) && !gone.contains(x.at) { drop_stand_in(mut p, x) } }
+}
+
+/// The objects of document `d` that only documents in `gone` have.
+priv fn lent_only_to(all: Vec<Held>, d: u32, gone: Set<u32>) -> Vec<u64> {
+    let others: Set<u32> = Set.new()
+    for x in all { if x.of == d && !gone.contains(x.at) { let _ = others.insert(x.ix) } }
+    let out: Vec<u64> = []
+    for x in all { if x.of == d && gone.contains(x.at) && !others.contains(x.ix) { out.push(peer_key(d, x.ix)) } }
+    out
+}
+
+priv fn drop_stand_in(mut p: Page, x: Held) {
+    let key = (x.at, peer_key(x.of, x.ix))
+    let _ = p.host.html_api.bridge.imports.remove(key)
+    let _ = p.host.html_api.bridge.wrappers.remove(peer_key(x.at, x.value.ix()))
+    let .Some(r) = p.host.html_api.bridge.import_roots.remove(key) else { return }
+    let realm = frame_view(p.host, x.at).scripts.realm
+    if realm == NO_SLOT || realm >= p.runtimes.len_linear() { return }
+    let target = p.runtimes[realm].hidden(x.value, 0)
+    if target.is_object() { let _ = p.host.html_api.bridge.targets.remove(peer_key(x.at, target.ix())) }
+    p.runtimes[realm].unroot(r)
+}
+
+/// The heap of document `d` has gone: what it had of others is theirs alone again.
+priv fn forget_lent(mut p: Page, d: u32) {
+    let all = stand_ins(p.host)
+    let mine: Set<u32> = Set.new()
+    let _ = mine.insert(d)
+    for home in 0..p.host.documents() {
+        if home == d { continue }
+        let realm = frame_view(p.host, home).scripts.realm
+        if realm == NO_SLOT || realm >= p.runtimes.len_linear() { continue }
+        for key in lent_only_to(all, home, mine) {
+            if p.host.html_api.bridge.exported.remove(key) is .Some(r) { p.runtimes[realm].unroot(r) }
+        }
+    }
+    for x in all {
+        if x.at != d { continue }
+        let key = (x.at, peer_key(x.of, x.ix))
+        let _ = p.host.html_api.bridge.imports.remove(key)
+        let _ = p.host.html_api.bridge.import_roots.remove(key)
+        if x.value.is_object() { let _ = p.host.html_api.bridge.wrappers.remove(peer_key(d, x.value.ix())) }
+    }
+    let realm = frame_view(p.host, d).scripts.realm
+    for i in 0..p.host.html_api.bridge.twins.len() {
+        let t = p.host.html_api.bridge.twins[i]
+        if t.there != d || realm == NO_SLOT || realm >= p.runtimes.len_linear() { continue }
+        let o = p.runtimes[realm].rooted(t.root)
+        let _ = p.host.html_api.bridge.wrappers.remove(peer_key(d, o.ix()))
+    }
+    p.host.html_api.bridge.twins.retain { t => t.there != d }
+    let own: Vec<u64> = []
+    p.host.html_api.bridge.exported.for_each { key, _ => if (key >> 32).to_u32() == d { own.push(key) } }
+    for key in own { let _ = p.host.html_api.bridge.exported.remove(key) }
+}

@@ -47,6 +47,8 @@ priv struct PageSess {
 priv struct Preload { id: u64, source: str, world: str, inherit: bool = false }
 
 pub struct Cdp {
+    /// Flashwright: the bytes of the running command, if it has text that `std.json` changes.
+    command: Vec<u8> = []
     saved_checkpoint: Option<CheckpointRefs> = .None
     model:ModelWatch = ModelWatch {}
     damaged: bool = false
@@ -259,6 +261,8 @@ priv fn settle_until(mut c: Cdp, mut p: web.Page, leave: bool) {
         // may close this temporary target as soon as the reply arrives.
         publish_storage(mut c, mut p)
         publish_databases(mut c, mut p)
+        p.host.finish_services()
+        publish_shared(mut c, mut p)
         if c.waits.is_empty() || !p.host.database_commit_pending() { check_waits(mut c, mut p) }
         if leave {
             if c.frames.any({ f => f.live && f.worker != 0 }) { sync_workers(mut c, mut p, true) }
@@ -281,6 +285,8 @@ priv const FAST_FRAME_NS: u64 = 1_000_000
 
 priv fn page_options_of(c: CdpPageConfig) -> web.PageOptions {
     let o = web.PageOptions { memory_limit: c.memory_limit, native_depth: NATIVE_DEPTH, standalone:c.standalone, width: c.width.to_f32(), height: c.height.to_f32(), scripts: true, visuals: true, styles: true }
+    o.scale = c.switches.scale.to_f32()
+    if c.switches.no_pointer { o.pointing = .None }
     if c.fast_frames { o.frame_ns = FAST_FRAME_NS }
     o
 }
@@ -344,6 +350,9 @@ priv fn cdp_page(move io: net.Handle, open: std.json.Value, config: CdpPageConfi
     page.sync_hook = .Some(web.SyncHook { run: sync_network })
     page.host.platform.pause_workers = true
     page.host.platform.model_context = config.model_context
+    page.host.platform.switches = config.switches.clone()
+    if config.language == "" { page.host.tools.languages = listed_languages(if config.accept_languages == "" { "en-US" } else { config.accept_languages.clone() }) }
+    page.host.tools.automated = !config.switches.hide_automation
     load_grants(mut page, open)
     // Navigation itself is driven by what the tap sees, whether or not a client watches the network.
     page.host.io.tap.mode = .Watch
@@ -385,7 +394,7 @@ priv fn cdp_page(move io: net.Handle, open: std.json.Value, config: CdpPageConfi
         page.initial_blank_since(at)
         c.told_url = "about:blank"
     }
-    c.committed(page, 0)
+    c.committed(mut page, 0)
     let tabs: Vec<Cdp> = [move c]
     let quit = false
     // A screen shows a new document at its next frame, not in the middle of
@@ -591,7 +600,7 @@ priv fn new_windows(mut tabs: Vec<Cdp>, mut p: web.Page) -> bool {
         // committed. Don't report a transient about:blank as ready.
         let pending = p.host.view.refresh.is_some() || p.host.tops[i].submission.is_some()
         if known == "" { c.tell_front("{\"op\":\"window\",\"id\":\"${c.id}\",\"opener\":\"${tabs[by].id}\",\"pending\":$pending}") }
-        c.committed(p, 0)
+        c.committed(mut p, 0)
         if pending || known != "" { c.opening = true; c.frames[0].url = "" }
         if known != "" { c.early = true; c.lands = p.host.tops[i].landed }
         join_window(mut tabs,mut c)
@@ -634,6 +643,8 @@ priv fn wire_frame(mut c: Cdp, mut p: web.Page, f: [u8]) needs { std.tasks.Tasks
     let inner = c.home != 0 && c.frames[c.home].remote && c.frames[c.home].doc < p.host.documents()
     if inner { p.top = c.frames[c.home].doc; p.host.enter(p.top) }
     let began = if c.trace.on { std.perf.now_ns() } else { 0u64 }
+    if method == "Runtime.callFunctionOn" && has_surrogate(f[5..]) { c.command = f[5..].to_vec() }
+    defer { c.command = [] }
     let r = if v.get_view("params") is .Some(params) {
         try page_command(mut c, mut p, session, id, method, params)
     } else {
@@ -729,6 +740,8 @@ priv fn front_says(mut c: Cdp, mut p: web.Page, session: u32, v: std.json.Value)
             item.revision = item.chain
             let _ = web.replace_image(mut p.host.tools.databases, move item)
         }
+        "cache" => p.host.io.send(.ShareHttp { dir: j_str(v, "dir"), fresh: j_bool(v, "fresh", false) })
+        "share" => p.host.receive_shared(j_str(v, "key"), j_str(v, "body"))
         "permissions" => load_grants(mut p, v)
         "storage_change" => p.host.receive_storage_change(j_str(v,"origin"),storage_change_value(j_at(v,"key")),storage_change_value(j_at(v,"old")),storage_change_value(j_at(v,"value")),j_str(v,"url"),j_bool(v,"notify",true))
         _ => {}

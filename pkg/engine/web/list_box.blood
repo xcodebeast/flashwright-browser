@@ -1,0 +1,83 @@
+/// Flashwright: the pointer in a list box, a `<select>` that shows its rows: a press selects, moving on
+/// selects more, and letting go tells the page.
+namespace web
+
+priv struct ListPress {
+    owner: base.NodeId = base.NO_NODE
+    /// Where a range with Shift or a drag starts. It stays after the press.
+    anchor: base.NodeId = base.NO_NODE
+    at: base.NodeId = base.NO_NODE
+    before: Vec<base.NodeId> = []
+}
+
+priv fn is_list_box(d: dom.Document, n: base.NodeId) -> bool {
+    n.is_some() && d.is_element(n, base.atom.SELECT) && (has_html(d, n, "multiple") || (web.bind.integer(ha(d, n, "size")) ?? 1) > 1)
+}
+
+/// The option or group label of list box `n` at a point of the viewport.
+priv fn row_at(mut h: Host, n: base.NodeId, x: f32, y: f32) -> base.NodeId {
+    let found = base.NO_NODE
+    let at = h.doc.at(n).first
+    while at.is_some() {
+        if html_tag(h.doc, at) is "option" | "optgroup" && inside_rect(mut h, at) is .Some(r) {
+            if x >= r.x && x < r.right() && y >= r.y && y < r.bottom() { found = at }
+            else if found.is_some() && !h.doc.is_inclusive_ancestor(found, at) { break }
+        }
+        at = h.doc.next_in(at, n)
+    }
+    found
+}
+
+priv fn chosen_rows(d: dom.Document, owner: base.NodeId) -> Vec<base.NodeId> {
+    let out = select_items(d, owner)
+    out.retain { o => option_marked(d, o) }
+    out
+}
+
+/// Select the rows between two options, and no others.
+priv fn choose_range(mut d: dom.Document, owner: base.NodeId, from: base.NodeId, to: base.NodeId) {
+    let all = select_items(d, owner)
+    let inside = false
+    for o in all {
+        let edge = o == from || o == to
+        option_mark(mut d, o, (inside || edge) && !option_disabled(d, o))
+        if edge && from != to { inside = !inside }
+    }
+    sync_choice(mut d, owner, false)
+}
+
+/// True when the press was on a row, which then is all it does.
+priv fn list_press(mut rt: js.Runtime, n: base.NodeId, p: Pointer) -> bool {
+    if html_tag(rt.host.doc, n) != "option" { return is_list_box(rt.host.doc, n) }
+    let owner = option_select(rt.host.doc, n)
+    if !is_list_box(rt.host.doc, owner) { return false }
+    let many = has_html(rt.host.doc, owner, "multiple")
+    let before = chosen_rows(rt.host.doc, owner)
+    let last = rt.host.events.input.list.anchor
+    let anchor = n
+    if many && p.shift && last.is_some() && connected(rt.host.doc, last) && option_select(rt.host.doc, last) == owner {
+        anchor = last
+        choose_range(mut rt.host.doc, owner, anchor, n)
+    } else if many && (p.ctrl || p.meta) {
+        option_mark(mut rt.host.doc, n, !before.contains(n))
+        sync_choice(mut rt.host.doc, owner, false)
+    } else { select_only(mut rt.host.doc, owner, n) }
+    rt.host.events.input.list = ListPress { owner, anchor, at: n, before }
+    true
+}
+
+/// The pointer moved over `n` with the button held.
+priv fn list_drag(mut rt: js.Runtime, n: base.NodeId) {
+    let ListPress { owner, anchor, at, .. } = rt.host.events.input.list.clone()
+    if n == at || html_tag(rt.host.doc, n) != "option" || option_disabled(rt.host.doc, n) || option_select(rt.host.doc, n) != owner { return }
+    rt.host.events.input.list.at = n
+    if has_html(rt.host.doc, owner, "multiple") { choose_range(mut rt.host.doc, owner, anchor, n) } else { select_only(mut rt.host.doc, owner, n) }
+}
+
+priv fn list_release(mut rt: js.Runtime) {
+    let owner = rt.host.events.input.list.owner
+    if owner.is_none() { return }
+    rt.host.events.input.list.owner = base.NO_NODE
+    let before = std.mem.take(mut rt.host.events.input.list.before)
+    if connected(rt.host.doc, owner) && chosen_rows(rt.host.doc, owner) != before { input_changed(mut rt, owner) }
+}

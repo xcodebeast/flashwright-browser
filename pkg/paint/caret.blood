@@ -1,0 +1,79 @@
+/// The line that shows where typing goes.
+namespace paint
+
+@derive(Copy)
+pub struct Caret {
+    /// A text node, an empty element that is being edited, or a field.
+    pub node: base.NodeId
+    /// For a text node a byte of `Tree.text`, for a field how many characters come before.
+    pub at: u32 = 0
+    pub color: base.Color
+}
+
+priv fn draw_caret(mut p: Painter, scale: f32, x: f32, y: f32, h: f32, color: base.Color) {
+    p.c.fill_rect(snap(rect(x, y, 1.0, h), scale), color)
+    p.cache.caret = .None
+}
+
+/// In a fragment of its text node with its corner at `x` and `y`.
+priv fn text_caret(mut p: Painter, v: View, fr: layout.Frag, x: f32, y: f32) {
+    let .Some(c) = p.cache.caret else { return }
+    if p.text_mask || c.node != v.tree.boxes[fr.box].node || c.at < fr.text_from || c.at > fr.text_to { return }
+    draw_caret(mut p, v.scale, x + caret_advance(v.tree.runs[fr.run], c.at - fr.text_from), y, fr.h, c.color)
+}
+
+/// Glyphs go from left to right, also in a run that reads the other way.
+priv fn caret_advance(run: fonts.Run, at: u32) -> f32 {
+    let x: f32 = 0.0
+    for g in run.glyphs { if (g.cluster < at) != run.rtl { x += g.advance } }
+    x
+}
+
+/// In the text of a field, drawn in `area` as `paint_control` does.
+priv fn field_caret(mut p: Painter, mut db: fonts.FontDb, v: View, ts: css.TextStyle, label: str, area: base.Rect, rows: bool, wrap: bool) {
+    let .Some(c) = p.cache.caret else { return }
+    let at: u64 = 0
+    let left = c.at
+    while at < label.len() && left > 0 { at += std.text.decode_char(label, at).len; left -= 1 }
+    let m = primary_metrics(mut db, ts)
+    let h = m.ascent.round() + m.descent.round()
+    if rows {
+        let place = editor_caret(mut db, ts, label, area.w, wrap, at)
+        let y = area.y + place.y + ((editor_line_height(ts, m) - h - m.line_gap.round()) * 0.5).floor()
+        draw_caret(mut p, v.scale, area.x + place.x, y, h, c.color)
+        return
+    }
+    let shown = shape_line(mut db, ts, layout.label_case(ts, label[..at])).width
+    let whole = shape_line(mut db, ts, layout.label_case(ts, label)).width
+    let rtl = ts.direction is .Rtl
+    let x = if ts.align is .Center { area.x + (area.w - whole) / 2.0 } else if rtl || ts.align is .Right { area.right() - whole } else { area.x }
+    // At the far end of a field there's still a pixel for it.
+    x = min2(x + if rtl { whole - shown } else { shown }, area.right() - 1.0)
+    draw_caret(mut p, v.scale, x, area.y + (area.h + m.ascent.round() - m.descent.round()) / 2.0 - m.ascent.round(), h, c.color)
+}
+
+/// Where the byte `at` of a `<textarea>`'s text is, on the rows `draw_editor` makes.
+priv fn editor_caret(mut db: fonts.FontDb, ts: css.TextStyle, text: str, width: f32, wrap: bool, at: u64) -> base.Point {
+    let height = editor_line_height(ts, primary_metrics(mut db, ts))
+    let top: f32 = 0.0
+    let before: u64 = 0
+    for line in text.split("\n") {
+        let run = shape_line(mut db, ts, line)
+        let ends: Vec<u64> = if wrap { editor_rows(line, run, width) } else { [line.len()] }
+        if at > before + line.len() {
+            top += height * ends.len().to_f32()
+            before += line.len() + 1
+            continue
+        }
+        let start: u64 = 0
+        for k in 0..ends.len() {
+            // Between two rows it's at the start of the second.
+            if before + ends[k] > at || k + 1 == ends.len() {
+                return base.Point { x: shape_line(mut db, ts, line[start..at - before]).width, y: top }
+            }
+            top += height
+            start = ends[k]
+        }
+    }
+    base.Point { x: 0.0, y: top }
+}

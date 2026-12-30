@@ -21,6 +21,12 @@ priv struct Registration {
     claimed: bool = false
     removed: bool = false
     skip: bool = false
+    /// Names this version among those other pages of the context know: shared_state.blood.
+    stamp: str = ""
+    preload: bool = false
+    preload_value: str = "true"
+    /// Its page went before it was active. The next one goes on from here.
+    unfinished: bool = false
 }
 pub struct ServiceState {
     priv caches: Vec<ObjectCache> = []
@@ -57,12 +63,28 @@ priv fn service_reset(mut state: ServiceState) {
     state.fetches.clear()
     for r in mut state.registrations {
         r.promises.clear()
-        if r.removed || r.phase != "activated" { r.phase = "redundant"; r.source = "" }
+        // Flashwright: a registration goes on without the page that asked for it.
+        if r.removed || r.phase == "redundant" { r.phase = "redundant"; r.source = "" }
+        else if r.phase != "activated" { r.unfinished = true; if r.phase != "checking" { r.phase = "installing" } }
         r.doc = NO_SLOT
         r.worker = NO_SLOT
         r.owner = NO_SLOT
         r.claimed = false
         r.incoming = []
+    }
+}
+/// Go on with the workers that a navigation interrupted, from the document that's there now when it is of
+/// their origin, or else by themselves.
+pub fn Host.finish_services(mut h: Host) {
+    for i in 0..h.services.registrations.len() {
+        if !h.services.registrations[i].unfinished { continue }
+        let reg = i.to_u32()
+        let checking = h.services.registrations[i].phase == "checking"
+        if !service_boot(mut h, reg) { continue }
+        h.services.registrations[i].unfinished = false
+        let worker = h.services.registrations[i].doc
+        h.services.registrations[i].owner = if h.o.scripts && !h.view.opaque_origin && fetch_origin(h.doc.url) == h.services.registrations[i].origin { h.at } else { worker }
+        if checking { service_ask(mut h, reg) } else { service_post(mut h, worker, ServiceJob { reg, op: 2 }) }
     }
 }
 priv fn service_current(h: Host) -> u32 {
@@ -202,7 +224,7 @@ pub fn Host.wake_service(mut h: Host, reg:u32) -> bool {
 }
 /// Whether a worker's registration outlives the page.
 pub fn Host.service_lasts(h: Host, reg:u32) -> bool {
-    reg < h.services.registrations.len() && h.services.registrations[reg].phase == "activated" && !h.services.registrations[reg].removed
+    reg < h.services.registrations.len() && h.services.registrations[reg].phase != "redundant" && !h.services.registrations[reg].removed
 }
 
 pub fn ServiceWorkerContainer_register(mut rt: js.Runtime, url:str, opts:js.Value) -> js.Value fails { js.Throw } {
@@ -278,7 +300,8 @@ priv fn service_boot(mut h: Host, reg:u32) -> bool {
     // Give auto-attached debuggers a chance to configure a *new*
     // service worker before installation. Restarts during fetch must
     // enqueue startup ahead of the request they will handle.
-    let paused = h.platform.pause_workers && h.services.registrations[reg].phase == "checking"
+    let waits = h.services.registrations[reg].phase == "checking"
+    let paused = h.platform.pause_workers && waits && !h.services.registrations[reg].unfinished
     h.platform.workers.push(WorkerInfo {service:reg,serial:h.platform.next_worker,paused,started:true,fetched:!paused,doc,owner,endpoint:NO_SLOT,url:url.clone(),policy_origin:origin.clone(),origin:move origin,name:"",shared:false,module,
         credentials:.SameOrigin,extended:false,source:.Some(move source)})
     h.services.registrations[reg].doc = doc
@@ -291,7 +314,7 @@ priv fn service_boot(mut h: Host, reg:u32) -> bool {
     h.platform.realm.worker_ix = ix
     h.platform.realm.epoch = now()
     h.enter(owner)
-    if !paused { service_post(mut h,doc,ServiceJob {reg,op:0}) }
+    if !paused && !(waits && h.services.registrations[reg].unfinished) { service_post(mut h,doc,ServiceJob {reg,op:0}) }
     true
 }
 
@@ -303,6 +326,7 @@ priv fn service_script(mut rt: js.Runtime, reg:u32, move ev:net.Event) {
             let mime = mime_essence(header(head,"content-type"))
             let allowed = header(head,"service-worker-allowed")
             let base_url = rt.host.services.registrations[reg].url.clone()
+            if head.status is 301 | 302 | 303 | 307 | 308 { service_error(mut rt,reg,"The script resource is behind a redirect, which is disallowed.",true); return }
             if head.status < 200 || head.status >= 300 { service_reject(mut rt,reg,"Worker script unavailable"); return }
             let .Ok(limit) = try std.url.resolve(base_url,if allowed == "" { "./" } else { base.own(allowed) }) else {
                 service_error(mut rt,reg,"Invalid Service-Worker-Allowed header",true)
@@ -364,19 +388,23 @@ pub fn ServiceWorkerRegistration_waiting(mut rt: js.Runtime, this:Handle) -> js.
 pub fn ServiceWorkerRegistration_unregister(mut rt:js.Runtime, this:Handle) -> js.Value {
     let reg = reg_handle(rt,this)
     if rt.host.services.registrations[reg].removed || rt.host.services.registrations[reg].phase == "redundant" { return js.FALSE }
+    service_remove(mut rt.host,reg)
+    js.TRUE
+}
+priv fn service_remove(mut h: Host, reg:u32) {
     // Remove the scope immediately. An active worker still serves the
     // documents it controls, but cannot claim or control a new document.
-    rt.host.services.registrations[reg].removed = true
-    if !(rt.host.services.registrations[reg].phase is "activated" | "checking") {
-        rt.host.services.registrations[reg].phase = "redundant"
-        rt.host.services.registrations[reg].source = ""
+    h.services.registrations[reg].removed = true
+    if h.services.registrations[reg].phase == "activated" { share_worker_gone(mut h,reg) }
+    if !(h.services.registrations[reg].phase is "activated" | "checking") {
+        h.services.registrations[reg].phase = "redundant"
+        h.services.registrations[reg].source = ""
     }
-    for controlled in rt.host.services.control.values_view() {
-        if controlled == reg { return js.TRUE }
+    for controlled in h.services.control.values_view() {
+        if controlled == reg { return }
     }
-    let ix = rt.host.services.registrations[reg].worker
-    retire_worker(mut rt.host,ix)
-    js.TRUE
+    let ix = h.services.registrations[reg].worker
+    retire_worker(mut h,ix)
 }
 pub fn ServiceWorkerRegistration_update(mut rt:js.Runtime, this:Handle) -> js.Value fails { js.Throw } {
     let reg = reg_handle(rt,this)
@@ -414,21 +442,25 @@ pub fn Clients_claim(mut rt:js.Runtime) -> js.Value fails { js.Throw } {
         fail dom_error(mut rt,"InvalidStateError","Worker is not active")
     }
     rt.host.services.registrations[reg].claimed = true
-    if rt.host.services.registrations[reg].phase == "activated" { service_clients(mut rt.host,reg) }
+    if rt.host.services.registrations[reg].phase == "activated" { service_clients(mut rt.host,reg); share_worker(mut rt.host,reg) }
     js.UNDEFINED
 }
 
 priv fn service_clients(mut h:Host, reg:u32) {
+    let back = h.at
     for doc in 0u32..h.documents() {
-        if doc == h.at || h.parked[doc].view.retired || h.parked[doc].view.opaque_origin { continue }
-        if scope_match(h,h.parked[doc].doc.url,true) == reg {
+        if doc == h.services.registrations[reg].doc { continue }
+        h.enter(doc)
+        if h.view.retired || h.view.opaque_origin { continue }
+        if scope_match(h,h.doc.url,true) == reg {
             service_post(mut h,doc,ServiceJob {reg,op:5})
-        } else if h.services.registrations[reg].owner == doc && fetch_origin(h.parked[doc].doc.url) == h.services.registrations[reg].origin {
+        } else if h.services.registrations[reg].owner == doc && fetch_origin(h.doc.url) == h.services.registrations[reg].origin {
             // A page outside the scope still owns the worker wrapper.
             // Report the transition without resolving ready or claiming it.
             service_post(mut h,doc,ServiceJob {reg,op:12})
         }
     }
+    h.enter(back)
 }
 priv fn service_notice(mut rt:js.Runtime, reg:u32, op:u32) {
     let doc = rt.host.services.registrations[reg].doc
@@ -512,7 +544,9 @@ priv fn lifetime_end(mut rt:js.Runtime, h:Handle, failed:bool) {
             }
         }
         rt.host.services.registrations[reg].phase = "activated"
+        rt.host.services.registrations[reg].stamp = "${std.perf.now_ns()}"
         service_clients(mut rt.host,reg)
+        share_worker(mut rt.host,reg)
     }
 }
 priv fn service_run(mut rt:js.Runtime, id:u32) fails { js.Throw } {

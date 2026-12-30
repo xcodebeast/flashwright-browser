@@ -84,6 +84,7 @@ priv fn model_aborted(mut rt:js.Runtime,signal:js.Value) {
 
 /// A call is always by the registration's identity, never just its name.
 pub fn model_invoke(mut rt:js.Runtime,id:str,input:str) -> js.Value fails { js.Throw } {
+    if id.starts_with("form-") { return form_invoke(mut rt,id,input)? }
     let i = rt.host.platform.realm.model_tools.find_index({ x => x.info.id == id }) ?? fail rt.type_error("Unknown tool")
     let f = rt.rooted(rt.host.platform.realm.model_tools[i].execute)
     let arg = rt.read_json(input)?
@@ -108,7 +109,8 @@ priv fn model_form_input(d:dom.Document,form:base.NodeId) -> str {
             if name != "" && name.len() <= 256 && !d.has_attr(n,base.atom.DISABLED) && !(kind is "submit" | "button" | "reset" | "file" | "hidden") {
                 let key = std.json.encode<str>(base.own(name))
                 let t = if kind == "number" { "number" } else if kind == "checkbox" { "boolean" } else { "string" }
-                fields.push("$key:{\"type\":\"$t\"}")
+                let field = "$key:{\"type\":\"$t\"${field_schema(d,n,kind)}}"
+                if !fields.contains(field) { fields.push(move field) }
                 if d.has_attr(n,base.atom.REQUIRED) { required.push(key) }
             }
         }
@@ -176,10 +178,22 @@ priv fn model_encode(mut rt:js.Runtime,v:js.Value) -> js.Value fails { js.Throw 
     rt.realm = 0
     defer { rt.realm = back; sync_world(mut rt) }
     if v.is_undefined() { return rt.str("undefined") }
+    // Flashwright: text comes back as it is, in Chromium too.
+    if v.is_string() { return v }
     rt.write_json(v)?
 }
 
+priv const MODEL_RESPOND:u32 = 2
+
 priv fn model_reply(mut rt:js.Runtime,op:u32,base:u32,argc:u32) -> bool {
+    if op == MODEL_RESPOND {
+        let a = js.Args {base,argc}
+        let form = base.NodeId { ix: rt.hidden(rt.callee(a),2).as_int().to_u32() }
+        let v = rt.arg(a,0)
+        tool_respond(mut rt,form,v)
+        rt.ret = js.UNDEFINED
+        return true
+    }
     if op == 0 {
         let v = rt.arg(js.Args {base,argc},0)
         if (try model_encode(mut rt,v)) is .Ok(encoded) {
@@ -189,6 +203,14 @@ priv fn model_reply(mut rt:js.Runtime,op:u32,base:u32,argc:u32) -> bool {
     }
     let err = rt.type_error("Tool execution failed")
     rt.threw(err.v)
+}
+
+priv fn model_natives(mut rt:js.Runtime) -> u32 {
+    if rt.host.platform.realm.model_module == NO_SLOT {
+        let slot = rt.add_mod(js.NativeMod {f:model_reply})
+        rt.host.platform.realm.model_module = slot
+    }
+    rt.host.platform.realm.model_module
 }
 
 pub fn ModelContext_execute_tool(mut rt:js.Runtime,tool:js.Value,input:js.Value) -> js.Value fails { js.Throw } {
@@ -202,12 +224,11 @@ pub fn ModelContext_execute_tool(mut rt:js.Runtime,tool:js.Value,input:js.Value)
     let result = try model_invoke(mut rt,key,text)
     rt.realm = back
     sync_world(mut rt)
-    let .Ok(p) = result else { fail rt.type_error("Tool execution failed") }
-    if rt.host.platform.realm.model_module == NO_SLOT {
-        let slot = rt.add_mod(js.NativeMod {f:model_reply})
-        rt.host.platform.realm.model_module = slot
+    let p = match result {
+        .Ok(p) => p
+        .Err(js.Throw { v }) => { if key.starts_with("form-") { fail js.Throw { v } }; fail rt.type_error("Tool execution failed") }
     }
-    let m = rt.host.platform.realm.model_module
+    let m = model_natives(mut rt)
     let ok = rt.new_native(m,0,"",1)
     let no = rt.new_native(m,1,"",1)
     rt.then(p,ok,no)

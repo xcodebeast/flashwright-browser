@@ -1,0 +1,69 @@
+/// When the pages of a context share their HTTP cache, and where: see cache_shared.blood of the network
+/// code. It begins when a second page of the context goes somewhere, or when the client asks for it.
+namespace app
+
+priv struct HttpShare {
+    /// The folder now, or nothing while every page has its own cache.
+    dir: str = ""
+    /// Folders so far. A cleared cache gets another one, so a page that is late writes nowhere.
+    serial: u64 = 0
+    /// The page that went somewhere since the cache was last cleared, while it's the only one.
+    first: str = ""
+    /// The client wants what pages leave behind when they close, too: `Storage.setHttpCacheSharing`.
+    always: bool = false
+}
+
+priv fn share_folder(f: Front) -> str { "${f.cfg.user_data_dir}/Shared HTTP Cache" }
+
+priv fn cache_frame(dir: str, fresh: bool) -> str { "{\"op\":\"cache\",\"dir\":${q(dir)},\"fresh\":$fresh}" }
+
+priv fn http_tell(mut f: Front, ctx: u64, fresh: bool) needs { std.sys.Poll, Sys } {
+    let msg = cache_frame(f.contexts[ctx].http.dir, fresh)
+    for i in 0..f.targets.len() {
+        if f.targets[i].live && f.targets[i].host.is_none() && f.targets[i].ctx == f.contexts[ctx].id { control(mut f, i, msg) }
+    }
+}
+
+priv fn http_folder(mut f: Front, ctx: u64) needs { std.sys.Host } {
+    if f.cfg.user_data_dir == "" { return }
+    let root = share_folder(f)
+    if !f.http_begun {
+        // Of a browser that was killed.
+        let _ = try std.sys.Fs.remove_tree(root)
+        f.http_begun = true
+    }
+    f.contexts[ctx].http.serial += 1
+    let dir = "$root/${f.contexts[ctx].id}-${f.contexts[ctx].http.serial}"
+    if (try std.sys.Fs.make_dir_all(dir)).is_ok() { f.contexts[ctx].http.dir = move dir }
+}
+
+/// Before a page starts to load an address.
+priv fn http_goes(mut f: Front, ctx: u64, t: u64) needs { std.sys.Host, std.sys.Poll, Sys } {
+    if f.contexts[ctx].http.dir != "" { return }
+    let id = f.targets[host_of(f, t)].id.clone()
+    if f.contexts[ctx].http.first == "" { f.contexts[ctx].http.first = move id; return }
+    if f.contexts[ctx].http.first == id { return }
+    http_folder(mut f, ctx)
+    if f.contexts[ctx].http.dir != "" { http_tell(mut f, ctx, false) }
+}
+
+/// A page clears the cache, which is the context's.
+priv fn http_cleared(mut f: Front, ctx: u64) needs { std.sys.Host, std.sys.Poll, Sys } {
+    f.contexts[ctx].http.first = ""
+    let old = std.mem.take(mut f.contexts[ctx].http.dir)
+    if f.contexts[ctx].http.always { http_folder(mut f, ctx) }
+    http_tell(mut f, ctx, true)
+    if old != "" { let _ = try std.sys.Fs.remove_tree(old) }
+}
+
+priv fn http_always(mut f: Front, ctx: u64, on: bool) needs { std.sys.Host, std.sys.Poll, Sys } {
+    f.contexts[ctx].http.always = on
+    if !on || f.contexts[ctx].http.dir != "" { return }
+    http_folder(mut f, ctx)
+    if f.contexts[ctx].http.dir != "" { http_tell(mut f, ctx, false) }
+}
+
+priv fn http_dropped(mut f: Front, ctx: u64) needs { std.sys.Host } {
+    let old = std.mem.take(mut f.contexts[ctx].http.dir)
+    if old != "" { let _ = try std.sys.Fs.remove_tree(old) }
+}

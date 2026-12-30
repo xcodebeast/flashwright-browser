@@ -1,0 +1,66 @@
+/// Flashwright: a service worker may answer with a redirect. Whatever asked goes on to where it points, and the
+/// worker is asked again for that. The document of a tab isn't here: its loader follows each hop itself.
+namespace web
+
+priv const MAX_WORKER_HOPS: u32 = 20
+
+/// Whether this answer sends the request `raw` elsewhere. It's on its way then, or has failed.
+priv fn service_moved(mut h: Host, raw: u64, answer: SavedResponse) -> bool {
+    if !(answer.status is 301 | 302 | 303 | 307 | 308) { return false }
+    let at = answer.fields.find_index({ x => std.text.eq_ignore_ascii_case(x.name, "location") }) ?? return false
+    let .Some(asked) = h.services.fetches.get_view(raw) else { return false }
+    if answer.fields[at].value.is_empty() || asked.external || asked.req.redirect == .Manual { return false }
+    let doc = if h.loads.get_view(raw) is .Some(load) { load.doc } else { return false }
+    let .Some(f) = h.services.fetches.remove(raw) else { return false }
+    let id = net.ReqId { raw }
+    let now = h.io.now_ms()
+    if !(h.io.tap.mode is .Off) { h.io.tap.notes.push(.Start { id, req: f.req.clone(), held: false, at: now }) }
+    if f.req.redirect == .Error {
+        h.service_emit(.Failed { id, kind: .TooManyRedirects, message: "the service worker redirected, which the request forbids" })
+        return true
+    }
+    let .Some(next) = moved_request(f.req, answer.status, answer.fields[at].value) else {
+        h.service_emit(.Failed { id, kind: .TooManyRedirects, message: "the service worker redirected too often, or to an address that can't be opened" })
+        return true
+    }
+    if !(h.io.tap.mode is .Off) {
+        h.io.tap.notes.push(.Hop { id, head: net.Head { status: answer.status, status_text: answer.text.clone(), url: strip_fragment(f.req.url)
+            headers: answer.fields.clone(), redirected: f.req.chain.hops > 0, protocol: "serviceworker" } })
+    }
+    let reg = f.reg
+    if next.dest is .Frame {
+        // The document to come belongs to the worker of its own address, if there is one.
+        reg = scope_match(h, next.url, true)
+        if reg != NO_SLOT && (h.services.registrations[reg].phase != "activated" || !service_boot(mut h, reg)) { reg = NO_SLOT }
+        if reg == NO_SLOT { let _ = h.services.control.remove(doc) } else { h.services.control.insert(doc, reg) }
+    }
+    if reg == NO_SLOT { h.io.resume_request(id, move next); return true }
+    h.services.fetches.insert(raw, ServiceFetch { req: move next, reg })
+    let home = h.services.registrations[reg].doc
+    service_post(mut h, home, ServiceJob { reg, op: 6, request: raw, client: doc })
+    true
+}
+
+/// The request for the next hop, by the rules of `Io.job_redirect`.
+priv fn moved_request(was: net.Request, status: u16, location: str) -> Option<net.Request> {
+    let from = (try std.url.parse(was.url)).ok()?
+    let to = (try from.resolve(location)).ok()?
+    let next = was.clone()
+    next.chain.hops += 1
+    if next.chain.hops > MAX_WORKER_HOPS || !(to.scheme is "http" | "https") || !to.userinfo.is_empty() { return .None }
+    next.url = to.text.clone()
+    if !next.url.contains("#") && from.fragment is .Some(part) { next.url.push("#$part") }
+    if status == 303 && !(was.method is "GET" | "HEAD") || status is 301 | 302 && was.method == "POST" {
+        next.method = "GET"
+        next.body = []
+        next.chain.dropped_body = true
+        next.headers.retain({ x => !(lower(x.name) is "content-type" | "content-encoding" | "content-language" | "content-location") })
+    }
+    let old = fetch_origin(was.url)
+    if fetch_origin(next.url) != old {
+        next.cookies = .None
+        next.headers.retain({ x => !(lower(x.name) is "authorization" | "cookie") })
+        if was.referrer != "" && fetch_origin(was.referrer) != old { next.chain.tainted = true }
+    }
+    .Some(move next)
+}

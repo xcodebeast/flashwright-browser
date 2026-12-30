@@ -2,7 +2,7 @@
 namespace app
 
 /// What we say we are. Puppeteer and Playwright read the version for features they may use.
-pub const CDP_PRODUCT: str = "Chrome/151.0.0.0"
+pub const CDP_PRODUCT: str = "Chrome/159.0.0.0"
 
 /// The engine's own `User-Agent`: `net.DEFAULT_USER_AGENT`, which this package can name.
 priv const CDP_AGENT: str = net.DEFAULT_USER_AGENT
@@ -97,6 +97,9 @@ priv fn start_target(mut f:Front, ctx:str, url:str, opener:str, addon:AddonStart
     }
     if !f.addons.is_empty() { addon_config(mut f,t) }
     send_databases(mut f, c, t)
+    send_shared(mut f, c, t)
+    if url.starts_with("http") { http_goes(mut f, c, t) }
+    if f.contexts[c].http.dir != "" { control(mut f, t, cache_frame(f.contexts[c].http.dir, false)) }
     announce(mut f, t)
     if f.cfg.auto_inspect && inspected == "" && addon.id == "" && !sole {
         let _ = open_inspector(mut f,t.to_u32())
@@ -188,6 +191,7 @@ priv fn page_crashed(mut f: Front, t: u64) needs { std.sys.Host, std.sys.ProcSys
 
 priv fn dispose_context(mut f: Front, id: str) needs { std.sys.Host, std.sys.ProcSys, Sys } {
     for t in 0..f.targets.len() { if f.targets[t].live && f.targets[t].ctx == id { close_target(mut f, t.to_u32()) } }
+    if find_context(f, id) is .Some(c) { http_dropped(mut f, c) }
     f.contexts.retain { c => c.id != id }
     if shared_driver(f) is .Some(d) { f.drivers[d].contexts.retain { c => c != id } }
 }
@@ -218,6 +222,7 @@ priv fn page_control(mut f: Front, t: u64, body: [u8]) needs { std.sys.Host, std
             share_cookies(mut f, ctx)
         }
         "database" => share_database(mut f, ctx, t, v)
+        "share" => share_state(mut f, ctx, t, v)
         "storage_change" => {
             let origin = j_str(v,"origin")
             if origin.is_empty() || origin == "null" { return }
@@ -340,6 +345,8 @@ priv fn client_message(mut f: Front, peer: u64, move body: Vec<u8>) needs { std.
         let t = f.sessions[s].target.to_u64()
         if f.targets[t].crashed {
             if method == "Page.close" { reply(mut f, peer, id, sid, .Ok("{}")); close_target(mut f, t.to_u32()) }
+            else if method == "Inspector.enable" { tell(mut f, s, "Inspector.targetCrashed", "{}"); reply(mut f, peer, id, sid, .Ok("{}")) }
+            else if f.sessions[s].late { f.sessions[s].asked.push(id) }
             else { reply(mut f, peer, id, sid, .Err(cdp_fail("Target crashed"))) }
             return
         }
@@ -356,6 +363,10 @@ priv fn client_message(mut f: Front, peer: u64, move body: Vec<u8>) needs { std.
             }
         }
         f.sessions[s].asked.push(id)
+        // Flashwright: the pages of a context share one HTTP cache.
+        if method is "Page.navigate" | "Network.clearBrowserCache" && find_context(f, f.targets[t].ctx) is .Some(c) {
+            if method == "Page.navigate" { http_goes(mut f, c, t) } else { http_cleared(mut f, c) }
+        }
         to_page(mut f, t, FRAME_CDP, s, body)
         return
     }
