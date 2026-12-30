@@ -2,10 +2,10 @@
 // node quick.mjs OUT FLASHWRIGHT_CHECKOUT PROBE [--only REGEX] [--dsf N] [--mobile]
 // The pages: those of cases.mjs after their scripts ran, with their styles written into the page, and the small ones of snippets.mjs.
 // Web fonts, pictures and the focus are left out, so Chromium renders the same page without them. Results go to OUT/quick, for crop.mjs too.
+import { fork } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
-import { Worker } from 'node:worker_threads';
 import snippets from './snippets.mjs';
 const flag = (n, d) => { const i = process.argv.indexOf('--' + n); return i < 0 ? d : process.argv[i + 1]; };
 const [out, flashwright, probe] = process.argv.slice(2, 5).map(p => resolve(p));
@@ -35,9 +35,11 @@ await browser?.close();
 // Pictures at a device scale are large: one at a time then.
 const at = dsf < 2 ? [0, 1] : [0];
 const lines = await Promise.all(at.map(k => new Promise((done, failed) => {
-  const worker = new Worker(new URL('./compare.mjs', import.meta.url), { workerData: { list: list.filter((_, i) => i % at.length === k).map(({ html, ...p }) => p), k, dir, refs, out, probe, dsf, mobile } });
+  // Large pictures go back to the system as soon as they're let go of.
+  const worker = fork(new URL('./compare.mjs', import.meta.url), { execArgv: ['--expose-gc'], env: { ...process.env, MALLOC_MMAP_THRESHOLD_: '131072' } });
+  worker.send({ list: list.filter((_, i) => i % at.length === k).map(({ html, ...p }) => p), k, dir, refs, out, probe, dsf, mobile });
   worker.on('message', done);
-  worker.on('error', failed);
+  worker.on('exit', code => code && failed(new Error('compare.mjs stopped')));
 })));
 const found = new Map(lines.flat().map(l => [l.name, l]));
 for (const p of list) if (!found.get(p.name).good || process.argv.includes('--all')) console.log(found.get(p.name).text);
