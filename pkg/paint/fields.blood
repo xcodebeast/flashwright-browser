@@ -38,16 +38,17 @@ priv fn editor_rows(text: str, run: fonts.Run, width: f32) -> Vec<u64> {
     ends
 }
 
-priv fn editor_line_height(ts: css.TextStyle, m: fonts.Metrics) -> f32 {
+priv fn editor_line_height(db: fonts.FontDb, ts: css.TextStyle, m: fonts.Metrics) -> f32 {
     max2(1.0, match ts.line_height {
-        .Normal => m.ascent.round() + m.descent.round() + m.line_gap.round(), .Px(v) => v, .Number(v) => v*ts.size
+        .Normal => fonts.whole(m.ascent) + fonts.whole(m.descent) + fonts.whole(m.line_gap), .Px(v) => v, .Number(v) => v*ts.size
     })
 }
 
 /// A textarea's contents, before padding. A final newline in the value
 /// gives the caret an empty row, even though there is nothing to paint.
 pub fn editor_size(mut db: fonts.FontDb, ts: css.TextStyle, text: str, width: f32, wrap: bool) -> base.Size {
-    let height = editor_line_height(ts, primary_metrics(mut db,ts))
+    let m = primary_metrics(mut db,ts)
+    let height = editor_line_height(db, ts, m)
     let rows: u64 = 0
     let widest: f32 = 0.0
     for line in text.split("\n") {
@@ -60,29 +61,37 @@ pub fn editor_size(mut db: fonts.FontDb, ts: css.TextStyle, text: str, width: f3
     base.Size { w: widest, h: rows.to_f32() * height }
 }
 
-priv fn draw_editor(mut p: Painter, mut db: fonts.FontDb, ts: css.TextStyle, text: str, area: base.Rect, color: base.Color, wrap: bool) {
+priv fn draw_editor(mut p: Painter, mut db: fonts.FontDb, v: View, ts: css.TextStyle, text: str, area: base.Rect, color: base.Color, wrap: bool, mark: Option<FieldMark>) {
     let m = primary_metrics(mut db,ts)
-    let normal = m.ascent.round() + m.descent.round() + m.line_gap.round()
-    let height = editor_line_height(ts, m)
-    let baseline = m.ascent.round() + ((height-normal)*0.5).floor()
+    let height = editor_line_height(db, ts, m)
+    let letters = fonts.whole(m.ascent) + fonts.whole(m.descent)
+    let baseline = fonts.whole(m.ascent) + ((height-letters)*0.5).floor()
     let top = area.y
+    let at: u64 = 0
     for line in text.lines() {
         let run = shape_line(mut db,ts,line)
         let ends: Vec<u64> = if wrap { editor_rows(line, run, area.w) } else { [line.len()] }
         let start: u64 = 0
         for end in ends {
-            if top >= area.bottom() { return }
-            paint_label(mut p,mut db,ts,line[start..end],area,top+baseline,color,false)
+            if top >= p.cull.bottom() { return }
+            if top + height > p.cull.y {
+                field_line(mut p,mut db,v,ts,line[start..end],at+start,end==line.len(),area,top,height,top+baseline,color,mark)
+            }
             top += height
             start = end
         }
+        at += line.len()+1
+    }
+    // The row behind the last line break has no text, but can have the caret.
+    if mark is .Some(k) && k.from == k.to && k.from == text.len() && (text.is_empty() || text.ends_with("\n")) {
+        field_line(mut p,mut db,v,ts,"",k.from,true,area,top,height,top+baseline,color,mark)
     }
 }
 
 /// The byte of a `<textarea>`'s text at a point of the area it's drawn in, on the rows `draw_editor` makes.
 pub fn editor_place(mut db: fonts.FontDb, ts: css.TextStyle, text: str, width: f32, wrap: bool, x: f32, y: f32) -> u64 {
     let m = primary_metrics(mut db,ts)
-    let height = editor_line_height(ts, m)
+    let height = editor_line_height(db, ts, m)
     let top: f32 = 0.0
     let base: u64 = 0
     for line in text.split("\n") {
@@ -137,7 +146,7 @@ priv fn date_label(kind: str, value: str) -> Option<str> {
         out.push(", ")
     }
     let at: u64 = if both { 11 } else { 0 }
-    let clock = "--:-- --"
+    let clock = "--:--\u{202f}--"
     if s.len() >= at+5 && s.byte(at+2) == ':' {
         let hour = std.num.parse_u64(s[at..at+2]) ?? 24
         let min = std.num.parse_u64(s[at+3..at+5]) ?? 60
@@ -145,51 +154,60 @@ priv fn date_label(kind: str, value: str) -> Option<str> {
             let h = (hour+11)%12+1
             let prefix = if h < 10 { "0" } else { "" }
             let period = if hour < 12 { "AM" } else { "PM" }
-            clock = "${prefix}$h${s[at+2..]} $period"
+            clock = "${prefix}$h${s[at+2..]}\u{202f}$period"
         }
     }
     out.push(clock)
     .Some(move out)
 }
 
-priv fn picker_icon(mut p: Painter, area: base.Rect, em: f32, time: bool, color: base.Color) {
-    let size = min2(em*0.8,min2(area.w,area.h))
-    if size < 4.0 { return }
-    let x = area.right()-size-2.0
-    let y = area.y+(area.h-size)/2.0
-    let w = max2(1.0,size*0.09)
-    let box = rounded(rect(x,y,size,size),if time { size/2.0 } else { w })
-    fill_ring(mut p,box,shrink(box,even_edges(w)),color,true)
-    if time {
-        let hand = raster.Path.new()
-        hand.move_to(x+size*0.5,y+size*0.2)
-        hand.line_to(x+size*0.5,y+size*0.5)
-        hand.line_to(x+size*0.7,y+size*0.65)
-        p.c.stroke(hand,raster.Stroke { width:w },.Solid(color),.SrcOver)
-    } else {
-        p.c.fill_rect(rect(x,y+w,size,w*1.5),color)
-        for offset in [0.2f32,0.7f32] { p.c.fill_rect(rect(x+size*offset,y-w,w,2.0*w),color) }
-    }
+priv const CALENDAR: str = "M20 3h-1V1h-2v2H7V1H5v2H4c-1.1 0-2 .9-2 2v16c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm0 18H4V8h16v13z"
+priv const CLOCK: str = "M11.99 2C6.47 2 2 6.48 2 12s4.47 10 9.99 10C17.52 22 22 17.52 22 12S17.52 2 11.99 2zM12 20c-4.42 0-8-3.58-8-8s3.58-8 8-8 8 3.58 8 8-3.58 8-8 8zM12.5 7H11v6l5.25 3.15.75-1.23-4.5-2.67z"
+
+/// The icon in a date or time field, drawn on a grid of 24 units, as large as fits.
+priv fn picker_icon(mut p: Painter, whole: base.Rect, scale: f32, time: bool, dark: bool) {
+    // Like any background picture it's whole pixels wide and high. The calendar's is 16 by 15.
+    let r = snap(whole,scale)
+    let w = if time { min2(r.w,r.h) } else { std.f32.round(min2(r.w,r.h*16.0/15.0)*scale)/scale }
+    let h = if time { w } else { std.f32.round(w*15.0/16.0*scale)/scale }
+    let k = min2(w,h)/24.0
+    if !(k > 0.0) { return }
+    save(mut p)
+    concat(mut p,translate(r.x+(w-h)/2.0,r.y).mul(scaling(k,k)))
+    p.c.fill(raster.parse_svg_path(if time { CLOCK } else { CALENDAR }),.NonZero,.Solid(if dark { base.WHITE } else { base.BLACK }),.SrcOver)
+    restore(mut p)
 }
 
 /// Calendar and time inputs have independently editable fields. Keep
 /// their 1px inline padding on either side of literal separators without
 /// introducing extra characters in the label or the PDF text layer.
+/// Each field and each separator is a box of its own, in whole 64ths of a pixel.
 priv fn space_segments(mut run: fonts.Run, label: str) {
+    let from: u64 = 0
     for i in 0..run.glyphs.len() {
         let j = run.glyphs[i].cluster.to_u64()
         if j >= label.len() { continue }
-        let ch = label.byte(j)
+        // The narrow space before AM and PM counts as one too.
+        let ch = if label.byte(j) >= 128 { ' ' } else { label.byte(j) }
         if !(ch == '/' || ch == ':' || ch == ',' || ch == ' ') { continue }
-        if i > 0 && !(ch == ' ' && j > 0 && label.byte(j-1) == ',') {
-            run.glyphs[i-1].advance += 1.0
-            run.width += 1.0
+        // "Week " in front of the first field is a separator, too.
+        if i > 0 && !(ch == ' ' && j > 0 && (label.byte(j-1) == ',' || label.starts_with("Week ") && j == 4)) {
+            end_segment(mut run,from,i-1)
+            from = i
         }
         if ch != ',' {
-            run.glyphs[i].advance += 1.0
-            run.width += 1.0
+            end_segment(mut run,from,i)
+            from = i+1
         }
     }
+}
+
+priv fn end_segment(mut run: fonts.Run, from: u64, last: u64) {
+    let w: f32 = 0.0
+    for i in from..last+1 { w += run.glyphs[i].advance }
+    let more = up64(w)-w+1.0
+    run.glyphs[last].advance += more
+    run.width += more
 }
 
 /// Elide the middle, keeping the suffix visible. Try lengths by binary

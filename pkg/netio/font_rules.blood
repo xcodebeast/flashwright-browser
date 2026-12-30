@@ -1,0 +1,109 @@
+/// Flashwright: reads the family rules out of fontconfig files, tag by tag.
+namespace net
+
+@derive(Copy, Eq)
+priv enum RulePart { Outside, Head, Test, Edit }
+
+priv struct RuleReader {
+    rule: base.FontRule = base.FontRule {}
+    part: RulePart = .Outside
+    alias: bool = false
+    binding: base.FontBinding = .Weak
+    /// Whether the rule changes requests, not fonts.
+    usable: bool = false
+    without: bool = false
+    language: bool = false
+}
+
+/// `text` is what stands before the tag.
+priv fn read_font_tag(mut r: RuleReader, tag: str, text: str, mut out: Vec<base.FontRule>) {
+    let end = std.text.find_byte_from(tag, 1, { b => !((b >= 'a' && b <= 'z') || b == '_') }) ?? tag.len()
+    let name = net.own(tag[..end])
+    if name == "match" || name == "alias" {
+        r = RuleReader { part: .Head, alias: name == "alias", binding: font_binding(tag) }
+        r.usable = r.alias || attribute(tag, "target", "pattern") == "pattern"
+        return
+    }
+    if r.part is .Outside || !r.usable { return }
+    match name {
+        "test" => {
+            r.part = .Test
+            r.rule.tests.push(base.FontTest {
+                property: attribute(tag, "name", ""), ignore_blanks: attribute(tag, "ignore-blanks", "") == "true"
+                qual: match attribute(tag, "qual", "") { "all" => .All, "first" => .First, "not_first" => .NotFirst, _ => .Any }
+                compare: match attribute(tag, "compare", "eq") {
+                    "eq" => .Is, "not_eq" => .IsNot, "contains" => .Has, "not_contains" => .HasNot, _ => .Never
+                }
+            })
+        }
+        "edit" => {
+            r.part = .Edit
+            r.rule.edits.push(base.FontEdit {
+                property: attribute(tag, "name", ""), binding: font_binding(tag)
+                place: match attribute(tag, "mode", "") {
+                    "assign_replace" => .Replace, "prepend" => .Prepend, "prepend_first" => .PrependFirst, "append" => .Append
+                    "append_last" => .AppendLast, "delete" => .Delete, "delete_all" => .DeleteAll, _ => .Assign
+                }
+            })
+        }
+        "prefer" | "accept" | "default" => if r.alias {
+            r.part = .Edit
+            let place: base.FontPlace = if name == "prefer" { .Prepend } else if name == "accept" { .Append } else { .AppendLast }
+            r.rule.edits.push(base.FontEdit { property: "family", place, binding: r.binding })
+        }
+        "/test" | "/edit" | "/prefer" | "/accept" | "/default" => r.part = .Head
+        "minus" => r.without = true
+        "/minus" => {
+            r.without = false
+            if r.part is .Test && !r.rule.tests.is_empty() { r.rule.tests[r.rule.tests.len() - 1].without = true }
+        }
+        "langset" => r.language = true
+        "/langset" => r.language = false
+        "/family" if r.alias => {
+            if r.part is .Head {
+                r.rule.tests.push(base.FontTest { property: "family", ignore_blanks: true })
+                put_term(mut r, text, false, .Test)
+            } else { put_term(mut r, text, false, r.part) }
+        }
+        // What a set is taken from is the property itself.
+        "/name" if !r.without => put_term(mut r, text, true, r.part)
+        "/string" | "/const" | "/int" | "/double" | "/bool" => put_term(mut r, text, false, r.part)
+        "/match" | "/alias" => {
+            let done = std.mem.replace(mut r, RuleReader {})
+            if !done.rule.edits.is_empty() { out.push(move done.rule) }
+        }
+        _ => {}
+    }
+}
+
+priv fn put_term(mut r: RuleReader, text: str, property: bool, part: RulePart) {
+    let term = base.FontTerm { text: net.lower(text.trim().replace("&amp;", "&")), property, language: r.language }
+    if part is .Test && !r.rule.tests.is_empty() { r.rule.tests[r.rule.tests.len() - 1].terms.push(move term) }
+    else if part is .Edit && !r.rule.edits.is_empty() { r.rule.edits[r.rule.edits.len() - 1].terms.push(move term) }
+}
+
+priv fn font_binding(tag: str) -> base.FontBinding {
+    match attribute(tag, "binding", "") { "strong" => .Strong, "same" => .Same, _ => .Weak }
+}
+
+priv fn attribute(tag: str, name: str, missing: str) -> str {
+    let from: u64 = 0
+    while std.text.find_sub_in(tag, from, tag.len(), name) is .Some(i) {
+        from = i + name.len()
+        if i == 0 || !std.text.is_ascii_space(tag.byte(i - 1)) { continue }
+        let at = std.text.skip_bytes(tag, from, { b => std.text.is_ascii_space(b) || b == '=' })
+        if at >= tag.len() || at == from { continue }
+        let quote = tag.byte(at)
+        if quote != '"' && quote != '\'' { continue }
+        let end = std.text.find_byte_in(tag, at + 1, tag.len(), quote)
+        return if end > at && end <= tag.len() { net.own(tag[at + 1..end]) } else { net.own(missing) }
+    }
+    net.own(missing)
+}
+
+/// The font files of this machine and the rules for them, for tools that render without the I/O thread.
+pub fn font_setup() -> (Vec<FontFile>, Vec<base.FontRule>) needs { std.sys.Env, std.sys.Fs } {
+    let watch = Watch {}
+    let files = list_fonts(host_paths(Config {}),mut watch)
+    (move files, move watch.rules)
+}

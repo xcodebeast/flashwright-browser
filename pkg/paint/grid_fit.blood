@@ -224,12 +224,50 @@ priv fn small_cjk(info: fonts.FaceInfo) -> bool {
     false
 }
 
-/// Sample even an unhinted outline on the grayscale raster lattice. On
-/// bars advancing in steps of 1/64px Chrome shows all 65 X coverages but
-/// just five Y coverages, with ties going down in device coordinates.
-priv fn sample_outline(mut q: raster.Path, size: f32) {
+/// Hinters place points on 64ths of a pixel, and those between two controls on the one nearer to zero. Back from ems
+/// they are only near those, which decides ties in the rasterizer.
+priv fn whole_64ths(mut q: raster.Path, size: f32) {
     for p in mut q.pts {
-        p.x = fp(p.x*size)/size
-        p.y = std.f32.ceil(fp(p.y*size)*4.0-0.5)*0.25/size
+        p.x = std.f32.trunc(std.f32.round(p.x*size*128.0)/2.0)/64.0
+        p.y = std.f32.trunc(std.f32.round(p.y*size*128.0)/2.0)/64.0
     }
+}
+
+/// The same for an outline that wasn't fitted. A point that TrueType leaves out, in the middle between two controls,
+/// is in the middle of where those went.
+priv fn whole_plain(mut q: raster.Path, size: f32) {
+    let was = q.pts.clone()
+    for p in mut q.pts {
+        p.x = std.f32.round(p.x*size*64.0)/64.0
+        p.y = std.f32.round(p.y*size*64.0)/64.0
+    }
+    let at: u64 = 0
+    let start: u64 = 0
+    let first: Option<u64> = .None
+    let last: Option<u64> = .None
+    for v in q.verbs {
+        match v {
+            .Move => { start = at; at += 1; first = .None; last = .None }
+            .Quad => {
+                if last is .Some(k) { between_controls(mut q,was,k,at-1,at) }
+                if first.is_none() && at == start+1 { first = .Some(at) }
+                last = .Some(at)
+                at += 2
+            }
+            .Close => {
+                if first is .Some(f) && last is .Some(k) && at > start+1 && was[at-1] == was[start] {
+                    between_controls(mut q,was,k,start,f)
+                    between_controls(mut q,was,k,at-1,f)
+                }
+            }
+            .Line => { at += 1; last = .None }
+            .Cubic => { at += 3; last = .None }
+        }
+    }
+}
+
+priv fn between_controls(mut q: raster.Path, was: Vec<base.Point>, a: u64, m: u64, b: u64) {
+    let near = 0.000001
+    if abs1((was[a].x+was[b].x)*0.5-was[m].x) > near || abs1((was[a].y+was[b].y)*0.5-was[m].y) > near { return }
+    q.pts[m] = base.Point { x: std.f32.trunc((q.pts[a].x+q.pts[b].x)*32.0)/64.0, y: std.f32.trunc((q.pts[a].y+q.pts[b].y)*32.0)/64.0 }
 }

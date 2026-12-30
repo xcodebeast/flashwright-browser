@@ -59,8 +59,8 @@ priv fn paint_border(mut p: Painter, scale: f32, sides: [css.BorderSide; 4], sha
         fill_ring(mut p, shrink(shape, rest), shrink(shape, e), one.color, true)
         return
     }
-    if count == 4 && same_color && same_style && is_round(shape) && one.style is .Dashed | .Dotted && e.t == e.r && e.t == e.b && e.t == e.l {
-        stroke_dashes(mut p, shape, e.t, one)
+    if count == 4 && same_color && same_style && is_round(shrink(shape, e)) && one.style is .Dashed | .Dotted && e.t == e.r && e.t == e.b && e.t == e.l {
+        stroke_dashes(mut p, shape, e.t, one, scale)
         return
     }
     let alike = count == 4 && same_color && same_style && e.t == e.r && e.t == e.b && e.t == e.l
@@ -171,17 +171,28 @@ priv fn side_rect(r: base.Rect, e: base.Edges, i: u64) -> base.Rect {
     }
 }
 
+/// Whether one of the two corners of side `i` is round.
+priv fn arcs(b: RBox, i: u64) -> bool { b.rx[i] > 0.0 && b.ry[i] > 0.0 || b.rx[(i + 1) % 4] > 0.0 && b.ry[(i + 1) % 4] > 0.0 }
+
 priv fn paint_side(mut p: Painter, scale: f32, side: css.BorderSide, shape: RBox, e: base.Edges, i: u64, before: bool, after: bool, alike: bool) {
     let w = edge(e, i)
     let r = shape.r
     if !sees(p, side_rect(r, e, i)) && !is_round(shape) { return }
+    if is_round(shape) && !arcs(shrink(shape, e), i) {
+        // Between square inner corners a side is straight, and the outside of the box cuts it.
+        save(mut p)
+        p.c.clip_path(path(shape), .NonZero)
+        paint_side(mut p, scale, side, plain(r), e, i, before, after, alike)
+        restore(mut p)
+        return
+    }
     if is_round(shape) {
         // Clip to this side's wedge and paint whole rings through it.
         let most = min2(r.w / max2(e.l + e.r, 0.01), r.h / max2(e.t + e.b, 0.01))
         save(mut p)
         p.c.clip_path(side_shape(r, e, i, min2(most, 1_000.0)), .NonZero)
         match side.style {
-            .Dashed | .Dotted => stroke_dashes(mut p, shape, w, side)
+            .Dashed | .Dotted => stroke_dashes(mut p, shape, w, side, scale)
             .Double => {
                 let third = map_edges(e, 1.0 / 3.0, scale)
                 fill_ring(mut p, shape, shrink(shape, third), side.color, false)
@@ -324,21 +335,40 @@ priv fn square_dots(mut p: Painter, r: base.Rect, across: bool, color: base.Colo
     p.c.fill(q, .NonZero, .Solid(color), .SrcOver)
 }
 
-/// Dashes or dots along the middle of a rounded border.
-priv fn stroke_dashes(mut p: Painter, shape: RBox, w: f32, side: css.BorderSide) {
+/// Dash and gap that Chrome uses for a line of `len`, or nothing where there's only room for a whole one.
+priv fn dash_pattern(len: f32, size: (f32, f32), dotted: bool, closed: bool) -> Option<(f32, f32)> {
+    if len <= size.0 * 2.0 { return .None }
+    let two = 2.0 * size.0 + size.1 + (if closed { size.1 } else { 0.0 })
+    if len <= two { return .Some((size.0 * len / two, size.1 * len / two)) }
+    .Some((size.0, if dotted { size.1 } else { best_gap(len, size.0, size.1, closed) }))
+}
+
+/// Dashes or dots along the middle of a rounded border. Dashes are wider than the border, which cuts them off:
+/// that way its edge looks the same everywhere.
+priv fn stroke_dashes(mut p: Painter, shape: RBox, w: f32, side: css.BorderSide, scale: f32) {
     let mid = shrink(shape, even_edges(w / 2.0))
     if mid.r.is_empty() { return }
-    let len = round_length(mid)
+    let len = std.f32.floor(round_length(mid) * scale) / scale
     let dotted = side.style is .Dotted
-    let size = dash_sizes(w, dotted, 1.0)
-    let gap = best_gap(len, size.0, size.1, true)
-    let round = dotted && w > 3.0
-    let st = raster.Stroke {
-        width: w, cap: if round { .Round } else { .Butt }
-        dash: if round { [0.0, size.0 + gap] } else { [size.0, gap] }
+    let round = dotted && w * scale > 3.0
+    let size = dash_sizes(w, dotted, scale)
+    let line = path(mid)
+    if round {
+        let gap = if len < 2.0 * w { w } else { best_gap(len, w, w, true) }
+        let step = gap + w - 0.01 / scale
+        p.c.stroke(line, raster.Stroke { width: w, cap: .Round, dash: if step > 0.05 && len / step < 100_000.0 { [0.0, step] } else { [] } }, .Solid(side.color), .SrcOver)
+        return
     }
-    if !(size.0 + gap > 0.05) || len / (size.0 + gap) > 100_000.0 { st.dash = [] }
-    p.c.stroke(path(mid), st, .Solid(side.color), .SrcOver)
+    let st = raster.Stroke { width: w * 2.2, dash: [] }
+    if dash_pattern(len, size, dotted, true) is .Some(d) && d.0 + d.1 > 0.05 && len / (d.0 + d.1) < 100_000.0 { st.dash = [d.0, d.1] }
+    let ring = raster.Path.new()
+    add_to(shape, mut ring, false)
+    let inner = shrink(shape, even_edges(w))
+    if !inner.r.is_empty() { add_to(inner, mut ring, true) }
+    save(mut p)
+    p.c.clip_path(ring, .NonZero)
+    p.c.stroke(line, st, .Solid(side.color), .SrcOver)
+    restore(mut p)
 }
 
 /// Circumference of a rounded box: straight runs plus quarter ellipses.
@@ -354,18 +384,6 @@ priv fn round_length(b: RBox) -> f32 {
         }
     }
     len
-}
-
-priv fn paint_outline(mut p: Painter, v: View, b: u32) {
-    if p.text_mask { return }
-    let k = v.tree.boxes[b].kind
-    if k is .Viewport | .Text | .Inline | .Marker { return }
-    if v.tree.boxes[b].node.is_none() && v.tree.boxes[b].pseudo is .None { return }
-    let s = style(v, b)
-    if !has_outline(s) || !visible(text_style(v, b)) { return }
-    let whole = border_box(v, b)
-    let r = snap(whole, v.scale)
-    outline_box(mut p, v.scale, s, radii(v.css, s, whole, r))
 }
 
 priv fn outline_box(mut p: Painter, scale: f32, s: css.ComputedStyle, shape: RBox) {
@@ -387,6 +405,12 @@ priv fn paint_outer_shadows(mut p: Painter, s: css.ComputedStyle, shape: RBox, f
     let covered = filled && s.background.a == 255 && !is_round(shape) && (s.bg_layers.len() == 0 || s.bg_layers[s.bg_layers.len() - 1].clip is .BorderBox)
     if !covered {
         save(mut p)
+        // Flashwright: the clip gets a pixel for each of the page's, so keep it to where the shadows are.
+        let reach = shape.r
+        for sh in s.box_shadows { if !sh.inset { reach = reach.union(grow(spread(shape, sh.spread).r.offset(sh.dx, sh.dy), sh.blur * 2.0 + 2.0)) } }
+        reach = reach.intersect(p.cull)
+        if reach.is_empty() { restore(mut p); return }
+        clip_rect(mut p, ltrb(std.f32.floor(reach.x), std.f32.floor(reach.y), std.f32.ceil(reach.right()), std.f32.ceil(reach.bottom())))
         let hole = raster.Path.new()
         hole.rect(grow(p.cull, 2.0).union(grow(shape.r, 2.0)))
         add_to(shape, mut hole, true)

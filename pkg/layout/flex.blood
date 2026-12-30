@@ -18,6 +18,8 @@ pub struct FlexItem {
     pub end:f32
     pub frozen:bool = false
     pub violation:f32 = 0.0
+    /// Its part of the free space that the items after it leave.
+    pub part:f32 = 0.0
     pub until:u64 = 0
     pub size:f32 = 0.0
     pub ascent:f32 = 0.0
@@ -30,21 +32,38 @@ priv fn row_axis(d:css.FlexDirection) -> bool { d is .Row | .RowReverse }
 
 /// Offset before the first item, additional space between items. Distributed values
 /// have safe fallbacks when there is no space to distribute.
-priv fn distribute(a:css.Align, extra:f32, count:u64, reverse:bool) -> (f32,f32) {
-    let n = fmax(count.to_f32(),1.0)
+priv fn distribute(a:css.Align, extra:f32, count:u64, reverse:bool) -> (f32,Shares) {
+    let n = if count == 0 { 1 } else { count }
+    let room = fmax(extra,0.0)
     match a {
-        .SpaceBetween if count > 1 && extra > 0.0 => (0.0,extra / (n - 1.0))
-        .SpaceAround => (fmax(extra,0.0) / (2.0 * n),fmax(extra,0.0) / n)
-        .SpaceEvenly => {
-            let space = fmax(extra,0.0) / (n + 1.0)
-            (space,space)
-        }
-        .Center => (half(extra),0.0)
-        .FlexEnd => (extra,0.0)
-        .Right | .End | .SelfEnd | .LastBaseline => (if reverse { 0.0 } else { extra },0.0)
-        .Left | .Start | .SelfStart => (if reverse { extra } else { 0.0 },0.0)
-        _ => (0.0,0.0)
+        .SpaceBetween if count > 1 && extra > 0.0 => (0.0,shares(room,n - 1))
+        .SpaceAround => (shares(room,2 * n).base,shares(room,n))
+        .SpaceEvenly => (shares(room,n + 1).base,shares(room,n + 1))
+        .Center => (half(extra),shares(0.0,1))
+        .FlexEnd => (extra,shares(0.0,1))
+        .Right | .End | .SelfEnd | .LastBaseline => (if reverse { 0.0 } else { extra },shares(0.0,1))
+        .Left | .Start | .SelfStart => (if reverse { extra } else { 0.0 },shares(0.0,1))
+        _ => (0.0,shares(0.0,1))
     }
+}
+
+/// A length in equal parts of whole 64ths of a pixel, as Chrome has them: the 64ths left over
+/// go to parts spread evenly among the others.
+struct Shares { base:f32, rest:i64, parts:i64, x:i64 = 0, y:i64, left:i64 }
+
+priv fn shares(length:f32,count:u64) -> Shares {
+    let parts = if count == 0 { 1i64 } else { count.to_i64() }
+    let n = (length * 64.0 + 0.01).floor().to_i64()
+    Shares { base:(n / parts).to_f32() / 64.0,rest:n % parts,parts,y:parts,left:parts }
+}
+
+fn Shares.take(mut s:Shares) -> f32 {
+    if s.left == 0 { return 0.0 }
+    s.left -= 1
+    s.x += s.rest * 2
+    if s.x < s.y { return s.base }
+    s.y += s.parts * 2
+    s.base + 1.0 / 64.0
 }
 
 priv fn self_align(a:css.Align, parent:css.Align) -> css.Align {
@@ -247,7 +266,7 @@ priv fn flex_item(mut c:Ctx,p:u32,b:u32,w:f32,h:f32,row:bool,rev:bool,flip:bool)
             // The zero cyclic contribution of a percentage width or max-width applies
             // while measuring the container, not once its width is definite.
             // Recover the natural suggestion, then clamp to the resolved max.
-            let resolved_max = replaced && !w.is_nan() && if dim_pct(c.ls[i].width) { c.w[b].sign != YIELDS } else { dim_pct(c.ls[i].max_width) }
+            let resolved_max = replaced && !w.is_nan() && if dim_pct(c.ls[i].width) { c.w[b].sign != YIELDS && c.w[b].sign != EDITS } else { dim_pct(c.ls[i].max_width) }
             let auto_min = (if contained { 0.0 } else if resolved_max { size.1 } else { size.0 }) + bp
             let ht = c.height_of(b,c.ls[i].height,h)
             let natural = if replaced && c.w[b].nat.ratio > 0.0 && (ratio <= 0.0 || c.ls[i].aspect_auto) { c.w[b].nat.ratio } else { 0.0 }
@@ -464,15 +483,20 @@ priv fn flexible(mut c:Ctx,from:u64,to:u64,room:f32) {
             left -= a.basis
             let factor = if grow { c.st(a.b).grow } else { c.st(a.b).shrink }
             sum += factor
-            scaled += if grow { factor } else { factor * a.inner }
+            let weight = if grow { factor } else { factor * a.inner }
+            scaled += weight
+            c.flex[j].part = if scaled > 0.0 { weight / scaled } else { 0.0 }
         }
-        if sum < 1.0 && (initial * sum).abs() < left.abs() { left = initial * sum }
+        if sum < 1.0 && (initial * sum).abs() < left.abs() { left = (initial * sum * 64.0).trunc() / 64.0 }
         let total:f32 = 0.0
-        for j in from..to {
+        // Each takes its part of what the ones after it left, in whole 64ths of a pixel.
+        for back in from..to {
+            let j = from + to - 1 - back
             let a = c.flex[j]
             if a.frozen { continue }
-            let factor = if grow { c.st(a.b).grow } else { c.st(a.b).shrink * a.inner }
-            let v = if scaled > 0.0 { a.basis + left * factor / scaled } else { a.basis }
+            let more = if a.part >= 1.0 { left } else { (left * a.part * 64.0).round() / 64.0 }
+            left -= more
+            let v = a.basis + more
             let target = within(v,a.limits)
             c.flex[j].target = target
             c.flex[j].violation = target - v
@@ -681,6 +705,8 @@ pub fn Ctx.layout_flex(mut c:Ctx,b:u32,w:f32,h:f32,ph:f32,lo:f32,hi:f32) -> f32 
     let content = c.ls[s].align_content
     let dist = distribute(fitting(content,c.ls[s].safe & SAFE_ALIGN_CONTENT != 0,extra),extra,lines,cross_reverse)
     let line_at = if wrap { dist.0 } else { 0.0 }
+    let between = dist.1
+    let taller = shares(if stretches(content) { fmax(extra,0.0) } else { 0.0 },lines)
     let x0 = c.left_edge(b)
     let y0 = c.top_edge(b)
     let baseline = std.f32.NAN
@@ -688,7 +714,7 @@ pub fn Ctx.layout_flex(mut c:Ctx,b:u32,w:f32,h:f32,ph:f32,lo:f32,hi:f32) -> f32 
     j = start
     while j < end {
         let line = c.flex[j]
-        let size = if !wrap { cross } else if stretches(content) && extra > 0.0 { line.size + extra / lines.to_f32() } else { line.size }
+        let size = if !wrap { cross } else { line.size + taller.take() }
         let free = main - (line.until - j - 1).to_f32() * gap
         let autos:u32 = 0
         for i in j..line.until {
@@ -697,16 +723,17 @@ pub fn Ctx.layout_flex(mut c:Ctx,b:u32,w:f32,h:f32,ph:f32,lo:f32,hi:f32) -> f32 
             if flex_auto(c,a.b,row,false) { autos += 1 }
             if flex_auto(c,a.b,row,true) { autos += 1 }
         }
-        let share = if autos > 0 && free > 0.0 { free / autos.to_f32() } else { 0.0 }
-        let room = free - share * autos.to_f32()
+        let margins = shares(if autos > 0 { fmax(free,0.0) } else { 0.0 },autos.to_u64())
+        let room = if autos > 0 && free > 0.0 { 0.0 } else { free }
         let justify = fitting(c.ls[s].justify_content,c.ls[s].safe & SAFE_JUSTIFY_CONTENT != 0,room)
         let d = distribute(justify,room,line.until - j,if justify is .Left | .Right { rev } else { main_reverse })
         let pos = d.0
+        let space_after = d.1
         for i in j..line.until {
             let a = c.flex[i]
             let x = a.b
             pos += a.before
-            if flex_auto(c,x,row,rev) { pos += share }
+            if flex_auto(c,x,row,rev) { pos += margins.take() }
             let stretch = can_stretch(c,a,row)
             let space = size - a.start - a.end
             if stretch { a.cross = if row { within(space,c.height_limits(x,ph)) } else { c.clamp_w(x,space,w,space) } }
@@ -761,10 +788,10 @@ pub fn Ctx.layout_flex(mut c:Ctx,b:u32,w:f32,h:f32,ph:f32,lo:f32,hi:f32) -> f32 
                     aligned = participates
                 }
             }
-            pos += a.target + a.after + gap + d.1
-            if flex_auto(c,x,row,!rev) { pos += share }
+            pos += a.target + a.after + gap + space_after.take()
+            if flex_auto(c,x,row,!rev) { pos += margins.take() }
         }
-        line_at += size + cg + dist.1
+        line_at += size + cg + between.take()
         j = line.until
     }
     c.flex.truncate(start)
@@ -780,8 +807,8 @@ pub fn Ctx.layout_flex(mut c:Ctx,b:u32,w:f32,h:f32,ph:f32,lo:f32,hi:f32) -> f32 
                 let z = anchor(self_align(c.st(at).align_self,c.ls[s].align_items),flip)
                 c.w[at].ex = if row { a } else { z }
                 c.w[at].ey = if row { z } else { a }
-                c.w[at].sx = x0 + c.w[at].ex.to_f32() * w * 0.5
-                c.w[at].sy = y0 + c.w[at].ey.to_f32() * height * 0.5
+                c.w[at].sx = x0 + edge_at(w,c.w[at].ex)
+                c.w[at].sy = y0 + edge_at(height,c.w[at].ey)
             }
             at = c.t.boxes[at].next
         }

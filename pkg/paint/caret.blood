@@ -15,11 +15,31 @@ priv fn draw_caret(mut p: Painter, scale: f32, x: f32, y: f32, h: f32, color: ba
     p.cache.caret = .None
 }
 
-/// In a fragment of its text node with its corner at `x` and `y`.
-priv fn text_caret(mut p: Painter, v: View, fr: layout.Frag, x: f32, y: f32) {
+/// Chromium keeps the whole bar inside its line, at a whole pixel of the block it's in.
+priv fn caret_left(x: f32, low: f32, high: f32) -> f32 {
+    let from = std.f32.ceil(low)
+    let to = std.f32.floor(high - 1.0)
+    if from >= to { to } else { std.f32.floor(clamp3(x - 0.5, from, to) + 0.5) }
+}
+
+/// The same for a line that goes from `left` to `right` in a block `width` wide.
+priv fn caret_in_line(ts: css.TextStyle, x: f32, left: f32, right: f32, width: f32) -> f32 {
+    let ends = ts.align is .Right || ts.align is .End && !(ts.direction is .Rtl) || ts.direction is .Rtl && ts.align is .Start | .Justify
+    if ends { caret_left(x, min2(0.0, left), right) } else { caret_left(x, left, max2(width, right)) }
+}
+
+/// In a fragment of its text node with its corner at `x` and `y`, on a line of `block`.
+priv fn text_caret(mut p: Painter, v: View, fr: layout.Frag, l: u32, block: u32, x: f32, y: f32) {
     let .Some(c) = p.cache.caret else { return }
     if p.text_mask || c.node != v.tree.boxes[fr.box].node || c.at < fr.text_from || c.at > fr.text_to { return }
-    draw_caret(mut p, v.scale, x + caret_advance(v.tree.runs[fr.run], c.at - fr.text_from), y, fr.h, c.color)
+    let at = x + caret_advance(v.tree.runs[fr.run], c.at - fr.text_from)
+    let ts = text_style(v, block)
+    if ts.writing_mode is .HorizontalTb {
+        let line = v.tree.lines[l]
+        let left = x - fr.x
+        at = left + caret_in_line(ts, at - left, line.x, line.x + line.w, v.tree.boxes[block].w)
+    }
+    draw_caret(mut p, v.scale, at, y, fr.h, c.color)
 }
 
 /// Glyphs go from left to right, also in a run that reads the other way.
@@ -29,32 +49,119 @@ priv fn caret_advance(run: fonts.Run, at: u32) -> f32 {
     x
 }
 
-/// In the text of a field, drawn in `area` as `paint_control` does.
-priv fn field_caret(mut p: Painter, mut db: fonts.FontDb, v: View, ts: css.TextStyle, label: str, area: base.Rect, rows: bool, wrap: bool) {
-    let .Some(c) = p.cache.caret else { return }
+/// Flashwright: the selected text of the field that has the focus, in characters.
+@derive(Copy)
+pub struct FieldRange { pub node: base.NodeId, pub from: u32, pub to: u32 }
+
+/// What to draw over and under the text of a field. Bytes of it; a caret has nothing between them.
+@derive(Copy)
+priv struct FieldMark { from: u64, to: u64, caret: base.Color = base.TRANSPARENT, ink: base.Color = base.BLACK, paper: base.Color = base.TRANSPARENT }
+
+priv fn field_mark(p: Painter, v: View, n: base.NodeId, text: str, color: base.Color) -> Option<FieldMark> {
+    if p.cache.caret is .Some(c) && c.node == n {
+        let at = char_byte(text, c.at)
+        return .Some(FieldMark { from: at, to: at, caret: c.color })
+    }
+    if p.cache.field_range is .Some(r) && r.node == n {
+        let (ink, paper) = selection_colors(v.doc, v.css, n, color)
+        return .Some(FieldMark { from: char_byte(text, r.from), to: char_byte(text, r.to), ink, paper })
+    }
+    .None
+}
+
+priv fn char_byte(text: str, chars: u32) -> u64 {
     let at: u64 = 0
-    let left = c.at
-    while at < label.len() && left > 0 { at += std.text.decode_char(label, at).len; left -= 1 }
-    let m = primary_metrics(mut db, ts)
-    let h = m.ascent.round() + m.descent.round()
-    if rows {
-        let place = editor_caret(mut db, ts, label, area.w, wrap, at)
-        let y = area.y + place.y + ((editor_line_height(ts, m) - h - m.line_gap.round()) * 0.5).floor()
-        draw_caret(mut p, v.scale, area.x + place.x, y, h, c.color)
+    let left = chars
+    while at < text.len() && left > 0 { at += std.text.decode_char(text, at).len; left -= 1 }
+    at
+}
+
+/// A line of a field's text, shaped, and where it starts.
+priv struct Laid { spans: Vec<fonts.LabelSpan>, runs: Vec<fonts.Run>, x: f32, w: f32 }
+
+priv fn lay_label(mut db: fonts.FontDb, ts: css.TextStyle, line: str, area: base.Rect, button: bool) -> Laid {
+    let rtl = ts.direction is .Rtl
+    let spans = db.label_spans(fonts.Query { families:ts.families.clone(),weight:ts.weight,
+        stretch:ts.stretch,slant:ts.slant },ts.lang,line,rtl)
+    let opts = fonts.ShapeOptions { size:layout.face_size(ts.size),rtl,letter_spacing:ts.letter_spacing,
+        word_spacing:ts.word_spacing,lang:ts.lang.clone() }
+    let w:f32 = 0.0
+    let runs:Vec<fonts.Run> = Vec.with_capacity(spans.len())
+    for span in spans {
+        opts.rtl = span.rtl
+        let run = db.shape(line[span.start..span.end],span.face,opts)
+        w += run.width
+        runs.push(move run)
+    }
+    let x = if button || ts.align is .Center { area.x+(area.w-w)/2.0 }
+        else if rtl || ts.align is .Right { area.right()-w } else { area.x }
+    Laid { spans:move spans,runs:move runs,x,w }
+}
+
+/// Where the character at a byte of the line begins.
+priv fn Laid.spot(l: Laid, byte: u64) -> f32 {
+    let x = l.x
+    for i in 0..l.runs.len() {
+        let span = l.spans[i]
+        let run: view fonts.Run = l.runs[i]
+        if byte >= span.start && byte < span.end {
+            for g in run.glyphs {
+                let before = g.cluster.to_u64() + span.start < byte
+                if run.rtl != before { x += g.advance }
+            }
+            return x
+        }
+        x += run.width
+    }
+    if l.runs.len() == 1 && l.runs[0].rtl { l.x } else { x }
+}
+
+/// One line of a field, with its caret or its selected part. `at` is where the line starts in the field's
+/// text, `last` tells the line a break ends from a wrapped one, and `top` and `high` are the line's.
+priv fn field_line(mut p: Painter, mut db: fonts.FontDb, v: View, ts: css.TextStyle, line: str, at: u64, last: bool, area: base.Rect,
+                   top: f32, high: f32, baseline: f32, color: base.Color, mark: Option<FieldMark>) {
+    if !line.is_empty() { paint_label(mut p, mut db, ts, line, area, baseline, color, false) }
+    let .Some(m) = mark else { return }
+    let end = at + line.len()
+    if m.from == m.to {
+        if m.from < at || m.from > end || m.from == end && !last { return }
+        let laid = lay_label(mut db, ts, line, area, false)
+        let left = laid.x - area.x
+        let x = caret_in_line(ts, laid.spot(m.from - at) - area.x, left, left + laid.w, area.w)
+        let font = primary_metrics(mut db, ts)
+        let up = fonts.whole(font.ascent)
+        draw_caret(mut p, v.scale, area.x + x, baseline - up, up + fonts.whole(font.descent), m.caret)
         return
     }
-    let shown = shape_line(mut db, ts, layout.label_case(ts, label[..at])).width
-    let whole = shape_line(mut db, ts, layout.label_case(ts, label)).width
-    let rtl = ts.direction is .Rtl
-    let x = if ts.align is .Center { area.x + (area.w - whole) / 2.0 } else if rtl || ts.align is .Right { area.right() - whole } else { area.x }
-    // At the far end of a field there's still a pixel for it.
-    x = min2(x + if rtl { whole - shown } else { shown }, area.right() - 1.0)
-    draw_caret(mut p, v.scale, x, area.y + (area.h + m.ascent.round() - m.descent.round()) / 2.0 - m.ascent.round(), h, c.color)
+    if line.is_empty() || m.to <= at || m.from >= end { return }
+    let laid = lay_label(mut db, ts, line, area, false)
+    let a = laid.spot(std.num.max(m.from, at) - at)
+    let z = laid.spot(std.num.min(m.to, end) - at)
+    let part = rect(min2(a, z), top, (z - a).abs(), high)
+    if m.paper.a != 0 { p.c.fill_rect(snap(part, v.scale), m.paper) }
+    save(mut p)
+    clip_rect(mut p, part)
+    paint_label(mut p, mut db, ts, line, area, baseline, m.ink, false)
+    restore(mut p)
+}
+
+/// How far along the text of a one-line field a caret is, and how wide the text is.
+pub fn field_reach(mut db: fonts.FontDb, ts: css.TextStyle, text: str, at: u64) -> (f32, f32) {
+    let laid = lay_label(mut db, ts, text, rect(0.0, 0.0, 0.0, 0.0), false)
+    (laid.spot(at) - laid.x, laid.w)
+}
+
+/// The top and the height of the letters on the row a caret is in, from the top of a `<textarea>`'s text.
+pub fn editor_reach(mut db: fonts.FontDb, ts: css.TextStyle, text: str, width: f32, wrap: bool, at: u64) -> (f32, f32) {
+    let m = primary_metrics(mut db, ts)
+    let letters = fonts.whole(m.ascent) + fonts.whole(m.descent)
+    let row = editor_caret(mut db, ts, text, width, wrap, at).y
+    (row + ((editor_line_height(db, ts, m) - letters) * 0.5).floor(), letters)
 }
 
 /// Where the byte `at` of a `<textarea>`'s text is, on the rows `draw_editor` makes.
 priv fn editor_caret(mut db: fonts.FontDb, ts: css.TextStyle, text: str, width: f32, wrap: bool, at: u64) -> base.Point {
-    let height = editor_line_height(ts, primary_metrics(mut db, ts))
+    let height = row_height(mut db, ts)
     let top: f32 = 0.0
     let before: u64 = 0
     for line in text.split("\n") {
@@ -76,4 +183,9 @@ priv fn editor_caret(mut db: fonts.FontDb, ts: css.TextStyle, text: str, width: 
         }
     }
     base.Point { x: 0.0, y: top }
+}
+
+priv fn row_height(mut db: fonts.FontDb, ts: css.TextStyle) -> f32 {
+    let m = primary_metrics(mut db, ts)
+    editor_line_height(db, ts, m)
 }
