@@ -1,16 +1,25 @@
-/* Flashwright: the short way to read plain textures of bytes, which most are: two dimensions, no sRGB, no comparison, all lanes from the same
- * level. Texels stay 16-bit numbers, a byte times 128, until they are filtered. Lanes are 0 1 | 2 3 in the first half, 4 5 | 6 7 in the second. */
+/* Flashwright: the short way to read plain textures of bytes and shadow maps, which most are: two dimensions, all lanes from the same level. Texels stay 16-bit numbers, a byte times 128, until they are filtered. Lanes are 0 1 | 2 3 in the first half, 4 5 | 6 7 in the second. */
 #pragma once
 #if defined(__x86_64__)
 typedef struct { __m256i a, b; } Bytes16;
 INL __m256i mixed(__m256i a, __m256i b, __m256i f) { return _mm256_add_epi16(a, _mm256_mulhrs_epi16(_mm256_sub_epi16(b, a), f)); }
 /* From 0 to 1, as 15 bits. */
 INL __m256i weight(vf f) { return (__m256i)vimin(vtoi(f * vset(32768)), viset(32767)); }
+/* sRGB bytes as light: two pieces, off by less than a tenth of a byte's step. Alpha stays. */
+INL __m256i light(__m256i x) {
+#define K(v) _mm256_set1_epi16(v)
+#define STEP(r, c) _mm256_add_epi16(_mm256_mulhrs_epi16(r, x), K(c))
+    __m256i dark = _mm256_mulhrs_epi16(x, K(2536)), r = STEP(STEP(STEP(STEP(K(-3636), 16927), 18696), 886), 36);
+    return _mm256_blend_epi16(_mm256_blendv_epi8(dark, r, _mm256_cmpgt_epi16(x, K(10 * 128))), x, 0x88);
+#undef STEP
+#undef K
+}
 #define EVERY(a, b, c, d) _mm256_setr_epi8(a, a + 1, a, a + 1, b, b + 1, b, b + 1, c, c + 1, c, c + 1, d, d + 1, d, d + 1, a, a + 1, a, a + 1, b, b + 1, b, b + 1, c, c + 1, c, c + 1, d, d + 1, d, d + 1)
-INL __m256i half_taps(__m256i a, __m256i b, __m256i fx, __m256i fy) { /* Rows `a` and `b`, two texels side by side for each of four lanes. */
+INL __m256i half_taps(__m256i a, __m256i b, __m256i fx, __m256i fy, bool srgb) { /* Rows `a` and `b`, two texels side by side for each of four lanes. */
     __m256i z = _mm256_setzero_si256();
 #define WIDE(k, v) _mm256_srli_epi16(_mm256_unpack##k##_epi8(z, v), 1)
-    __m256i lo = mixed(WIDE(lo, a), WIDE(lo, b), _mm256_shuffle_epi8(fy, EVERY(0, 0, 0, 0))), hi = mixed(WIDE(hi, a), WIDE(hi, b), _mm256_shuffle_epi8(fy, EVERY(4, 4, 4, 4)));
+    __m256i a0 = WIDE(lo, a), a1 = WIDE(hi, a), b0 = WIDE(lo, b), b1 = WIDE(hi, b); if (srgb) { a0 = light(a0); a1 = light(a1); b0 = light(b0); b1 = light(b1); }
+    __m256i lo = mixed(a0, b0, _mm256_shuffle_epi8(fy, EVERY(0, 0, 0, 0))), hi = mixed(a1, b1, _mm256_shuffle_epi8(fy, EVERY(4, 4, 4, 4)));
 #undef WIDE
     return mixed(_mm256_unpacklo_epi64(lo, hi), _mm256_unpackhi_epi64(lo, hi), _mm256_shuffle_epi8(fx, EVERY(0, 0, 4, 4)));
 }
@@ -31,7 +40,9 @@ INL Bytes16 taps(const Unit *u, const Surface *s, vf x, vf y, bool linear) {
     int w = (int)s->w, h = (int)s->h; bool rx = u->s.wrap[0] == 10497, ry = u->s.wrap[1] == 10497;
     if (!linear) {
         __m256i t = (__m256i)vgather(s->rgba, one_axis(y, h, ry) * w + one_axis(x, w, rx));
-        return (Bytes16){_mm256_slli_epi16(_mm256_cvtepu8_epi16(_mm256_castsi256_si128(t)), 7), _mm256_slli_epi16(_mm256_cvtepu8_epi16(_mm256_extracti128_si256(t, 1)), 7)};
+        Bytes16 c = {_mm256_slli_epi16(_mm256_cvtepu8_epi16(_mm256_castsi256_si128(t)), 7), _mm256_slli_epi16(_mm256_cvtepu8_epi16(_mm256_extracti128_si256(t, 1)), 7)};
+        if (s->srgb) { c.a = light(c.a); c.b = light(c.b); }
+        return c;
     }
     vf fx, fy; vi x1, y1, x0 = near_axis(x, w, rx, &fx, &x1), y0 = near_axis(y, h, ry, &fy, &y1); y0 *= w; y1 *= w;
     __m256i r0 = (__m256i)(y0 + x0), r1 = (__m256i)(y1 + x0), a0, a1, b0, b1, wx = weight(fx), wy = weight(fy);
@@ -47,7 +58,25 @@ INL Bytes16 taps(const Unit *u, const Surface *s, vf x, vf y, bool linear) {
     }
 #define FIRST(w) _mm256_permute4x64_epi64(w, 0x50)
 #define SECOND(w) _mm256_permute4x64_epi64(w, 0xfa)
-    return (Bytes16){half_taps(a0, b0, FIRST(wx), FIRST(wy)), half_taps(a1, b1, SECOND(wx), SECOND(wy))};
+    return (Bytes16){half_taps(a0, b0, FIRST(wx), FIRST(wy), s->srgb), half_taps(a1, b1, SECOND(wx), SECOND(wy), s->srgb)};
+}
+/* Depths of a shadow map, compared and then filtered. */
+INL void depth_pair(const float *depth, vi row, vi x0, vi x1, bool side, vf *a, vf *b) {
+    if (side) {
+        __m256i r = (__m256i)(row + x0); __m256 p = _mm256_castsi256_ps(_mm256_i32gather_epi64((const long long *)(const void *)depth, _mm256_castsi256_si128(r), 4)), q = _mm256_castsi256_ps(_mm256_i32gather_epi64((const long long *)(const void *)depth, _mm256_extracti128_si256(r, 1), 4));
+        *a = (vf)_mm256_permute4x64_epi64(_mm256_castps_si256(_mm256_shuffle_ps(p, q, 0x88)), 0xd8); *b = (vf)_mm256_permute4x64_epi64(_mm256_castps_si256(_mm256_shuffle_ps(p, q, 0xdd)), 0xd8);
+    } else { *a = (vf)vgather((const uint8_t *)depth, row + x0); *b = (vf)vgather((const uint8_t *)depth, row + x1); }
+}
+static void shadow_plain(vf *area, const Unit *u) {
+    const Surface *s = u->levels[0]; int w = (int)s->w, h = (int)s->h; bool rx = u->s.wrap[0] == 10497, ry = u->s.wrap[1] == 10497; vf ref = area[4], r;
+    if (s->depth_bits < 32) ref = vclamp01(ref);
+    if (u->linear_mag) {
+        vf fx, fy, a, b, c, d; vi x1, y1, x0 = near_axis(area[0], w, rx, &fx, &x1), y0 = near_axis(area[1], h, ry, &fy, &y1); bool side = vbits(x1 - x0 == 1) == 255;
+        depth_pair(s->depth, y0 * w, x0, x1, side, &a, &b); depth_pair(s->depth, y1 * w, x0, x1, side, &c, &d);
+        a = pick(u->func, ref, a); b = pick(u->func, ref, b); c = pick(u->func, ref, c); d = pick(u->func, ref, d);
+        a = vfma(b - a, fx, a); c = vfma(d - c, fx, c); r = vfma(c - a, fy, a);
+    } else r = pick(u->func, ref, (vf)vgather((const uint8_t *)s->depth, one_axis(area[1], h, ry) * w + one_axis(area[0], w, rx)));
+    area[RESULT] = area[RESULT + 1] = area[RESULT + 2] = r; area[RESULT + 3] = vset(1);
 }
 /* The square of the longer side that a step to the next pixel covers, in texels of the first level. */
 INL vf cover_plain(const Surface *s, vf x, vf y, bool flipped) {
@@ -85,5 +114,6 @@ static bool sample_plain(vf *area, const Look *l, const Unit *u, bool flipped) {
 #undef SECOND
 #undef EVERY
 #else
+static void shadow_plain(vf *area, const Unit *u) { (void)area; (void)u; }
 static bool sample_plain(vf *area, const Look *l, const Unit *u, bool flipped) { (void)area; (void)l; (void)u; (void)flipped; return false; }
 #endif

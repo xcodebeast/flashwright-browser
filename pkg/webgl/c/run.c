@@ -577,8 +577,11 @@ static const Unit *unit_of(Session *s, const uint32_t *w, bool float_linear) {
     const Surface *l = u->levels[0]; uint32_t min = u->s.min, mag = u->s.mag; u->mips = min >= 9984; u->two = min >= 9986; u->linear_mag = mag == 9729; u->linear_min = min == 9729 || min == 9985 || min == 9987;
     bool smooth = mag == 9729 || !(min == 9728 || min == 9984), hard = l->store == 4 || (l->store == 1 && !float_linear) || (l->store == 3 && !u->s.mode);
     u->dark = (u->mips && x->chain < x->whole) || (smooth && hard); u->func = u->s.mode ? u->s.compare : 0;
-    u->plain = w[1] == 0 && !u->dark && !u->func; for (int k = 0; k < 2; k++) u->plain &= u->s.wrap[k] == 10497 || u->s.wrap[k] == 33071;
-    for (uint32_t k = 0; k < u->chain; k++) u->plain &= u->levels[k]->store == 0 && !u->levels[k]->srgb;
+    u->plain = w[1] == 0 && !u->dark; u->shadow = u->func && !u->mips && u->linear_mag == u->linear_min; for (int k = 0; k < 2; k++) u->plain &= u->s.wrap[k] == 10497 || u->s.wrap[k] == 33071;
+    if (u->func) u->plain &= u->shadow && u->levels[0]->store == 3; else for (uint32_t k = 0; k < u->chain; k++) u->plain &= u->levels[k]->store == 0;
+#if !defined(__x86_64__)
+    u->plain = false;
+#endif
     return u;
 }
 static vf *constants_of(Session *s, Thread *t, const Program *p, int k, const Stage *g, const uint32_t *values, const State *st, const vf *order) {

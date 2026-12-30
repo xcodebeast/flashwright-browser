@@ -58,6 +58,7 @@ static vf pow_(vf x, vf y) {
     vf w, r = log2_parts(vabs(x), &w), l = w + r;
     vf a = l * y, low = vfma(l, y, -a) + (r - (l - w)) * y; /* What rounding left out. */
     vf v = exp2_(a); v = vfma(v * low, vset(0.693147181f), v);
+    if (!vbits(~((x >= vset(1.17549435e-38f)) & (x < vset(INFINITY)) & (vabs(a) < vset(120.f))))) return v; /* Most calls. `y` of 0 gives 1 as well. */
     vf edge = exp2_(log2_edges(vabs(x), l) * y);
     vi odd_one = ~((vabs(x) >= vset(1.17549435e-38f)) & (vabs(x) < vset(INFINITY)) & (vabs(a) < vset(120.f)));
     v = vsel(odd_one, edge, v);

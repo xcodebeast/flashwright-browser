@@ -68,7 +68,7 @@ typedef struct {
     const Surface *levels[14 * 6];
     uint32_t chain, levels_known; /* Usable levels in a row, and those that exist. A cube has six of each. */
     Sampler s;
-    bool dark, mips, linear_mag, linear_min, two, plain; /* `plain`: for bytes.h. */
+    bool dark, mips, linear_mag, linear_min, two, plain, shadow; /* `plain`: for bytes.h, as a shadow map or bytes. */
     uint32_t func;
 } Unit;
 
