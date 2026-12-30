@@ -13,7 +13,7 @@ priv fn shape_line(mut db: fonts.FontDb, ts: css.TextStyle, t: str) -> fonts.Run
     let first: u32 = 32
     for ch in t.chars() { if ch > 32 { first = 0u32 + ch; break } }
     let face = primary_face(mut db, ts, first)
-    db.shape(t, face, fonts.ShapeOptions { size: layout.face_size(ts.size, db.dots()), rtl: ts.direction is .Rtl, letter_spacing: ts.letter_spacing, word_spacing: ts.word_spacing })
+    db.shape(t, face, fonts.ShapeOptions { size: layout.face_size(ts.size), rtl: ts.direction is .Rtl, letter_spacing: ts.letter_spacing, word_spacing: ts.word_spacing })
 }
 
 priv fn rounded(r: base.Rect, radius: f32) -> RBox {
@@ -277,12 +277,12 @@ priv fn paint_control(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32, nam
             draw_editor(mut p,mut db,ts,label,area,color,!is_word(attr(d,n,"wrap"),"off"))
         } else {
             let m = primary_metrics(mut db,ts)
-            let y = area.y+half_64ths(area.h-db.snap(m.ascent)-db.snap(m.descent))+db.snap(m.ascent)
+            let y = area.y+half_64ths(area.h-fonts.whole(m.ascent)-fonts.whole(m.descent))+fonts.whole(m.ascent)
             if !(native && button) && !(select && !s.appearance_none) {
                 // The line is centred in the field, the letters in the line by whole pixels.
                 let high = editor_line_height(db,ts,m)
-                let spare = high-db.snap(m.ascent)-db.snap(m.descent)
-                y = area.y+half_64ths(area.h-high)+(spare*0.5*db.dots()).floor()/db.dots()+db.snap(m.ascent)
+                let spare = high-fonts.whole(m.ascent)-fonts.whole(m.descent)
+                y = area.y+half_64ths(area.h-high)+(spare*0.5).floor()+fonts.whole(m.ascent)
             }
             let dent = v.css.resolve(ts.indent,area.w)
             if !(ts.direction is .Rtl) { area.x += dent }
@@ -292,7 +292,7 @@ priv fn paint_control(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32, nam
                 space_segments(mut run,label)
                 let x = if ts.align is .Center { area.x+(area.w-run.width)/2.0 }
                     else if ts.direction is .Rtl || ts.align is .Right { area.right()-run.width } else { area.x }
-                draw_label(mut p,mut db,run,label,x,std.f32.floor(y*64.0+0.5)/64.0,color)
+                draw_label(mut p,mut db,run,label,x,whole_line(y),color)
             } else { paint_label(mut p,mut db,ts,layout.label_case(ts,label),area,y,color,button) }
         }
     }
@@ -364,11 +364,24 @@ priv fn push_button(d: dom.Document, n: base.NodeId) -> bool {
 }
 
 /// The handle in a text area's corner: two dark lines, each with a light one under it.
+/// Flashwright: a line of text starts at a whole pixel. Layout counts in 64ths; adding up floats can end just below a half.
+priv fn whole_line(y: f32) -> f32 { fonts.whole(std.f32.floor(y*64.0+0.5)/64.0) }
+
 priv fn resize_handle(mut p: Painter, v: View, b: u32, rtl: bool) {
     let i = v.tree.boxes[b].style
     if resolved(v.css,i,css.prop.RESIZE) is .Some(x) && x is .Kw(css.kw.NONE) { return }
     let r = snap(padding_box(v,b),v.scale)
     if r.w < 15.0 || r.h < 15.0 { return }
+    if p.m.a > 1.001 && p.m.b == 0.0 && p.m.c == 0.0 {
+        for n in [7.0f32,3.0f32] {
+            for below in [0.0f32,1.0f32] {
+                let x = if rtl { r.x+2.0 } else { r.right()-2.0 }
+                let y = r.bottom()-2.0+below
+                hard_line(mut p,x,y-n,if rtl { x+n-below } else { x-n+below },r.bottom()-2.0,with_alpha(if below > 0.0 { base.WHITE } else { base.BLACK },0.6))
+            }
+        }
+        return
+    }
     let line = std.f32.ceil(v.scale)
     let gap = std.f32.round(2.0*v.scale)
     let w = std.f32.round(r.w*v.scale)
@@ -399,11 +412,10 @@ priv fn half_64ths(v: f32) -> f32 { std.f32.floor(v*32.0+0.01)/64.0 }
 priv fn paint_label(mut p: Painter, mut db: fonts.FontDb, ts: css.TextStyle, line: str,
                     area: base.Rect, y: f32, color: base.Color, button: bool) {
     let rtl = ts.direction is .Rtl
-    // Layout counts in 64ths; adding up floats can end just below a half.
-    let y = std.f32.floor(y*64.0+0.5)/64.0
+    let y = whole_line(y)
     let spans = db.label_spans(fonts.Query { families:ts.families.clone(),weight:ts.weight,
         stretch:ts.stretch,slant:ts.slant },ts.lang,line,rtl)
-    let opts = fonts.ShapeOptions { size:layout.face_size(ts.size,db.dots()),rtl,letter_spacing:ts.letter_spacing,
+    let opts = fonts.ShapeOptions { size:layout.face_size(ts.size),rtl,letter_spacing:ts.letter_spacing,
         word_spacing:ts.word_spacing,lang:ts.lang.clone() }
     let width:f32 = 0.0
     let runs:Vec<fonts.Run> = Vec.with_capacity(spans.len())
@@ -436,7 +448,7 @@ priv fn option_rows(mut p: Painter, mut db: fonts.FontDb, d: dom.Document, n: ba
     if area.is_empty() { return }
     clip_rect(mut p,snap(area,scale_of(p.m)))
     let m = primary_metrics(mut db,ts)
-    let height = max2(ts.size*1.2,db.snap(m.ascent)+db.snap(m.descent))+1.0
+    let height = max2(ts.size*1.2,fonts.whole(m.ascent)+fonts.whole(m.descent))+1.0
     let top = area.y
     let at = d.next_in(n,n)
     while at.is_some() && top < area.bottom() {
@@ -453,7 +465,7 @@ priv fn option_rows(mut p: Painter, mut db: fonts.FontDb, d: dom.Document, n: ba
         let color = if css.disabled(d,at) { if ts.dark { rgb(170,170,170) } else { rgb(128,128,128) } } else if selected { if ts.dark { base.WHITE } else { rgb(16,16,16) } } else { ts.color }
         let run = if group { shape_line(mut db,bold(ts),label) } else { shape_line(mut db,ts,label) }
         let x = if ts.direction is .Rtl { area.right()-indent-run.width } else { area.x+indent }
-        draw_label(mut p,mut db,run,label,x,top+db.snap(m.ascent),color)
+        draw_label(mut p,mut db,run,label,x,top+fonts.whole(m.ascent),color)
         top += height
         at = if group { d.next_in(at,n) } else { d.next_skipping(at,n) }
     }
