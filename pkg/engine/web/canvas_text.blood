@@ -209,14 +209,20 @@ priv fn cv_runs(mut db: fonts.FontDb, q: fonts.Query, text: str, rtl: bool) -> V
     }
     spans
 }
+/// What a text is shaped for: to measure it, to draw its letters as a page does, or to have their outlines.
+@derive(Copy, Eq)
+priv enum TextUse { Measure, Letters, Outlines }
+
 priv struct TextShape {
+    /// Each run with where it starts, for `.Letters`.
+    runs: Vec<(fonts.Run,f32)> = []
     strikes: CvStrikes = CvStrikes {}
     metrics: TextMetrics = TextMetrics {}
     path: raster.Path = raster.Path.new()
     x: f32 = 0.0
 }
 
-priv fn cv_shape(mut db: fonts.FontDb, text: str, settings: CanvasType, env: TypeEnv, media: css.Media, bitmaps: bool) -> TextShape {
+priv fn cv_shape(mut db: fonts.FontDb, mut glyphs: paint.Cache, text: str, settings: CanvasType, env: TypeEnv, media: css.Media, bitmaps: bool, use: TextUse) -> TextShape {
     let rtl = settings.direction is .Rtl || (settings.direction is .Inherit && env.rtl)
     let size = settings.size
     let query = settings.query.clone()
@@ -242,10 +248,19 @@ priv fn cv_shape(mut db: fonts.FontDb, text: str, settings: CanvasType, env: Typ
     let path = raster.Path.new()
     let strikes = CvStrikes {}
     let cache: Map<u64,Option<u32>> = Map.new()
+    let out: Vec<(fonts.Run,f32)> = []
+    // The letters' bounds, in whole pixels around where each stands.
+    let ink: Option<base.Rect> = .None
     let runs = cv_runs(mut db,query,text,rtl)
     for r in runs {
         options.rtl = r.rtl
         let run = db.shape(text[r.start..r.end],r.face,options)
+        if use is .Letters {
+            let from = width
+            for g in run.glyphs { width += g.advance }
+            out.push((move run,from))
+            continue
+        }
         let color = bitmaps && run.face != fonts.NO_FACE && db.info(run.face).color
         for g in run.glyphs {
             let bitmap = false
@@ -261,7 +276,13 @@ priv fn cv_shape(mut db: fonts.FontDb, text: str, settings: CanvasType, env: Typ
                     bitmap = true
                 }
             }
-            if !bitmap && path.pts.len() < 990000 {
+            if !bitmap && use is .Measure {
+                let r = paint.letter_bounds(mut glyphs,mut db,run,g.id,size)
+                if !r.is_empty() {
+                    r = r.offset(width+g.dx,-g.dy)
+                    ink = .Some(if ink is .Some(all) { all.union(r) } else { r })
+                }
+            } else if !bitmap && path.pts.len() < 990000 {
                 let p = paint.glyph_shape(mut db,run.face,g.id,run.synth_bold)
                 cv_append(mut path,p,base.Affine { a:size,b:0.0,c:if run.synth_italic { size*0.21256 } else { 0.0 },d:-size,e:width+g.dx,f:-g.dy })
             }
@@ -275,27 +296,26 @@ priv fn cv_shape(mut db: fonts.FontDb, text: str, settings: CanvasType, env: Typ
         .Start => if rtl { -width } else { 0.0 }
         .End => if rtl { 0.0 } else { -width }
     }
-    let em_top = if fm.ascent+fm.descent > 0.0 { size*fm.ascent/(fm.ascent+fm.descent) } else { size*0.8 }
-    let em_bottom = size-em_top
+    let (em_top,em_bottom) = db.em_box(primary,size)
     let y = match settings.baseline {
         .Top => em_top
         .Hanging => fm.ascent*0.8
-        .Middle => (em_top-em_bottom)*0.5
+        .Middle => em_top-size*0.5
         .Alphabetic => 0.0
         .Ideographic => -fm.descent
         .Bottom => -em_bottom
     }
-    let b = path.bounds()
+    let b = ink ?? path.bounds()
     for p in strikes.placements { b = b.union(p.dst) }
     let metrics = TextMetrics {
         advance:width,left:-b.x-x,right:b.right()+x,top:-b.y-y,bottom:b.bottom()+y
         ascent:fm.ascent-y,descent:fm.descent+y,baseline:y,hanging:fm.ascent*0.8-y
         em_top:em_top-y,em_bottom:em_bottom+y
     }
-    TextShape { path:move path,metrics:move metrics,x,strikes:move strikes }
+    TextShape { runs:move out,path:move path,metrics:move metrics,x,strikes:move strikes }
 }
 
-priv fn cv_typeset(mut rt: js.Runtime, r: Ref, value: str, bitmaps: bool) -> TextShape {
+priv fn cv_typeset(mut rt: js.Runtime, r: Ref, value: str, bitmaps: bool, use: TextUse) -> TextShape {
     if value.len() > 262144 { return TextShape {} }
     let text = value.replace("\t"," ").replace("\n"," ").replace("\r"," ").replace("\x0c"," ")
     let t = cv(rt,r).state.text.clone()
@@ -303,23 +323,30 @@ priv fn cv_typeset(mut rt: js.Runtime, r: Ref, value: str, bitmaps: bool) -> Tex
     let media = media_of(rt.host.o,rt.host.view.size)
     rt.host.fonts_ready()
     register_faces(mut rt.host)
-    let out = cv_shape(mut rt.host.db,text,t,env,media,bitmaps)
+    let glyphs = std.mem.replace(mut rt.host.paint_cache,paint.Cache.new())
+    let out = cv_shape(mut rt.host.db,mut glyphs,text,t,env,media,bitmaps,use)
     for _i in 0..3 {
         if !rt.host.load_missing_fonts() { break }
-        out = cv_shape(mut rt.host.db,text,t,env,media,bitmaps)
+        out = cv_shape(mut rt.host.db,mut glyphs,text,t,env,media,bitmaps,use)
     }
+    rt.host.paint_cache = move glyphs
     out
 }
 
 pub fn CanvasText_measure_text(mut rt: js.Runtime, this: Ref, text: str) -> Handle {
-    let result = cv_typeset(mut rt,this,text,true)
+    let result = cv_typeset(mut rt,this,text,true,.Measure)
     add_text_metrics(mut rt,move result.metrics)
 }
 
 priv fn cv_text(mut rt: js.Runtime, r: Ref, text: str, x: f64, y: f64, max_width: Option<f64>, stroke: bool) {
     if !x.is_finite() || !y.is_finite() || text.is_empty() { return }
     if max_width is .Some(v) && (!v.is_finite() || v <= 0.0) { return }
-    let result = cv_typeset(mut rt,r,text,!stroke)
+    if !stroke && max_width.is_none() && cv_plain(rt,r) {
+        let result = cv_typeset(mut rt,r,text,false,.Letters)
+        cv_letters(mut rt,r,result.runs,x.to_f32()+result.x,y.to_f32()+result.metrics.baseline)
+        return
+    }
+    let result = cv_typeset(mut rt,r,text,!stroke,.Outlines)
     let scale: f32 = 1.0
     if max_width is .Some(v) && result.metrics.advance > v.to_f32() { scale = v.to_f32()/result.metrics.advance }
     let m = base.Affine { a:scale, e:x.to_f32()+result.x*scale, f:y.to_f32()+result.metrics.baseline, ..base.IDENTITY }
@@ -336,6 +363,30 @@ priv fn cv_text(mut rt: js.Runtime, r: Ref, text: str, x: f64, y: f64, max_width
     }
     cv_draw_ink(mut rt,r,result.path.transformed(m),.NonZero,false,.Some(result.strikes))
 }
+
+/// Whether letters go straight to the canvas in one colour.
+priv fn cv_plain(rt: js.Runtime, r: Ref) -> bool {
+    let c = cv(rt,r)
+    !c.state.fill.object.is_object() && c.state.operation != "clear" && c.state.blend is .SrcOver && c.state.filters.is_empty()
+        && cv_passes(c.state) == 1 && c.surface.half_pixels().is_empty()
+}
+
+priv fn cv_letters(mut rt: js.Runtime, r: Ref, runs: [(fonts.Run,f32)], x: f32, y: f32) {
+    if raster.invert(cv(rt,r).surface.transform()).is_none() { return }
+    let ink = cv(rt,r).state.fill
+    let color = cv_pigment(ink.color,ink.wide,cv(rt,r).settings.color_space)
+    color.a = (color.a.to_f64() * cv(rt,r).state.alpha).round().to_u8()
+    let surface = raster.Canvas.new(1,1)
+    edit_cv(mut rt.host.slots,r) { mut c => std.mem.swap(mut c.surface,mut surface) }
+    let glyphs = std.mem.replace(mut rt.host.paint_cache,paint.Cache.new())
+    paint.draw_letters(mut glyphs,mut surface,mut rt.host.db,runs,x,y,color)
+    rt.host.paint_cache = move glyphs
+    edit_cv(mut rt.host.slots,r) { mut c =>
+        std.mem.swap(mut c.surface,mut surface)
+        cv_opaque(mut c)
+    }
+}
+
 pub fn CanvasText_fill_text(mut rt: js.Runtime, this: Ref, text: str, x: f64, y: f64, max_width: Option<f64>) {
     cv_text(mut rt,this,text,x,y,max_width,false)
 }
