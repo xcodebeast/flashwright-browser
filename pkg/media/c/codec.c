@@ -44,6 +44,12 @@ typedef struct {
     // Pictures
     double shown_at;
     bool have_shown;
+    // Of a source that gets packets
+    Place place;                        // the packet that was read last
+    uint32_t setup, next_setup;         // what the decoder is set up for, and what the held packet needs
+    bool held;                          // l->packet waits until the decoder has given everything back
+    int turned;
+    int64_t shift;
 } Lane;
 
 struct Source {
@@ -58,6 +64,7 @@ struct Source {
     bool ended, closed;
     Span *spans;
     int span_count;
+    Feed *feed; // instead of bytes
     Lane lanes[2];
     int refs;
 };
@@ -175,6 +182,14 @@ static bool lane_open(Lane *l) {
     return true;
 }
 static bool lane_codec(Lane *l) {
+    if (l->s->feed) { // its decoder comes with the first packet
+        if (!l->packet) { l->packet = av_packet_alloc(); l->frame = av_frame_alloc(); l->shown = av_frame_alloc(); }
+        if (!l->packet || !l->frame || !l->shown) abort();
+        pthread_mutex_lock(&l->s->lock);
+        bool any = feed_any(l->s->feed, l->wants_video);
+        pthread_mutex_unlock(&l->s->lock);
+        return any;
+    }
     if (l->codec) return true;
     if (!lane_open(l) || l->stream < 0) return false;
     AVCodecParameters *p = l->fmt->streams[l->stream]->codecpar;
@@ -189,11 +204,68 @@ static bool lane_codec(Lane *l) {
     l->codec = c;
     return true;
 }
-static double origin(Lane *l) { return l->fmt->start_time == AV_NOPTS_VALUE ? 0 : l->fmt->start_time / (double)AV_TIME_BASE; }
-static double seconds(Lane *l, int64_t ts) { return ts * av_q2d(l->fmt->streams[l->stream]->time_base) - origin(l); }
+// What begins before 0 moves there, what begins later keeps its times. An MP3's start is only what its encoder put before the sound.
+static double origin(Lane *l) {
+    int64_t from = l->fmt->start_time;
+    return from == AV_NOPTS_VALUE || (from > 0 && strcmp(l->fmt->iformat->name, "mp3")) ? 0 : from / (double)AV_TIME_BASE;
+}
+// Where the clock begins: at the first sound or picture.
+static double first_time(Lane *l, int a, int v) {
+    double from = INFINITY;
+    for (int k = 0; k < 2; k++) {
+        int i = k ? v : a;
+        if (i < 0) continue;
+        AVStream *st = l->fmt->streams[i];
+        if (st->start_time == AV_NOPTS_VALUE) return 0;
+        double t = st->start_time * av_q2d(st->time_base) - origin(l);
+        // Opus begins with a run-up that isn't heard.
+        if (st->codecpar->codec_id == AV_CODEC_ID_OPUS) t -= st->codecpar->initial_padding / 48000.0;
+        if (t < from) from = t;
+    }
+    return from > 0 && from < INFINITY ? from : 0;
+}
+static double seconds(Lane *l, int64_t ts) {
+    if (l->s->feed) return (ts - l->shift) / 1e6;
+    return ts * av_q2d(l->fmt->streams[l->stream]->time_base) - origin(l);
+}
 
+static int next_fed(Lane *l) {
+    Feed *feed = l->s->feed;
+    for (;;) {
+        int r = l->codec ? avcodec_receive_frame(l->codec, l->frame) : AVERROR(EAGAIN);
+        if (r >= 0) return 1;
+        if (r == AVERROR_EOF) {
+            if (!l->held) return 0;
+            avcodec_free_context(&l->codec);
+        } else if (r != AVERROR(EAGAIN)) return r;
+        if (!l->held) {
+            pthread_mutex_lock(&l->s->lock);
+            bool got = feed_next(feed, l->wants_video, &l->place, l->packet, &l->next_setup), ended = feed_ended(feed);
+            pthread_mutex_unlock(&l->s->lock);
+            if (!got) {
+                if (!l->codec || (!ended && !l->wants_video)) return 0; // sound goes on here when more has come
+                l->drained = true;
+                avcodec_send_packet(l->codec, NULL);
+                continue;
+            }
+            l->held = true;
+            if (l->codec && l->next_setup != l->setup) { avcodec_send_packet(l->codec, NULL); continue; }
+        }
+        if (!l->codec) {
+            pthread_mutex_lock(&l->s->lock);
+            l->codec = feed_codec(feed, l->wants_video, l->next_setup, &l->turned, &l->shift);
+            pthread_mutex_unlock(&l->s->lock);
+            l->setup = l->next_setup;
+        }
+        l->held = false;
+        r = l->codec ? avcodec_send_packet(l->codec, l->packet) : AVERROR_DECODER_NOT_FOUND;
+        av_packet_unref(l->packet);
+        if (r < 0 && r != AVERROR(EAGAIN) && (l->wants_video || !l->codec)) return r;
+    }
+}
 // The next decoded frame in l->frame: 1, 0 at the end, below 0 when the data is broken.
 static int next_frame(Lane *l) {
+    if (l->s->feed) return next_fed(l);
     for (;;) {
         int r = avcodec_receive_frame(l->codec, l->frame);
         if (r >= 0) return 1;
@@ -219,6 +291,15 @@ static int next_frame(Lane *l) {
 }
 static void lane_seek(Lane *l, double time) {
     if (time < 0) time = 0;
+    if (l->s->feed) {
+        pthread_mutex_lock(&l->s->lock);
+        feed_seek(l->s->feed, l->wants_video, llround(time * 1e6), &l->place);
+        pthread_mutex_unlock(&l->s->lock);
+        av_packet_unref(l->packet);
+        l->held = l->drained = false;
+        if (l->codec) avcodec_flush_buffers(l->codec);
+        return;
+    }
     int64_t ts = llround((time + origin(l)) * AV_TIME_BASE);
     if (avformat_seek_file(l->fmt, -1, INT64_MIN, ts, ts, 0) < 0) avformat_seek_file(l->fmt, -1, INT64_MIN, ts, INT64_MAX, AVSEEK_FLAG_ANY);
     avcodec_flush_buffers(l->codec);
@@ -263,6 +344,14 @@ static int fill_sound(Lane *l) { // decodes one more frame into the queue: 1, or
             int64_t ts = l->frame->best_effort_timestamp;
             l->fifo_pos = ts == AV_NOPTS_VALUE ? 0 : llround(seconds(l, ts) * l->rate);
             l->placed = true;
+        } else if (l->s->feed && l->frame->pts != AV_NOPTS_VALUE) {
+            // Between two appended stretches something may be missing, or there twice.
+            int64_t due = l->fifo_pos + l->fifo_len + swr_get_delay(l->swr, l->rate), off = llround(seconds(l, l->frame->pts) * l->rate) - due;
+            if (off > l->rate / 50 && off < 10 * (int64_t)l->rate) {
+                memset(fifo_room(l, off), 0, off * l->channels * sizeof(float));
+                l->fifo_len += off;
+            } else if (off >= 10 * (int64_t)l->rate) { l->fifo_pos = due + off; l->fifo_at = l->fifo_len = 0; }
+            else if (off < 0 && -off * l->frame->sample_rate >= (int64_t)l->frame->nb_samples * l->rate) { av_frame_unref(l->frame); return 1; }
         }
         int room = swr_get_out_samples(l->swr, l->frame->nb_samples);
         uint8_t *to = (uint8_t *)fifo_room(l, room);
@@ -271,6 +360,7 @@ static int fill_sound(Lane *l) { // decodes one more frame into the queue: 1, or
         if (n > 0) l->fifo_len += n;
         return 1;
     }
+    if (l->s->feed && !l->drained) return 0;
     if (l->swr) { // what the resampler still holds
         int room = swr_get_out_samples(l->swr, 0);
         if (room > 0) {
@@ -294,8 +384,8 @@ static void do_pcm(Lane *l, Job *j) {
     l->rate = j->rate;
     if (!lane_codec(l)) { out_u32(&o, j->rate); out_u32(&o, 0); out_u32(&o, 0); out_u8(&o, 1); out_send(l->s->owner->port, &o); return; }
     int64_t want = llround(j->time * j->rate);
-    if (!l->placed || want < l->fifo_pos || want > l->fifo_pos + (int64_t)l->fifo_len + 2 * (int64_t)l->rate) {
-        if (l->placed || want > (int64_t)l->rate / 2) {
+    if (!l->placed || (l->s->feed && l->drained) || want < l->fifo_pos || want > l->fifo_pos + (int64_t)l->fifo_len + 2 * (int64_t)l->rate) {
+        if (l->placed || l->s->feed || want > (int64_t)l->rate / 2) {
             lane_seek(l, j->time - 0.1); // codecs need a run-up
             swr_free(&l->swr);
             l->fifo_len = l->fifo_at = 0;
@@ -314,7 +404,7 @@ static void do_pcm(Lane *l, Job *j) {
     if (gap > j->count) gap = j->count;
     size_t have = l->placed ? l->fifo_len : 0;
     if (have > j->count - gap) have = j->count - gap;
-    if (!have) gap = 0;
+    if (!have && !more) gap = 0;
     out_u32(&o, j->rate); out_u32(&o, ch); out_u32(&o, gap + have); out_u8(&o, !more);
     memset(out_room(&o, gap * ch * sizeof(float)), 0, gap * ch * sizeof(float));
     if (have) { out_bytes(&o, l->fifo + l->fifo_at * ch, have * ch * sizeof(float)); fifo_drop(l, have); }
@@ -386,6 +476,7 @@ bool picture_rgba(AVFrame *f, uint8_t *out) {
     return true;
 }
 static int turns(Lane *l) { // quarter turns clockwise
+    if (l->s->feed) return l->turned;
     AVCodecParameters *p = l->fmt->streams[l->stream]->codecpar;
     const AVPacketSideData *d = av_packet_side_data_get(p->coded_side_data, p->nb_coded_side_data, AV_PKT_DATA_DISPLAYMATRIX);
     if (!d || d->size < 36) return 0;
@@ -434,7 +525,7 @@ static void nothing(Lane *l, uint32_t token, bool broken) {
 static void do_frame(Lane *l, Job *j) {
     if (!lane_codec(l)) { nothing(l, j->token, false); return; }
     double t = j->time + 1e-4;
-    if (l->have_shown ? t < l->shown_at || t > l->shown_at + 1.5 : t > 1.5) {
+    if ((l->s->feed && (l->drained || !l->have_shown)) || (l->have_shown ? t < l->shown_at || t > l->shown_at + 1.5 : t > 1.5)) {
         lane_seek(l, j->time);
         av_frame_unref(l->shown);
         l->have_shown = false;
@@ -450,6 +541,14 @@ static void do_frame(Lane *l, Job *j) {
         }
         int r = next_frame(l);
         if (r < 0) { nothing(l, j->token, r != AVERROR_EXIT); return; }
+        if (!r && l->s->feed) { // more may come after it
+            pthread_mutex_lock(&l->s->lock);
+            bool ended = feed_ended(l->s->feed);
+            pthread_mutex_unlock(&l->s->lock);
+            send_picture(l, j->token, l->shown, l->shown_at, ended ? INFINITY : l->shown_at + (l->shown->duration > 0 ? l->shown->duration / 1e6 : 1 / 30.0), false);
+            if (left > 1) nothing(l, j->token, false);
+            return;
+        }
         if (!r) { // the last one: it stays for whoever asks again
             send_picture(l, j->token, l->shown, l->shown_at, INFINITY, true);
             return;
@@ -481,6 +580,9 @@ static void do_info(Lane *l) {
         double whole = l->fmt->bit_rate, sound = p ? p->bit_rate : 0; // containers often leave out a stream's own rate
         if (p && !sound) sound = whole / 2 < 96000 ? whole / 2 : 96000;
         out_f64(&o, !p ? 0 : v < 0 || sound >= whole ? 1 : sound / whole);
+        double from = first_time(l, a, v);
+        out_f64(&o, from);
+        out_f64(&o, strncmp(l->fmt->iformat->name, "mov", 3) ? 0 : from); // its duration goes from the first to the last
     }
     out_send(l->s->owner->port, &o);
 }
@@ -493,7 +595,7 @@ static void source_unref(Source *s) {
     pthread_mutex_unlock(&s->lock);
     if (left) return;
     for (int i = 0; i < 2; i++) lane_shut(&s->lanes[i]);
-    free(s->data); free(s->spans);
+    free(s->data); free(s->spans); feed_free(s->feed);
     pthread_mutex_destroy(&s->lock); pthread_cond_destroy(&s->more);
     free(s);
 }
@@ -570,7 +672,7 @@ static void *whole_work(void *arg) {
 }
 
 void codecs_message(Codecs *c, uint8_t op, uint32_t id, In in) {
-    if (op == IN_OPEN) {
+    if (op == IN_OPEN || op == IN_FEED_OPEN) {
         Source *s = calloc(1, sizeof *s);
         if (!s) abort();
         s->owner = c; s->id = id; s->total = in_u64(&in); s->refs = 1;
@@ -578,7 +680,7 @@ void codecs_message(Codecs *c, uint8_t op, uint32_t id, In in) {
         for (int i = 0; i < 2; i++) { s->lanes[i].s = s; s->lanes[i].stream = -1; }
         s->lanes[0].wants_video = true;
         s->next = c->sources; c->sources = s;
-        enqueue(s, 0, (Job){.op = IN_OPEN});
+        if (op == IN_OPEN) enqueue(s, 0, (Job){.op = IN_OPEN}); else s->feed = feed_new();
         return;
     }
     if (op == IN_DECODE) {
@@ -609,6 +711,11 @@ void codecs_message(Codecs *c, uint8_t op, uint32_t id, In in) {
             pthread_mutex_unlock(&s->lock);
             break;
         }
+        case IN_FEED:
+            pthread_mutex_lock(&s->lock);
+            if (s->feed) feed_read(s->feed, in);
+            pthread_mutex_unlock(&s->lock);
+            break;
         case IN_END:
             pthread_mutex_lock(&s->lock);
             s->ended = true;

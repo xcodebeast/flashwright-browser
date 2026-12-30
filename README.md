@@ -28,7 +28,7 @@ On other systems, Flashwright uses Chromium.
 ## What to know
 
 - It's young software and nobody has audited its security. Its worker processes [aren't a sandbox](SECURITY.md). Use it for pages you trust, such as your own app under test.
-- It isn't Chromium. Audio and video files play for a client's pages but not on the command line, `MediaSource` and WebCodecs are missing, there's no window to look at, and pages can behave differently than they do in Chrome. [Conformance](docs/CONFORMANCE.md) has the measured results, and `channel: 'chromium-headless-shell'` runs a Flashwright project on Chromium.
+- It isn't Chromium. There's no window to look at, and pages can behave differently than they do in Chrome. [Conformance](docs/CONFORMANCE.md) has the measured results, and `channel: 'chromium-headless-shell'` runs a Flashwright project on Chromium.
 
 ## Build it
 
