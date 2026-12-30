@@ -7,6 +7,12 @@
 #include <stdlib.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__x86_64__)
+/* Before `fwgl.h`, which lets the compiler use AVX2 for everything after it. */
+static int fits(void) { __builtin_cpu_init(); return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c"); }
+#else
+static int fits(void) { return 1; }
+#endif
 #include "fwgl.h"
 
 /* -- memory ----------------------------------------------------------------------------------------------- */
@@ -643,7 +649,7 @@ static void add_draw(Session *s, const Draw *d) {
 /* -- what native.blood calls ------------------------------------------------------------------------------ */
 
 /* 0 without memory. */
-uint64_t fwgl_open(uint32_t threads) {
+static uint64_t open_session(uint32_t threads) {
     static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, sample_tables);
     Session *s; if (posix_memalign((void **)&s, 64, sizeof *s)) return 0;
     memset(s, 0, sizeof *s); long cores = sysconf(_SC_NPROCESSORS_ONLN); if (threads > MOST_THREADS) threads = MOST_THREADS; if (cores > 0 && threads > (uint32_t)cores) threads = (uint32_t)cores; s->nthreads = threads ? (int)threads : 1;
@@ -651,6 +657,8 @@ uint64_t fwgl_open(uint32_t threads) {
     for (int k = 0; k < s->nthreads; k++) { Thread *t = &s->threads[k]; t->batch = &s->batch; t->seen.key = calloc(SEEN, 4); t->seen.slot = calloc(SEEN, 4); t->seen.epoch = calloc(SEEN, 4); if (!t->seen.key || !t->seen.slot || !t->seen.epoch) abort(); }
     return (uint64_t)(uintptr_t)s;
 }
+/* 0 without memory, or on a processor this code isn't for. */
+uint64_t fwgl_open(uint32_t threads) { return fits() ? open_session(threads) : 0; }
 static void surfaces_free(Session *s) { for (uint32_t i = 0; i < s->ntextures; i++) free(s->textures[i].levels); s->ntextures = s->nbuffers = s->nplain = 0; }
 void fwgl_close(uint64_t session) {
     Session *s = (Session *)(uintptr_t)session; if (!s) return;
