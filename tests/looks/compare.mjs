@@ -4,6 +4,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { once } from 'node:events';
+import { setImmediate } from 'node:timers/promises';
 const [{ list, k, dir, refs, out, probe, dsf, mobile }] = await once(process, 'message');
 const { getComparator, PNG } = createRequire(import.meta.url)(join(out, 'comparators.cjs')), compare = getComparator('image/png');
 // A few pages per process, which gives its memory back with them.
@@ -31,4 +32,11 @@ function look(p) {
   }
   return { name: p.name, good: !r, text: [r ? 'FAIL' : 'ok  ', p.name, said, `${any} differ, by up to ${most}`, any ? 'in ' + box : ''].join(' ') };
 }
-process.send(list.map(p => { const line = look(p); gc(); return line; }), () => process.disconnect());
+const lines = [];
+for (const p of list) {
+  lines.push(look(p));
+  // Decoders are only let go of once this function has returned to the event loop.
+  await setImmediate();
+  gc();
+}
+process.send(lines, () => process.disconnect());
