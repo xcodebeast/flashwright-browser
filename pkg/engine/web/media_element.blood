@@ -118,7 +118,7 @@ pub struct HtmlMedia {
     priv start_at: f64 = 0.0
     /// Its first sound or picture: files that begin later than at 0 keep their times.
     priv begins: f64 = 0.0
-    /// How much later than its duration it ends: an MP4's leaves out a late start.
+    /// What an MP4's duration leaves out: it doesn't count a late start.
     priv late: f64 = 0.0
     priv played: Vec<(f64, f64)> = []
     priv plays: Vec<js.Root> = []
@@ -200,13 +200,11 @@ priv fn settle_plays(mut h: Host, i: u32, name: str, message: str) {
 
 // ---- The clock
 
-priv fn media_end(h: Host, i: u32) -> f64 { h.html_api.media[i].duration + h.html_api.media[i].late }
 priv fn media_time(h: Host, i: u32) -> f64 {
     let m: view HtmlMedia = h.html_api.media[i]
     if m.since == 0 { return m.time }
     let t = m.time + h.page_now().saturating_sub(m.since).to_f64() / 1.0e9 * m.rate
-    let end = media_end(h, i)
-    std.f64.min(if end.is_finite() && t > end { end } else { t }, std.f64.max(m.dry, m.time))
+    std.f64.min(if m.duration.is_finite() && t > m.duration { m.duration } else { t }, std.f64.max(m.dry, m.time))
 }
 
 /// Take in what has passed, so that the clock can be stopped or changed.
@@ -250,7 +248,7 @@ priv fn media_clock(mut h: Host, i: u32) {
     let wait: f64 = if opens || live && !h.html_api.media[i].frame_calls.is_empty() { 0.02 } else if runs { 0.25 } else { 0.0 }
     let rate = h.html_api.media[i].rate
     if runs && !live && rate > 0.0 {
-        let left = (std.f64.min(media_end(h, i), h.html_api.media[i].dry) - media_time(h, i)) / rate
+        let left = (std.f64.min(h.html_api.media[i].duration, h.html_api.media[i].dry) - media_time(h, i)) / rate
         if left.is_finite() && left < wait { wait = left }
         if !h.html_api.media[i].frame_calls.is_empty() {
             let still = still_at(h, i, media_time(h, i))
@@ -277,7 +275,7 @@ priv fn media_tick(mut rt: js.Runtime, i: u32) {
             rt.host.html_api.media[i].file.told = now_ms
             media_event(mut rt.host, i, "timeupdate")
         }
-        if rt.host.html_api.media[i].duration.is_finite() && t >= media_end(rt.host, i) { media_finish(mut rt.host, i) }
+        if rt.host.html_api.media[i].duration.is_finite() && t >= rt.host.html_api.media[i].duration { media_finish(mut rt.host, i) }
         else if source is .Some(k) {
             mse_shape(mut rt.host, i)
             if mse_state(rt.host, i, k) < HAVE_FUTURE { set_ready(mut rt.host, i, HAVE_CURRENT) }
@@ -292,7 +290,7 @@ priv fn media_tick(mut rt: js.Runtime, i: u32) {
 
 priv fn media_ended(h: Host, i: u32) -> bool {
     let m: view HtmlMedia = h.html_api.media[i]
-    m.done && m.duration.is_finite() && media_time(h, i) >= media_end(h, i)
+    m.done && m.duration.is_finite() && media_time(h, i) >= m.duration
 }
 
 priv fn media_finish(mut h: Host, i: u32) {
@@ -338,7 +336,7 @@ priv fn media_load(mut h: Host, i: u32) {
     }
     forget_error(mut h, i)
     edit_media(mut h, i) { mut m =>
-        m.network = EMPTY; m.ready = HAVE_NOTHING; m.seeking = false; m.done = false; m.time = 0.0; m.start_at = 0.0; m.begins = 0.0; m.late = 0.0; m.duration = std.f64.NAN
+        m.network = EMPTY; m.ready = HAVE_NOTHING; m.seeking = false; m.done = false; m.time = 0.0; m.start_at = 0.0; m.begins = 0.0; m.late = 0.0; m.ran = 0; m.duration = std.f64.NAN
         m.width = 0; m.height = 0; m.played = []; m.url = ""; m.rate = m.default_rate; m.autoplaying = true; m.heard_data = false
         m.dry = NEVER; m.probe = 0; m.stills = []; m.asked = 0; m.last_shown = 0.0 - 1.0; m.gone = 0.0; m.deferred = false; m.sound = false; m.fps = 0.0; m.fed = MediaFeed {}; m.seen = 0
     }
@@ -631,7 +629,7 @@ priv fn buffered_state(h: Host, i: u32) -> u16 {
     if m.mse is .Some(s) { return mse_state(h, i, s.0) }
     if m.file.whole { return HAVE_ENOUGH }
     if !m.duration.is_finite() { return if m.file.request != 0 { HAVE_ENOUGH } else { HAVE_CURRENT } }
-    let t = std.f64.min(media_time(h, i), m.duration)
+    let t = media_time(h, i)
     for r in buffered_ranges(h, i) {
         if r.0 <= t + 0.01 && t <= r.1 {
             let left = r.1 - t
@@ -709,7 +707,7 @@ priv fn media_opened(mut h: Host, i: u32, mut w: WireIn) {
     let late = w.f64()
     let video = h.doc.is_element(h.html_api.media[i].node, base.atom.VIDEO)
     edit_media(mut h, i) { mut m =>
-        m.duration = duration; m.sound = rate > 0; m.hz = rate; m.wide = wide; m.share = share; m.fps = fps; m.time = begins; m.begins = begins; m.late = late; m.width = if video { width } else { 0 }; m.height = if video { height } else { 0 }
+        m.duration = duration; m.sound = rate > 0; m.hz = rate; m.wide = wide; m.share = share; m.fps = fps; m.begins = begins; m.late = late; m.width = if video { width } else { 0 }; m.height = if video { height } else { 0 }
         m.ready = HAVE_METADATA
     }
     media_event(mut h, i, "durationchange")
@@ -744,6 +742,13 @@ priv fn media_probe(mut h: Host, i: u32) {
 priv fn probe_done(mut h: Host, i: u32) {
     h.html_api.media[i].probe = 0
     if h.html_api.media[i].error != 0 { return }
+    let (time, begins) = (h.html_api.media[i].time, h.html_api.media[i].begins)
+    if time < begins {
+        add_range(mut h.html_api.media[i].played, time, begins)
+        h.html_api.media[i].time = begins
+    }
+    let late = h.html_api.media[i].late
+    h.html_api.media[i].late = 0.0
     if h.html_api.media[i].seeking {
         h.html_api.media[i].seeking = false
         media_event(mut h, i, "timeupdate")
@@ -751,6 +756,7 @@ priv fn probe_done(mut h: Host, i: u32) {
         mse_shape(mut h, i)
     }
     set_ready(mut h, i, std.num.max(buffered_state(h, i), h.html_api.media[i].ready))
+    if late > 0.0 { learn_end(mut h, i, h.html_api.media[i].duration + late) }
 }
 
 /// Change the ready state and tell what follows from it.
@@ -907,7 +913,7 @@ priv fn media_pictures(mut h: Host) {
 /// Until something plays or seeks, a poster hides the first picture.
 priv fn shows_poster(h: Host, i: u32) -> bool {
     let m: view HtmlMedia = h.html_api.media[i]
-    m.paused && m.played.is_empty() && m.time == m.begins && h.view.images.contains(m.node.ix)
+    m.paused && m.ran == 0 && m.time <= m.begins && h.view.images.contains(m.node.ix)
 }
 priv fn media_sizes(h: Host, mut out: Map<u32, layout.Replaced>) {
     for m in h.html_api.media {
