@@ -1,0 +1,86 @@
+/// Flashwright: what `drawImage` draws from. A game draws hundreds of pieces of one large picture a frame, so the picture is
+/// lent for the time of a draw and put back, and not copied.
+namespace web
+
+/// Where to put a lent picture back.
+@derive(Copy)
+priv enum Lender { Nobody, Canvas(Ref), Bitmap(u32), Decoded(u64) }
+
+/// The context of a canvas element or an offscreen canvas, if it has one.
+priv fn cv_context_of(rt: js.Runtime, r: Ref) -> Option<Ref> {
+    if r.cls == CLS_HTML_CANVAS_ELEMENT { return rt.host.canvases.nodes.lookup(cv_key(rt.host,r.as_node())) }
+    if r.cls != CLS_OFFSCREEN_CANVAS { return .None }
+    let c = unwrap(rt,rt.host.slots.offscreen_canvas.at[r.ix].context)
+    if c.is_none() { .None } else { .Some(c) }
+}
+
+/// `cv_source` in the colours of the canvas `onto`, for one draw on it. Give it back with `cv_return`.
+priv fn cv_borrow(mut rt: js.Runtime, onto: Ref, value: js.Value) -> (ImageBitmap, Lender) fails { js.Throw } {
+    let r = unwrap(rt,value)
+    let space = cv(rt,onto).settings.color_space
+    if cv_context_of(rt,r) is .Some(c) && !(c.cls == onto.cls && c.ix == onto.ix) {
+        cv_show(mut rt,c)
+        let d = cv(rt,c)
+        if d.layers.is_empty() && d.settings.color_space == space && d.surface.w != 0 && d.surface.h != 0 {
+            let out = ImageBitmap { space, tainted: d.tainted }
+            lend_surface(mut rt.host.slots,c,mut out)
+            return (move out, .Canvas(c))
+        }
+    }
+    if r.cls == CLS_IMAGE_BITMAP {
+        let b: view ImageBitmap = rt.host.slots.image_bitmap.at[r.ix]
+        if b.space == space && b.bm.w != 0 && b.bm.h != 0 && !b.open_layers {
+            return (std.mem.replace(mut rt.host.slots.image_bitmap.at[r.ix],ImageBitmap {}), .Bitmap(r.ix))
+        }
+    }
+    if (r.cls == CLS_HTML_IMAGE_ELEMENT || r.cls == CLS_SVG_IMAGE_ELEMENT) && space is .Srgb {
+        let .Some((ix, tainted)) = cv_file(mut rt,r)? else { return (ImageBitmap {}, .Nobody) }
+        if cv_decoded(mut rt.host,ix) is .Some(at) {
+            let bm = std.mem.replace(mut rt.host.canvases.decoded[at].bm,raster.Bitmap { w: 0, h: 0, px: [] })
+            if bm.w != 0 && bm.h != 0 { return (ImageBitmap { bm: move bm, tainted, mips: std.mem.take(mut rt.host.canvases.decoded[at].mips) }, .Decoded(at)) }
+            rt.host.canvases.decoded[at].bm = move bm
+        }
+    }
+    let b = cv_source(mut rt,value,false)?
+    cv_convert(mut b.bm,b.space,space)
+    (move b, .Nobody)
+}
+
+priv fn cv_return(mut rt: js.Runtime, move b: ImageBitmap, from: Lender) {
+    match from {
+        .Nobody => {}
+        .Canvas(c) => lend_surface(mut rt.host.slots,c,mut b)
+        .Bitmap(ix) => rt.host.slots.image_bitmap.at[ix] = move b
+        .Decoded(at) => {
+            let ImageBitmap { bm, mips, .. } = move b
+            rt.host.canvases.decoded[at].bm = move bm
+            rt.host.canvases.decoded[at].mips = move mips
+        }
+    }
+}
+
+/// Swaps the pixels of a canvas. Unlike `edit_cv` it doesn't count as a change of the canvas.
+priv fn lend_surface(mut s: Slots, r: Ref, mut b: ImageBitmap) {
+    if r.cls == CLS_IMAGE_BITMAP_RENDERING_CONTEXT { lend_drawing(mut s.image_bitmap_rendering_context.at[r.ix].ctx,mut b) }
+    else if r.cls == CLS_CANVAS_RENDERING_CONTEXT2_D { lend_drawing(mut s.canvas_rendering_context2_d.at[r.ix].ctx,mut b) }
+    else { lend_drawing(mut s.offscreen_canvas_rendering_context2_d.at[r.ix].ctx,mut b) }
+}
+
+priv fn lend_drawing(mut c: Drawing, mut b: ImageBitmap) {
+    c.surface.swap_pixels(mut b.bm)
+    // WebGL draws on its canvas without counting.
+    if c.mips_of != c.drawn || !c.gl.is_empty() { c.mips.clear() }
+    std.mem.swap(mut c.mips,mut b.mips)
+    c.mips_of = c.drawn
+}
+
+/// Colours that scripts set, by their text: an animation sets the same few thousands of times.
+priv const INKS: u64 = 512
+
+priv fn cv_known_ink(h: Host, text: str) -> Option<css.Paint> { h.canvases.inks.lookup(text) }
+
+priv fn cv_learn_ink(mut h: Host, text: str, paint: css.Paint) {
+    if text.len() > 64 || std.text.ascii_lower_str(text).contains("currentcolor") { return }
+    if h.canvases.inks.len() >= INKS { h.canvases.inks.clear() }
+    h.canvases.inks.insert(base.own(text),paint)
+}

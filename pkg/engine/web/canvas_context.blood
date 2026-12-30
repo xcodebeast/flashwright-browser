@@ -9,8 +9,12 @@ pub struct CanvasBook {
     /// Files that scripts drew lately, decoded. An animation draws the same few every frame.
     priv decoded: Vec<DecodedPicture> = []
     priv draws: u64 = 0
+    /// Flashwright: colours by their text.
+    priv inks: Map<str, css.Paint> = Map.new()
+    /// Flashwright: fonts by their text.
+    priv types: Map<str, KnownFont> = Map.new()
 }
-priv struct DecodedPicture { ix: u32, bytes: u64, used: u64, bm: raster.Bitmap }
+priv struct DecodedPicture { ix: u32, bytes: u64, used: u64, bm: raster.Bitmap, mips: Vec<raster.Bitmap> = [] }
 priv const DECODED_BYTES: u64 = 33_554_432
 
 /// The pictures used longest ago go until `need` more bytes fit.
@@ -25,15 +29,22 @@ priv fn make_room(mut list: Vec<DecodedPicture>, need: u64, budget: u64) {
     }
 }
 
-/// `paint.picture_bitmap` for scripts, which remembers what it decoded. An encoded picture never changes.
-priv fn cv_picture(mut h: Host, ix: u32) -> Option<raster.Bitmap> {
-    let size = if ix < h.pictures.items.len() && h.pictures.items[ix] is .Encoded(e) { e.bytes.len() } else { return paint.picture_bitmap(mut h.db, h.pictures, ix) }
+/// Flashwright: where `cv_picture` keeps a picture that it decoded before.
+priv fn cv_decoded(mut h: Host, ix: u32) -> Option<u64> {
+    let size = if ix < h.pictures.items.len() && h.pictures.items[ix] is .Encoded(e) { e.bytes.len() } else { return .None }
     h.canvases.draws += 1
     for i in 0..h.canvases.decoded.len() {
         if h.canvases.decoded[i].ix != ix || h.canvases.decoded[i].bytes != size { continue }
         h.canvases.decoded[i].used = h.canvases.draws
-        return .Some(h.canvases.decoded[i].bm.clone())
+        return .Some(i)
     }
+    .None
+}
+
+/// `paint.picture_bitmap` for scripts, which remembers what it decoded. An encoded picture never changes.
+priv fn cv_picture(mut h: Host, ix: u32) -> Option<raster.Bitmap> {
+    let size = if ix < h.pictures.items.len() && h.pictures.items[ix] is .Encoded(e) { e.bytes.len() } else { return paint.picture_bitmap(mut h.db, h.pictures, ix) }
+    if cv_decoded(mut h,ix) is .Some(i) { return .Some(h.canvases.decoded[i].bm.clone()) }
     let bm = paint.picture_bitmap(mut h.db, h.pictures, ix)?
     if bm.px.len() > DECODED_BYTES { return .Some(move bm) }
     make_room(mut h.canvases.decoded, bm.px.len(), DECODED_BYTES)
@@ -60,8 +71,13 @@ pub struct OffscreenCanvas {
 
 priv struct Drawing {
     gl: Vec<GLDrawing> = []
-    /// Flashwright: counts changes, for `captureStream`.
+    /// Flashwright: counts changes, for `captureStream` and for `mips`.
     drawn: u64 = 0
+    /// Flashwright: smaller copies of what it showed after so many changes, for when it's drawn on other canvases.
+    mips: Vec<raster.Bitmap> = []
+    mips_of: u64 = 0
+    /// Flashwright: for which node the page last got a picture of it, and after how many changes.
+    shown: Option<(u64, u64)> = .None
     tainted: bool = false
     surface: raster.Canvas = raster.Canvas.new(0, 0)
     state: Pen = Pen {}
@@ -136,6 +152,7 @@ priv fn edit_cv(mut s: Slots, r: Ref, f: (mut Drawing) -> ()) {
         s.canvas_rendering_context2_d.at[r.ix].ctx.drawn += 1
         f(mut s.canvas_rendering_context2_d.at[r.ix].ctx)
     } else {
+        s.offscreen_canvas_rendering_context2_d.at[r.ix].ctx.drawn += 1
         f(mut s.offscreen_canvas_rendering_context2_d.at[r.ix].ctx)
     }
 }
@@ -376,7 +393,10 @@ priv fn cv_prepare(mut p: Page) {
         let ns = gl_show(mut p.runtimes[realm].host.slots,r,0,p.host.gl_pool)
         p.host.tools.drawing_ns += ns
         gl_composited(mut p.runtimes[realm].host.slots,r)
+        let now = (k, cv(p.runtimes[realm], r).drawn)
+        if cv(p.runtimes[realm], r).shown is .Some(last) && last == now && p.host.canvases.pictures.contains(k) { continue }
         let picture = paint.Picture.Pixels(cv_srgb(cv(p.runtimes[realm], r)))
+        cv_shown(mut p.runtimes[realm].host.slots, r, now)
         if p.host.canvases.pictures.lookup(k) is .Some(i) && i < p.host.pictures.items.len() {
             p.host.pictures.items[i] = move picture
         } else {
@@ -385,6 +405,12 @@ priv fn cv_prepare(mut p: Page) {
             p.host.canvases.pictures.insert(k,at)
         }
     }
+}
+
+priv fn cv_shown(mut s: Slots, r: Ref, now: (u64, u64)) {
+    if r.cls == CLS_IMAGE_BITMAP_RENDERING_CONTEXT { s.image_bitmap_rendering_context.at[r.ix].ctx.shown = .Some(now) }
+    else if r.cls == CLS_CANVAS_RENDERING_CONTEXT2_D { s.canvas_rendering_context2_d.at[r.ix].ctx.shown = .Some(now) }
+    else { s.offscreen_canvas_rendering_context2_d.at[r.ix].ctx.shown = .Some(now) }
 }
 
 priv fn cv_pictures(mut h: Host) {
