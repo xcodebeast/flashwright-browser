@@ -54,4 +54,19 @@ add('site', 'site-options@2', '/site/docs/options/', { dsf: 2, device: true });
 
 for (const n of ['grid', 'overflow', 'headings', 'playground', 'mui', 'shadow', 'deep-shadow', 'rotate-z', 'rotate-pseudo', 'player', 'react', 'dom', 'mobile', 'checkerboard', 'formatted-number', 'highdpi', 'offscreenbuttons', 'counter', 'input/button', 'input/checkbox', 'input/select', 'input/textarea', 'input/scrollable', 'input/rotatedButton', 'input/fileupload', 'input/background-fixed', 'input/keyboard', 'frames/two-frames', 'frames/nested-frames', 'reading-list/react18', 'reading-list/vue3', 'screenshots/canvas', 'screenshots/controls', 'screenshots/translateZ', 'to-do-notifications/index'])
   add('assets', `assets-${n.replaceAll('/', '-')}`, `/assets/${n}.html`);
+// Pages of libraries that nobody had looked at when they were added.
+const views = (kind, url, list, o = {}) => { for (const v of list) { const [view, dark] = v.split('-dark'); add(kind, `${kind}-${v}`, `${url}?view=${view}${dark === undefined ? '' : '&dark'}`, { ...o, ...(dark === undefined ? {} : { dark: true }) }); } };
+views('antd', '/antd.html', ['kit', 'form', 'table', 'dashboard', 'data', 'modal', 'kit-dark', 'dashboard-dark'], { wait: 500 });
+views('chakra', '/chakra.html', ['kit', 'form', 'data', 'dialog', 'kit-dark', 'data-dark'], { wait: 400 });
+views('mantine', '/mantine.html', ['kit', 'form', 'dashboard', 'data', 'modal', 'kit-dark', 'form-dark'], { wait: 500 });
+views('vuetify', '/vuetify.html', ['kit', 'form', 'dashboard', 'dialog', 'kit-dark', 'form-dark'], { wait: 500 });
+views('element', '/element.html', ['kit', 'form', 'table', 'form-dark'], { wait: 500 });
+views('fluent', '/fluent.html', ['kit', 'form', 'kit-dark'], { wait: 400 });
+add('fluent', 'primereact', '/prime.html', { wait: 300 });
+views('charts', '/charts.html', ['echarts', 'echarts-svg', 'recharts', 'apex', 'plot'], { wait: 600 });
+views('widgets', '/widgets.html', ['markdown', 'code', 'katex', 'editor', 'editor-dark', 'calendar', 'week', 'grid', 'flow'], { wait: 400 });
+for (const n of ['bulma', 'pico', 'foundation', 'daisyui', 'semantic', 'long-table', 'invoice', 'news', 'landing', 'email']) page('css', n, { full: true });
+for (const n of ['pico', 'daisyui']) add('css', `${n}-dark`, `/${n}.html?dark`, { full: true, dark: true });
+for (const n of ['antd.html?view=kit', 'mantine.html?view=form', 'vuetify.html?view=form', 'landing.html', 'daisyui.html']) add('new-scale', n.split(/\W/)[0] + '-phone', '/' + n, { ...phone, device: true, wait: 400 });
+for (const n of ['antd.html?view=dashboard', 'chakra.html?view=form', 'bulma.html', 'widgets.html?view=markdown']) add('new-scale', n.split(/\W/)[0] + '@2', '/' + n, { dsf: 2, device: true, wait: 400 });
 export default cases;

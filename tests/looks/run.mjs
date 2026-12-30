@@ -26,7 +26,7 @@ const { bases, close } = await serve(out, flashwright);
 async function shoot(browser, c) {
   const context = await browser.newContext({ viewport: { width: c.size?.[0] ?? 1280, height: c.size?.[1] ?? 720 }, deviceScaleFactor: c.dsf ?? 1, isMobile: !!c.mobile, hasTouch: !!c.mobile, colorScheme: c.dark ? 'dark' : 'light' });
   try {
-    if (/^\/(svgomg|assets)/.test(c.url)) await context.route(u => u.hostname !== '127.0.0.1', r => r.abort());
+    await context.route(u => u.hostname !== '127.0.0.1', r => r.abort());
     const p = await context.newPage();
     p.setDefaultTimeout(10000);
     const [, app, path] = /^(?:(\w+):)?(\/.*)$/.exec(c.url);
