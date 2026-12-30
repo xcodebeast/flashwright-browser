@@ -100,7 +100,8 @@ static void send_sound(Coder *c, AVFrame *f) {
     if (!c->placed) { c->placed = true; c->base = f->pts; c->samples = 0; }
     int drop = c->skip - c->skipped < f->nb_samples ? c->skip - c->skipped : f->nb_samples;
     c->skipped += drop;
-    if (drop) c->base += (int64_t)drop * 1000000 / f->sample_rate;
+    // As Chromium counts: what's cut off only takes time from before 0.
+    if (drop && c->base < 0) c->base += (int64_t)drop * 1000000 / f->sample_rate;
     size_t n = f->nb_samples - drop, ch = f->ch_layout.nb_channels, bytes = av_get_bytes_per_sample(f->format);
     if (!n) return;
     // libopus, which Chromium has, interleaves.
@@ -305,6 +306,7 @@ static void work(Coder *c, Job *j) {
         if (c->kind <= DECODE_AUDIO) open_decoder(c, flags & LOW_DELAY, in.p, extra);
         else open_encoder(c, bits, size, flags, effort, loss);
     } else if (j->op == IN_CODER_DATA) {
+        if (!c->av && !c->vp8 && !c->opus) return; // its configuration was refused, which the script hears in a moment
         if (c->kind <= DECODE_AUDIO) decode(c, in); else if (c->kind == ENCODE_VP8) encode_picture(c, in); else encode_sound(c, in);
     } else if (j->op == IN_CODER_FLUSH) {
         drain(c);
