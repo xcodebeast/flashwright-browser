@@ -582,13 +582,25 @@ priv fn set_remote(mut rt: js.Runtime, c: Handle, kind: RTCSdpType, text: str) f
         if state is .HaveLocalOffer { roll_back(mut rt, c); rt.host.slots.rtc_peer_connection.at[c.ix].signaling = .Stable }
     } else if !(state is .HaveLocalOffer | .HaveRemotePranswer) { fail dom_error(mut rt, "InvalidStateError", "Failed to execute '$what' on 'RTCPeerConnection': Failed to set remote answer sdp: Called in wrong state: ${RTCSignalingState.text(state)}") }
     call_open(mut rt, c)
-    // Which line belongs to whom.
+    place_lines(mut rt, c, desc)
+    meet_other(mut rt.host, c, desc, kind is .Offer)
+    let set = SetDesc { kind, text: base.own(text), desc: desc.clone() }
+    rt.host.slots.rtc_peer_connection.at[c.ix].remote_next = .Some(move set)
+    if kind is .Answer { settle_descriptions(mut rt.host, c); agreed(mut rt, c) }
+    signal(mut rt, c, match kind { .Offer => .HaveRemoteOffer, .Pranswer => .HaveRemotePranswer, _ => .Stable })
+    for k in 0u32..desc.sections.len().to_u32() {
+        if call_closed(rt, c) { return }
+        if line_at(rt, c, k) is .Some(t) { track_turn(mut rt, c, t, desc.sections[k]) }
+    }
+}
+
+/// Which line of the other side's description belongs to which transceiver.
+priv fn place_lines(mut rt: js.Runtime, c: Handle, desc: sdp.Desc) {
     for k in 0u32..desc.sections.len().to_u32() {
         let s: view sdp.Section = desc.sections[k]
         if s.kind == "application" {
             if s.rejected { continue }
-            let (port, most) = (s.sctp_port, if s.max_message == 0 { u64.MAX } else { s.max_message })
-            edit_call(mut rt.host, c) { mut c => c.data_line = .Some(k); c.data = true; c.sctp_port = port; c.max_message = most }
+            data_line(mut rt.host, c, k, s)
             continue
         }
         if !(s.kind is "audio" | "video") || line_at(rt, c, k) is .Some(_) || s.rejected { continue }
@@ -601,15 +613,12 @@ priv fn set_remote(mut rt: js.Runtime, c: Handle, kind: RTCSdpType, text: str) f
         rt.host.slots.rtc_rtp_transceiver.at[t.ix].line = .Some(k)
         rt.host.slots.rtc_rtp_transceiver.at[t.ix].mid = .Some(s.mid.clone())
     }
-    meet_other(mut rt.host, c, desc, kind is .Offer)
-    let set = SetDesc { kind, text: base.own(text), desc: desc.clone() }
-    rt.host.slots.rtc_peer_connection.at[c.ix].remote_next = .Some(move set)
-    if kind is .Answer { settle_descriptions(mut rt.host, c); agreed(mut rt, c) }
-    signal(mut rt, c, match kind { .Offer => .HaveRemoteOffer, .Pranswer => .HaveRemotePranswer, _ => .Stable })
-    for k in 0u32..desc.sections.len().to_u32() {
-        if call_closed(rt, c) { return }
-        if line_at(rt, c, k) is .Some(t) { track_turn(mut rt, c, t, desc.sections[k]) }
-    }
+}
+priv fn data_line(mut h: Host, c: Handle, k: u32, s: sdp.Section) {
+    h.slots.rtc_peer_connection.at[c.ix].data_line = .Some(k)
+    h.slots.rtc_peer_connection.at[c.ix].data = true
+    h.slots.rtc_peer_connection.at[c.ix].sctp_port = s.sctp_port
+    h.slots.rtc_peer_connection.at[c.ix].max_message = if s.max_message == 0 { u64.MAX } else { s.max_message }
 }
 
 /// Give the C side the other side's address, name and certificate.
