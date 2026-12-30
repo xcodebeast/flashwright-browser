@@ -11,15 +11,21 @@ const { getComparator, PNG } = createRequire(import.meta.url)(join(out, 'compara
 setFlagsFromString('--expose-gc');
 const gc = runInNewContext('gc');
 // A few pages per process, which gives its memory back with them.
-for (let i = 0; i < list.length; i += 12) {
+for (let i = 0; i < list.length; i += 6) {
   const file = join(dir, 'list' + k);
-  writeFileSync(file, list.slice(i, i + 12).map(p => [join(dir, p.name + '.html'), join(dir, p.name + '.png'), p.w, p.h, dsf, mobile ? 'mobile' : ''].join('\t')).join('\n'));
+  writeFileSync(file, list.slice(i, i + 6).map(p => [join(dir, p.name + '.html'), join(dir, p.name + '.png'), p.w, p.h, dsf, mobile ? 'mobile' : ''].join('\t')).join('\n'));
   execFileSync(probe, [file], { stdio: 'inherit' });
 }
 function look(p) {
   const a = readFileSync(join(refs, p.name + '.png')), b = readFileSync(join(dir, p.name + '.png'));
   if (a.equals(b)) return { name: p.name, good: true, text: `ok   ${p.name}` };
-  const r = compare(b, a), x = PNG.sync.read(a), y = PNG.sync.read(b);
+  const r = compare(b, a);
+  if (r?.diff) writeFileSync(join(dir, p.name + '.diff.png'), r.diff);
+  const said = r ? /\d+ pixels/.exec(r.errorMessage)?.[0] ?? r.errorMessage : '';
+  gc();
+  const x = PNG.sync.read(a);
+  gc();
+  const y = PNG.sync.read(b);
   let any = 0, most = 0, box = [1e9, 1e9, 0, 0];
   if (x.width === y.width) for (let i = 0; i < x.data.length; i += 4) {
     const d = Math.max(Math.abs(x.data[i] - y.data[i]), Math.abs(x.data[i + 1] - y.data[i + 1]), Math.abs(x.data[i + 2] - y.data[i + 2]));
@@ -27,8 +33,6 @@ function look(p) {
     any++; most = Math.max(most, d);
     if (d > 24) { const q = i / 4 % x.width, z = Math.floor(i / 4 / x.width); box = [Math.min(box[0], q), Math.min(box[1], z), Math.max(box[2], q), Math.max(box[3], z)]; }
   }
-  if (r?.diff) writeFileSync(join(dir, p.name + '.diff.png'), r.diff);
-  const said = r ? /\d+ pixels/.exec(r.errorMessage)?.[0] ?? r.errorMessage : '';
   return { name: p.name, good: !r, text: [r ? 'FAIL' : 'ok  ', p.name, said, `${any} differ, by up to ${most}`, any ? 'in ' + box : ''].join(' ') };
 }
 parentPort.postMessage(list.map(p => { const line = look(p); gc(); return line; }));
