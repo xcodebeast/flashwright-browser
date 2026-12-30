@@ -12,11 +12,13 @@ enum {
     IN_OPEN = 1, IN_DATA, IN_END, IN_CLOSE, IN_PCM, IN_FRAME, IN_DECODE, IN_FEED_OPEN, IN_FEED,
     IN_REC_OPEN = 10, IN_REC_AUDIO, IN_REC_VIDEO, IN_REC_FLUSH, IN_REC_CLOSE,
     IN_RTC_FIRST = 20,
+    IN_CODER_OPEN = 40, IN_CODER_DATA, IN_CODER_FLUSH, IN_CODER_CLOSE,
 };
 // To the page.
 enum {
     OUT_INFO = 1, OUT_NEED, OUT_PCM, OUT_FRAME, OUT_DECODED, OUT_BROKEN, OUT_REC_DATA,
     OUT_RTC_FIRST = 20,
+    OUT_CODER_PICTURE = 40, OUT_CODER_SOUND, OUT_CODER_CHUNK, OUT_CODER_FLUSHED, OUT_CODER_TOOK, OUT_CODER_FAILED, OUT_CODER_OPENED, OUT_CODER_DONE,
 };
 
 typedef struct Msg { struct Msg *next; size_t len, cap; uint8_t *data; } Msg;
@@ -67,6 +69,12 @@ void calls_message(Calls *c, uint8_t op, uint32_t id, In in);
 void calls_stop(Calls *c); // its thread ends soon after
 void calls_free(Calls *c);
 
+typedef struct Coders Coders; // of WebCodecs
+Coders *coders_new(Port *port);
+void coders_message(Coders *c, uint8_t op, uint32_t id, In in);
+void coders_stop(Coders *c);
+void coders_free(Coders *c);
+
 // What scripts have put into a MediaSource. The caller locks.
 typedef struct Feed Feed;
 typedef struct { int64_t group, dts; uint32_t id; bool past; } Place; // a packet, or the beginning
@@ -89,6 +97,8 @@ typedef struct Vp8 Vp8;
 typedef void (*Vp8Out)(void *to, const uint8_t *data, size_t len, bool key);
 Vp8 *vp8_new(int w, int h, int kbps);
 void vp8_encode(Vp8 *v, const uint8_t *rgba, double ms, bool key, Vp8Out out, void *to);
+void vp8_encode_full(Vp8 *v, const uint8_t *rgba, double ms, bool key, Vp8Out out, void *to); // as BT.709 of full range
+void vp8_encode_yuv(Vp8 *v, const uint8_t *planes, double ms, bool key, Vp8Out out, void *to); // I420 without gaps
 void vp8_rate(Vp8 *v, int kbps);
 void vp8_free(Vp8 *v);
 

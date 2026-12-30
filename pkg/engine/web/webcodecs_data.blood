@@ -1,0 +1,190 @@
+/// Flashwright: the data of WebCodecs that isn't pictures: `AudioData`, `EncodedVideoChunk` and `EncodedAudioChunk`.
+namespace web
+
+pub struct AudioData {
+    priv open: bool = false
+    priv format: AudioSampleFormat = .F32
+    priv rate: f32 = 0.0
+    priv frames: u32 = 0
+    priv channels: u32 = 0
+    priv ts: i64 = 0
+    /// One channel after the other when the format is planar.
+    priv data: Vec<u8> = []
+}
+pub struct EncodedVideoChunk { priv key: bool = false, priv ts: i64 = 0, priv lasts: Option<u64> = .None, priv data: Vec<u8> = [] }
+pub struct EncodedAudioChunk { priv key: bool = false, priv ts: i64 = 0, priv lasts: Option<u64> = .None, priv data: Vec<u8> = [] }
+
+/// The bytes a script gave, copied.
+priv fn given_bytes(mut rt: js.Runtime, v: js.Value, dict: str) -> Vec<u8> fails { js.Throw } {
+    if !web.bind.is_buffer(rt, v, "BufferSource") { fail rt.type_error("Failed to read the 'data' property from '$dict': The provided value is not of type '([AllowShared] ArrayBuffer or [AllowShared] ArrayBufferView)'.") }
+    let .Some(s) = rt.buffer_span(v) else { fail rt.type_error("data is detached.") }
+    rt.buffers[s.0][s.1..s.1 + s.2].to_vec()
+}
+/// A dictionary that has to be given, where Chromium names its type.
+priv fn need_dict(mut rt: js.Runtime, v: js.Value, name: str) fails { js.Throw } {
+    if !v.is_object() { fail rt.type_error("${construct_label(name)}The provided value is not of type '$name'.") }
+}
+/// `name_error` would turn "is not of type" into "Failed to convert value to".
+priv fn construct_label(dict: str) -> str { if dict.ends_with("Init") { "Failed to construct '${dict[..dict.len() - 4]}': " } else { "" } }
+
+// ---- Chunks
+
+pub fn EncodedVideoChunk_new(mut rt: js.Runtime, init: js.Value) -> Handle fails { js.Throw } {
+    need_dict(mut rt, init, "EncodedVideoChunkInit")?
+    let o = EncodedVideoChunkInit.from_js(mut rt, init)?
+    let data = given_bytes(mut rt, o.data, "EncodedVideoChunkInit")?
+    give_away(mut rt, o.transfer)?
+    rt.charge(data.len())
+    add_encoded_video_chunk(mut rt, EncodedVideoChunk { key: o.r#type is .Key, ts: o.timestamp, lasts: o.duration, data: move data })
+}
+pub fn EncodedVideoChunk_type(rt: js.Runtime, this: Handle) -> EncodedVideoChunkType { if rt.host.slots.encoded_video_chunk.at[this.ix].key { .Key } else { .Delta } }
+pub fn EncodedVideoChunk_timestamp(rt: js.Runtime, this: Handle) -> i64 { rt.host.slots.encoded_video_chunk.at[this.ix].ts }
+pub fn EncodedVideoChunk_duration(rt: js.Runtime, this: Handle) -> Option<u64> { rt.host.slots.encoded_video_chunk.at[this.ix].lasts }
+pub fn EncodedVideoChunk_byte_length(rt: js.Runtime, this: Handle) -> u32 { rt.host.slots.encoded_video_chunk.at[this.ix].data.len().to_u32() }
+pub fn EncodedVideoChunk_copy_to(mut rt: js.Runtime, this: Handle, destination: js.Value) fails { js.Throw } {
+    let s = room_for(mut rt, destination, rt.host.slots.encoded_video_chunk.at[this.ix].data.len())?
+    copy_lines(mut rt.buffers[s.0], s.1, 0, rt.host.slots.encoded_video_chunk.at[this.ix].data, 0, 0, rt.host.slots.encoded_video_chunk.at[this.ix].data.len(), 1)
+}
+pub fn EncodedAudioChunk_new(mut rt: js.Runtime, init: js.Value) -> Handle fails { js.Throw } {
+    need_dict(mut rt, init, "EncodedAudioChunkInit")?
+    let o = EncodedAudioChunkInit.from_js(mut rt, init)?
+    let data = given_bytes(mut rt, o.data, "EncodedAudioChunkInit")?
+    give_away(mut rt, o.transfer)?
+    rt.charge(data.len())
+    add_encoded_audio_chunk(mut rt, EncodedAudioChunk { key: o.r#type is .Key, ts: o.timestamp, lasts: o.duration, data: move data })
+}
+pub fn EncodedAudioChunk_type(rt: js.Runtime, this: Handle) -> EncodedAudioChunkType { if rt.host.slots.encoded_audio_chunk.at[this.ix].key { .Key } else { .Delta } }
+pub fn EncodedAudioChunk_timestamp(rt: js.Runtime, this: Handle) -> i64 { rt.host.slots.encoded_audio_chunk.at[this.ix].ts }
+pub fn EncodedAudioChunk_duration(rt: js.Runtime, this: Handle) -> Option<u64> { rt.host.slots.encoded_audio_chunk.at[this.ix].lasts }
+pub fn EncodedAudioChunk_byte_length(rt: js.Runtime, this: Handle) -> u32 { rt.host.slots.encoded_audio_chunk.at[this.ix].data.len().to_u32() }
+pub fn EncodedAudioChunk_copy_to(mut rt: js.Runtime, this: Handle, destination: js.Value) fails { js.Throw } {
+    let s = room_for(mut rt, destination, rt.host.slots.encoded_audio_chunk.at[this.ix].data.len())?
+    copy_lines(mut rt.buffers[s.0], s.1, 0, rt.host.slots.encoded_audio_chunk.at[this.ix].data, 0, 0, rt.host.slots.encoded_audio_chunk.at[this.ix].data.len(), 1)
+}
+/// A script's buffer, when that many bytes fit.
+priv fn room_for(mut rt: js.Runtime, destination: js.Value, n: u64) -> (u32, u64, u64) fails { js.Throw } {
+    need_buffer(mut rt, destination)?
+    let .Some(s) = rt.buffer_span(destination) else { fail rt.type_error("destination is detached.") }
+    if s.2 < n { fail rt.type_error("destination is not large enough.") }
+    s
+}
+
+// ---- AudioData
+
+priv fn is_planar(f: AudioSampleFormat) -> bool { f is .U8Planar | .S16Planar | .S32Planar | .F32Planar }
+priv fn sample_size(f: AudioSampleFormat) -> u64 { match f { .U8 | .U8Planar => 1, .S16 | .S16Planar => 2, _ => 4 } }
+
+/// Sample `i` as Chromium's converter reads it: the ends of the range are -1 and 1.
+@inline
+priv fn read_sample(f: AudioSampleFormat, b: [u8], i: u64) -> f32 {
+    match f {
+        .U8 | .U8Planar => { let v = b[i].to_i32() - 128; if v < 0 { v.to_f32() / 128.0 } else { v.to_f32() / 127.0 } }
+        .S16 | .S16Planar => {
+            let v = (b[i * 2].to_u32() | (b[i * 2 + 1].to_u32() << 8)).to_u16().to_i16().to_f32()
+            if v < 0.0 { v / 32768.0 } else { v / 32767.0 }
+        }
+        .S32 | .S32Planar => std.bytes.load_u32_le(b, i * 4).to_i32().to_f32() / 2147483648.0
+        .F32 | .F32Planar => std.f32.from_bits(std.bytes.load_u32_le(b, i * 4))
+    }
+}
+/// The bits of a sample in another format.
+@inline
+priv fn write_sample(f: AudioSampleFormat, v: f32) -> u32 {
+    let x: f32 = if v.is_nan() { 0.0 } else if v < -1.0 { -1.0 } else if v > 1.0 { 1.0 } else { v }
+    match f {
+        .U8 | .U8Planar => (x * (if x < 0.0 { 128.0f32 } else { 127.0f32 }) + 128.0).to_u32()
+        .S16 | .S16Planar => (x * (if x < 0.0 { 32768.0f32 } else { 32767.0f32 })).to_i32().to_u32()
+        .S32 | .S32Planar => if x >= 1.0 { 2147483647 } else { (x * 2147483648.0).to_i64().to_u32() }
+        .F32 | .F32Planar => v.to_bits()
+    }
+}
+/// The samples of a plane of `to`, or of all channels when that interleaves.
+priv fn sound_plane(a: AudioData, to: AudioSampleFormat, plane: u32, from: u32, count: u32) -> Vec<u8> {
+    let size = sample_size(to)
+    let ch = a.channels.to_u64()
+    let kept = is_planar(a.format)
+    let same = sample_size(a.format) == size && (to is .F32 | .F32Planar) == (a.format is .F32 | .F32Planar)
+    let (first, last) = if is_planar(to) { (plane.to_u64(), plane.to_u64() + 1) } else { (0, ch) }
+    let each = last - first
+    let out: Vec<u8> = Vec.filled(count.to_u64() * each * size, 0)
+    for i in 0..count.to_u64() {
+        for c in first..last {
+            let k = from.to_u64() + i
+            let s = if kept { c * a.frames.to_u64() + k } else { k * ch + c }
+            let o = (i * each + c - first) * size
+            if same { for b in 0..size { out[o + b] = a.data[s * size + b] }; continue }
+            let bits = write_sample(to, read_sample(a.format, a.data, s))
+            for b in 0..size { out[o + b] = ((bits >> (b.to_u32() * 8)) & 255).to_u8() }
+        }
+    }
+    out
+}
+
+priv fn new_audio_data(mut rt: js.Runtime, move a: AudioData) -> Handle {
+    rt.charge(a.data.len())
+    add_audio_data(mut rt, move a)
+}
+pub fn AudioData_new(mut rt: js.Runtime, init: js.Value) -> Handle fails { js.Throw } {
+    need_dict(mut rt, init, "AudioDataInit")?
+    let o = AudioDataInit.from_js(mut rt, init)?
+    if o.sample_rate <= 0.0 { fail rt.type_error("sampleRate must be greater than 0.") }
+    if o.number_of_frames == 0 { fail rt.type_error("numberOfFrames must be greater than 0.") }
+    if o.number_of_channels == 0 { fail rt.type_error("numberOfChannels must be greater than 0.") }
+    if o.sample_rate < 3000.0 || o.sample_rate > 768000.0 { fail dom_error(mut rt, "NotSupportedError", "sampleRate is outside of supported implementation limits: need between 3000 and 768000, received ${o.sample_rate}.") }
+    if o.number_of_channels > 32 { fail dom_error(mut rt, "NotSupportedError", "numberOfChannels exceeds supported implementation limits: ${o.number_of_channels} vs 32.") }
+    let data = given_bytes(mut rt, o.data, "AudioDataInit")?
+    let need = o.number_of_frames.to_u64() * o.number_of_channels.to_u64() * sample_size(o.format)
+    if data.len() < need { fail rt.type_error("data is too small: needs $need bytes, received ${data.len()}.") }
+    data.truncate(need)
+    give_away(mut rt, o.transfer)?
+    new_audio_data(mut rt, AudioData { open: true, format: o.format, rate: o.sample_rate, frames: o.number_of_frames, channels: o.number_of_channels, ts: o.timestamp, data: move data })
+}
+pub fn AudioData_format(rt: js.Runtime, this: Handle) -> Option<AudioSampleFormat> { let a: view AudioData = rt.host.slots.audio_data.at[this.ix]; if a.open { .Some(a.format) } else { .None } }
+pub fn AudioData_sample_rate(rt: js.Runtime, this: Handle) -> f32 { rt.host.slots.audio_data.at[this.ix].rate }
+pub fn AudioData_number_of_frames(rt: js.Runtime, this: Handle) -> u32 { rt.host.slots.audio_data.at[this.ix].frames }
+pub fn AudioData_number_of_channels(rt: js.Runtime, this: Handle) -> u32 { rt.host.slots.audio_data.at[this.ix].channels }
+pub fn AudioData_timestamp(rt: js.Runtime, this: Handle) -> i64 { rt.host.slots.audio_data.at[this.ix].ts }
+pub fn AudioData_duration(rt: js.Runtime, this: Handle) -> u64 {
+    let a: view AudioData = rt.host.slots.audio_data.at[this.ix]
+    if a.rate > 0.0 { (a.frames.to_f64() * 1.0e6 / a.rate.to_f64()).to_u64() } else { 0 }
+}
+pub fn AudioData_clone(mut rt: js.Runtime, this: Handle) -> Handle fails { js.Throw } {
+    if !rt.host.slots.audio_data.at[this.ix].open { fail dom_error(mut rt, "InvalidStateError", "Cannot clone closed AudioData.") }
+    let a = rt.host.slots.audio_data.at[this.ix].clone()
+    new_audio_data(mut rt, move a)
+}
+pub fn AudioData_close(mut rt: js.Runtime, this: Handle) { let _ = sound_taken(mut rt, this.ix) }
+priv fn sound_taken(mut rt: js.Runtime, ix: u32) -> AudioData {
+    let ts = rt.host.slots.audio_data.at[ix].ts
+    std.mem.replace(mut rt.host.slots.audio_data.at[ix], AudioData { ts })
+}
+
+/// Which samples `copyTo` takes: the format, the plane, the first frame and how many.
+priv fn sound_copy(mut rt: js.Runtime, this: Handle, options: js.Value, closed: str, name: str) -> (AudioSampleFormat, u32, u32, u32) fails { js.Throw } {
+    if !options.is_object() { fail rt.type_error("Failed to execute '$name' on 'AudioData': The provided value is not of type 'AudioDataCopyToOptions'.") }
+    let o = AudioDataCopyToOptions.from_js(mut rt, options)?
+    let a: view AudioData = rt.host.slots.audio_data.at[this.ix]
+    let (open, format, frames, channels) = (a.open, a.format, a.frames, a.channels)
+    if !open { fail dom_error(mut rt, "InvalidStateError", closed) }
+    let to = o.format ?? format
+    if o.plane_index >= (if is_planar(to) { channels } else { 1 }) { fail rt.range_error("Invalid planeIndex.") }
+    if o.frame_offset >= frames { fail rt.range_error("Frame offset exceeds total frames (${o.frame_offset} >= $frames).") }
+    let left = frames - o.frame_offset
+    let count = o.frame_count ?? left
+    if count > left { fail rt.range_error("Frame count exceeds available_frames frames ($count > $left).") }
+    (to, o.plane_index, o.frame_offset, count)
+}
+priv fn sound_copy_size(a: AudioData, to: AudioSampleFormat, count: u32) -> u64 { count.to_u64() * sample_size(to) * (if is_planar(to) { 1 } else { a.channels.to_u64() }) }
+pub fn AudioData_allocation_size(mut rt: js.Runtime, this: Handle, options: js.Value) -> u32 fails { js.Throw } {
+    let c = sound_copy(mut rt, this, options, "AudioData is closed.", "allocationSize")?
+    sound_copy_size(rt.host.slots.audio_data.at[this.ix], c.0, c.3).to_u32()
+}
+pub fn AudioData_copy_to(mut rt: js.Runtime, this: Handle, destination: js.Value, options: js.Value) fails { js.Throw } {
+    need_buffer(mut rt, destination)?
+    let c = sound_copy(mut rt, this, options, "Cannot copy closed AudioData.", "copyTo")?
+    let size = sound_copy_size(rt.host.slots.audio_data.at[this.ix], c.0, c.3)
+    let .Some(s) = rt.buffer_span(destination) else { fail rt.type_error("destination is detached.") }
+    if s.2 < size { fail rt.range_error("destination is not large enough.") }
+    let out = sound_plane(rt.host.slots.audio_data.at[this.ix], c.0, c.1, c.2, c.3)
+    copy_lines(mut rt.buffers[s.0], s.1, 0, out, 0, 0, size, 1)
+}

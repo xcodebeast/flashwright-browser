@@ -1,0 +1,304 @@
+/// Flashwright: `VideoDecoder`, `AudioDecoder`, `VideoEncoder` and `AudioEncoder`. The C side (`pkg/media/c/webcodecs.c`)
+/// does the work on threads of its own, in the order it's asked; what it answers comes as tasks.
+namespace web
+
+priv const TO_CODER_OPEN: u8 = 40
+priv const TO_CODER_DATA: u8 = 41
+priv const TO_CODER_FLUSH: u8 = 42
+priv const TO_CODER_CLOSE: u8 = 43
+priv const FROM_CODER_PICTURE: u8 = 40
+priv const FROM_CODER_SOUND: u8 = 41
+priv const FROM_CODER_CHUNK: u8 = 42
+priv const FROM_CODER_FLUSHED: u8 = 43
+priv const FROM_CODER_TOOK: u8 = 44
+priv const FROM_CODER_FAILED: u8 = 45
+priv const FROM_CODER_OPENED: u8 = 46
+priv const FROM_CODER_DONE: u8 = 47
+
+/// In the order of `CODECS` in webcodecs.c.
+@derive(Copy, Eq)
+priv enum CodecId { H264, Vp8, Vp9, Av1, Aac, Mp3, Opus, Vorbis, Flac, PcmU8, PcmS16, PcmS24, PcmS32, PcmF32, Ulaw, Alaw }
+
+/// What the answers to one `configure()` are made with.
+priv struct CoderSetup {
+    color: Option<FrameColor> = .None
+    aspect: Option<(u32, u32)> = .None
+    turn: u32 = 0
+    flip: bool = false
+    /// An encoder's.
+    codec: str = ""
+    w: u32 = 0
+    h: u32 = 0
+    show: Option<(u32, u32)> = .None
+    hardware: HardwarePreference = .NoPreference
+    layers: bool = false
+}
+
+/// All four kinds.
+pub struct VideoDecoder {
+    priv state: CodecState = .Unconfigured
+    priv output: js.Value = js.UNDEFINED
+    priv error: js.Value = js.UNDEFINED
+    priv queue: u32 = 0
+    /// Its number on the C side, 0 while it has none.
+    priv wire: u32 = 0
+    /// How much the C side still has to do. It isn't collected meanwhile.
+    priv work: u32 = 0
+    priv root: Option<js.Root> = .None
+    /// The next packet has to stand alone.
+    priv fresh: bool = true
+    priv codec: CodecId = .Vp8
+    /// H.264 whose parts have their lengths in front, of so many bytes.
+    priv lengths: u32 = 0
+    priv avc: bool = false
+    /// The setup that answers belong to, and those the C side hasn't come to yet.
+    priv now: CoderSetup = CoderSetup {}
+    priv coming: Vec<CoderSetup> = []
+    priv w: u32 = 0
+    priv h: u32 = 0
+    priv flushes: Vec<(u32, js.Root)> = []
+    /// A `dequeue` event is on its way.
+    priv told: bool = false
+    /// Counts what makes earlier plans void.
+    priv life: u32 = 0
+}
+pub fn VideoDecoder.trace(d: VideoDecoder, mut m: Trace) { m.value(d.output); m.value(d.error) }
+
+priv fn coder_class(rt: js.Runtime, c: Handle) -> u16 { rt.host.slots.video_decoder.cls[c.ix] }
+priv fn coder_new(mut rt: js.Runtime, cls: u16, init: js.Value) -> Handle fails { js.Throw } {
+    let name = base.own(IFACES[cls].name)
+    let dict = "${name}Init"
+    if !init.is_object() { fail rt.type_error("Failed to construct '$name': The provided value is not of type '$dict'.") }
+    let calls: [js.Value; 2] = [js.UNDEFINED, js.UNDEFINED]
+    let i: u64 = 0
+    for field in ["error", "output"] {
+        let v = rt.get_str(init, field)?
+        if v.is_undefined() { fail web.bind.required(mut rt, dict, field) }
+        if !rt.is_callable(v) { fail rt.type_error("Failed to read the '$field' property from '$dict': The given value is not a function.") }
+        calls[i] = v
+        i += 1
+    }
+    rt.host.slots.video_decoder.add(VideoDecoder { error: calls[0], output: calls[1] }, cls)
+}
+pub fn VideoDecoder_new(mut rt: js.Runtime, init: js.Value) -> Handle fails { js.Throw } { coder_new(mut rt, CLS_VIDEO_DECODER, init)? }
+pub fn AudioDecoder_new(mut rt: js.Runtime, init: js.Value) -> Handle fails { js.Throw } { coder_new(mut rt, CLS_AUDIO_DECODER, init)? }
+pub fn VideoEncoder_new(mut rt: js.Runtime, init: js.Value) -> Handle fails { js.Throw } { coder_new(mut rt, CLS_VIDEO_ENCODER, init)? }
+pub fn AudioEncoder_new(mut rt: js.Runtime, init: js.Value) -> Handle fails { js.Throw } { coder_new(mut rt, CLS_AUDIO_ENCODER, init)? }
+
+pub fn VideoDecoder_decode_queue_size(rt: js.Runtime, this: Handle) -> u32 { rt.host.slots.video_decoder.at[this.ix].queue }
+pub fn AudioDecoder_decode_queue_size(rt: js.Runtime, this: Handle) -> u32 { VideoDecoder_decode_queue_size(rt, this) }
+pub fn VideoEncoder_encode_queue_size(rt: js.Runtime, this: Handle) -> u32 { VideoDecoder_decode_queue_size(rt, this) }
+pub fn AudioEncoder_encode_queue_size(rt: js.Runtime, this: Handle) -> u32 { VideoDecoder_decode_queue_size(rt, this) }
+pub fn VideoDecoder_state(rt: js.Runtime, this: Handle) -> CodecState { rt.host.slots.video_decoder.at[this.ix].state }
+pub fn AudioDecoder_state(rt: js.Runtime, this: Handle) -> CodecState { VideoDecoder_state(rt, this) }
+pub fn VideoEncoder_state(rt: js.Runtime, this: Handle) -> CodecState { VideoDecoder_state(rt, this) }
+pub fn AudioEncoder_state(rt: js.Runtime, this: Handle) -> CodecState { VideoDecoder_state(rt, this) }
+
+// ---- Its life
+
+priv fn need_state(mut rt: js.Runtime, c: Handle, what: str, configured: bool) fails { js.Throw } {
+    let s = rt.host.slots.video_decoder.at[c.ix].state
+    if s is .Closed { fail dom_error(mut rt, "InvalidStateError", "Cannot call '$what' on a closed codec.") }
+    if configured && s is .Unconfigured { fail dom_error(mut rt, "InvalidStateError", "Cannot call '$what' on an unconfigured codec.") }
+}
+priv fn coder_send(mut rt: js.Runtime, c: Handle, move b: std.bytes.Bytes) {
+    rt.host.slots.video_decoder.at[c.ix].work += 1
+    if rt.host.slots.video_decoder.at[c.ix].root is .None {
+        let me = slot_wrap(mut rt, IFACES[coder_class(rt, c)].store, c)
+        let root = rt.root(me)
+        rt.host.slots.video_decoder.at[c.ix].root = .Some(root)
+    }
+    wire_send(mut rt.host, move b)
+}
+priv fn edit_coder(mut h: Host, c: Handle, f: (mut VideoDecoder) -> ()) { f(mut h.slots.video_decoder.at[c.ix]) }
+priv fn coder_wire(mut rt: js.Runtime, c: Handle) -> u32 {
+    let wire = rt.host.slots.video_decoder.at[c.ix].wire
+    if wire != 0 { return wire }
+    let new = wire_new(mut rt.host, .Coder(c.ix))
+    rt.host.slots.video_decoder.at[c.ix].wire = new
+    new
+}
+/// Let go of the C side and of everything that waits for it.
+priv fn coder_stop(mut rt: js.Runtime, c: Handle, name: str, why: str) {
+    coder_quiet(mut rt.host, c.ix)
+    let queued = rt.host.slots.video_decoder.at[c.ix].queue
+    edit_coder(mut rt.host, c) { mut d => d.life += 1; d.work = 0; d.fresh = true; d.coming = []; d.queue = 0 }
+    let root = std.mem.take(mut rt.host.slots.video_decoder.at[c.ix].root)
+    let flushes = std.mem.take(mut rt.host.slots.video_decoder.at[c.ix].flushes)
+    for f in flushes {
+        let p = rt.rooted(f.1)
+        let e = dom_error(mut rt, name, why)
+        rt.reject(p, e.v)
+        rt.unroot(f.1)
+    }
+    if queued > 0 { dequeue_later(mut rt, c) }
+    if root is .Some(r) { rt.unroot(r) }
+}
+priv fn coder_quiet(mut h: Host, ix: u32) {
+    let wire = h.slots.video_decoder.at[ix].wire
+    if wire == 0 { return }
+    h.slots.video_decoder.at[ix].wire = 0
+    h.html_api.wire.owners.remove(wire)
+    wire_send(mut h, wire_begin(TO_CODER_CLOSE, wire))
+}
+/// The document or worker is gone.
+priv fn coders_drop(mut h: Host, doc: u32) {
+    let gone: Vec<u32> = []
+    h.html_api.wire.owners.for_each { wire, o => if o.0 == doc && o.1 is .Coder(_) { gone.push(wire) } }
+    for wire in gone {
+        h.html_api.wire.owners.remove(wire)
+        wire_send(mut h, wire_begin(TO_CODER_CLOSE, wire))
+    }
+}
+priv fn coder_end(mut rt: js.Runtime, c: Handle, what: str) fails { js.Throw } {
+    need_state(mut rt, c, what, false)?
+    rt.host.slots.video_decoder.at[c.ix].state = if what == "close" { .Closed } else { .Unconfigured }
+    coder_stop(mut rt, c, "AbortError", "Aborted due to $what()")
+}
+pub fn VideoDecoder_close(mut rt: js.Runtime, this: Handle) fails { js.Throw } { coder_end(mut rt, this, "close")? }
+pub fn AudioDecoder_close(mut rt: js.Runtime, this: Handle) fails { js.Throw } { coder_end(mut rt, this, "close")? }
+pub fn VideoEncoder_close(mut rt: js.Runtime, this: Handle) fails { js.Throw } { coder_end(mut rt, this, "close")? }
+pub fn AudioEncoder_close(mut rt: js.Runtime, this: Handle) fails { js.Throw } { coder_end(mut rt, this, "close")? }
+pub fn VideoDecoder_reset(mut rt: js.Runtime, this: Handle) fails { js.Throw } { coder_end(mut rt, this, "reset")? }
+pub fn AudioDecoder_reset(mut rt: js.Runtime, this: Handle) fails { js.Throw } { coder_end(mut rt, this, "reset")? }
+pub fn VideoEncoder_reset(mut rt: js.Runtime, this: Handle) fails { js.Throw } { coder_end(mut rt, this, "reset")? }
+pub fn AudioEncoder_reset(mut rt: js.Runtime, this: Handle) fails { js.Throw } { coder_end(mut rt, this, "reset")? }
+
+priv fn coder_flush(mut rt: js.Runtime, c: Handle) -> js.Value fails { js.Throw } {
+    need_state(mut rt, c, "flush", true)?
+    let p = rt.new_promise()
+    let root = rt.root(p)
+    let wire = coder_wire(mut rt, c)
+    let token = wire_token(mut rt.host)
+    rt.host.slots.video_decoder.at[c.ix].flushes.push((token, root))
+    rt.host.slots.video_decoder.at[c.ix].fresh = true
+    let b = wire_begin(TO_CODER_FLUSH, wire)
+    b.push_u32_le(token)
+    coder_send(mut rt, c, move b)
+    p
+}
+pub fn VideoDecoder_flush(mut rt: js.Runtime, this: Handle) -> js.Value fails { js.Throw } { coder_flush(mut rt, this)? }
+pub fn AudioDecoder_flush(mut rt: js.Runtime, this: Handle) -> js.Value fails { js.Throw } { coder_flush(mut rt, this)? }
+pub fn VideoEncoder_flush(mut rt: js.Runtime, this: Handle) -> js.Value fails { js.Throw } { coder_flush(mut rt, this)? }
+pub fn AudioEncoder_flush(mut rt: js.Runtime, this: Handle) -> js.Value fails { js.Throw } { coder_flush(mut rt, this)? }
+
+/// It can't go on: whoever flushes hears why, and then the `error` callback.
+priv fn coder_failed(mut rt: js.Runtime, c: Handle, name: str, why: str) {
+    if rt.host.slots.video_decoder.at[c.ix].state is .Closed { return }
+    let me = slot_wrap(mut rt, IFACES[coder_class(rt, c)].store, c)
+    let keep = rt.root(me)
+    rt.host.slots.video_decoder.at[c.ix].state = .Closed
+    coder_stop(mut rt, c, name, why)
+    let e = dom_error(mut rt, name, why)
+    let f = rt.host.slots.video_decoder.at[c.ix].error
+    invoke_later(mut rt, f, e.v)
+    rt.unroot(keep)
+}
+priv fn fail_later(mut rt: js.Runtime, c: Handle, name: str, why: str) {
+    let me = slot_wrap(mut rt, IFACES[coder_class(rt, c)].store, c)
+    let coder = rt.root(me)
+    do_later(mut rt.host, .CoderFails { coder, life: rt.host.slots.video_decoder.at[c.ix].life, name: base.own(name), why: base.own(why) })
+}
+priv fn dequeue_later(mut rt: js.Runtime, c: Handle) {
+    if rt.host.slots.video_decoder.at[c.ix].told { return }
+    rt.host.slots.video_decoder.at[c.ix].told = true
+    let me = slot_wrap(mut rt, IFACES[coder_class(rt, c)].store, c)
+    let coder = rt.root(me)
+    do_later(mut rt.host, .Dequeue { coder })
+}
+priv fn coder_dequeue(mut rt: js.Runtime, c: Handle) {
+    if !rt.host.slots.video_decoder.at[c.ix].told { return }
+    rt.host.slots.video_decoder.at[c.ix].told = false
+    let e = new_event(mut rt, CLS_EVENT, "dequeue", EventInit {})
+    let _ = dispatch_event(mut rt, Ref { cls: coder_class(rt, c), ix: c.ix }, e, true)
+}
+
+// ---- What the C side answers
+
+priv fn coder_message(mut rt: js.Runtime, ix: u32, op: u8, mut w: WireIn) {
+    let c = Handle { ix }
+    // A callback may drop the last reference to it.
+    let me = slot_wrap(mut rt, IFACES[coder_class(rt, c)].store, c)
+    let keep = rt.root(me)
+    defer rt.unroot(keep)
+    match op {
+        FROM_CODER_OPENED => {
+            if rt.host.slots.video_decoder.at[ix].coming.is_empty() { return }
+            let next = rt.host.slots.video_decoder.at[ix].coming.remove(0) catch { NotFound {} => return }
+            rt.host.slots.video_decoder.at[ix].now = move next
+        }
+        FROM_CODER_TOOK => {
+            let q = rt.host.slots.video_decoder.at[ix].queue
+            rt.host.slots.video_decoder.at[ix].queue = q.saturating_sub(1)
+            // Before what came out of it, as in Chromium.
+            rt.host.slots.video_decoder.at[ix].told = true
+            coder_dequeue(mut rt, c)
+        }
+        FROM_CODER_DONE => {
+            let left = rt.host.slots.video_decoder.at[ix].work.saturating_sub(1)
+            rt.host.slots.video_decoder.at[ix].work = left
+            if left > 0 { return }
+            let root = std.mem.take(mut rt.host.slots.video_decoder.at[ix].root)
+            if root is .Some(r) { rt.unroot(r) }
+        }
+        FROM_CODER_FAILED => { let name = w.text(); let why = w.text(); coder_failed(mut rt, c, name, why) }
+        FROM_CODER_FLUSHED => {
+            let token = w.u32()
+            let i = rt.host.slots.video_decoder.at[ix].flushes.find_index({ f => f.0 == token }) ?? return
+            let f = rt.host.slots.video_decoder.at[ix].flushes.remove(i) catch { NotFound {} => return }
+            let p = rt.rooted(f.1)
+            rt.unroot(f.1)
+            rt.resolve(p, js.UNDEFINED)
+        }
+        FROM_CODER_PICTURE => {
+            let f = picture_of(rt.host.slots.video_decoder.at[ix].now, mut w)
+            let h = new_frame(mut rt, move f)
+            let v = wrap_video_frame(mut rt, h)
+            invoke_later(mut rt, rt.host.slots.video_decoder.at[ix].output, v)
+        }
+        FROM_CODER_SOUND => {
+            let ts = w.u64().to_i64()
+            let format: AudioSampleFormat = match w.u8() { 0 => .U8, 1 => .S16, 2 => .S32, 3 => .F32, 4 => .U8Planar, 5 => .S16Planar, 6 => .S32Planar, _ => .F32Planar }
+            let rate = w.u32().to_f32()
+            let channels = w.u32()
+            let frames = w.u32()
+            let h = new_audio_data(mut rt, AudioData { open: true, format, rate, channels, frames, ts, data: w.rest() })
+            let v = wrap_audio_data(mut rt, h)
+            invoke_later(mut rt, rt.host.slots.video_decoder.at[ix].output, v)
+        }
+        FROM_CODER_CHUNK => coder_chunk(mut rt, c, mut w)
+        _ => {}
+    }
+}
+priv fn picture_of(s: CoderSetup, mut w: WireIn) -> VideoFrame {
+    let ts = w.u64().to_i64()
+    let lasts = w.u64()
+    let format: VideoPixelFormat = match w.u8() { 1 => .I420P10, 2 => .I420P12, 6 => .I422, 7 => .I422P10, 8 => .I422P12, 12 => .I444, 13 => .I444P10, 14 => .I444P12, _ => .I420 }
+    let (cw, ch) = (w.u32(), w.u32())
+    let (vw, vh) = (w.u32(), w.u32())
+    let (p, t, m) = (w.u8(), w.u8(), w.u8())
+    let full = w.u8() != 0
+    let _ = (w.u32(), w.u32())
+    let color = s.color ?? stream_color(p, t, m, full)
+    let (dw, dh) = shown_size(vw, vh, s.aspect)
+    VideoFrame {
+        open: true, format, data: w.rest(), w: cw, h: ch, seen: FrameRect { w: vw, h: vh }, show_w: dw, show_h: dh
+        ts, lasts: if lasts == 0 { .None } else { .Some(lasts - 1) }, color, turn: s.turn, flip: s.flip
+    }
+}
+/// The larger size with that shape that the picture fits.
+priv fn shown_size(w: u32, h: u32, aspect: Option<(u32, u32)>) -> (u32, u32) {
+    let .Some(a) = aspect else { return (w, h) }
+    let want = a.0.to_f64() / a.1.to_f64()
+    if w.to_f64() / h.to_f64() >= want { (w, (w.to_f64() / want).round().to_u32()) } else { ((h.to_f64() * want).round().to_u32(), h) }
+}
+/// The numbers of ISO/IEC 23091-2, as Chromium reads them. 2 says nothing.
+priv fn stream_color(p: u8, t: u8, m: u8, full: bool) -> FrameColor {
+    if p == 2 && t == 2 && m == 2 && full { return FrameColor { primaries: .Some(.Bt709), transfer: .Some(.Iec6196621), matrix: .Some(.Smpte170m), full: .Some(true) } }
+    FrameColor {
+        primaries: .Some(match p { 5 => .Bt470bg, 6 | 7 => .Smpte170m, 9 => .Bt2020, 12 => .Smpte432, _ => .Bt709 })
+        transfer: .Some(match t { 6 => .Smpte170m, 8 => .Linear, 13 => .Iec6196621, 16 => .Pq, 18 => .Hlg, _ => .Bt709 })
+        matrix: .Some(match m { 0 => .Rgb, 5 => .Bt470bg, 6 => .Smpte170m, 9 => .Bt2020Ncl, _ => .Bt709 })
+        full: .Some(full)
+    }
+}
