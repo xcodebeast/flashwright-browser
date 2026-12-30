@@ -1,0 +1,180 @@
+/// Flashwright: the C renderer against the one in Blood, call by call, and what `record.blood` decides.
+namespace webgl
+
+priv struct Rig { g: Context }
+priv fn Rig.new(size: u32) -> Rig { Rig { g:Context.new(Attributes { two:true },size,size) } }
+priv fn Rig.call(mut r: Rig, name: str, numbers: [u32], pool: Pool) -> Reply {
+    let a = Args {}
+    for j in 0..numbers.len() { a.u[j] = numbers[j] }
+    execute_with_pool(mut r.g,name,a,pool)
+}
+priv fn Rig.bind(mut r: Rig, name: str, target: u32, id: u32, pool: Pool) {
+    let a = Args { id:[0,id,0] }
+    a.u[0] = target
+    let _ = execute_with_pool(mut r.g,name,a,pool)
+}
+priv fn Rig.floats(mut r: Rig, target: u32, values: [f32], pool: Pool) {
+    let a = Args {}
+    a.u[0] = target
+    a.u[2] = 35044
+    for v in values { let b = v.to_bits(); for k in 0u32..4 { a.bytes.push((b>>(8*k)).to_u8()) } }
+    let _ = execute_with_pool(mut r.g,"bufferData",a,pool)
+}
+priv fn Rig.program(mut r: Rig, vs: str, fs: str) -> u32 {
+    let v = Shader { vertex:true,source:"#version 300 es\n$vs" }
+    let f = Shader { source:"#version 300 es\nprecision highp float;\n$fs" }
+    compile_shader(mut v)
+    compile_shader(mut f)
+    let at = r.g.shaders.len().to_u32()
+    r.g.shaders.push(move v)
+    r.g.shaders.push(move f)
+    r.g.programs.push(Program { vs:at,fs:at+1 })
+    let p = r.g.programs.len()-1
+    link(mut r.g.programs[p],r.g.shaders)
+    p.to_u32()
+}
+priv fn Rig.pixels(mut r: Rig, pool: Pool) -> Vec<u8> {
+    flush(mut r.g,pool)
+    r.g.target.color.clone()
+}
+/// Runs `scene` with the C renderer, or with nobody at the other end, which leaves it to the one in Blood.
+priv fn with_native<T>(native: bool, scene: (Pool) -> T) -> T needs { std.tasks.Tasks, Native } {
+    let (pool,server) = native_pool()
+    if !native { server.jobs.close() }
+    let result = if native { serve_beside(server,{ => scene(pool) }) } else { scene(pool) }
+    pool.close()
+    server.close()
+    result
+}
+
+/// Two overlapping textured triangles with depth, blending and a uniform, drawn on a texture that a second draw puts on the canvas.
+priv fn textured(pool: Pool) -> Vec<u8> {
+    let r = Rig.new(64)
+    let scene = r.program("layout(location=0) in vec3 p; layout(location=1) in vec2 t; uniform vec2 shift; out vec2 uv; void main(){uv=t;gl_Position=vec4(p.xy+shift,p.z,1.);}",
+        "uniform sampler2D tex; uniform float tint; in vec2 uv; out vec4 c; void main(){c=texture(tex,uv*3.)*vec4(1.,tint,1.,.5)+vec4(0.,0.,sin(uv.x*9.)*.25,0.);}")
+    let copy = r.program("out vec2 uv; void main(){vec2 q=vec2(gl_VertexID==1?3.:-1.,gl_VertexID==2?3.:-1.);uv=q*.5+.5;gl_Position=vec4(q,0.,1.);}",
+        "uniform sampler2D tex; in vec2 uv; out vec4 c; void main(){c=vec4(texture(tex,uv).rgb,1.);}")
+    let _ = r.call("createTexture",[],pool)
+    let _ = r.call("createTexture",[],pool)
+    r.bind("bindTexture",3553,1,pool)
+    let a = Args {}
+    a.u = [3553,0,6408,2,2,0,6408,5121,0,0,0,0]
+    a.bytes = [255,40,0,255,20,255,0,255,10,0,255,255,250,240,230,255]
+    let _ = execute_with_pool(mut r.g,"texImage2D",a,pool)
+    let _ = r.call("generateMipmap",[3553],pool)
+    r.bind("bindTexture",3553,2,pool)
+    let b = Args { storage:true }
+    b.u = [3553,0,6408,64,64,0,6408,5121,0,0,0,0]
+    let _ = execute_with_pool(mut r.g,"texImage2D",b,pool)
+    let _ = r.call("texParameteri",[3553,10241,9728],pool)
+    let _ = r.call("createFramebuffer",[],pool)
+    r.bind("bindFramebuffer",36160,1,pool)
+    let at = Args { id:[0,0,0] }
+    at.u = [36160,36064,3553,0,0,0,0,0,0,0,0,0]
+    at.id[2] = 2
+    at.id[1] = 2
+    at.id[0] = 2
+    let _ = execute_with_pool(mut r.g,"framebufferTexture2D",at,pool)
+    r.bind("bindTexture",3553,1,pool)
+    let _ = r.call("createBuffer",[],pool)
+    r.bind("bindBuffer",34962,1,pool)
+    r.floats(34962,[-0.9f32,-0.8,0.2,0.0,0.0, 0.8,-0.7,0.4,1.0,0.0, 0.1,0.9,0.6,0.5,1.0, -0.7,0.6,0.5,0.0,1.0, 0.9,0.7,0.1,1.0,1.0, 0.2,-0.9,0.3,0.4,0.0],pool)
+    let _ = r.call("vertexAttribPointer",[0,3,5126,0,20,0],pool)
+    let _ = r.call("vertexAttribPointer",[1,2,5126,0,20,12],pool)
+    let _ = r.call("enableVertexAttribArray",[0],pool)
+    let _ = r.call("enableVertexAttribArray",[1],pool)
+    let _ = r.call("enable",[3042],pool)
+    let _ = r.call("blendFunc",[770,771],pool)
+    r.g.program = scene
+    for u in r.g.programs[scene].uniforms {
+        if u.name.starts_with("tint") { r.g.programs[scene].fragment.seed[u.fs] = 0.75; r.g.programs[scene].epoch = 0 }
+        if u.name.starts_with("shift") { r.g.programs[scene].vertex.seed[u.vs] = 0.05 }
+    }
+    let _ = r.call("clear",[16384],pool)
+    let _ = r.call("drawArrays",[4,0,6],pool)
+    r.bind("bindFramebuffer",36160,0,pool)
+    r.bind("bindTexture",3553,2,pool)
+    r.g.program = copy
+    let _ = r.call("disable",[3042],pool)
+    let _ = r.call("clear",[16640],pool)
+    let _ = r.call("drawArrays",[4,0,3],pool)
+    if r.g.error != 0 || !r.g.programs[scene].linked || !r.g.programs[copy].linked { return [] }
+    r.pixels(pool)
+}
+test "the C renderer draws what the one in Blood draws" {
+    provide { std.tasks.PoolTasks, Native } {
+        let c = with_native(true,textured)
+        let blood = with_native(false,textured)
+        let differ: u64 = 0
+        let drawn: u64 = 0
+        assert c.len() == 64*64*4 && blood.len() == c.len()
+        for i in 0..c.len() {
+            let d = c[i].to_i32()-blood[i].to_i32()
+            if d > 2 || d < -2 { differ += 1 } else if c[i] != 0 && i%4 != 3 { drawn += 1 }
+        }
+        assert drawn > 2000
+        // Edges may belong to the pixel beside.
+        assert differ*100 < c.len()
+    }
+}
+
+test "buffers, queries, feedback and errors while draws wait" {
+    let told = provide { std.tasks.PoolTasks, Native } { with_native(true,{ pool =>
+        let told: Vec<bool> = []
+        let r = Rig.new(8)
+        let p = r.program("layout(location=0) in vec2 p; void main(){gl_Position=vec4(p,0.,1.);}","uniform vec4 k; out vec4 c; void main(){c=k;}")
+        r.g.program = p
+        let k: u32 = 0
+        for u in r.g.programs[p].uniforms { k = u.fs }
+        let _ = r.call("createBuffer",[],pool)
+        r.bind("bindBuffer",34962,1,pool)
+        r.floats(34962,[-1.0f32,-1.0,1.0,-1.0,-1.0,1.0, 1.0,-1.0,1.0,1.0,-1.0,1.0],pool)
+        let _ = r.call("vertexAttribPointer",[0,2,5126,0,0,0],pool)
+        let _ = r.call("enableVertexAttribArray",[0],pool)
+        let _ = r.call("createQuery",[],pool)
+        r.bind("beginQuery",35887,1,pool)
+        r.g.programs[p].fragment.seed[k] = 1.0
+        let _ = r.call("drawArrays",[4,0,6],pool)
+        let _ = r.call("endQuery",[35887],pool)
+        // The draw above keeps the buffer it was made with.
+        r.floats(34962,[-1.0f32,-1.0,0.0,-1.0,-1.0,0.0],pool)
+        r.g.programs[p].fragment.seed[k] = 0.0
+        r.g.programs[p].fragment.seed[k+1] = 1.0
+        r.g.programs[p].epoch = 0
+        let _ = r.call("drawArrays",[4,0,3],pool)
+        told.push(!r.g.batch.words.is_empty() && r.g.error == 0)
+        // Past the end of the new buffer.
+        let _ = r.call("drawArrays",[4,0,6],pool)
+        told.push(r.g.error == 1282)
+        let color = r.pixels(pool)
+        told.push(color[0] == 0 && color[1] == 255)
+        told.push(color[8*8*4-4] == 255 && color[8*8*4-3] == 0)
+        told.push(r.g.counters.queries[1].count == 1)
+        told
+    }) }
+    assert !told.is_empty() && !told.contains(false)
+}
+
+test "what the next frame clears away is not drawn" {
+    let told = provide { std.tasks.PoolTasks, Native } { with_native(true,{ pool =>
+        let told: Vec<bool> = []
+        let r = Rig.new(8)
+        let p = r.program("void main(){gl_Position=vec4(gl_VertexID==1?3.:-1.,gl_VertexID==2?3.:-1.,0.,1.);}","out vec4 c; void main(){c=vec4(1.);}")
+        r.g.program = p
+        for _ in 0..3 {
+            let _ = r.call("clear",[16640],pool)
+            let _ = r.call("drawArrays",[4,0,3],pool)
+        }
+        sweep(mut r.g.batch)
+        told.push(r.g.batch.passes.len() == 3)
+        told.push(r.g.batch.passes[0].gone && r.g.batch.passes[1].gone && !r.g.batch.passes[2].gone)
+        // A partial clear keeps what is there.
+        let _ = r.call("enable",[3089],pool)
+        let _ = r.call("clear",[16384],pool)
+        sweep(mut r.g.batch)
+        told.push(!r.g.batch.passes[2].gone)
+        told.push(r.pixels(pool)[0] == 255)
+        told
+    }) }
+    assert !told.is_empty() && !told.contains(false)
+}

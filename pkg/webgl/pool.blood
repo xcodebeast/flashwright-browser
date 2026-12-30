@@ -2,14 +2,42 @@ namespace webgl
 
 /// One synchronous draw at a time. The page owns the context between
 /// calls and the worker owns it while shading. No JavaScript state crosses.
-priv struct Job { context: Context, args: DrawArgs }
+priv struct Job { context: Context, args: DrawArgs, work: Work = .Tasks }
+/// Flashwright: `Tasks` is a draw for `serve`, the others are for `serve_native`.
+@derive(Copy)
+priv enum Work { Tasks, Compile, Run, Capture }
 pub linear struct Pool {
     send: std.sync.Sink<Job>
     replies: std.sync.Channel<Context>
+    /// Flashwright: draws go to the C renderer.
+    pub native: bool = false
+    /// Holds something once the page has asked for its thread.
+    asked: std.sync.Channel<bool>
 }
+/// Flashwright: the other end of a `Pool`, for `serve_beside`.
+pub linear struct Server {
+    jobs: std.sync.Channel<Job>
+    back: std.sync.Sink<Context>
+}
+/// Flashwright: nobody serves it yet. The page asks for a thread when it first draws (`Pool.asks`).
+pub fn native_pool() -> (Pool,Server) {
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.new(1)
+    let replies: std.sync.Channel<Context> = std.sync.Channel.new(1)
+    let back = replies.sink()
+    (Pool { send:jobs.sink(),replies:move replies,native:true,asked:std.sync.Channel.new(1) },Server { jobs:move jobs,back:move back })
+}
+pub fn Server.close(move s: Server) {
+    let Server { jobs,back } = move s
+    jobs.close()
+    jobs.release()
+    back.release()
+}
+/// True once: the first time something is drawn.
+pub fn Pool.asks(p: Pool) -> bool { p.native && p.asked.try_send(true) is .Ok(_) }
 
 pub fn Pool.close(move pool: Pool) {
-    let Pool { send,replies } = move pool
+    let Pool { send,replies,asked,.. } = move pool
+    asked.release()
     send.release()
     replies.release()
 }
@@ -20,7 +48,7 @@ pub fn with_pool<R>(body: (move Pool) -> R) -> R needs { std.tasks.Tasks } {
     let back = replies.sink()
     let result = scope {
         let worker = fork { serve(jobs,back) }
-        let r = body(Pool { send:jobs.sink(),replies:move replies })
+        let r = body(Pool { send:jobs.sink(),replies:move replies,asked:std.sync.Channel.new(1) })
         jobs.close()
         std.tasks.Task.join_ok(move worker)
         r
@@ -39,10 +67,10 @@ priv fn serve(jobs: std.sync.Channel<Job>, back: std.sync.Sink<Context>) needs {
     }
 }
 
-priv fn submit(mut g: Context, pool: Pool, move args: DrawArgs) -> Reply {
+priv fn submit(mut g: Context, pool: Pool, move args: DrawArgs, work: Work = .Tasks) -> Reply {
     let empty = Context { settings:g.settings }
     let context = std.mem.replace(mut g,move empty)
-    if move pool.send.try_send(Job { context:move context,args:move args }) is .Err(_) {
+    if move pool.send.try_send(Job { context:move context,args:move args,work }) is .Err(_) {
         g.lost = true
         return error(mut g,1285)
     }
