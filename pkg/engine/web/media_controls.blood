@@ -10,6 +10,9 @@ namespace web
 priv struct PlayerBar {
     hover: paint.PlayerPart = .Nothing
     stirred: u64 = 0
+    /// Until when another click on the picture is a second one, and whether the first stopped what plays on then.
+    second: u64 = 0
+    resumes: bool = false
 }
 
 /// How long the controls of a playing video stay after the pointer rests, and how long they take to fade.
@@ -23,8 +26,8 @@ priv fn shows_controls(h: Host, n: base.NodeId) -> bool {
 
 priv fn player_of(h: Host, n: base.NodeId) -> paint.Player {
     let p = paint.Player { video: h.doc.is_element(n, base.atom.VIDEO), full: fullscreen_of(h, h.doc.root) == n }
-    let part = if input_focused(h) == n { h.events.input.part } else { paint.PlayerPart.Nothing }
-    if h.events.input.part_ring { p.ring = part }
+    let part = if input_focused(h) == n { h.html_api.part } else { paint.PlayerPart.Nothing }
+    if h.html_api.part_ring { p.ring = part }
     let .Some(i) = media_known(h, n) else { return p }
     let m: view HtmlMedia = h.html_api.media[i]
     p.source = m.network != EMPTY && m.network != NO_SOURCE
@@ -44,12 +47,20 @@ priv fn player_of(h: Host, n: base.NodeId) -> paint.Player {
     p
 }
 
+/// The fonts of the times it shows, which nothing else in the page may have asked for.
+priv fn player_fonts(mut h: Host, p: paint.Player) {
+    h.fonts_ready()
+    let _ = paint.player_places(mut h.db, p, 1000.0, 1000.0)
+    let _ = h.load_missing_fonts()
+}
+
 /// For a screenshot, with the pictures of the videos.
 priv fn player_pictures(mut h: Host) {
     for i in 0u32..h.html_api.media.len().to_u32() {
         let n = h.html_api.media[i].node
         if h.html_api.media[i].doc != h.at || !shows_controls(h, n) || h.box_of(n).is_none() { continue }
         let p = player_of(h, n)
+        player_fonts(mut h, p)
         h.pictures.players.insert(n.ix, move p)
     }
 }
@@ -66,6 +77,7 @@ priv fn player_layout(mut h: Host, n: base.NodeId) -> Option<(paint.PlayerPlaces
     let w = box.w - left - box.border.r - box.padding.r
     let tall = box.h - top - box.border.b - box.padding.b
     let p = player_of(h, n)
+    player_fonts(mut h, p)
     let places = paint.player_places(mut h.db, p, w, tall)
     .Some((move places, base.Point { x: at.x - left, y: at.y - top }))
 }
@@ -90,7 +102,8 @@ priv fn player_mouse(mut rt: js.Runtime, n: base.NodeId, name: str, kept: bool, 
         if name == "pointermove" {
             let part = player_spot(mut rt.host, n)
             let now = rt.host.page_now()
-            rt.host.html_api.media[i].bar = PlayerBar { hover: part, stirred: now }
+            rt.host.html_api.media[i].bar.hover = part
+            rt.host.html_api.media[i].bar.stirred = now
         } else if name == "pointerleave" { rt.host.html_api.media[i].bar.hover = .Nothing }
     }
     if !go { return }
@@ -99,12 +112,21 @@ priv fn player_mouse(mut rt: js.Runtime, n: base.NodeId, name: str, kept: bool, 
     } else if name == "click" && kept {
         let part = player_spot(mut rt.host, n)
         if part == rt.host.events.input.part_down { player_press(mut rt, n, part) }
-    } else if name is "click" | "dblclick" && !kept && rt.host.doc.is_element(n, base.atom.VIDEO) {
+    } else if name == "click" && !kept && rt.host.doc.is_element(n, base.atom.VIDEO) {
         let .Some(i) = known else { return }
         rt.host.cancel_callback(.Media, i | MEDIA_CLICK)
-        if name == "dblclick" { player_press(mut rt, n, .Full); return }
-        if !rt.host.html_api.media[i].paused { player_press(mut rt, n, .Play); return }
-        let (doc, at) = (rt.host.at, rt.host.page_now() + SECOND_CLICK)
+        let now = rt.host.page_now()
+        if now < rt.host.html_api.media[i].bar.second {
+            rt.host.html_api.media[i].bar.second = 0
+            player_press(mut rt, n, .Full)
+            if rt.host.html_api.media[i].bar.resumes { media_play(mut rt.host, i) }
+            return
+        }
+        let plays = !rt.host.html_api.media[i].paused
+        let (doc, at) = (rt.host.at, now + SECOND_CLICK)
+        rt.host.html_api.media[i].bar.second = at
+        rt.host.html_api.media[i].bar.resumes = plays
+        if plays { player_press(mut rt, n, .Play); return }
         rt.host.scheduler.alarms.push(Alarm { doc, kind: .Media, handle: i | MEDIA_CLICK, at, interval: 0 })
     }
 }
@@ -153,7 +175,9 @@ priv fn player_release(mut rt: js.Runtime) {
 }
 
 priv fn player_set(mut rt: js.Runtime, n: base.NodeId, part: paint.PlayerPart, value: f64) {
-    if !value.is_finite() || !paint.player_works(player_of(rt.host, n), part) { return }
+    let p = player_of(rt.host, n)
+    if value == (if part is .Timeline { p.now } else { HTMLMediaElement_volume(mut rt, n) }) { return }
+    if !value.is_finite() || !paint.player_works(p, part) { return }
     let target = node_target(rt.host.doc, n)
     let _ = fire_event(mut rt, target, "input", true, false, true)
     if part is .Timeline { HTMLMediaElement_set_current_time(mut rt, n, value); return }
@@ -172,14 +196,14 @@ priv fn player_step(mut rt: js.Runtime, n: base.NodeId, part: paint.PlayerPart, 
     let to = std.num.clamp(from + steps * whole / 100.0, 0.0, whole)
     // Hundredths add up without a rest.
     if part is .Volume { to = (to * 1.0e6).round() / 1.0e6 }
-    if to != from { player_set(mut rt, n, part, to) }
+    player_set(mut rt, n, part, to)
 }
 
 /// A key of the element with the focus, before the page hears of it: the element's own listeners come
 /// first. True when one of the parts has the focus and keeps it.
 priv fn player_key(mut rt: js.Runtime, n: base.NodeId, name: str, k: KeyStroke) -> bool {
     if !shows_controls(rt.host, n) || input_focused(rt.host) != n { return false }
-    if !(rt.host.events.input.part is .Nothing) { return true }
+    if !(rt.host.html_api.part is .Nothing) { return true }
     if k.alt || k.meta { return false }
     if name == "keydown" {
         match k.key {
@@ -193,7 +217,7 @@ priv fn player_key(mut rt: js.Runtime, n: base.NodeId, name: str, k: KeyStroke) 
 }
 /// A key of the part with the focus, unless a listener prevented it.
 priv fn player_key_done(mut rt: js.Runtime, n: base.NodeId, name: str, k: KeyStroke) {
-    let part = rt.host.events.input.part
+    let part = rt.host.html_api.part
     if part is .Timeline | .Volume { if name == "keydown" { player_step(mut rt, n, part, k.key) } }
     else if name == "keypress" && k.key == "Enter" || name == "keyup" && k.key == " " { player_press(mut rt, n, part) }
 }
@@ -216,7 +240,7 @@ priv fn player_stops(mut h: Host, n: base.NodeId) -> Vec<paint.PlayerPart> {
 priv fn player_tab(mut rt: js.Runtime, n: base.NodeId, reverse: bool) -> bool {
     if n.is_none() || !is_media(rt.host.doc, n) { return false }
     let stops = player_stops(mut rt.host, n)
-    let now = rt.host.events.input.part
+    let now = rt.host.html_api.part
     let at = stops.find_index({ x => x == now })
     let to: paint.PlayerPart = if reverse {
         let k = at ?? return false
@@ -226,22 +250,22 @@ priv fn player_tab(mut rt: js.Runtime, n: base.NodeId, reverse: bool) -> bool {
         if k >= stops.len() { return false }
         stops[k]
     }
-    rt.host.events.input.part = to
-    rt.host.events.input.part_ring = true
+    rt.host.html_api.part = to
+    rt.host.html_api.part_ring = true
     true
 }
 /// Shift+Tab comes in at the end.
 priv fn player_last(mut h: Host, n: base.NodeId) {
     let stops = player_stops(mut h, n)
     if stops.is_empty() { return }
-    h.events.input.part = stops[stops.len() - 1]
-    h.events.input.part_ring = true
+    h.html_api.part = stops[stops.len() - 1]
+    h.html_api.part_ring = true
 }
 /// The press that gave the element the focus gave it to a part.
 priv fn player_focus(mut h: Host, n: base.NodeId) {
     if !shows_controls(h, n) || input_focused(h) != n { return }
     let part = h.events.input.part_down
     let works = paint.player_works(player_of(h, n), part)
-    h.events.input.part = if works { part } else { .Nothing }
-    h.events.input.part_ring = false
+    h.html_api.part = if works { part } else { .Nothing }
+    h.html_api.part_ring = false
 }
