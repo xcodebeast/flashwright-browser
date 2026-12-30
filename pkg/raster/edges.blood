@@ -1,0 +1,265 @@
+/// Flashwright: the edges of a shape by the rules of Skia's analytic rasterizer (SkAnalyticEdge.cpp), which draws all of
+/// Chrome's software shapes and letters. An edge starts and ends on a quarter of a pixel row, and a curve becomes only
+/// a few lines, so the coverage along a curve isn't the exact one. Points are whole 256ths of a pixel, positions 16.16.
+namespace raster
+
+/// Adds the edges of `p` under `m`. False when a point isn't finite. Shapes too large for 16.16 get exact edges.
+fn Scan.snapped(mut s: Scan, p: Path, m: base.Affine) -> bool {
+    let o = base.Point { x: s.x.to_f32(), y: s.y.to_f32() }
+    for q in p.pts {
+        let t = m.apply(q.x, q.y)
+        if !((t.x - o.x).abs() < 1.0e6 && (t.y - o.y).abs() < 1.0e6) { return s.path(p, m, FLAT) }
+    }
+    let at: u64 = 0
+    let start = base.Point { x: 0.0, y: 0.0 }
+    let pen = start
+    for v in p.verbs {
+        if s.segs.len() > 1000000 { return false }
+        let n: u64 = match v { .Close => 0, .Move | .Line => 1, .Quad => 2, .Cubic => 3 }
+        if at + n > p.pts.len() { return false }
+        let q: [base.Point; 3] = [start, start, start]
+        for i in 0..n {
+            let t = m.apply(p.pts[at + i].x, p.pts[at + i].y)
+            q[i] = base.Point { x: t.x - o.x, y: t.y - o.y }
+        }
+        at += n
+        match v {
+            .Move => { s.straight(pen, start); start = q[0]; pen = start }
+            .Line => { s.straight(pen, q[0]); pen = q[0] }
+            .Quad => { s.bend(pen, q[0], q[1]); pen = q[1] }
+            .Cubic => { s.curve(pen, q[0], q[1], q[2]); pen = q[2] }
+            .Close => { s.straight(pen, start); pen = start }
+        }
+    }
+    s.straight(pen, start)
+    true
+}
+
+@inline
+priv fn units(v: f32) -> i64 { (v * 256.0).floor().to_i64() }
+
+/// The nearest quarter of a row, later ones for ties.
+@inline
+priv fn quarter(y: i64) -> i64 { (y + 8192) >> 14 << 14 }
+
+/// An edge between two 16.16 points. `up` when the outline runs the other way.
+@inline
+priv fn Scan.piece(mut s: Scan, x0: i64, y0: i64, x1: i64, y1: i64, up: bool) {
+    let k: f32 = 1.0 / 65536.0
+    if up { s.line(x1.to_f32() * k, y1.to_f32() * k, x0.to_f32() * k, y0.to_f32() * k) }
+    else { s.line(x0.to_f32() * k, y0.to_f32() * k, x1.to_f32() * k, y1.to_f32() * k) }
+}
+
+priv fn Scan.straight(mut s: Scan, a: base.Point, b: base.Point) {
+    let y0 = quarter(units(a.y) << 8)
+    let y1 = quarter(units(b.y) << 8)
+    if y0 != y1 { s.piece(units(a.x) << 8, y0, units(b.x) << 8, y1, false) }
+}
+
+/// The power of two of how many lines a curve needs, from how far its middle is from its chord.
+priv fn halvings(dx: i64, dy: i64) -> i64 {
+    let a = i64_abs(dx)
+    let b = i64_abs(dy)
+    let far = (if a > b { a + (b >> 1) } else { b + (a >> 1) }) + 16 >> 5
+    (64 - far.to_u64().leading_zeros().to_i64()) >> 1
+}
+
+@inline
+priv fn i64_min(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+
+@inline
+priv fn i64_max(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+@inline
+priv fn i64_abs(v: i64) -> i64 { if v < 0 { 0 - v } else { v } }
+
+/// Where a quarter turn's cubic has its corner: Skia has a curve of its own for those, and cuts it into parabolas.
+priv fn corner(a: base.Point, b: base.Point, c: base.Point, d: base.Point) -> Option<base.Point> {
+    let q = base.Point { x: a.x + (b.x - a.x) / KAPPA, y: a.y + (b.y - a.y) / KAPPA }
+    let r = base.Point { x: d.x + (c.x - d.x) / KAPPA, y: d.y + (c.y - d.y) / KAPPA }
+    let near = 0.0005 + 0.000001 * (a.x.abs() + a.y.abs())
+    if (q.x - r.x).abs() > near || (q.y - r.y).abs() > near { return .None }
+    .Some(base.Point { x: (q.x + r.x) * 0.5, y: (q.y + r.y) * 0.5 })
+}
+
+priv const TURN: f32 = 0.70710678
+
+/// An elliptic arc with the weight `w` at its corner `b`, as `2^n` parabolas.
+priv fn Scan.arc(mut s: Scan, a: base.Point, b: base.Point, c: base.Point, w: f32, n: u32) {
+    if n == 0 { s.bend(a, b, c); return }
+    let k = 1.0 / (1.0 + w)
+    let p = base.Point { x: b.x * w, y: b.y * w }
+    let mid = base.Point { x: (a.x + 2.0 * p.x + c.x) * k * 0.5, y: (a.y + 2.0 * p.y + c.y) * k * 0.5 }
+    let v = (0.5 + w * 0.5).sqrt()
+    s.arc(a, base.Point { x: (a.x + p.x) * k, y: (a.y + p.y) * k }, mid, v, n - 1)
+    s.arc(mid, base.Point { x: (p.x + c.x) * k, y: (p.y + c.y) * k }, c, v, n - 1)
+}
+
+@inline
+priv fn toward(a: base.Point, b: base.Point, t: f32) -> base.Point { base.Point { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t } }
+
+/// A parabola, cut where it turns back.
+priv fn Scan.bend(mut s: Scan, a: base.Point, b: base.Point, c: base.Point) {
+    if s.misses(min32(a.x, min32(b.x, c.x)), max32(a.x, max32(b.x, c.x)), min32(a.y, min32(b.y, c.y)), max32(a.y, max32(b.y, c.y))) {
+        s.straight(a, c)
+        return
+    }
+    let into = a.y - b.y
+    let out = b.y - c.y
+    if into != 0.0 && (into < 0.0) == (out < 0.0) || out == 0.0 && into != 0.0 { s.bend_down(a, b, c); return }
+    let t = if into - out != 0.0 { into / (into - out) } else { 0.0 }
+    if t > 0.0 && t < 1.0 {
+        let l = toward(a, b, t)
+        let r = toward(b, c, t)
+        let mid = toward(l, r, t)
+        s.bend_down(a, base.Point { x: l.x, y: mid.y }, mid)
+        s.bend_down(mid, base.Point { x: r.x, y: mid.y }, c)
+        return
+    }
+    s.bend_down(a, base.Point { x: b.x, y: if into.abs() < out.abs() { a.y } else { c.y } }, c)
+}
+
+/// A parabola that only goes one way. Its lines are found by adding up differences, as Skia does.
+priv fn Scan.bend_down(mut s: Scan, a: base.Point, b: base.Point, c: base.Point) {
+    let up = a.y > c.y
+    let first = if up { c } else { a }
+    let last = if up { a } else { c }
+    let (x0, y0) = (units(first.x), units(first.y))
+    let (x1, y1) = (units(b.x), units(b.y))
+    let (x2, y2) = (units(last.x), units(last.y))
+    if (y0 + 32) >> 6 == (y2 + 32) >> 6 { return }
+    let shift = i64_max(1, i64_min(6, halvings((2 * x1 - x0 - x2) >> 2, (2 * y1 - y0 - y2) >> 2)))
+    let ax = (x0 - 2 * x1 + x2) << 9
+    let ay = (y0 - 2 * y1 + y2) << 9
+    let dx = ((x1 - x0 << 10) + (ax >> shift)) >> 2
+    let dy = ((y1 - y0 << 10) + (ay >> shift)) >> 2
+    let x = x0 << 8
+    let y = quarter(y0 << 8)
+    let end = quarter(y2 << 8)
+    let sx = x
+    let sy = y
+    let n = 1i64 << shift
+    for i in 1..=n {
+        let tx = x2 << 8
+        let ty = end
+        if i < n {
+            let step = dy >> (shift - 1)
+            x += dx >> (shift - 1)
+            y += step
+            tx = x
+            ty = i64_min(quarter(y), end)
+            // Long steps go to whole rows.
+            if step >= 131072 && dy << 6 > i64_abs(dx) && y > sy {
+                ty = i64_min((y + 32768) >> 16 << 16, end)
+                tx = x - (x - sx) * (y - ty) / (y - sy)
+            }
+            dx += ax >> (shift - 1) >> 2
+            dy += ay >> (shift - 1) >> 2
+        }
+        if ty <= sy { continue }
+        s.piece(sx, sy, tx, ty, up)
+        sx = tx
+        sy = ty
+    }
+}
+
+/// A cubic, cut where it turns back.
+priv fn Scan.curve(mut s: Scan, a: base.Point, b: base.Point, c: base.Point, d: base.Point) {
+    let lx = min32(min32(a.x, b.x), min32(c.x, d.x))
+    let hx = max32(max32(a.x, b.x), max32(c.x, d.x))
+    let ly = min32(min32(a.y, b.y), min32(c.y, d.y))
+    let hy = max32(max32(a.y, b.y), max32(c.y, d.y))
+    if s.misses(lx, hx, ly, hy) { s.straight(a, d); return }
+    if corner(a, b, c, d) is .Some(q) {
+        let far = 0.04289322 * ((a.x - 2.0 * q.x + d.x) * (a.x - 2.0 * q.x + d.x) + (a.y - 2.0 * q.y + d.y) * (a.y - 2.0 * q.y + d.y)).sqrt()
+        let n: u32 = 0
+        while far > 0.25 && n < 5 { far *= 0.25; n += 1 }
+        s.arc(a, q, d, TURN, n)
+        return
+    }
+    let p: [base.Point; 4] = [a, b, c, d]
+    let done: f32 = 0.0
+    for t in turns(a.y, b.y, c.y, d.y) {
+        let u = (t - done) / (1.0 - done)
+        if !(u > 0.0 && u < 1.0) { continue }
+        let ab = toward(p[0], p[1], u)
+        let bc = toward(p[1], p[2], u)
+        let cd = toward(p[2], p[3], u)
+        let l = toward(ab, bc, u)
+        let r = toward(bc, cd, u)
+        let mid = toward(l, r, u)
+        s.curve_down(p[0], ab, base.Point { x: l.x, y: mid.y }, mid)
+        p[0] = mid
+        p[1] = base.Point { x: r.x, y: mid.y }
+        p[2] = cd
+        done = t
+    }
+    s.curve_down(p[0], p[1], p[2], p[3])
+}
+
+/// Where a cubic's height stops growing or shrinking, in order.
+priv fn turns(a: f32, b: f32, c: f32, d: f32) -> Vec<f32> {
+    let k = d - a + 3.0 * (b - c)
+    let l = 2.0 * (a - b - b + c)
+    let m = b - a
+    let out: Vec<f32> = []
+    if k == 0.0 {
+        if l != 0.0 { out.push(-m / l) }
+        return out
+    }
+    let e = l.to_f64() * l.to_f64() - 4.0 * k.to_f64() * m.to_f64()
+    if e < 0.0 { return out }
+    let q = if l < 0.0 { -(l - e.sqrt().to_f32()) * 0.5 } else { -(l + e.sqrt().to_f32()) * 0.5 }
+    let t = q / k
+    let u = if q != 0.0 { m / q } else { t }
+    out.push(min32(t, u))
+    if t != u { out.push(max32(t, u)) }
+    out
+}
+
+priv fn bulge(a: i64, b: i64, c: i64, d: i64) -> i64 {
+    i64_max(i64_abs((a * 8 - b * 15 + 6 * c + d) * 19 >> 9), i64_abs((a + 6 * b - c * 15 + d * 8) * 19 >> 9))
+}
+
+/// How far a cubic's first line goes, how that changes with each line, and how the change does.
+priv fn differences(v: [i64; 4], shift: i64) -> [i64; 3] {
+    let grow = if shift < 4 { 10 - shift } else { 6 }
+    let a = 3 * (v[1] - v[0]) << grow
+    let b = 3 * (v[0] - 2 * v[1] + v[2]) << grow
+    let c = v[3] + 3 * (v[1] - v[2]) - v[0] << grow
+    [a + (b >> shift) + (c >> 2 * shift) >> 2, 2 * b + (3 * c >> (shift - 1)) >> 2, 3 * c >> (shift - 1) >> 2]
+}
+
+priv fn Scan.curve_down(mut s: Scan, a: base.Point, b: base.Point, c: base.Point, d: base.Point) {
+    let up = a.y > d.y
+    let q: [base.Point; 4] = if up { [d, c, b, a] } else { [a, b, c, d] }
+    let x: [i64; 4] = [units(q[0].x), units(q[1].x), units(q[2].x), units(q[3].x)]
+    let y: [i64; 4] = [units(q[0].y), units(q[1].y), units(q[2].y), units(q[3].y)]
+    if (y[0] + 32) >> 6 == (y[3] + 32) >> 6 { return }
+    let shift = i64_min(6, halvings(bulge(x[0], x[1], x[2], x[3]), bulge(y[0], y[1], y[2], y[3])) + 1)
+    let down = if shift < 4 { 0 } else { shift - 4 }
+    let i = differences(x, shift)
+    let j = differences(y, shift)
+    let px = x[0] << 8
+    let py = quarter(y[0] << 8)
+    let end = quarter(y[3] << 8)
+    let sy = py
+    let n = 1i64 << shift
+    for k in 1..=n {
+        let nx = x[3] << 8
+        let ny = y[3] << 8
+        if k < n {
+            nx = px + (i[0] >> down)
+            i[0] += i[1] >> shift
+            i[1] += i[2]
+            ny = i64_max(py + (j[0] >> down), py)
+            j[0] += j[1] >> shift
+            j[1] += j[2]
+        }
+        let ty = i64_min(quarter(ny), end)
+        if ty > sy { s.piece(px, sy, nx, ty, up); sy = ty }
+        px = nx
+        py = ny
+        if sy == end { break }
+    }
+}
