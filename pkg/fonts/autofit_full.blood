@@ -1,5 +1,6 @@
 // Flashwright: web fonts without instructions. Chrome fits those with all of FreeType's autofitter: stems get whole
-// widths in both directions and the advance follows. `autofit.blood` has the light version for installed fonts, and
+// widths in both directions and the advance follows. Text with coloured edges gets the light version and whole advances.
+// `autofit.blood` has the light version for installed fonts, and
 // the parts that both share. Sideways it's the same work on an outline with its coordinates swapped.
 namespace fonts
 
@@ -79,15 +80,16 @@ priv fn turn(mut c: Contours) {
     }
 }
 
-/// The outline of a web font's glyph fitted at `size` device pixels, in ems, and its advance in pixels.
-pub fn FontDb.autofit_full(mut db: FontDb, f: FaceId, glyph: u32, size: f32) -> Option<(raster.Path, f32)> {
+/// The outline of a web font's glyph fitted at `size` device pixels, in ems, and its advance in pixels. `lcd` for the
+/// outline of text with coloured edges: FreeType leaves stems as wide as they are then, and letters unfitted sideways.
+pub fn FontDb.autofit_full(mut db: FontDb, f: FaceId, glyph: u32, size: f32, lcd: bool = false) -> Option<(raster.Path, f32)> {
     if !db_ready(mut db, f) || !(size > 0.0) { return .None }
     let i = f.ix.to_u64()
     if !has(db.faces[i].font.tabs.glyf) { return .None }
     let slanted = !(db.info(f).slant is .Normal)
     let mono = db.info(f).mono
     let fitter = db.faces[i].fitter.pop() ?? new_fitter()
-    let out = fit_fully(db.files[db.faces[i].file.to_u64()].data, db.faces[i].font, mut fitter, glyph, size * db.faces[i].size_adjust, slanted, mono)
+    let out = fit_fully(db.files[db.faces[i].file.to_u64()].data, db.faces[i].font, mut fitter, glyph, size * db.faces[i].size_adjust, slanted, mono, lcd)
     db.faces[i].fitter.push(move fitter)
     let adjust = db.faces[i].size_adjust
     if move out is .Some(made) {
@@ -98,14 +100,14 @@ pub fn FontDb.autofit_full(mut db: FontDb, f: FaceId, glyph: u32, size: f32) -> 
     .None
 }
 
-priv fn fit_fully(d: [u8], font: Font, mut fitter: Fitter, glyph: u32, size: f32, slanted: bool, mono: bool) -> Option<(raster.Path, f32)> {
+priv fn fit_fully(d: [u8], font: Font, mut fitter: Fitter, glyph: u32, size: f32, slanted: bool, mono: bool, lcd: bool) -> Option<(raster.Path, f32)> {
     let list = fit_scripts()
     sort_glyphs(d, font, list, mut fitter)
     let which = fitter.scripts.lookup(glyph) ?? fitter.main
     if which == 255 { return .None }
     if which == SIGNS {
         let by = fixed_div((size * 64.0).to_i64(), font.upem.to_i64())
-        let .Some(p) = fit_sign(d, font, glyph, by, size, true) else { return .None }
+        let .Some(p) = fit_sign(d, font, glyph, by, size, !lcd) else { return .None }
         return .Some((move p, pixel_round(fixed_mul(std.f32.round(units_advance(d, font, glyph)).to_i64(), by)).to_f32() / 64.0))
     }
     let script = (which & 127).to_u32()
@@ -119,12 +121,12 @@ priv fn fit_fully(d: [u8], font: Font, mut fitter: Fitter, glyph: u32, size: f32
     let tall = zone_scale(m, scale)
     let c = Contours {}
     let up = read_fit_glyph(d, font, glyph, mut c, false)
-    fit_heights(mut up, m, upem, tall, which & 128 != 0, full_way(m, tall, size, false, 0))
+    fit_heights(mut up, m, upem, tall, which & 128 != 0, if lcd { FitWay {} } else { full_way(m, tall, size, false, 0) })
     let raw = units_advance(d, font, glyph)
     let wide = fixed_mul(std.f32.round(raw).to_i64(), scale)
     let start: i64 = 0
     let end = pixel_round(wide)
-    if slanted { for i in 0..up.points.len() { c.xs[i] = fixed_mul(up.points[i].x, scale).to_f32() } } else {
+    if slanted || lcd { for i in 0..up.points.len() { c.xs[i] = fixed_mul(up.points[i].x, scale).to_f32() } } else {
         let turned = Contours {}
         let g = read_fit_glyph(d, font, glyph, mut turned, true)
         if fit_heights(mut g, side, upem, scale, true, full_way(side, scale, size, true, fixed_div(64, tall))) is .Some(e) {
