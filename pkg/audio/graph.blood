@@ -1,8 +1,5 @@
 namespace audio
 
-/// Marks, in the order of work, the half of a circular delay that is written last.
-priv const WRITE: u32 = 0x8000_0000
-
 pub struct Graph {
     pub rate: f64
     /// How many frames are done.
@@ -146,72 +143,42 @@ pub fn Graph.sweep(mut g: Graph) {
     }
 }
 
-/// Put what is heard in an order in which everything comes after what it needs.
+/// Put what is heard in an order in which everything comes after what it needs. A circle is cut where the way back from the
+/// destination meets itself: there the sound of the quantum before goes round, as in Chromium.
 priv fn Graph.arrange(mut g: Graph) {
     g.stale = false
     g.order.clear()
     let n = g.nodes.len()
-    let wanted: Vec<bool> = Vec.filled(n, false)
-    let todo: Vec<u64> = []
-    for i in 0..n {
-        g.nodes[i].looped = false
-        g.nodes[i].muted = false
-        if !g.nodes[i].used { continue }
-        if g.nodes[i].kind is .Destination | .Analyser | .Worklet | .Tap { wanted[i] = true; todo.push(i) }
-    }
-    let k: u64 = 0
-    while k < todo.len() {
-        for b in g.before(todo[k]) { if !wanted[b] { wanted[b] = true; todo.push(b) } }
-        k += 1
-    }
+    let seen: Vec<bool> = Vec.filled(n, false)
+    for i in 0..n { if g.nodes[i].used && g.nodes[i].kind is .Destination { g.pull(i, mut seen) } }
+    for i in 0..n { if g.nodes[i].used && g.nodes[i].kind is .Analyser | .Worklet | .Tap { g.pull(i, mut seen) } }
     // What nobody hears still ends one day.
-    for i in 0..n { if !wanted[i] && g.nodes[i].used && g.nodes[i].start is .Some(_) && !g.nodes[i].over { wanted[i] = true; todo.push(i) } }
-    let done: Vec<bool> = Vec.filled(n, false)
-    let last: Vec<u32> = []
-    for round in 0u32..3 {
-        let left: Vec<u64> = Vec.filled(n, 0)
-        let after: Vec<Vec<u64>> = Vec.filled(n, [])
-        let ready: Vec<u64> = []
-        for i in todo {
-            if done[i] { continue }
-            if !g.nodes[i].looped && !g.nodes[i].muted { for b in g.before(i) { if !done[b] && wanted[b] { left[i] += 1; after[b].push(i) } } }
-            if left[i] == 0 { ready.push(i) }
-        }
-        let r: u64 = 0
-        while r < ready.len() {
-            let i = ready[r]
-            r += 1
-            done[i] = true
-            g.order.push(i.to_u32())
-            if g.nodes[i].looped { last.push(i.to_u32() | WRITE) }
-            for a in after[i] { left[a] -= 1; if left[a] == 0 { ready.push(a) } }
-        }
-        // The rest goes in circles. A delay may; anything else in one without a delay stays silent.
-        let rest = false
-        for i in todo {
-            if done[i] { continue }
-            rest = true
-            if !g.circular(i) { continue }
-            if round == 0 { if g.nodes[i].kind is .Delay { g.nodes[i].looped = true } } else { g.nodes[i].muted = true }
-        }
-        if !rest { break }
-    }
-    g.order.append_copy(last)
+    for i in 0..n { if g.nodes[i].used && g.nodes[i].start is .Some(_) && !g.nodes[i].over { g.pull(i, mut seen) } }
 }
-/// Whether node `i` feeds itself, other than through a delay already set apart.
-priv fn Graph.circular(g: Graph, i: u64) -> bool {
-    let seen: Vec<bool> = Vec.filled(g.nodes.len(), false)
-    let todo = g.before(i)
-    let k: u64 = 0
-    while k < todo.len() {
-        let j = todo[k]
-        k += 1
-        if j == i { return true }
-        if seen[j] || g.nodes[j].looped { continue }
-        seen[j] = true
-        for b in g.before(j) { todo.push(b) }
+/// Add what node `root` needs, then itself.
+priv fn Graph.pull(mut g: Graph, root: u64, mut seen: Vec<bool>) {
+    if seen[root] { return }
+    seen[root] = true
+    let path: Vec<u64> = [root]
+    let gone: Vec<u64> = [0]
+    let needs: Vec<Vec<u64>> = [g.before(root)]
+    while !path.is_empty() {
+        let top = path.len() - 1
+        if gone[top] == needs[top].len() {
+            g.order.push(path[top].to_u32())
+            path.truncate(top)
+            gone.truncate(top)
+            needs.truncate(top)
+            continue
+        }
+        let b = needs[top][gone[top]]
+        gone[top] += 1
+        if seen[b] { continue }
+        seen[b] = true
+        path.push(b)
+        gone.push(0)
+        needs.push(g.before(b))
     }
-    false
 }
 
 /// Mix what goes into node `i`.
@@ -243,7 +210,7 @@ pub enum Step {
     Samples(u32)
     /// The engine runs this worklet: `inp` and the parameters are ready, `outs` are clear.
     Worklet(u32)
-    /// A script processor has a full block in `given` and wants the next in `said`.
+    /// A script processor has a full block in `given` and wants what follows in `next`.
     Script(u32)
     /// 128 frames are done.
     Done
@@ -253,22 +220,9 @@ pub enum Step {
 pub fn Graph.step(mut g: Graph) -> Step {
     if g.at == 0 && g.stale { g.arrange() }
     while g.at < g.order.len() {
-        let o = g.order[g.at]
+        let i = g.order[g.at].to_u64()
         g.at += 1
-        let i = (o & ~WRITE).to_u64()
-        if o & WRITE != 0 {
-            g.gather(i)
-            delay_write(mut g.nodes[i], g.rate)
-            g.nodes[i].delay[0].at += QUANTUM
-            continue
-        }
-        if g.nodes[i].muted { for b in 0..g.outs[i].len() { g.outs[i][b].clear(1) }; continue }
         let was = g.nodes[i].over
-        if g.nodes[i].looped {
-            g.nodes[i].params[0].fill(g.frame, g.rate, [])
-            delay_read(mut g.nodes[i], mut g.outs[i][0], g.rate, true)
-            continue
-        }
         g.gather(i)
         match g.nodes[i].kind {
             .Destination | .Listener => {}
@@ -278,7 +232,7 @@ pub fn Graph.step(mut g: Graph) -> Step {
             .Oscillator => oscillate(mut g.nodes[i], mut g.outs[i][0], mut g.waves, g.frame, g.rate)
             .Biquad => biquad(mut g.nodes[i], mut g.outs[i][0], g.rate)
             .Iir => iir(mut g.nodes[i], mut g.outs[i][0])
-            .Delay => { delay_write(mut g.nodes[i], g.rate); delay_read(mut g.nodes[i], mut g.outs[i][0], g.rate, false) }
+            .Delay => { delay_write(mut g.nodes[i], g.rate); delay_read(mut g.nodes[i], mut g.outs[i][0], g.rate) }
             .Compressor => compress(mut g.nodes[i], mut g.outs[i][0], g.rate)
             .Shaper => shape(mut g.nodes[i], mut g.outs[i][0])
             .Convolver => reverberate(mut g.nodes[i], mut g.outs[i][0])
@@ -326,7 +280,7 @@ pub fn Graph.step(mut g: Graph) -> Step {
     .Done
 }
 
-/// A script processor hands over a block at a time and plays the answer to the one before.
+/// A script processor hands over a block at a time. The answer waits for another block before it plays.
 priv fn Graph.block(mut g: Graph, i: u64) -> bool {
     let outs = g.nodes[i].script[0].outs
     g.outs[i][0].clear(std.num.max(outs, 1))
@@ -341,7 +295,9 @@ priv fn Graph.block(mut g: Graph, i: u64) -> bool {
         for x in 0..QUANTUM { g.nodes[i].script[0].given[c][at + x] = g.nodes[i].inp[0].px[c * QUANTUM + x] }
     }
     g.nodes[i].script[0].fill = (at + QUANTUM) % g.nodes[i].script[0].size
-    g.nodes[i].script[0].fill == 0
+    if g.nodes[i].script[0].fill != 0 { return false }
+    g.nodes[i].script[0].said = std.mem.take(mut g.nodes[i].script[0].next)
+    true
 }
 
 /// Pass over time that nobody listened to: sources move on and end, what rings falls silent.
@@ -350,6 +306,7 @@ pub fn Graph.skip(mut g: Graph, to: u64) {
     for i in 0..g.nodes.len() {
         if !g.nodes[i].used { continue }
         for d in 0..g.nodes[i].delay.len() { g.nodes[i].delay[d].lines.clear() }
+        for b in 0..g.outs[i].len() { g.outs[i][b].clear(1) }
         for d in 0..g.nodes[i].biquad.len() { g.nodes[i].biquad[d].last.clear() }
         for d in 0..g.nodes[i].iir.len() { g.nodes[i].iir[d].xs.clear(); g.nodes[i].iir[d].ys.clear() }
         for d in 0..g.nodes[i].press.len() { g.nodes[i].press[d].detector = 1.0; g.nodes[i].press[d].level = 1.0; g.nodes[i].press[d].lines.clear() }
