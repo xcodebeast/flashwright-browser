@@ -43,6 +43,10 @@ pub fn URL_create_object_url_2(mut rt: js.Runtime, obj: Handle) -> str {
     let key = "blob:$origin/${fetch_nonce(mut rt.host)}"
     let v = wrap_media_source(mut rt, obj)
     let root = rt.root(v)
+    if origin == "null" {
+        let creator = blob_principal(rt.host)
+        rt.host.network.opaque_creators.insert(key.clone(), creator)
+    }
     rt.host.html_api.source_urls.list.insert(key.clone(), (obj.ix, root))
     key
 }
@@ -67,6 +71,8 @@ priv fn mse_attach(mut h: Host, i: u32) -> bool {
     if h.html_api.source_urls.list.is_empty() { return false }
     let url = strip_fragment(h.html_api.media[i].url)
     let (ix, root) = h.html_api.source_urls.list.lookup(url) ?? return false
+    // Another origin's page has a heap of its own.
+    if !blob_access(h, url) || ix.to_u64() >= h.slots.media_source.at.len() { return false }
     let s = Handle { ix }
     if !(h.slots.media_source.at[ix].state is .Closed) { return false }
     let wire = wire_new(mut h, .Element(i))
@@ -83,6 +89,7 @@ priv fn mse_close(mut h: Host, i: u32) {
     let kept = std.mem.replace(mut h.html_api.media[i].mse, .None)
     let (ix, root, url) = move kept ?? return
     let s = Handle { ix }
+    if ix.to_u64() >= h.slots.media_source.at.len() || h.slots.media_source.at[ix].element != i { return }
     for b in std.mem.take(mut h.slots.media_source.at[ix].buffers) { buffer_gone(mut h, b.0) }
     edit_source(mut h, s) { mut x => x.state = .Closed; x.duration = std.f64.NAN; x.live = .None }
     let last = !h.html_api.source_urls.list.contains(url)
@@ -116,7 +123,7 @@ priv fn mse_send(mut h: Host, s: Handle, buffer: u32) {
                 feed_head(mut out, 1, video)
                 out.push_u32_le(piece.id)
                 out.push_u32_le(piece.config)
-                for v in [piece.pts, piece.dts, piece.group, piece.dur] { out.push_u64_le(v.to_bits()) }
+                for v in [piece.pts, piece.dts, piece.group, piece.dur] { out.push_u64_le(v.to_u64_wrapping()) }
                 out.push_byte(if piece.key { 1 } else { 0 })
                 out.push_u32_le(data.len().to_u32())
                 out.push_bytes(data)
@@ -157,12 +164,12 @@ priv fn mse_seekable(h: Host, i: u32, s: u32) -> Vec<(f64, f64)> {
     if d.is_nan() || h.html_api.media[i].ready == HAVE_NOTHING { return [] }
     if d.is_finite() { return if d > 0.0 { [(0.0, d)] } else { [] } }
     let have = mse_ranges(h, s)
-    let (from, to) = (0.0, if have.is_empty() { 0.0 } else { have[have.len() - 1].1 })
+    let to: f64 = if have.is_empty() { 0.0 } else { have[have.len() - 1].1 }
     if h.slots.media_source.at[s].live is .Some(l) {
         if have.is_empty() { return [l] }
         return [(std.f64.min(l.0, have[0].0), std.f64.max(l.1, to))]
     }
-    if have.is_empty() { [] } else { [(from, to)] }
+    if have.is_empty() { [] } else { [(0.0, to)] }
 }
 /// How much there is of everything after `t`, and whether that's enough to begin with. Nothing when there's a gap at `t`.
 priv fn mse_left(h: Host, s: u32, t: f64) -> Option<(f64, bool)> {
