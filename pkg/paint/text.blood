@@ -188,7 +188,9 @@ priv fn draw_run(mut p: Painter, mut db: fonts.FontDb, run: fonts.Run, x: f32, y
     if hinting is .None { style |= 256 }
     // Large glyphs are drawn as shapes: caching them would only cost memory.
     let cached = !p.c.record && upright && size <= 256.0
-    let rgb = cached && lcd_size(size) && p.lcd && !p.text_mask
+    // Flashwright: turned and stretched ones get their pixels the same way, but aren't kept.
+    let turned = !p.c.record && !upright && size <= 256.0
+    let rgb = (cached || turned) && lcd_size(size) && p.lcd && !p.text_mask
     let lcd: Option<base.Rect> = if rgb { p.c.canvas.direct_clip() } else { .None }
     let stripes = 128 | (color.r.to_u32() >> 5 << 9) | (color.g.to_u32() >> 5 << 12) | (color.b.to_u32() >> 5 << 15)
     let lo = p.cull.x - run.size * 2.0
@@ -202,6 +204,10 @@ priv fn draw_run(mut p: Painter, mut db: fonts.FontDb, run: fonts.Run, x: f32, y
         // Falling back to an outline here also poisons later mask cache hits.
         if !cached {
             if draw_color(mut p,mut db,run,g.id,gx,y-g.dy,size,color) { continue }
+            if turned {
+                draw_turned(mut p,mut db,run,g.id,gx,y-g.dy,size,color,if rgb { style | stripes } else { style },level,lcd)
+                continue
+            }
             // Whole 64ths, as in layout: the same text in one run or two then gives the same picture.
             draw_shape(mut p, mut db, run, g.id, (gx * 64.0).round() / 64.0, y - g.dy, color)
             continue
@@ -270,10 +276,20 @@ priv fn add_glyph(mut gs: Glyphs, mut db: fonts.FontDb, key: GlyphKey, run: font
     let q = sized_outline(mut gs, mut db, run, key.glyph, size)
     if key.how & 256 != 0 { whole_plain(mut q,size) } else { whole_64ths(mut q,size) }
     let m = base.Affine { a: 1.0, b: 0.0, c: if run.synth_italic { SLANT } else { 0.0 }, d: -1.0, e: sub.to_f32() / 4.0, f: 0.0 }
-    let mask = if key.how & 128 != 0 { lcd_mask(q,m) } else { raster.mask(q, m) }
-    if key.how & 128 != 0 {
+    let mask = toned(mut gs,q,m,key.how,level)
+    gs.bytes += mask.a.len() + 64
+    let slot = gs.masks.len().to_u32()
+    gs.masks.push(move mask)
+    gs.index.insert(key, slot)
+    slot
+}
+
+/// A glyph's coverage, for each colour if `how` says so, with the contrast its ink asks for.
+priv fn toned(mut gs: Glyphs, q: raster.Path, m: base.Affine, how: u32, level: u32) -> raster.Mask {
+    let mask = if how & 128 != 0 { lcd_mask(q,m) } else { raster.mask(q, m) }
+    if how & 128 != 0 {
         for c in 0u64..3 {
-            let k = (key.how >> (9 + 3 * c.to_u32())) & 7
+            let k = (how >> (9 + 3 * c.to_u32())) & 7
             if gs.curves[k].is_empty() { gs.curves[k] = contrast_curve(k) }
             let i = c
             while i < mask.a.len() { mask.a[i] = lcd_coverage(gs.curves[k][mask.a[i]]); i += 3 }
@@ -282,11 +298,7 @@ priv fn add_glyph(mut gs: Glyphs, mut db: fonts.FontDb, key: GlyphKey, run: font
         if gs.curves[level].is_empty() { gs.curves[level] = contrast_curve(level) }
         for a in mut mask.a { a = gs.curves[level][a] }
     }
-    gs.bytes += mask.a.len() + 64
-    let slot = gs.masks.len().to_u32()
-    gs.masks.push(move mask)
-    gs.index.insert(key, slot)
-    slot
+    mask
 }
 
 /// A glyph at any size and angle, straight from its outline.
