@@ -32,6 +32,7 @@ transAnim:`<style>@keyframes s{to{transform:rotate(1turn)}}</style><div style="w
   accents: ['16px sans-serif', '16px system-ui', '14px Arial', '600 14px Arial', '20px serif', '13px monospace', '15px Arial'].map(f => `<div style="font:${f};line-height:24px">Ação niño über été garçon ŘíZ żółć ąęļ ©®° ñÑãÃâêîôû ¡¿</div>`).join(''),
   signs: [12, 13, 14, 15, 16, 18, 24].map(s => ['Arial', 'system-ui'].map(f => `<div style="font:${s}px ${f};line-height:28px;white-space:nowrap">ÀÁÂÄÈÉÖÜ ²³¹ªº ¼½¾ ¬±÷ ™ €£¥ §¶†‡ µ ‹› „“ ₂ № ℃</div>`).join('')).join(''),
   arrows: ['16px sans-serif', '500 16px system-ui', '14px Arial', '600 14px Arial', '20px serif', '13px monospace'].map(f => `<div style="font:${f};line-height:24px">Go → ← ↑ ↓ ↗ ✓ ✕ × • … › » ▾ ★</div>`).join(''),
+  dateWidths: ['monospace', 'Arial', "'Liberation Mono'"].flatMap(f => [10, 13.333, 16].map(z => `<div style="font:${z}px ${f};white-space:nowrap">${['date', 'time', 'month', 'week', 'datetime-local'].map(t => `<input type=${t} style="font:inherit;border-width:0 1px">`).join('')}</div>`)).join(''),
 };
 
 const T = 'Hill climbing';const f=(s,i=T,e='')=>`<div style="position:fixed;top:0;left:0;${s}">${i}</div>${e}`;
