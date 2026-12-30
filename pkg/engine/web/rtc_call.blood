@@ -59,8 +59,6 @@ pub struct RTCPeerConnection {
     priv local_next: Option<SetDesc> = .None
     priv remote_now: Option<SetDesc> = .None
     priv remote_next: Option<SetDesc> = .None
-    priv last_offer: str = ""
-    priv last_answer: str = ""
     priv found: Vec<str> = []
 
     priv lines: Vec<js.Value> = []
@@ -107,7 +105,7 @@ priv fn call_shut(mut rt: js.Runtime, what: str) -> js.Throw { dom_error(mut rt,
 
 /// Whether it relays, its host and port. `None` for one that we can't use: TURN over TCP or TLS.
 priv fn ice_url(url: str) -> Option<(bool, str, u32)> {
-    let at = url.find(":")?
+    let at = url.find(":") ?? return .None
     let kind = std.text.lower(url[..at])
     let rest = base.own(url[at + 1..])
     let query = rest.find("?") ?? rest.len()
@@ -115,10 +113,10 @@ priv fn ice_url(url: str) -> Option<(bool, str, u32)> {
     let host = base.own(rest[..query])
     if host.starts_with("//") { host = base.own(host[2..]) }
     let port: u32 = 3478
-    let colon = host.rfind(":")
-    if colon is .Some(k) && !host.ends_with("]") {
-        port = std.num.parse_u32(host[k + 1..]) ?? return .None
-        host = base.own(host[..k])
+    let colon = host.rfind(":") ?? host.len()
+    if colon < host.len() && !host.ends_with("]") {
+        port = std.num.parse_u32(host[colon + 1..]) ?? return .None
+        host = base.own(host[..colon])
     }
     host = host.replace("[", "").replace("]", "")
     if host.is_empty() || tcp || kind == "turns" || kind == "stuns" { return .None }
@@ -137,7 +135,7 @@ priv fn read_config(mut rt: js.Runtime, o: RTCConfiguration, start: str) -> Vec<
             if !(kind is "stun" | "stuns" | "turn" | "turns") { fail dom_error(mut rt, "SyntaxError", "$start: '$u' is not a valid stun or turn URL.") }
             if kind is "turn" | "turns" && (s.username is .None || s.credential is .None) { fail dom_error(mut rt, "InvalidAccessError", "$start: Both username and credential are required when the URL scheme is \"turn\" or \"turns\".") }
         }
-        out.push(IceLine { urls: move urls, user: s.username, pass: s.credential })
+        out.push(IceLine { urls: move urls, user: s.username.clone(), pass: s.credential.clone() })
     }
     out
 }
@@ -188,7 +186,10 @@ priv fn edit_call(mut h: Host, c: Handle, f: (mut RTCPeerConnection) -> ()) { f(
 priv fn put_servers(h: Host, c: Handle, mut b: std.bytes.Bytes) {
     let x: view RTCPeerConnection = h.slots.rtc_peer_connection.at[c.ix]
     let list: Vec<(bool, str, u32, str, str)> = []
-    for s in x.servers { for u in s.urls { if ice_url(u) is .Some((turn, host, port)) && list.len() < 200 { list.push((turn, host, port, s.user.clone() ?? "", s.pass.clone() ?? "")) } } }
+    for s in x.servers { for u in s.urls {
+        let .Some(a) = ice_url(u) else { continue }
+        if list.len() < 200 { list.push((a.0, a.1.clone(), a.2, s.user.clone() ?? "", s.pass.clone() ?? "")) }
+    } }
     b.push_byte(if x.relay { 1 } else { 0 })
     b.push_byte(list.len().to_u8())
     for s in list {
@@ -204,7 +205,8 @@ priv fn call_open(mut rt: js.Runtime, c: Handle) {
     if rt.host.slots.rtc_peer_connection.at[c.ix].opened { return }
     rt.host.slots.rtc_peer_connection.at[c.ix].opened = true
     let v = call_value(mut rt, c)
-    rt.host.slots.rtc_peer_connection.at[c.ix].root = .Some(rt.root(v))
+    let root = rt.root(v)
+    rt.host.slots.rtc_peer_connection.at[c.ix].root = .Some(root)
     let b = wire_begin(TO_PC_NEW, rt.host.slots.rtc_peer_connection.at[c.ix].wire)
     put_servers(rt.host, c, mut b)
     wire_send(mut rt.host, move b)
@@ -262,8 +264,8 @@ priv fn call_run(mut rt: js.Runtime, c: Handle) {
     }
     let job = rt.host.slots.rtc_peer_connection.at[c.ix].jobs.remove(0) catch { NotFound {} => return }
     let result: Result<js.Value, js.Throw> = try match job.op {
-        .Offer => { let text = make_offer(mut rt, c); rt.host.slots.rtc_peer_connection.at[c.ix].last_offer = text; describe(mut rt, "offer", text) }
-        .Answer => { let text = make_answer(mut rt, c)?; rt.host.slots.rtc_peer_connection.at[c.ix].last_answer = text; describe(mut rt, "answer", text) }
+        .Offer => { let text = make_offer(mut rt, c); describe(mut rt, "offer", text) }
+        .Answer => { let text = make_answer(mut rt, c)?; describe(mut rt, "answer", text) }
         .Local { kind, text } => { set_local(mut rt, c, kind, text)?; js.UNDEFINED }
         .Remote { kind, text } => { set_remote(mut rt, c, kind, text)?; js.UNDEFINED }
         .Candidate { text } => { add_candidate(mut rt, c, text)?; js.UNDEFINED }
@@ -306,7 +308,7 @@ priv fn call_check(mut rt: js.Runtime, c: Handle) {
     let x: view RTCPeerConnection = rt.host.slots.rtc_peer_connection.at[c.ix]
     if x.working || !(x.signaling is .Stable) { return }
     if !call_needs(rt, c) { rt.host.slots.rtc_peer_connection.at[c.ix].needed = false; return }
-    if x.needed { return }
+    if rt.host.slots.rtc_peer_connection.at[c.ix].needed { return }
     rt.host.slots.rtc_peer_connection.at[c.ix].needed = true
     call_do(mut rt, c, .Needed)
 }
@@ -344,7 +346,8 @@ priv fn shared_codecs(theirs: Vec<sdp.Codec>, picture: bool) -> Vec<sdp.Codec> {
     for c in theirs {
         let same = if picture { std.text.eq_ignore_ascii_case(c.name, "VP8") } else { std.text.eq_ignore_ascii_case(c.name, "opus") && c.channels == 2 }
         if !same || !out.is_empty() { continue }
-        let mine = our_codecs(picture)[0].clone()
+        let all = our_codecs(picture)
+        let mine = all[0].clone()
         mine.pt = c.pt
         out.push(move mine)
     }
@@ -608,10 +611,9 @@ priv fn set_remote(mut rt: js.Runtime, c: Handle, kind: RTCSdpType, text: str) f
 priv fn meet_other(mut h: Host, c: Handle, desc: sdp.Desc, offer: bool) {
     let k = desc.sections.find_index({ s => !s.rejected && !s.ufrag.is_empty() && !s.print.is_empty() }) ?? return
     let s: view sdp.Section = desc.sections[k]
-    let x: view RTCPeerConnection = h.slots.rtc_peer_connection.at[c.ix]
-    if x.dtls is .New { let client = if offer { s.setup != "active" } else { s.setup == "passive" }; h.slots.rtc_peer_connection.at[c.ix].client = client }
-    let fresh = x.known != s.ufrag
-    if fresh && !x.known.is_empty() && offer { call_agent(mut h, c) }
+    if h.slots.rtc_peer_connection.at[c.ix].dtls is .New { let client = if offer { s.setup != "active" } else { s.setup == "passive" }; h.slots.rtc_peer_connection.at[c.ix].client = client }
+    let fresh = h.slots.rtc_peer_connection.at[c.ix].known != s.ufrag
+    if fresh && !h.slots.rtc_peer_connection.at[c.ix].known.is_empty() && offer { call_agent(mut h, c) }
     let b = wire_begin(TO_PC_REMOTE, h.slots.rtc_peer_connection.at[c.ix].wire)
     b.push_byte(if h.slots.rtc_peer_connection.at[c.ix].client { 1 } else { 0 })
     for i in 0u64..32 { b.push_byte(if i < s.print.len() { s.print[i] } else { 0 }) }
@@ -758,7 +760,8 @@ priv fn call_send(mut rt: js.Runtime, c: Handle) {
     let to = stream_now(rt.host).saturating_sub(RECORD_LAG)
     for v in rt.host.slots.rtc_peer_connection.at[c.ix].lines.clone() {
         let t: view RTCRtpTransceiver = rt.host.slots.rtc_rtp_transceiver.at[value_handle(rt, v).ix]
-        if t.stopped || !(t.current is .Some(d) && d.sends()) { continue }
+        let goes = t.current is .Some(d) && d.sends()
+        if t.stopped || !goes { continue }
         let pt = t.pt
         let s = value_handle(rt, t.sender)
         let track = unwrap(rt, rt.host.slots.rtc_rtp_sender.at[s.ix].track)
@@ -904,8 +907,8 @@ priv fn call_candidate(mut rt: js.Runtime, c: Handle, text: str) {
         let line = "${if text.starts_with("a=") { base.own(text[2..]) } else { base.own(text) }} generation 0 ufrag ${rt.host.slots.rtc_peer_connection.at[c.ix].ufrag} network-cost 999"
         edit_call(mut rt.host, c) { mut c =>
             c.found.push(line.clone())
-            if c.local_now is .Some(d) { let text = with_candidate(d.text, line); c.local_now = .Some(SetDesc { kind: d.kind, text, desc: d.desc.clone() }) }
-            if c.local_next is .Some(d) { let text = with_candidate(d.text, line); c.local_next = .Some(SetDesc { kind: d.kind, text, desc: d.desc.clone() }) }
+            if c.local_now.clone() is .Some(d) { let text = with_candidate(d.text, line); c.local_now = .Some(SetDesc { kind: d.kind, text, desc: d.desc.clone() }) }
+            if c.local_next.clone() is .Some(d) { let text = with_candidate(d.text, line); c.local_next = .Some(SetDesc { kind: d.kind, text, desc: d.desc.clone() }) }
         }
         let x: view RTCPeerConnection = rt.host.slots.rtc_peer_connection.at[c.ix]
         let mid: Option<str> = .None
@@ -1046,7 +1049,7 @@ pub fn RTCSessionDescription_to_json(mut rt: js.Runtime, this: Handle) -> js.Val
 pub struct RTCIceCandidate { priv text: str = "", priv mid: Option<str> = .None, priv line: Option<u16> = .None, priv ufrag: Option<str> = .None, priv parts: sdp.Candidate = sdp.Candidate {} }
 priv fn new_candidate(text: str, mid: Option<str>, line: Option<u16>, ufrag: Option<str>) -> RTCIceCandidate {
     let parts = sdp.candidate(text) ?? sdp.Candidate {}
-    RTCIceCandidate { text: base.own(text), mid, line, ufrag, parts: move parts }
+    RTCIceCandidate { text: base.own(text), mid: mid.clone(), line, ufrag: ufrag.clone(), parts: move parts }
 }
 pub fn RTCIceCandidate_new(mut rt: js.Runtime, o: RTCIceCandidateInit) -> Handle fails { js.Throw } {
     if o.sdp_mid is .None && o.sdp_m_line_index is .None { fail rt.type_error("Failed to construct 'RTCIceCandidate': sdpMid and sdpMLineIndex are both null.") }
