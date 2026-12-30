@@ -40,19 +40,21 @@ INL vi tested(const Draw *w, bool front, vi mask, vf z, vf *d, vi *s) {
     if (w->write_z) *d = vsel(pass, z, *d);
     return pass;
 }
-/* The same for a row of eight in the tile. */
-static int test_row(const Draw *w, bool front, int x, int y, int bits, vf z) {
-    const Target *t = w->t; size_t at = (size_t)y * (size_t)t->w + (size_t)x; int n = t->w - x < 8 ? t->w - x : 8; vf d = vset(0); vi s = viset(0);
-    if (w->test_z) { z = kept(z, t->depth_bits); if (n == 8) d = vload(t->depth + at); else memcpy(&d, t->depth + at, (size_t)n * 4); }
+/* The same for a row of eight in the tile, for one of a pixel's samples. */
+static int test_row(const Draw *w, bool front, int x, int y, int bits, vf z, int sample) {
+    const Target *t = w->t; size_t at = (size_t)y * (size_t)t->w + (size_t)x; float *depth = t->depth; uint8_t *stencil = t->stencil;
+    if (t->many) { size_t plane = (size_t)sample * (size_t)t->w * (size_t)t->h; depth = t->depths + plane; stencil = t->stencils + plane; }
+    int n = t->w - x < 8 ? t->w - x : 8; vf d = vset(0); vi s = viset(0);
+    if (w->test_z) { z = kept(z, t->depth_bits); if (n == 8) d = vload(depth + at); else memcpy(&d, depth + at, (size_t)n * 4); }
     if (!w->test_s) { /* Most draws. */
         vi pass = compared(w->s->compare, z, d); int b = vbits(pass) & bits;
-        if (b && w->write_z && !w->late_z) { d = vsel(b == 255 ? viset(-1) : vmask(b), z, d); if (n == 8) vstore(t->depth + at, d); else memcpy(t->depth + at, &d, (size_t)n * 4); }
+        if (b && w->write_z && !w->late_z) { d = vsel(b == 255 ? viset(-1) : vmask(b), z, d); if (n == 8) vstore(depth + at, d); else memcpy(depth + at, &d, (size_t)n * 4); }
         return b;
     }
-    for (int k = 0; k < n; k++) s[k] = t->stencil[at + (size_t)k];
+    for (int k = 0; k < n; k++) s[k] = stencil[at + (size_t)k];
     vi pass = tested(w, front, vmask(bits), z, &d, &s);
-    if (w->write_z) memcpy(t->depth + at, &d, (size_t)n * 4);
-    for (int k = 0; k < n; k++) t->stencil[at + (size_t)k] = (uint8_t)s[k];
+    if (w->write_z) memcpy(depth + at, &d, (size_t)n * 4);
+    for (int k = 0; k < n; k++) stencil[at + (size_t)k] = (uint8_t)s[k];
     return vbits(pass);
 }
 
@@ -87,7 +89,7 @@ static vf to_linear(vf x) {
     vf area[AREA]; area[0] = (x + vset(.055f)) * vset(1 / 1.055f); area[1] = vset(2.4f); math_call(POW)(area, NULL, NULL);
     return vsel(x <= vset(.04045f), x * vset(1 / 12.92f), area[RESULT]);
 }
-static void merge(const Draw *w, const Spot *o, vi mask, vf *c) {
+static void merge(const Draw *w, const Spot *o, vi mask, vf *c, uint8_t *rgba) {
     const Target *t = w->t; int bits = vbits(mask); uint32_t keep = 0; vi out;
     if (!bits || !w->mask) return;
     if (t->store == 0) {
@@ -95,8 +97,8 @@ static void merge(const Draw *w, const Spot *o, vi mask, vf *c) {
         for (int j = 0; j < 4; j++) c[j] = vclamp01(c[j]);
         if (w->mask != 15) { keep = ((w->mask & 1 ? 0 : 0xffu) | (w->mask & 2 ? 0 : 0xff00u) | (w->mask & 4 ? 0 : 0xff0000u) | (w->mask & 8 ? 0 : 0xff000000u)); }
         if (w->blend || keep || bits != 255) {
-            if (o->whole) { uint64_t d[4]; for (int q = 0; q < 4; q++) memcpy(&d[q], t->rgba + o->at[q * 2] * 4, 8); memcpy(&old, d, 32); }
-            else for (int k = 0; k < 8; k++) if (bits >> k & 1) memcpy((int32_t *)&old + k, t->rgba + o->at[k] * 4, 4);
+            if (o->whole) { uint64_t d[4]; for (int q = 0; q < 4; q++) memcpy(&d[q], rgba + o->at[q * 2] * 4, 8); memcpy(&old, d, 32); }
+            else for (int k = 0; k < 8; k++) if (bits >> k & 1) memcpy((int32_t *)&old + k, rgba + o->at[k] * 4, 4);
         }
         vf k255 = vset(255), half = vset(.5f);
         if (w->blend && w->blend < 3 && !t->srgb) { /* As below, with colours up to 255. */
@@ -116,9 +118,9 @@ static void merge(const Draw *w, const Spot *o, vi mask, vf *c) {
         if (keep) out = (out & (int)~keep) | (old & (int)keep);
         if (o->whole) { /* Pixels around are this thread's too. The second quad first: when it is there for nothing, it is where the first one is. */
             uint64_t d[4]; if (bits != 255) out = (vi)vsel(mask, (vf)out, (vf)old);
-            memcpy(d, &out, 32); for (int q = 3; q >= 0; q--) memcpy(t->rgba + o->at[q * 2] * 4, &d[q], 8); return;
+            memcpy(d, &out, 32); for (int q = 3; q >= 0; q--) memcpy(rgba + o->at[q * 2] * 4, &d[q], 8); return;
         }
-        for (int k = 0; k < 8; k++) if (bits >> k & 1) memcpy(t->rgba + o->at[k] * 4, (int32_t *)&out + k, 4);
+        for (int k = 0; k < 8; k++) if (bits >> k & 1) memcpy(rgba + o->at[k] * 4, (int32_t *)&out + k, 4);
         return;
     }
     if (w->blend) {
@@ -128,6 +130,30 @@ static void merge(const Draw *w, const Spot *o, vi mask, vf *c) {
     for (int j = 0; j < 4; j++) if (w->mask >> j & 1) {
         vf v = t->store == 2 ? vhalf(c[j]) : c[j];
         for (int k = 0; k < 8; k++) if (bits >> k & 1) memcpy(t->fp + o->at[k] * 4 + j, (float *)&v + k, 4);
+    }
+}
+
+/* The same for pixels with samples. One that a colour covers fully, and that has one colour, stays that way. */
+static void merge_samples(const Draw *w, const Spot *o, const vi *cover, vf *c) {
+    const Target *t = w->t; int b[SAMPLES], any = 0, all = 255, split = 0; size_t n = (size_t)t->w * (size_t)t->h;
+    for (int s = 0; s < SAMPLES; s++) { b[s] = vbits(cover[s]); any |= b[s]; all &= b[s]; }
+    if (!any || !w->mask) return;
+    for (int k = 0; k < 8; k++) if (any >> k & 1 && t->split[o->at[k]]) split |= 1 << k;
+    int one = all & (w->blend || w->mask != 15 ? ~split : 255), many = any & ~one; vf d[4];
+    if (one) { memcpy(d, c, sizeof d); merge(w, o, vmask(one), d, t->rgba); if (split & one) for (int k = 0; k < 8; k++) if (split & one & 1 << k) t->split[o->at[k]] = 0; }
+    if (!many) return;
+    for (int k = 0; k < 8; k++) if (many & ~split & 1 << k) { t->split[o->at[k]] = 1; for (size_t s = 0; s < SAMPLES; s++) memcpy(t->colors + (s * n + o->at[k]) * 4, t->rgba + o->at[k] * 4, 4); }
+    for (size_t s = 0; s < SAMPLES; s++) if (b[s] & many) { memcpy(d, c, sizeof d); merge(w, o, vmask(b[s] & many), d, t->colors + s * n * 4); }
+}
+/* The mean of a pixel's samples, rounded as SwiftShader does it: up, twice. */
+void resolve(const Target *t, int tile_x, int tile_y) {
+    int x1 = tile_x + TILE < t->w ? tile_x + TILE : t->w, y1 = tile_y + TILE < t->h ? tile_y + TILE : t->h; size_t n = (size_t)t->w * (size_t)t->h;
+    for (int y = tile_y; y < y1; y++) for (int x = tile_x; x < x1; x += 8) {
+        size_t at = (size_t)y * (size_t)t->w + (size_t)x; int m = x1 - x < 8 ? x1 - x : 8; uint64_t some = 0; memcpy(&some, t->split + at, (size_t)m); if (!some) continue;
+        for (int k = 0; k < m; k++) if (t->split[at + (size_t)k]) {
+            uint8_t *to = t->rgba + (at + (size_t)k) * 4; const uint8_t *p = t->colors + (at + (size_t)k) * 4;
+            for (size_t j = 0; j < 4; j++) { uint32_t a = (p[j] + p[n * 4 + j] + 1u) >> 1, b = (p[n * 8 + j] + p[n * 12 + j] + 1u) >> 1; to[j] = (uint8_t)((a + b + 1) >> 1); }
+        }
     }
 }
 
@@ -146,6 +172,28 @@ static void plan(Planes *p, const Tri *t, Parts parts) {
     }
 }
 
+/* What comes after the shader, for pixels with samples. */
+static void shaded_samples(Thread *t, const Quad *a, const Quad *b, const Spot *o, vi mask, vf dx, vf dy) {
+    const Draw *w = a->tri->d; const Tri *ta = a->tri, *tb = b->tri; const Target *g = w->t; vf *f = t->frame; size_t n = (size_t)g->w * (size_t)g->h; vi cover[SAMPLES], any = viset(0);
+    for (int s = 0; s < SAMPLES; s++) {
+        vi m = mask & vmask((int)((a->cover >> (4 * s) & 15) | (b->cover >> (4 * s) & 15) << 4)); if (!(w->s->flags >> (COVER_SHIFT + s) & 1)) m = viset(0);
+        if (w->s->flags & BY_ALPHA && w->mask) m &= f[w->at_color[3]] >= vset(.2f * (float)(s + 1));
+        int bits = vbits(m);
+        if (bits && w->late_z) {
+            vf d = vset(0), z = w->at_depth >= 0 ? f[w->at_depth] : depth_at(two(ta->zx, tb->zx), dx + vset((float)SAMPLE_X[s] * .0625f), two(ta->zy, tb->zy), dy + vset((float)(g->flipped ? -SAMPLE_Y[s] : SAMPLE_Y[s]) * .0625f), two(ta->z0, tb->z0));
+            vi old = viset(0); size_t plane = (size_t)s * n;
+            if (w->test_z) { z = kept(z, g->depth_bits); for (int k = 0; k < 8; k++) if (bits >> k & 1) d[k] = g->depths[plane + o->at[k]]; }
+            if (w->test_s) for (int k = 0; k < 8; k++) if (bits >> k & 1) old[k] = g->stencils[plane + o->at[k]];
+            vi lanes = (vi)two(1, 0) != 0, p1 = tested(w, ta->front, m & lanes, z, &d, &old), p2 = tested(w, tb->front, m & ~lanes, z, &d, &old);
+            if (w->write_z) for (int k = 0; k < 8; k++) if (bits >> k & 1) g->depths[plane + o->at[k]] = d[k];
+            if (w->test_s) for (int k = 0; k < 8; k++) if (bits >> k & 1) g->stencils[plane + o->at[k]] = (uint8_t)old[k];
+            m = p1 | p2;
+        }
+        cover[s] = m; any |= m;
+    }
+    if (w->count) t->samples[w->query] += (uint64_t)__builtin_popcount((unsigned)vbits(any));
+    if (w->mask) { vf c[4] = {f[w->at_color[0]], f[w->at_color[1]], f[w->at_color[2]], f[w->at_color[3]]}; merge_samples(w, o, cover, c); }
+}
 static void shade(Thread *t, const Quad *a, const Quad *b) {
     const Draw *w = a->tri->d; const Tri *ta = a->tri, *tb = b->tri; const Target *g = w->t; vf *f = t->frame;
     if ((++t->ticks & 63) == 0 && out_of_time(t->batch)) return;
@@ -173,6 +221,7 @@ static void shade(Thread *t, const Quad *a, const Quad *b) {
         o.at[h * 4] = at; o.at[h * 4 + 1] = at + 1; o.at[h * 4 + 2] = at + (size_t)g->w; o.at[h * 4 + 3] = at + (size_t)g->w + 1;
     }
     o.whole = in;
+    if (g->many) { shaded_samples(t, a, b, &o, mask, dx, dy); return; }
     if (w->late_z) { /* The shader had a say in it. */
         vf d = vset(0); vi s = viset(0); int bits = vbits(mask); if (w->at_depth >= 0) z = f[w->at_depth];
         if (w->test_z) { z = kept(z, g->depth_bits); for (int k = 0; k < 8; k++) if (bits >> k & 1) d[k] = g->depth[o.at[k]]; }
@@ -185,14 +234,14 @@ static void shade(Thread *t, const Quad *a, const Quad *b) {
         mask = pass;
     }
     if (w->count) t->samples[w->query] += (uint64_t)__builtin_popcount((unsigned)vbits(mask));
-    if (w->mask) { vf c[4] = {f[w->at_color[0]], f[w->at_color[1]], f[w->at_color[2]], f[w->at_color[3]]}; merge(w, &o, mask, c); }
+    if (w->mask) { vf c[4] = {f[w->at_color[0]], f[w->at_color[1]], f[w->at_color[2]], f[w->at_color[3]]}; merge(w, &o, mask, c, g->rgba); }
 }
 void flush_quads(Thread *t) {
     if (!t->holds) return;
-    t->holds = false; Quad none = t->held; none.mask = 0; shade(t, &t->held, &none);
+    t->holds = false; Quad none = t->held; none.mask = none.cover = 0; shade(t, &t->held, &none);
 }
-INL void quad(Thread *t, const Tri *tri, Planes *p, int x, int y, uint32_t mask) {
-    Quad q = {tri, p, x, y, mask};
+INL void quad(Thread *t, const Tri *tri, Planes *p, int x, int y, uint32_t mask, uint32_t cover) {
+    Quad q = {tri, p, x, y, mask, cover};
     if (t->holds && t->held.x == x && t->held.y == y) flush_quads(t); /* One above the other: in turn. */
     if (!t->holds) { t->held = q; t->holds = true; return; }
     t->holds = false; shade(t, &t->held, &q);
@@ -200,8 +249,79 @@ INL void quad(Thread *t, const Tri *tri, Planes *p, int x, int y, uint32_t mask)
 
 /* -- triangles -------------------------------------------------------------------------------------------- */
 
-void draw_tri(Thread *t, const Tri *tri, int tile_x, int tile_y) {
+static void draw_tri_samples(Thread *t, const Tri *tri, int tile_x, int tile_y) {
     const Draw *w = tri->d; const int *clip = tri->point ? w->point_clip : w->clip; const int32_t *X = tri->x, *Y = tri->y;
+    /* The box of pixels of which a sample can be inside. */
+    int lx = X[0], hx = X[0], ly = Y[0], hy = Y[0];
+    for (int i = 1; i < 3; i++) { if (X[i] < lx) lx = X[i]; if (X[i] > hx) hx = X[i]; if (Y[i] < ly) ly = Y[i]; if (Y[i] > hy) hy = Y[i]; }
+    int left = (lx + 1) >> 4, right = ((hx - 2) >> 4) + 1, bottom = (ly + 1) >> 4, top = ((hy - 2) >> 4) + 1;
+    if (left < clip[0]) left = clip[0];
+    if (left < tile_x) left = tile_x;
+    if (bottom < clip[1]) bottom = clip[1];
+    if (bottom < tile_y) bottom = tile_y;
+    if (right > clip[2]) right = clip[2];
+    if (right > tile_x + TILE) right = tile_x + TILE;
+    if (top > clip[3]) top = clip[3];
+    if (top > tile_y + TILE) top = tile_y + TILE;
+    if (left >= right || bottom >= top) return;
+    int x0 = left & ~7, y0 = bottom & ~1, wide = right - x0, high = top - y0;
+    /* Edges that cross this box, from the middle of its first pixel. Inside is 0 or more. */
+    int32_t e0[3], ex[3], ey[3], off[3][SAMPLES], least[3], most_[3]; int n = 0; bool flipped = w->t->flipped;
+    int sy_[SAMPLES]; vf zdx[SAMPLES]; for (int s = 0; s < SAMPLES; s++) { sy_[s] = flipped ? -SAMPLE_Y[s] : SAMPLE_Y[s]; zdx[s] = vset((float)SAMPLE_X[s] * .0625f); }
+    for (int i = 0; i < 3; i++) {
+        int k = i == 2 ? 0 : i + 1; int32_t dx = X[k] - X[i], dy = Y[k] - Y[i];
+        bool inclusive = dy < 0 || (dy == 0 && (flipped ? dx < 0 : dx > 0));
+        int64_t e = (int64_t)dx * (y0 * 16 + 8 - Y[i]) - (int64_t)dy * (x0 * 16 + 8 - X[i]) - !inclusive, sx = -(int64_t)dy * 16, sy = (int64_t)dx * 16;
+        int64_t low = e + (sx < 0 ? sx * (wide - 1) : 0) + (sy < 0 ? sy * (high - 1) : 0), most = e + (sx > 0 ? sx * (wide - 1) : 0) + (sy > 0 ? sy * (high - 1) : 0);
+        int32_t lo = INT32_MAX, hi = INT32_MIN; for (int s = 0; s < SAMPLES; s++) { int32_t o = dx * sy_[s] - dy * SAMPLE_X[s]; off[n][s] = o; if (o < lo) lo = o; if (o > hi) hi = o; }
+        if (most + hi < 0) return;
+        if (low + lo >= 0) continue;
+        least[n] = lo; most_[n] = hi;
+        e0[n] = (int32_t)e; ex[n] = (int32_t)sx; ey[n++] = (int32_t)sy;
+    }
+    bool rows = w->late_z ? w->probe : w->test_z || w->test_s; Planes *p = NULL;
+    vi along[3]; for (int i = 0; i < n; i++) along[i] = STEPS * ex[i];
+    for (int y = y0; y < top; y += 8) {
+        int from = bottom > y ? bottom - y : 0, to = top - y < 8 ? top - y : 8;
+        for (int x = x0; x < right; x += 8) {
+            vi e[3]; bool out = false; int m = 0, edge[3] = {0, 0, 0}; int32_t ins[3] = {0, 0, 0};
+            for (int i = 0; i < n; i++) {
+                int32_t at = e0[i] + (x - x0) * ex[i] + (y - y0) * ey[i], a7 = ex[i] * 7, b7 = ey[i] * (to - 1);
+                if (at + (a7 > 0 ? a7 : 0) + (b7 > 0 ? b7 : 0) + most_[i] < 0) { out = true; break; }
+                if (at + (a7 < 0 ? a7 : 0) + (b7 < 0 ? b7 : 0) + least[i] >= 0) continue;
+                e[m] = along[i] + at; edge[m] = i; ins[m++] = ey[i];
+            }
+            if (out) continue;
+            int across = 255; if (x < left) across &= 255 << (left - x); if (x + 8 > right) across &= 255 >> (x + 8 - right);
+            uint8_t bits[SAMPLES][8]; uint32_t any = 0; vf dx = vtof(STEPS + x) + vset(.5f) - vset(tri->x0); memset(bits, 0, sizeof bits);
+            for (int r = from; r < to; r++) {
+                int b[SAMPLES]; vi in = viset(0), some = viset(0);
+                for (int i = 0; i < m; i++) { vi v = e[i] + ins[i] * r; in |= v + least[edge[i]]; some |= v + most_[edge[i]]; }
+                int all = across & ~vbits(in), touched = across & ~vbits(some); if (!touched) continue;
+                for (int s = 0; s < SAMPLES; s++) {
+                    b[s] = all; if (touched == all) continue;
+                    vi v = viset(0); for (int i = 0; i < m; i++) v |= e[i] + ins[i] * r + off[edge[i]][s];
+                    b[s] = across & ~vbits(v);
+                }
+                float dy = (float)(y + r) + .5f - tri->y0;
+                for (int s = 0; s < SAMPLES; s++) {
+                    if (b[s] && rows) b[s] = test_row(w, tri->front, x, y + r, b[s], depth_at(vset(tri->zx), dx + zdx[s], vset(tri->zy), vset(dy + (float)sy_[s] * .0625f), vset(tri->z0)), s);
+                    bits[s][r] = (uint8_t)b[s]; any |= (uint32_t)b[s];
+                }
+            }
+            if (!any) continue;
+            if (!w->mask && !w->late_z) { if (w->count) for (int r = 0; r < 8; r++) t->samples[w->query] += (uint64_t)__builtin_popcount(bits[0][r] | bits[1][r] | bits[2][r] | bits[3][r]); continue; } /* Only depth. */
+            if (!p) { p = &t->planes[t->plane ^= 1]; plan(p, tri, w->parts); }
+            for (int r = 0; r < 8; r += 2) for (int k = 0; k < 8; k += 2) {
+                uint32_t cover = 0; for (int s = 0; s < SAMPLES; s++) cover |= ((uint32_t)bits[s][r] >> k & 3) << (4 * s) | ((uint32_t)bits[s][r + 1] >> k & 3) << (4 * s + 2);
+                if (cover) quad(t, tri, p, x + k, y + r, (cover | cover >> 4 | cover >> 8 | cover >> 12) & 15, cover);
+            }
+        }
+    }
+}
+void draw_tri(Thread *t, const Tri *tri, int tile_x, int tile_y) {
+    const Draw *w = tri->d; if (w->t->many) { draw_tri_samples(t, tri, tile_x, tile_y); return; }
+    const int *clip = tri->point ? w->point_clip : w->clip; const int32_t *X = tri->x, *Y = tri->y;
     /* The box of pixels whose middle can be inside. */
     int lx = X[0], hx = X[0], ly = Y[0], hy = Y[0];
     for (int i = 1; i < 3; i++) { if (X[i] < lx) lx = X[i]; if (X[i] > hx) hx = X[i]; if (Y[i] < ly) ly = Y[i]; if (Y[i] > hy) hy = Y[i]; }
@@ -246,7 +366,7 @@ void draw_tri(Thread *t, const Tri *tri, int tile_x, int tile_y) {
                 bits[r] = 0; if (r < from || r >= to) continue;
                 int b = across;
                 if (m == 1) b &= ~vbits(e[0] + ins[0] * r); else if (m == 2) b &= ~vbits((e[0] + ins[0] * r) | (e[1] + ins[1] * r)); else if (m == 3) b &= ~vbits((e[0] + ins[0] * r) | (e[1] + ins[1] * r) | (e[2] + ins[2] * r));
-                if (b && rows) b = test_row(w, tri->front, x, y + r, b, depth_at(vset(tri->zx), dx, vset(tri->zy), vset((float)(y + r) + .5f - tri->y0), vset(tri->z0)));
+                if (b && rows) b = test_row(w, tri->front, x, y + r, b, depth_at(vset(tri->zx), dx, vset(tri->zy), vset((float)(y + r) + .5f - tri->y0), vset(tri->z0)), 0);
                 bits[r] = (uint8_t)b; any |= (uint32_t)b;
             }
             if (!any) continue;
@@ -254,7 +374,7 @@ void draw_tri(Thread *t, const Tri *tri, int tile_x, int tile_y) {
             if (!p) { p = &t->planes[t->plane ^= 1]; plan(p, tri, w->parts); }
             for (int r = 0; r < 8; r += 2) {
                 uint32_t a = bits[r], b = bits[r + 1]; if (!(a | b)) continue;
-                for (int k = 0; k < 8; k += 2) { uint32_t q = (a >> k & 3) | (b >> k & 3) << 2; if (q) quad(t, tri, p, x + k, y + r, q); }
+                for (int k = 0; k < 8; k += 2) { uint32_t q = (a >> k & 3) | (b >> k & 3) << 2; if (q) quad(t, tri, p, x + k, y + r, q, 0); }
             }
         }
     }

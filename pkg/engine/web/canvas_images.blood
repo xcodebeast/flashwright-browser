@@ -7,6 +7,8 @@ pub struct ImageBitmap {
     priv open_layers: bool = false
     /// Flashwright: smaller copies, for the next draw.
     priv mips: Vec<raster.Bitmap> = []
+    /// Flashwright: for WebGL, its colours as they were before alpha, if the page asked for that and it isn't opaque.
+    priv straight: Vec<u8> = []
 }
 
 pub struct ImageBitmapRenderingContext {
@@ -72,9 +74,9 @@ priv fn cv_source(mut rt: js.Runtime, value: js.Value, extended: bool) -> ImageB
     let out = ImageBitmap {}
     if r.cls == CLS_HTML_CANVAS_ELEMENT { out = cv_element(mut rt,r.as_node()) }
     else if r.cls == CLS_OFFSCREEN_CANVAS { out = cv_offscreen(mut rt,id) }
-    else if r.cls == CLS_IMAGE_BITMAP { 
+    else if r.cls == CLS_IMAGE_BITMAP {
         let b: view ImageBitmap = rt.host.slots.image_bitmap.at[r.ix]
-        out = ImageBitmap { space: b.space, bm: b.bm.clone(), tainted: b.tainted, open_layers: b.open_layers }
+        out = ImageBitmap { space: b.space, bm: b.bm.clone(), tainted: b.tainted, open_layers: b.open_layers, straight: b.straight.clone() }
     }
     else if r.cls == CLS_IMAGE_DATA && extended {
         let .Some(s) = js.pixel_span(rt,ImageData_data(rt,id)) else { fail cv_error(mut rt,"InvalidStateError") }
@@ -212,11 +214,12 @@ pub fn OffscreenCanvas_transfer_to_image_bitmap(mut rt: js.Runtime, this: Handle
     add_image_bitmap(mut rt,move b)
 }
 
-priv fn cv_bitmap_promise(mut rt: js.Runtime, move b: ImageBitmap, rect: base.Rect, options: ImageBitmapOptions) -> js.Value fails { js.Throw } {
+priv fn cv_bitmap_promise(mut rt: js.Runtime, source: js.Value, move b: ImageBitmap, rect: base.Rect, options: ImageBitmapOptions) -> js.Value fails { js.Throw } {
     if rect.is_empty() || b.bm.w == 0 || options.resize_width == .Some(0) || options.resize_height == .Some(0) { fail rt.range_error("Empty bitmap") }
     let w = options.resize_width ?? (if options.resize_height is .Some(h) { (rect.w*h.to_f32()/rect.h).ceil().to_u32() } else { rect.w.to_u32() })
     let h = options.resize_height ?? (rect.h*w.to_f32()/rect.w).ceil().to_u32()
     let flip = options.image_orientation is .FlipY
+    b.straight = if options.premultiply_alpha is .None { cv_straight_part(mut rt,b,source,rect,w,h,flip) } else { [] }
     if flip || rect != cv_image_rect(b.bm) || w != b.bm.w || h != b.bm.h {
         let temp = raster.Canvas.new(w,h)
         if temp.w == 0 || temp.h == 0 { fail rt.range_error("Invalid bitmap dimensions") }
@@ -235,10 +238,10 @@ priv fn cv_bitmap_promise(mut rt: js.Runtime, move b: ImageBitmap, rect: base.Re
 pub fn WindowOrWorkerGlobalScope_create_image_bitmap(mut rt: js.Runtime, value: js.Value, options: ImageBitmapOptions) -> js.Value fails { js.Throw } {
     let src = cv_source(mut rt,value,true)?
     let rect = cv_image_rect(src.bm)
-    cv_bitmap_promise(mut rt,move src,rect,options)?
+    cv_bitmap_promise(mut rt,value,move src,rect,options)?
 }
 pub fn WindowOrWorkerGlobalScope_create_image_bitmap_2(mut rt: js.Runtime, value: js.Value, x: i32, y: i32, w: i32, h: i32, options: ImageBitmapOptions) -> js.Value fails { js.Throw } {
     let src = cv_source(mut rt,value,true)?
     let rect = cv_rect(x.to_f64(),y.to_f64(),w.to_f64(),h.to_f64()) ?? cv_image_rect(src.bm)
-    cv_bitmap_promise(mut rt,move src,rect,options)?
+    cv_bitmap_promise(mut rt,value,move src,rect,options)?
 }

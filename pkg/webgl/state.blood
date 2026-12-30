@@ -39,8 +39,9 @@ priv fn parameter(mut g: Context, k: u32) -> Reply {
         0x8a30 => .Int(16384)
         0x8a34 => .Int(256)
         0x8cdf | 0x8824 => .Int(4)
-        0x8d57 => .Int(1)
-        0x80a8 | 0x80a9 => .Int(0)
+        0x8d57 => .Int(4)
+        0x80a8 => .Int(if samples(g) > 1 { 1 } else { 0 })
+        0x80a9 => .Int(samples(g).to_i32())
         0x0d50 | 0x0d52 | 0x0d53 | 0x0d54 => .Int(8)
         0x0d55 => .Int(if g.settings.alpha { 8 } else { 0 })
         0x0d56 => .Int(if g.settings.depth { 24 } else { 0 })
@@ -58,7 +59,11 @@ priv fn parameter(mut g: Context, k: u32) -> Reply {
         0x0cf2 => .Int(g.tex.row_length.to_i32())
         0x0cf3 => .Int(g.tex.skip_rows.to_i32())
         0x0cf4 => .Int(g.tex.skip_pixels.to_i32())
-        0x0d02 | 0x0d03 | 0x0d04 | 0x806d | 0x806e => .Int(0)
+        0x0d02 => .Int(g.tex.pack_row.to_i32())
+        0x0d03 => .Int(g.tex.pack_rows.to_i32())
+        0x0d04 => .Int(g.tex.pack_pixels.to_i32())
+        0x806d => .Int(g.tex.skip_images.to_i32())
+        0x806e => .Int(g.tex.image_height.to_i32())
         0x8919 => .Bound(SAMPLER,g.tex.sampler[g.tex.active])
         0x8c89 => .Bool(s.discard)
         0x8e25 => .Bound(FEEDBACK,g.feedback)
@@ -230,80 +235,115 @@ priv fn draw_using(mut g: Context, args: DrawArgs,
     .Void
 }
 /// What a target can be read as besides RGBA in its own kind.
-priv fn read_pixels(mut g: Context, a: Args) -> Reply {
-    let u = a.u
+/// Pixels of the framebuffer that is read: rows of `w` pixels, `skip_x` and `skip_y` inside of what was asked for.
+priv struct Read { bytes: Vec<u8> = [], row: u64 = 0, skip_x: u64 = 0, skip_y: u64 = 0 }
+
+/// The pixels `x, y, w, h, format, type` of `u` that exist. An error code otherwise.
+priv fn read_rect(g: Context, u: [u32;12]) -> Result<Read,u32> {
     let w = u[2].to_u64()
     let h = u[3].to_u64()
-    if u[2].to_i32() < 0 || u[3].to_i32() < 0 { return error(mut g,1281) }
-    if w > 16384 || h > 16384 || w*h > 16777216 { return error(mut g,1281) }
+    if u[2].to_i32() < 0 || u[3].to_i32() < 0 || w > 16384 || h > 16384 || w*h > 16777216 { return .Err(1281) }
     let n = channels(u[4]).to_u64()
     let size = component_size(u[5]).to_u64()
-    if n == 0 || size == 0 { return error(mut g,1280) }
+    if n == 0 || size == 0 { return .Err(1280) }
     let floats = !g.target.fp.is_empty()
-    if g.target.color.is_empty() && !floats { return error(mut g,1282) }
+    if g.target.color.is_empty() && !floats { return .Err(1282) }
     let int = u[4] is 36244 | 33320 | 36248 | 36249
     let store = g.target.format.store
-    let fits = if !floats { u[5] == 5121 && !int && n >= 3 || (n < 3 && u[5] == 5121 && !int) }
+    let fits = if !floats { u[5] == 5121 && !int }
         else if store == 4 { int && u[5] == g.target.format.kind }
         else { !int && (u[5] == 5126 || u[5] == 5131) }
-    if !fits { return error(mut g,1282) }
-    let row = w*n*size
-    let align = g.tex.pack.to_u64()
-    let pitch = (row+align-1)/align*align
-    if w*h == 0 { return .Bytes([]) }
-    if pitch*(h-1)+row > a.count.to_u64() { return error(mut g,1282) }
-    let out: Vec<u8> = Vec.filled(pitch*(h-1)+row,0)
-    for y in 0..h {
-        let sy = u[1].to_i32().to_i64()+y.to_i64()
-        if sy < 0 || sy >= g.target.h.to_i64() { continue }
+    if !fits { return .Err(1282) }
+    let x = u[0].to_i32().to_i64()
+    let y = u[1].to_i32().to_i64()
+    let l = std.num.max(x,0)
+    let t = std.num.max(y,0)
+    let r = std.num.min(x+w.to_i64(),g.target.w.to_i64())
+    let b = std.num.min(y+h.to_i64(),g.target.h.to_i64())
+    if r <= l || b <= t { return .Ok(Read {}) }
+    let across = (r-l).to_u64()
+    let row = across*n*size
+    let out = Vec.zeroed_u8(row*(b-t).to_u64())
+    for i in 0..(b-t).to_u64() {
+        let at = ((t.to_u64()+i)*g.target.w.to_u64()+l.to_u64())*4
         // Flashwright: a whole row at once.
-        if !floats && n == 4 && u[0].to_i32() >= 0 && u[0].to_u64()+w <= g.target.w.to_u64() {
-            let at = (sy.to_u64()*g.target.w.to_u64()+u[0].to_u64())*4
-            let _ = std.slice.copy_bytes(mut out[y*pitch..y*pitch+row],g.target.color[at..at+row])
+        if !floats && n == 4 {
+            let _ = std.slice.copy_bytes(mut out[i*row..i*row+row],g.target.color[at..at+row])
             continue
         }
-        for x in 0..w {
-            let sx = u[0].to_i32().to_i64()+x.to_i64()
-            if sx < 0 || sx >= g.target.w.to_i64() { continue }
-            let at = (sy.to_u64()*g.target.w.to_u64()+sx.to_u64())*4
-            let to = y*pitch+x*n*size
+        for k in 0..across {
             for j in 0..n {
-                if !floats { out[to+j] = g.target.color[at+j]; continue }
-                let v = g.target.fp[at+j]
+                let to = i*row+(k*n+j)*size
+                if !floats { out[to] = g.target.color[at+k*4+j]; continue }
+                let v = g.target.fp[at+k*4+j]
                 let raw = if u[5] == 5131 { v.to_f16().to_bits().to_u32() } else { v.to_bits() }
-                for k in 0..size { out[to+j*size+k] = (raw>>(8*k.to_u32())).to_u8() }
+                for c in 0..size { out[to+c] = (raw>>(8*c.to_u32())).to_u8() }
             }
         }
     }
-    .Bytes(move out)
+    .Ok(Read { bytes:move out,row,skip_x:(l-x).to_u64(),skip_y:(t-y).to_u64() })
 }
-/// `clearBuffer*`: one buffer with values of its own.
-priv fn clear_buffer(mut g: Context, name: str, a: Args) -> Reply {
+/// `readPixels` into `count` bytes from byte `u[7]` on, or into a buffer from byte `u[6]` on. What is outside of the framebuffer stays as it was.
+priv fn read_pixels(mut g: Context, a: Args) -> Reply {
+    let u = a.u
+    let into = g.other[2]
+    if a.storage != (into != 0) { return error(mut g,1282) }
+    let read = match move read_rect(g,u) { .Ok(r) => move r, .Err(code) => return error(mut g,code) }
+    let w = u[2].to_u64()
+    let h = u[3].to_u64()
+    let texel = channels(u[4]).to_u64()*component_size(u[5]).to_u64()
+    let wide = if g.tex.pack_row == 0 { w } else { g.tex.pack_row.to_u64() }
+    if g.tex.pack_pixels.to_u64()+w > wide && (g.tex.pack_row != 0 || g.tex.pack_pixels != 0) { return error(mut g,1282) }
+    let align = g.tex.pack.to_u64()
+    let pitch = (wide*texel+align-1)/align*align
+    let start = g.tex.pack_rows.to_u64()*pitch+g.tex.pack_pixels.to_u64()*texel+(if into != 0 { u[6] } else { u[7] }).to_u64()
+    if w*h == 0 { return .Void }
+    let room = if into != 0 { g.buffers[into].data.len() } else { a.count.to_u64() }
+    if start+pitch*(h-1)+w*texel > room { return error(mut g,1282) }
+    if read.row == 0 { return .Void }
+    let first = start+read.skip_y*pitch+read.skip_x*texel
+    if into == 0 { return .Rows(read.bytes.clone(),read.row,first,pitch) }
+    if u[6].to_u64()%component_size(u[5]).to_u64() != 0 { return error(mut g,1282) }
+    put_rows(mut g.buffers[into].data,read.bytes,read.row,first,pitch)
+    .Void
+}
+/// Rows of `row` bytes to `first` and every `pitch` bytes after it.
+pub fn put_rows(mut to: [u8], bytes: [u8], row: u64, first: u64, pitch: u64) {
+    for i in 0..bytes.len()/row {
+        let at = first+i*pitch
+        let _ = std.slice.copy_bytes(mut to[at..at+row],bytes[i*row..i*row+row])
+    }
+}
+/// `clearBuffer*` as a `clear` of the result's buffers with values of its own. An error code otherwise.
+priv fn clear_values(g: Context, name: str, a: Args, mut s: State, integers: bool) -> Result<u32,u32> {
     let k = a.u[0]
-    let s = g.state
     if name == "clearBufferfi" {
-        if k != 34041 { return error(mut g,1280) }
+        if k != 34041 { return .Err(1280) }
+        if a.u[1] != 0 { return .Err(1281) }
         s.clear_z = clamp(a.f[2])
         s.clear_s = a.u[3]
-        clear(mut g.target,s,1280)
-        return .Void
+        return .Ok(1280)
     }
-    if k == 6144 {
-        if a.u[1] != 0 { return .Void }
-        if a.values.len() < 4 { return error(mut g,1281) }
-        let int = name != "clearBufferfv"
-        for j in 0..4 { s.clear[j] = if int { as_bits(wrapped(a.values[j])) } else { a.values[j].to_f32() } }
-        if int != (g.target.format.store == 4) { return error(mut g,1282) }
-        clear(mut g.target,s,16384)
-    } else if k == 6145 && name == "clearBufferfv" {
-        if a.values.is_empty() { return error(mut g,1281) }
-        s.clear_z = clamp(a.values[0].to_f32())
-        clear(mut g.target,s,256)
-    } else if k == 6146 && name == "clearBufferiv" {
-        if a.values.is_empty() { return error(mut g,1281) }
-        s.clear_s = wrapped(a.values[0])
-        clear(mut g.target,s,1024)
-    } else { return error(mut g,1280) }
+    let color = k == 6144
+    let kinds = if name == "clearBufferfv" { color || k == 6145 } else if name == "clearBufferiv" { color || k == 6146 } else { color }
+    if !kinds { return .Err(1280) }
+    if a.u[1] >= (if color { 8u32 } else { 1u32 }) || a.values.len() < (if color { 4u64 } else { 1u64 }) { return .Err(1281) }
+    if !color {
+        if k == 6145 { s.clear_z = clamp(a.values[0].to_f32()) } else { s.clear_s = wrapped(a.values[0]) }
+        return .Ok(if k == 6145 { 256 } else { 1024 })
+    }
+    if a.u[1] != 0 { return .Ok(0) }
+    let int = name != "clearBufferfv"
+    if int != integers { return .Err(1282) }
+    for j in 0..4 { s.clear[j] = if int { as_bits(wrapped(a.values[j])) } else { a.values[j].to_f32() } }
+    .Ok(16384)
+}
+priv fn clear_buffer(mut g: Context, name: str, a: Args) -> Reply {
+    let s = g.state
+    match clear_values(g,name,a,mut s,g.target.format.store == 4) {
+        .Ok(mask) => clear(mut g.target,s,mask)
+        .Err(code) => return error(mut g,code)
+    }
     .Void
 }
 pub fn execute(mut g: Context, name: str, a: Args) -> Reply {
@@ -324,6 +364,7 @@ pub fn execute_with_pool(mut g: Context, name: str, a: Args, pool: Pool) -> Repl
 priv fn execute_using(mut g: Context, name: str, a: Args, schedule: (mut Context, move DrawArgs) -> Reply) -> Reply {
     let read = name == "readPixels" || name.starts_with("copyTex")
     let fb = if read { g.frames.read } else { g.frames.draw }
+    if !read && (draws(name) || name.starts_with("clear") && !(name is "clearColor" | "clearDepth" | "clearStencil")) { settle(mut g,fb) }
     if fb != 0 && (read || name.starts_with("clear") && !(name is "clearColor" | "clearDepth" | "clearStencil") || name.starts_with("drawArrays") || name.starts_with("drawElements") || name == "drawRangeElements") {
         if status(g,fb) != 36053 { return error(mut g,1286) }
         let target = target_in(mut g,fb)
@@ -357,12 +398,13 @@ priv fn bound(mut g: Context, name: str, a: Args, schedule: (mut Context, move D
             "getSamplerParameter" => return sampler_call(mut g,name,a)
         "getInternalformatParameter" => {
             if k != 36161 || u[2] != 32937 { return error(mut g,1280) }
-            return .Ints([1])
+            return .Ints([4])
         }
         "loseContext" => { g.lost = true; return error(mut g,37442) }
         "indices32" => g.indices32 = true
         "compressedTexImage2D" | "compressedTexSubImage2D" | "compressedTexImage3D" | "compressedTexSubImage3D" => return error(mut g,1280)
         "invalidEnum" => return error(mut g,1280)
+        "invalidValue" => return error(mut g,1281)
         "invalidOperation" => return error(mut g,1282)
         "enable" | "disable" => return cap(mut g,k,name == "enable")
         "bindFramebuffer" | "bindRenderbuffer" | "createFramebuffer" | "createRenderbuffer" | "deleteFramebuffer" |

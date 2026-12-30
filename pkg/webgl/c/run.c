@@ -290,7 +290,8 @@ INL int32_t whole(const float *v, int at) { int32_t x; memcpy(&x, v + at, 4); re
 static void bin(Batch *b, Thread *t, Bin *bins, const Tri *tri, const int *clip) {
     const int32_t *X = tri->x, *Y = tri->y; int lx = X[0], hx = X[0], ly = Y[0], hy = Y[0];
     for (int i = 1; i < 3; i++) { if (X[i] < lx) lx = X[i]; if (X[i] > hx) hx = X[i]; if (Y[i] < ly) ly = Y[i]; if (Y[i] > hy) hy = Y[i]; }
-    int left = (lx + 7) >> 4, right = ((hx - 8) >> 4) + 1, bottom = (ly + 7) >> 4, top = ((hy - 8) >> 4) + 1;
+    int lo = tri->d->t->many ? 1 : 7, hi = tri->d->t->many ? 2 : 8; /* Pixels whose middle, or one of whose samples, can be inside. */
+    int left = (lx + lo) >> 4, right = ((hx - hi) >> 4) + 1, bottom = (ly + lo) >> 4, top = ((hy - hi) >> 4) + 1;
     if (left < clip[0]) left = clip[0];
     if (bottom < clip[1]) bottom = clip[1];
     if (right > clip[2]) right = clip[2];
@@ -320,7 +321,7 @@ static void setup(Batch *b, Thread *t, Bin *bins, const Draw *d, Corner p, Corne
     const int *clip = kind.plain ? d->point_clip : d->clip;
 #define LEAST(f) (p.f < q.f ? p.f < r.f ? p.f : r.f : q.f < r.f ? q.f : r.f)
 #define MOST(f) (p.f > q.f ? p.f > r.f ? p.f : r.f : q.f > r.f ? q.f : r.f)
-    int left = (LEAST(x) + 7) >> 4, right = ((MOST(x) - 8) >> 4) + 1, bottom = (LEAST(y) + 7) >> 4, top = ((MOST(y) - 8) >> 4) + 1;
+    int lo = d->t->many ? 1 : 7, hi = d->t->many ? 2 : 8, left = (LEAST(x) + lo) >> 4, right = ((MOST(x) - hi) >> 4) + 1, bottom = (LEAST(y) + lo) >> 4, top = ((MOST(y) - hi) >> 4) + 1;
     if (left >= right || bottom >= top || left >= clip[2] || right <= clip[0] || bottom >= clip[3] || top <= clip[1]) return;
     Tri *o = take(&t->arena, sizeof *o); if (!o) { atomic_store(&b->failed, true); return; }
     *o = (Tri){.x = {p.x, q.x, r.x}, .y = {p.y, q.y, r.y}, .v = {p.v, q.v, r.v}, .d = d, .front = front, .point = kind.plain, .px = kind.px, .py = kind.py, .size = kind.size};
@@ -370,8 +371,9 @@ static void line(Batch *b, Thread *t, Bin *bins, const Draw *d, const float *p, 
         if (u1 < 1) { float *o = between(b, t, d->s, a, c, u1, stride); if (o) for (uint32_t k = 0; k < d->program->nparts; k++) if (d->program->flat[k]) o[HEAD + k] = flat[HEAD + k]; q = o; }
         if (!p || !q) return;
     }
-    /* One pixel across the axis it is closer to, as Bresenham's lines. */
-    Corner a = corner(p), c = corner(q); int dx = c.x - a.x, dy = c.y - a.y; bool flat = abs(dx) >= abs(dy); int ox = flat ? 0 : 8, oy = flat ? 8 : 0; Kind k = {.plain = true};
+    /* One pixel across the axis it is closer to, as Bresenham's lines. With samples a rectangle. */
+    Corner a = corner(p), c = corner(q); int dx = c.x - a.x, dy = c.y - a.y; bool flat = abs(dx) >= abs(dy); int ox = flat ? 0 : 8, oy = flat ? 8 : 0;
+    if (d->t->many) { float k = 8 / sqrtf((float)dx * (float)dx + (float)dy * (float)dy); if (!dx && !dy) return; ox = (int)lrintf((float)dy * k); oy = -(int)lrintf((float)dx * k); } Kind k = {.plain = true};
     Corner a0 = {a.x - ox, a.y - oy, p}, a1 = {a.x + ox, a.y + oy, p}, c0 = {c.x - ox, c.y - oy, q}, c1 = {c.x + ox, c.y + oy, q};
     setup(b, t, bins, d, a0, a1, c1, k); setup(b, t, bins, d, a0, c0, c1, k);
 }
@@ -434,25 +436,35 @@ static void make(Session *s, Thread *t, uint32_t k) {
 
 /* -- clearing --------------------------------------------------------------------------------------------- */
 
+static void wipe_samples(const Wipe *w, size_t at, size_t n) {
+    const Target *t = w->t; size_t plane = (size_t)t->w * (size_t)t->h;
+    if (w->planes & 1 && !w->keep) memset(t->split + at, 0, n);
+    for (size_t s = 0; s < SAMPLES; s++) {
+        if (w->planes & 1 && w->keep) for (size_t k = 0; k < n; k++) if (t->split[at + k]) { uint32_t c; uint8_t *p = t->colors + (s * plane + at + k) * 4; memcpy(&c, p, 4); c = (c & w->keep) | (w->rgba & ~w->keep); memcpy(p, &c, 4); }
+        if (w->planes & 2) { float *p = t->depths + s * plane + at; for (size_t k = 0; k < n; k++) p[k] = w->z; }
+        if (w->planes & 4) { uint8_t *p = t->stencils + s * plane + at; for (size_t k = 0; k < n; k++) p[k] = (uint8_t)((w->s & w->s_mask) | (p[k] & ~w->s_mask)); }
+    }
+}
 static void wipe(const Wipe *w, int tile_x, int tile_y) {
     const Target *t = w->t; int x0 = w->box[0] > tile_x ? w->box[0] : tile_x, x1 = w->box[2] < tile_x + TILE ? w->box[2] : tile_x + TILE, y0 = w->box[1] > tile_y ? w->box[1] : tile_y, y1 = w->box[3] < tile_y + TILE ? w->box[3] : tile_y + TILE;
     if (x0 >= x1) return;
     size_t n = (size_t)(x1 - x0);
     for (int y = y0; y < y1; y++) {
         size_t at = (size_t)y * (size_t)t->w + (size_t)x0;
+        if (t->many) wipe_samples(w, at, n);
         if (w->planes & 1) {
             if (t->store == 0) { uint32_t *p = (uint32_t *)(void *)(t->rgba + at * 4); if (!w->keep) for (size_t k = 0; k < n; k++) p[k] = w->rgba; else for (size_t k = 0; k < n; k++) p[k] = (p[k] & w->keep) | (w->rgba & ~w->keep); }
             else { float *p = t->fp + at * 4; for (size_t k = 0; k < n; k++) for (int j = 0; j < 4; j++) if (!(w->keep >> (8 * j) & 1)) memcpy(p + k * 4 + j, &w->color[j], 4); }
         }
-        if (w->planes & 2) { float *p = t->depth + at; for (size_t k = 0; k < n; k++) p[k] = w->z; }
-        if (w->planes & 4) { uint8_t *p = t->stencil + at; for (size_t k = 0; k < n; k++) p[k] = (uint8_t)((w->s & w->s_mask) | (p[k] & ~w->s_mask)); }
+        if (w->planes & 2 && !t->many) { float *p = t->depth + at; for (size_t k = 0; k < n; k++) p[k] = w->z; }
+        if (w->planes & 4 && !t->many) { uint8_t *p = t->stencil + at; for (size_t k = 0; k < n; k++) p[k] = (uint8_t)((w->s & w->s_mask) | (p[k] & ~w->s_mask)); }
     }
 }
 static void fill(Session *s, Thread *t, uint32_t k) {
-    Batch *b = &s->batch; int at = (int)b->tiles[k], x = at % b->across * TILE, y = at / b->across * TILE; const Draw *last = NULL;
+    Batch *b = &s->batch; int at = (int)b->tiles[k], x = at % b->across * TILE, y = at / b->across * TILE; const Draw *last = NULL; const Target *to = NULL;
     for (uint32_t i = 0; i < b->nchunks && !over(b); i++) {
         const Chunk *c = &b->chunks[i];
-        if (c->wipe) { flush_quads(t); wipe(c->wipe, x, y); continue; }
+        if (c->wipe) { flush_quads(t); wipe(c->wipe, x, y); to = c->wipe->t; continue; }
         if (!c->bins) continue;
         for (const Refs *r = c->bins[at].first; r; r = r->next) for (uint32_t j = 0; j < r->n; j++) {
             const Tri *tri = r->tri[j];
@@ -461,6 +473,8 @@ static void fill(Session *s, Thread *t, uint32_t k) {
         }
     }
     if (over(b)) t->holds = false; else flush_quads(t);
+    if (last) to = last->t;
+    if (to && to->many && to->rgba) resolve(to, x, y);
 }
 
 /* -- passes ----------------------------------------------------------------------------------------------- */
@@ -526,6 +540,10 @@ static Target *target_of(Session *s, const uint32_t *w) {
         if (c->store == 0) { if (c->nrgba < (at + n) * 4) return NULL; t->rgba = c->rgba + at * 4; } else { if (c->nfp < (at + n) * 4) return NULL; t->fp = c->fp + at * 4; }
     }
     if (z) { size_t at = n * w[7]; if (z->w != any->w || z->h != any->h || z->ndepth < at + n) return NULL; t->depth = z->depth + at; t->depth_bits = z->depth_bits; }
+    if (c && c->split) { t->many = true; t->split = c->split; t->colors = c->colors; }
+    if (z && z->depths && (!c || c->split)) { t->many = true; t->depths = z->depths; }
+    if (m && m->stencils && (!c || c->split)) { t->many = true; t->stencils = m->stencils; }
+    if (t->many && ((z && !t->depths) || (m && !t->stencils))) return NULL;
     if (m) { size_t at = n * w[11]; if (m->w != any->w || m->h != any->h || m->nstencil < at + n) return NULL; t->stencil = m->stencil + at; }
     return t;
 }
@@ -638,7 +656,7 @@ static Draw *draw_of(Session *s, const uint32_t *w, size_t n, const uint32_t *ca
     d->mask = t->rgba || t->fp ? f >> MASK_SHIFT & 15 & ((1u << t->channels) - 1) : 0; d->blend = (f & BLEND) && t->store != 4 ? blend_of(g) : 0;
     d->test_z = (f & DEPTH) && t->depth; d->write_z = d->test_z && (f & WRITE_Z); d->test_s = (f & STENCIL) && t->stencil;
     if (d->test_z && !d->write_z && g->compare == 519) d->test_z = false;
-    bool asks = p->fs->kills || p->fs->sets_depth; d->late_z = (d->test_z || d->test_s) && asks; d->probe = d->late_z && d->test_z && !d->test_s && !p->fs->sets_depth && g->compare != 517;
+    bool asks = p->fs->kills || p->fs->sets_depth || (t->many && (f & BY_ALPHA || (f >> COVER_SHIFT & 15) != 15)); d->late_z = (d->test_z || d->test_s) && asks; d->probe = d->late_z && d->test_z && !d->test_s && !p->fs->sets_depth && g->compare != 517;
     if (c.query && c.query <= s->batch.nqueries) { d->count = true; d->query = c.query - 1; }
     const Stage *fs = p->fs; d->at_x = fs->home[6]; d->at_y = fs->home[7]; d->at_z = fs->home[8]; d->at_w = fs->home[9]; d->at_kill = fs->home[10]; d->at_front = fs->home[14]; d->at_px = fs->home[15]; d->at_py = fs->home[16]; d->at_depth = fs->sets_depth ? fs->home[17] : -1;
     for (uint32_t j = 0; j < 4; j++) d->at_color[j] = fs->home[p->color + j];
@@ -705,6 +723,12 @@ void fwgl_surface(uint64_t session, uint32_t plain, uint32_t id, const uint32_t 
     if (plain) { ROOM(s->plain, s->nplain, s->cplain); s->plain[s->nplain].id = id; s->plain[s->nplain++].s = f; return; }
     if (!s->ntextures) return;
     Texture *t = &s->textures[s->ntextures - 1]; if (t->nlevels < t->target) t->levels[t->nlevels++] = f;
+}
+void fwgl_samples(uint64_t session, uint32_t id, uint8_t *split, uint64_t n, uint8_t *colors, uint64_t ncolors, float *depths, uint64_t ndepths, uint8_t *stencils, uint64_t nstencils) {
+    Surface *s = (Surface *)plain_of((Session *)(uintptr_t)session, id); if (!s) return;
+    uint64_t each = (uint64_t)s->w * s->h; if (n == each && ncolors == each * 4 * SAMPLES) { s->split = split; s->colors = colors; }
+    if (ndepths == each * SAMPLES) s->depths = depths;
+    if (nstencils == each * SAMPLES) s->stencils = stencils;
 }
 static uint64_t used(void) { struct timespec t; clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t); return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec; }
 static void batch_begin(Session *s, uint64_t limit) { Batch *b = &s->batch; s->from = used(); b->until = now() + limit; atomic_store(&b->late, false); atomic_store(&b->stuck, false); atomic_store(&b->failed, false); b->nchunks = b->npieces = 0; b->weight = 0; b->target = NULL; }

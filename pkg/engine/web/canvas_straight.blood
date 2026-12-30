@@ -1,0 +1,49 @@
+/// Flashwright: pictures as they were before their colours were multiplied by alpha, which WebGL and `premultiplyAlpha: "none"` ask for.
+namespace web
+
+/// The bytes of an `ImageData` as the page wrote them, if they are bytes in sRGB.
+priv fn cv_written(rt: js.Runtime, value: js.Value) -> Option<Vec<u8>> {
+    let r = unwrap(rt,value)
+    if r.cls != CLS_IMAGE_DATA { return .None }
+    let id = Handle { ix:r.ix }
+    if !(ImageData_color_space(rt,id) is .Srgb) { return .None }
+    let s = js.pixel_span(rt,ImageData_data(rt,id))?
+    if s.half { return .None }
+    .Some(rt.buffers[s.index].view_of()[s.off..s.off+s.bytes].to_vec())
+}
+
+/// What `texImage2D` and the like get from a source.
+priv fn gl_source(mut rt: js.Runtime, value: js.Value, move b: ImageBitmap) -> Vec<u8> {
+    let ImageBitmap { bm,straight,.. } = move b
+    if unwrap(rt,value).cls == CLS_IMAGE_BITMAP { return if straight.is_empty() { bm.px } else { straight } }
+    if cv_written(rt,value) is .Some(px) && px.len() == bm.px.len() { return px }
+    let px = bm.px
+    paint.unpremultiply(mut px)
+    px
+}
+
+/// A part of a source, flipped or not, for `ImageBitmap.straight`. Nothing if it's opaque.
+priv fn cv_straight_part(mut rt: js.Runtime, b: ImageBitmap, value: js.Value, rect: base.Rect, w: u32, h: u32, flip: bool) -> Vec<u8> {
+    let solid = true
+    for i in 0..b.bm.px.len()/4 { if b.bm.px[i*4+3] != 255 { solid = false; break } }
+    if solid { return [] }
+    let whole = rect.w == w.to_f32() && rect.h == h.to_f32() && rect.x == rect.x.floor() && rect.y == rect.y.floor()
+    let px = if !b.straight.is_empty() { b.straight.clone() } else if cv_written(rt,value) is .Some(p) { p } else {
+        let p = b.bm.px.clone()
+        paint.unpremultiply(mut p)
+        p
+    }
+    let out = Vec.zeroed_u8(w.to_u64()*h.to_u64()*4)
+    for y in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            // Sizes that change take the nearest pixel.
+            let u = if whole { rect.x.to_i64()+x.to_i64() } else { (rect.x+(x.to_f32()+0.5)*rect.w/w.to_f32()).floor().to_i64() }
+            let v = if whole { rect.y.to_i64()+y.to_i64() } else { (rect.y+(y.to_f32()+0.5)*rect.h/h.to_f32()).floor().to_i64() }
+            if u < 0 || v < 0 || u >= b.bm.w.to_i64() || v >= b.bm.h.to_i64() { continue }
+            let from = (v.to_u64()*b.bm.w.to_u64()+u.to_u64())*4
+            let to = ((if flip { h.to_u64()-1-y } else { y })*w.to_u64()+x)*4
+            std.bytes.store_u32_le_slice(mut out,to,std.bytes.load_u32_le(px,from))
+        }
+    }
+    out
+}

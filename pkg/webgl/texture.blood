@@ -40,6 +40,11 @@ priv struct Textures {
     row_length: u32 = 0
     skip_rows: u32 = 0
     skip_pixels: u32 = 0
+    image_height: u32 = 0
+    skip_images: u32 = 0
+    pack_row: u32 = 0
+    pack_rows: u32 = 0
+    pack_pixels: u32 = 0
 }
 priv fn tex_slot(target: u32) -> u32 {
     match target {
@@ -123,6 +128,7 @@ priv fn allocate(mut l: Level, w: u32, h: u32, d: u32, format: Format, mut bytes
     }
     true
 }
+priv fn part_width(a: Args) -> Option<u32> { if a.part_of is .Some(s) { .Some(s.0) } else { .None } }
 priv fn image(mut st: Textures, i: u32, name: str, a: Args, mut bytes: u64) -> u32 {
     let sub = name.starts_with("texSub")
     let three = name.ends_with("3D")
@@ -147,11 +153,14 @@ priv fn image(mut st: Textures, i: u32, name: str, a: Args, mut bytes: u64) -> u
     let stride: u32 = if a.source { 4 } else if packed(kind) != 0 { packed(kind) } else { size*n }
     if n == 0 || stride == 0 { return 1280 }
     let alignment: u64 = if a.source { 1 } else { st.unpack.to_u64() }
-    let row = if !a.source && st.row_length != 0 { st.row_length } else { w }
-    if row > 65536 || st.skip_rows > 65536 || st.skip_pixels > 65536 { return 1281 }
+    let row = if a.source { part_width(a) ?? w } else if st.row_length != 0 { st.row_length } else { w }
+    let rows = if three && st.image_height != 0 { st.image_height } else { h }
+    let skipped = if three && !a.source { st.skip_images } else { 0 }
+    if row > 65536 || rows > 65536 || st.skip_rows > 65536 || st.skip_pixels > 65536 || skipped > 65536 { return 1281 }
     let pitch = (row.to_u64()*stride.to_u64()+alignment-1)/alignment*alignment
-    let start: u64 = if a.source { 0 } else { st.skip_rows.to_u64()*pitch+st.skip_pixels.to_u64()*stride.to_u64() }
-    if !a.storage && w != 0 && h != 0 && d != 0 && start+pitch*(h*d-1).to_u64()+(w*stride).to_u64() > a.bytes.len() { return 1282 }
+    if a.part_of is .Some(s) && w != 0 && h != 0 && d != 0 && (st.skip_pixels+w > s.0 || st.skip_rows+rows*(d-1)+h > s.1) { return 1282 }
+    let start: u64 = if a.source && a.part_of.is_none() { 0 } else { (skipped.to_u64()*rows.to_u64()+st.skip_rows.to_u64())*pitch+st.skip_pixels.to_u64()*stride.to_u64() }
+    if !a.storage && w != 0 && h != 0 && d != 0 && start+pitch*(rows*(d-1)+h-1).to_u64()+(w*stride).to_u64() > a.bytes.len() { return 1282 }
     if sub {
         if key >= st.textures[i].levels.len() { return 1282 }
         let l: view Level = st.textures[i].levels[key]
@@ -173,8 +182,12 @@ priv fn image(mut st: Textures, i: u32, name: str, a: Args, mut bytes: u64) -> u
     let lanes: Option<[u32;4]> = if kept.store == 0 && kind == 5121 { byte_lanes(fmt,a.source) } else { .None }
     for layer in 0u32..d {
         for j in 0u32..h {
-            let fy = if st.flip && !a.bitmap { h-1-j } else { j }
-            let at = start+(layer*h+fy).to_u64()*pitch
+            let flips = st.flip && !a.bitmap
+            let at = if a.part_of is .Some(s) {
+                // The part is one of the source as it is after flipping.
+                let from = st.skip_rows+layer*rows+j
+                (if flips { s.1-1-from } else { from }).to_u64()*pitch+st.skip_pixels.to_u64()*4
+            } else { start+(layer*rows+(if flips { h-1-j } else { j })).to_u64()*pitch }
             if plain_bytes {
                 let to = (((z+layer)*height+y+j)*width+x).to_u64()*4
                 let n = w.to_u64()*4
@@ -262,7 +275,12 @@ priv fn pixel_store(mut g: Context, key: u32, x: u32) -> Reply {
         3316 => g.tex.skip_pixels = x
         37440 => g.tex.flip = x != 0
         37441 => g.tex.premul = x != 0
-        37443 | 32877 | 32878 => {}
+        32878 => g.tex.image_height = x
+        32877 => g.tex.skip_images = x
+        3330 => g.tex.pack_row = x
+        3331 => g.tex.pack_rows = x
+        3332 => g.tex.pack_pixels = x
+        37443 => {}
         _ => return error(mut g,1280)
     }
     .Void
@@ -313,7 +331,18 @@ priv fn tex_call(mut g: Context, name: str, a: Args) -> Reply {
     let i = g.tex.units[unit][slot]
     if i == 0 { return error(mut g,1282) }
     if name == "texImage2D" || name == "texSubImage2D" || name == "texImage3D" || name == "texSubImage3D" {
-        let code = image(mut g.tex,i,name,a,mut g.bytes)
+        let from = g.other[3]
+        let code = if from == 0 { image(mut g.tex,i,name,a,mut g.bytes) } else {
+            // The place in the buffer is where the list would be.
+            let at: u32 = if name == "texSubImage3D" { 10 } else if name == "texImage3D" { 9 } else { 8 }
+            if a.storage || a.source || !a.bytes.is_empty() || a.count <= at { return error(mut g,1282) }
+            let unit = component_size(u[at-1])
+            if u[at].to_i32() < 0 { return error(mut g,1281) }
+            if u[at].to_u64() > g.buffers[from].data.len() || unit != 0 && u[at]%unit != 0 { return error(mut g,1282) }
+            let b = Args { u,count:a.count }
+            b.bytes = g.buffers[from].data.slice(u[at].to_u64(),g.buffers[from].data.len())
+            image(mut g.tex,i,name,b,mut g.bytes)
+        }
         if code != 0 { return error(mut g,code) }
     } else if name == "texStorage2D" || name == "texStorage3D" {
         if u[1] == 0 || u[1] > 14 || u[3] == 0 || u[4] == 0 { return error(mut g,1281) }

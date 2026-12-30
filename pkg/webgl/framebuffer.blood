@@ -32,7 +32,8 @@ priv struct Frames {
     draw: u32 = 0
 }
 priv fn rb_size(r: Renderbuffer) -> u64 {
-    r.target.color.len()+4*(r.target.fp.len()+r.target.depth.len())+r.target.stencil.len()
+    let one = r.target.color.len()+4*(r.target.fp.len()+r.target.depth.len())+r.target.stencil.len()
+    if r.target.smooth { one*(SAMPLES+1) } else { one }
 }
 priv fn rb_storage(mut g: Context, a: Args, multi: bool) -> Reply {
     let i = g.frames.render
@@ -42,7 +43,8 @@ priv fn rb_storage(mut g: Context, a: Args, multi: bool) -> Reply {
     let format = a.u[at]
     let w = a.u[at+1]
     let h = a.u[at+2]
-    let samples: u32 = if multi { a.u[1] } else { 0 }
+    // 4 is the only number of samples there is besides 1.
+    let samples: u32 = if multi && a.u[1] > 1 { std.num.max(4,a.u[1]) } else { 0 }
     if w > 8192 || h > 8192 || samples > 4 { return error(mut g,1281) }
     let used = g.bytes-rb_size(g.frames.rb[i])
     let n = w.to_u64()*h.to_u64()
@@ -51,8 +53,8 @@ priv fn rb_storage(mut g: Context, a: Args, multi: bool) -> Reply {
     }
     let color = kept.store != 3
     if color && (kept.store == 1 || kept.store == 2) && !g.float_color { return error(mut g,1280) }
-    if used+n*(if kept.store == 0 || kept.store == 3 { 5u64 } else { 16u64 }) > 134217728 { return error(mut g,1285) }
-    let t = Target { w,h,format:if color { kept } else { Format {} } }
+    if used+n*(if kept.store == 0 || kept.store == 3 { 5u64 } else { 16u64 })*(if samples > 1 { SAMPLES+1 } else { 1u64 }) > 134217728 { return error(mut g,1285) }
+    let t = Target { w,h,format:if color { kept } else { Format {} },smooth:samples > 1 }
     if kept.depth != 0 { t.depth = Vec.filled(n,1.0); t.depth_bits = kept.depth }
     if kept.stencil { t.stencil = Vec.filled(n,0) }
     if color && kept.store == 0 {
@@ -88,6 +90,12 @@ priv fn dimensions(g: Context, a: Attachment, plane: u32) -> (u32,u32) {
         return (t.w,t.h)
     }
     (0,0)
+}
+/// Whether the framebuffer for drawing has whole numbers.
+priv fn draws_integers(g: Context) -> bool {
+    let a = g.frames.fb[g.frames.draw].color
+    if g.frames.draw == 0 || a.id == 0 { return false }
+    if a.kind == TEXTURE { g.tex.textures[a.id].levels[a.key].format.store == 4 } else { g.frames.rb[a.id].target.format.store == 4 }
 }
 priv fn status(g: Context, id: u32) -> u32 {
     if id == 0 { return 36053 }
@@ -205,6 +213,8 @@ priv fn blit(mut g: Context, a: Args) -> Reply {
     let draw = g.frames.draw
     if read == draw { return error(mut g,1282) }
     if status(g,read) != 36053 || status(g,draw) != 36053 { return error(mut g,1286) }
+    settle(mut g,read,true)
+    settle(mut g,draw)
     let s = target_in(mut g,read)
     let t = target_in(mut g,draw)
     let r = clip_rect(t,g.state)

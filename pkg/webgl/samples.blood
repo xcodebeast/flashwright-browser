@@ -1,0 +1,68 @@
+/// Flashwright: antialiasing. A pixel that edges cross has a colour for each of four samples, the others have one. Only the C renderer
+/// draws with samples; for the interpreter a target loses them first (`settle`).
+namespace webgl
+
+priv const SAMPLES: u64 = 4
+
+/// Four planes each, one for each sample, and `split` with the pixels that have more than one colour. Made for the first draw.
+priv struct Samples {
+    split: Vec<u8> = []
+    color: Vec<u8> = []
+    depth: Vec<f32> = []
+    stencil: Vec<u8> = []
+}
+
+priv fn sample_bytes(s: Samples) -> u64 { s.split.len()+s.color.len()+4*s.depth.len()+s.stencil.len() }
+
+/// Gives a target that is to have samples what it needs for them.
+priv fn give_samples(mut t: Target) {
+    if !t.smooth || t.color.is_empty() && !t.fp.is_empty() { return }
+    let n = t.w.to_u64()*t.h.to_u64()
+    if !t.color.is_empty() && t.multi.split.is_empty() { t.multi.split = Vec.zeroed_u8(n); t.multi.color = Vec.zeroed_u8(n*4*SAMPLES) }
+    if !t.depth.is_empty() && t.multi.depth.is_empty() {
+        t.multi.depth = Vec.with_capacity(n*SAMPLES)
+        for _ in 0..SAMPLES { for z in t.depth { t.multi.depth.push(z) } }
+    }
+    if !t.stencil.is_empty() && t.multi.stencil.is_empty() {
+        t.multi.stencil = Vec.with_capacity(n*SAMPLES)
+        for _ in 0..SAMPLES { for v in t.stencil { t.multi.stencil.push(v) } }
+    }
+}
+
+/// Depth and stencil as whoever knows no samples reads them. Colours are always up to date.
+priv fn first_sample(mut t: Target) {
+    let n = t.w.to_u64()*t.h.to_u64()
+    if !t.multi.depth.is_empty() { t.depth = t.multi.depth.slice(0,n) }
+    if !t.multi.stencil.is_empty() { t.stencil = t.multi.stencil.slice(0,n) }
+}
+
+priv fn drop_samples(mut t: Target) {
+    if sample_bytes(t.multi) == 0 { return }
+    first_sample(mut t)
+    t.multi = Samples {}
+}
+
+/// Before anything but the C renderer draws on framebuffer `id`, or with `keep` reads it.
+priv fn settle(mut g: Context, id: u32, keep: bool = false) {
+    if id == 0 { if keep { first_sample(mut g.target) } else { drop_samples(mut g.target) }; return }
+    let f = g.frames.fb[id]
+    for a in [f.color,f.depth,f.stencil] {
+        if a.id == 0 || a.kind == TEXTURE { continue }
+        if keep { first_sample(mut g.frames.rb[a.id].target) } else { drop_samples(mut g.frames.rb[a.id].target) }
+    }
+}
+
+/// The samples of the framebuffer that is drawn on.
+priv fn samples(g: Context) -> u32 {
+    if g.frames.draw == 0 { return if g.settings.antialias { 4 } else { 0 } }
+    let f = g.frames.fb[g.frames.draw]
+    for a in [f.color,f.depth,f.stencil] { if a.id != 0 && a.kind != TEXTURE { return g.frames.rb[a.id].samples } }
+    0
+}
+
+/// Which samples `sampleCoverage` lets through, a bit each.
+priv fn covered(s: State) -> u32 {
+    if !s.sample_coverage { return 15 }
+    let some = (1u32 << (s.coverage*4.0+0.5).to_u32())-1
+    if s.invert { some ^ 15 } else { some }
+}
