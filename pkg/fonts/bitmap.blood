@@ -17,21 +17,11 @@ pub fn FontDb.bitmap(mut db: FontDb, id: FaceId, glyph: u32, size: f32) -> Optio
     if glyph >= f.n_glyphs { return .None }
     let d = db.files[face.file].data.view_of()
     let want = size * face.size_adjust
+    if cbdt_glyph(d, f, glyph, want) is .Some(g) {
+        return strike_png(d, g.from, g.end, g.ppem, rdi8(d, g.metrics + 2), rdi8(d, g.metrics + 3))
+    }
     let best: u32 = 0
     let record: u64 = 0
-    let t = f.tabs.cblc
-    if has(t) && has(f.tabs.cbdt) {
-        for i in 0..std.num.min(off32(d, t.at + 4), 1024) {
-            let r = t.at + 8 + i * 48
-            if r + 48 > t.at + t.len { break }
-            let px = rd8(d, r + 45)
-            if glyph >= rd16(d, r + 40) && glyph <= rd16(d, r + 42) && better_strike(px, best, want) {
-                best = px
-                record = r
-            }
-        }
-        if best != 0 { return cbdt_png(d, f, record, glyph, best) }
-    }
     let sb = f.tabs.sbix
     if !has(sb) { return .None }
     for i in 0..std.num.min(off32(d, sb.at + 4), 1024) {
@@ -67,7 +57,41 @@ priv fn strike_png(d: [u8], a: u64, b: u64, ppem: u32, left: i32, top: i32) -> O
     .Some(GlyphBitmap { png: v.into_vec(), ppem, left, top })
 }
 
-priv fn cbdt_png(d: [u8], f: Font, strike: u64, glyph: u32, ppem: u32) -> Option<GlyphBitmap> {
+/// Letters that are pictures are as wide as their picture says, which isn't quite what the font's table says.
+fn FontDb.strike_widths(db: FontDb, f: FaceId, size: f32, w: Widths, mut out: Vec<Glyph>) {
+    let face = db.faces[f.ix.to_u64()]
+    if !has(face.font.tabs.cblc) { return }
+    let d: [u8] = db.files[face.file.to_u64()].data
+    let k = size * face.size_adjust
+    for g in mut out {
+        if g.advance == 0.0 { continue }
+        if cbdt_glyph(d, face.font, g.id, k * db.device_scale) is .Some(s) {
+            g.advance += rd8(d, s.metrics + 4).to_f32() * k / s.ppem.to_f32() - nominal_advance(units_advance(d, face.font, g.id), w)
+        }
+    }
+}
+
+/// Where the picture of a glyph and its metrics are.
+priv struct Strike { from: u64, end: u64, metrics: u64, ppem: u32 }
+
+priv fn cbdt_glyph(d: [u8], f: Font, glyph: u32, want: f32) -> Option<Strike> {
+    let t = f.tabs.cblc
+    if !has(t) || !has(f.tabs.cbdt) { return .None }
+    let best: u32 = 0
+    let record: u64 = 0
+    for i in 0..std.num.min(off32(d, t.at + 4), 1024) {
+        let r = t.at + 8 + i * 48
+        if r + 48 > t.at + t.len { break }
+        let px = rd8(d, r + 45)
+        if glyph >= rd16(d, r + 40) && glyph <= rd16(d, r + 42) && better_strike(px, best, want) {
+            best = px
+            record = r
+        }
+    }
+    if best == 0 { .None } else { cbdt_place(d, f, record, glyph, best) }
+}
+
+priv fn cbdt_place(d: [u8], f: Font, strike: u64, glyph: u32, ppem: u32) -> Option<Strike> {
     let t = f.tabs.cbdt
     let index = f.tabs.cblc.at + off32(d, strike)
     for i in 0..std.num.min(off32(d, strike + 8), 65536) {
@@ -110,7 +134,7 @@ priv fn cbdt_png(d: [u8], f: Font, strike: u64, glyph: u32, ppem: u32) -> Option
         let len_at = start + a + (if fmt == 17 { 5 } else if fmt == 18 { 8 } else { 0 })
         let end = len_at + 4 + off32(d, len_at)
         if end > start + b { return .None }
-        return strike_png(d, len_at + 4, end, ppem, rdi8(d, metrics + 2), rdi8(d, metrics + 3))
+        return .Some(Strike { from: len_at + 4, end, metrics, ppem })
     }
     .None
 }
