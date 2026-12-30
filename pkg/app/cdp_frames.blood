@@ -41,7 +41,7 @@ priv struct FrameRec {
 
 /// A service worker that ended with the page it ran beside, while its registration goes on. For clients it's still
 /// there: the target, its sessions and its context stay, and a command brings it back.
-priv struct AsleepWorker { id: str, url: str, reg: u32, ctx: u32, sess: Vec<PageSess> }
+priv struct AsleepWorker { id: str, url: str, reg: u32, ctx: u32, sess: Vec<PageSess>, loaded: bool = true }
 
 /// A context names a world within one frame. Only the DOM is shared between worlds.
 priv struct World { addon:str = "", id: u32, frame: u32, name: str, main: bool, live: bool = true }
@@ -184,6 +184,25 @@ pub fn Cdp.make_worlds(mut c: Cdp, frame: u32) {
     }
 }
 
+/// Flashwright: a client asked for a collection: documents that frames have left go too.
+priv fn release_frames(c: Cdp, mut p: web.Page) {
+    let busy: Vec<u32> = []
+    for f in c.frames { if f.live { busy.push(f.doc) } }
+    p.release_frames(busy)
+}
+
+/// Flashwright: let the engine name the contexts itself, for what it must tell while a dialog holds the page.
+/// The driver hears of calls in its own way.
+priv fn publish_worlds(c: Cdp, mut p: web.Page) {
+    if c.driver.session != 0 || (p.host.tools.contexts_at.lookup(c.window) ?? 0) == c.next_ctx { return }
+    let _ = p.host.tools.contexts_at.insert(c.window, c.next_ctx)
+    p.host.tools.contexts.retain { x => x.window != c.window }
+    for w in c.worlds {
+        if !w.live || c.home_of(w.frame) != 0 { continue }
+        p.host.tools.contexts.push(web.ToolContext { window: c.window, doc: c.frames[w.frame].doc, key: world_key(w), id: w.id })
+    }
+}
+
 /// The document of `frame` has gone, and with it its contexts, objects and unfinished evaluations.
 pub fn Cdp.drop_worlds(mut c: Cdp, mut p: web.Page, frame: u32) {
     if frame == 0 && p.host.observe { p.host.end_observation(); p.host.changes = web.ChangeLog {} }
@@ -232,8 +251,8 @@ priv fn sync_workers(mut c: Cdp, mut p: web.Page, retire: bool) {
         let url = p.host.worker_url(w.ix)
         let by = c.frame_of_doc(w.owner)
         if w.service && c.asleep.find_index({ a => a.reg == w.reg }) is .Some(k) {
-            let AsleepWorker { id, url, ctx, sess, .. } = c.asleep.remove(k) catch { NotFound {} => continue }
-            c.frames.push(FrameRec { id: id.clone(), doc: w.doc, parent: NONE_IX, loader: move id, url: move url, worker: w.serial, by, service: w.reg, seen: Steps { commit: true } })
+            let AsleepWorker { id, url, ctx, sess, loaded, .. } = c.asleep.remove(k) catch { NotFound {} => continue }
+            c.frames.push(FrameRec { id: id.clone(), doc: w.doc, parent: NONE_IX, loader: move id, url: move url, worker: w.serial, by, service: w.reg, seen: Steps { commit: loaded } })
             c.worlds.push(World { id: ctx, frame: n, name: "", main: true })
             for s in move sess { s.worker = n; c.sess.push(move s) }
             continue
@@ -297,7 +316,7 @@ priv fn sync_frames(mut c: Cdp, mut p: web.Page) {
                     c.frames[i].opens = 0
                     first_step(mut c, mut p, f)
                     c.start_loading(f)
-                    if phase is .Loading | .Interactive | .Complete { c.committed(p, f) }
+                    if phase is .Loading | .Interactive | .Complete { c.committed(mut p, f) }
                 }
             }
         }
@@ -347,7 +366,7 @@ priv fn sync_frames(mut c: Cdp, mut p: web.Page) {
         // those for its old document's.
         if url == "about:blank" || phase is .Loading | .Interactive | .Complete {
             c.frames[n].url = url
-            c.committed(p, n)
+            c.committed(mut p, n)
         }
     }
 }
@@ -408,7 +427,7 @@ priv fn put_workers_to_sleep(mut c: Cdp, mut p: web.Page) {
         cancel_frame_request(mut c, mut p, f)
         c.drop_worlds(mut p, f)
         c.frames[i].live = false
-        c.asleep.push(AsleepWorker { id: c.frames[i].id.clone(), url: c.frames[i].url.clone(), reg: c.frames[i].service, ctx, sess: move sess })
+        c.asleep.push(AsleepWorker { id: c.frames[i].id.clone(), url: c.frames[i].url.clone(), reg: c.frames[i].service, ctx, sess: move sess, loaded: c.frames[i].seen.commit })
     }
 }
 

@@ -355,12 +355,15 @@ priv fn mark_shape(mut rt: Runtime, shape: u32) {
     rt.shapes[shape].marked = true
     let s = rt.shapes[shape]
     if s.proto != 0 { rt.mark_cell(s.proto) }
-    if !rt.tables[s.table].marked {
-        rt.tables[s.table].marked = true
-        for i in 0..rt.tables[s.table].props.len() {
-            let k = rt.tables[s.table].props[i].key
-            if k >= OBJECT_BITS { rt.mark_cell(k.to_u32()) }
-        }
+    mark_keys(mut rt, s.table)
+}
+
+priv fn mark_keys(mut rt: Runtime, table: u32) {
+    if rt.tables[table].marked { return }
+    rt.tables[table].marked = true
+    for i in 0..rt.tables[table].props.len() {
+        let k = rt.tables[table].props[i].key
+        if k >= OBJECT_BITS { rt.mark_cell(k.to_u32()) }
     }
 }
 
@@ -433,6 +436,45 @@ priv fn is_marked(rt: Runtime, v: Value) -> bool { v.bits < OBJECT_BITS || rt.he
 pub fn Runtime.kept_clear(mut rt: Runtime) { if rt.frames.is_empty() { rt.kept.clear() } }
 
 priv fn mark_ephemerons(mut rt: Runtime) {
+    mark_kept_by_keys(mut rt)
+    web.drop_wrappers(mut rt)
+    clear_weak(mut rt)
+}
+
+/// Flashwright: which of `watched` are held by anything but themselves and `aside`. Marks as a full
+/// collection does and frees nothing. Only between tasks.
+pub fn Runtime.reaches(mut rt: Runtime, watched: Vec<Root>, aside: Vec<Root>) -> Vec<bool> {
+    let own: Vec<Value> = []
+    let other: Vec<Value> = []
+    for r in watched { own.push(rt.rooted(r)); rt.set_root(r, UNDEFINED) }
+    for r in aside { other.push(rt.rooted(r)); rt.set_root(r, UNDEFINED) }
+    rt.retire(rt.bump, rt.bump_end)
+    rt.bump = 0
+    rt.bump_end = 0
+    rt.marks.clear()
+    rt.weak.clear()
+    for i in 0..rt.shapes.len() { rt.shapes[i].marked = false }
+    for i in 0..rt.tables.len() { rt.tables[i].marked = false }
+    mark_roots(mut rt)
+    drain_marks(mut rt)
+    mark_kept_by_keys(mut rt)
+    let out: Vec<bool> = []
+    for v in own { out.push(v.is_object() && rt.reached(v.ix())) }
+    let at: u32 = 2
+    let end = rt.heap.len().to_u32()
+    while at < end {
+        let h = rt.heap[at]
+        rt.heap[at] = h & ~HF_MARK
+        at += cell_words(h)
+    }
+    rt.heap[0] = KIND_LIST.to_u64() << 32
+    rt.weak.clear()
+    for i in 0..watched.len() { rt.set_root(watched[i], own[i]) }
+    for i in 0..aside.len() { rt.set_root(aside[i], other[i]) }
+    out
+}
+
+priv fn mark_kept_by_keys(mut rt: Runtime) {
     let again = true
     while again {
         again = false
@@ -466,7 +508,9 @@ priv fn mark_ephemerons(mut rt: Runtime) {
             again = true
         }
     }
-    web.drop_wrappers(mut rt)
+}
+
+priv fn clear_weak(mut rt: Runtime) {
     for k in 0..rt.weak.len() {
         let o = rt.weak[k]
         let t = rt.val(o + 2)
@@ -691,6 +735,7 @@ priv fn collection(mut rt: Runtime, partial: bool) {
     drain_marks(mut rt)
     if partial { mark_older(mut rt) }
     mark_ephemerons(mut rt)
+    bury_shapes(mut rt)
     // Forget atoms nobody uses. Symbols of `Symbol.for` are in `roots`.
     for i in 0..rt.atoms.len() {
         let c = rt.atoms[i]
@@ -746,7 +791,8 @@ priv fn mark_roots(mut rt: Runtime) {
     rt.mark(rt.exc)
     rt.mark(rt.new_target)
     // Shapes in inline caches and in the table of root shapes stay: caches are not told of deaths.
-    for i in 1..rt.shapes.len() { mark_shape(mut rt, i.to_u32()) }
+    // Flashwright: their prototypes don't, see `bury_shapes`.
+    for i in 1..rt.shapes.len() { mark_keys(mut rt, rt.shapes[i].table) }
 }
 
 priv fn sweep(mut rt: Runtime, partial: bool) {

@@ -1,0 +1,81 @@
+/// Flashwright: text of the DOM that a script made with an unpaired surrogate, say by cutting an emoji in two.
+/// Documents hold UTF-8, where it becomes U+FFFD. A script that reads the text back gets what it wrote.
+namespace web
+
+priv struct TornText {
+    /// WTF-8 of the last text with an unpaired surrogate that a script handed over: what it writes to a
+    /// node comes right after.
+    last: Vec<u8> = []
+    /// WTF-8 by node. Only good while the rest of the node's text is the same.
+    nodes: Map<u32, Vec<u8>> = Map.new()
+}
+
+/// `v` was converted to `text`, for a native. Both take characters above U+00FF.
+pub fn text_converted(mut rt: js.Runtime, v: js.Value, text: [u8]) {
+    if !rt.host.dom.torn.last.is_empty() { rt.host.dom.torn.last = [] }
+    if std.bytes.find(text, 0, text.len(), "\u{FFFD}") >= text.len() { return }
+    let raw = rt.to_wtf8(v)
+    if has_unpaired(raw) { rt.host.dom.torn.last = move raw }
+}
+
+priv fn has_unpaired(raw: [u8]) -> bool {
+    for i in 1..raw.len() { if raw[i - 1] == 0xED && raw[i] >= 0xA0 { return true } }
+    false
+}
+
+/// Whether `raw` becomes `text` in a document. An unpaired surrogate and U+FFFD take three bytes each.
+priv fn is_torn_from(raw: [u8], text: [u8]) -> bool {
+    if raw.len() != text.len() { return false }
+    let i: u64 = 0
+    while i < text.len() {
+        if raw[i] == text[i] { i += 1; continue }
+        if raw[i] != 0xED || i + 2 >= text.len() || raw[i + 1] < 0xA0 { return false }
+        if text[i] != 0xEF || text[i + 1] != 0xBF || text[i + 2] != 0xBD { return false }
+        i += 3
+    }
+    true
+}
+
+/// Node `n` got `text`.
+@inline
+priv fn text_written(mut rt: js.Runtime, n: base.NodeId, text: str) {
+    if rt.host.dom.torn.last.is_empty() || !is_torn_from(rt.host.dom.torn.last, text) {
+        if !rt.host.dom.torn.nodes.is_empty() { let _ = rt.host.dom.torn.nodes.remove(n.ix) }
+        return
+    }
+    let raw = rt.host.dom.torn.last.clone()
+    let _ = rt.host.dom.torn.nodes.insert(n.ix, move raw)
+}
+
+/// What a script wrote to `n`, a node with text of its own, if the document can't hold it.
+priv fn torn_text(rt: js.Runtime, n: base.NodeId) -> Option<Vec<u8>> {
+    if rt.host.dom.torn.nodes.is_empty() { return .None }
+    if rt.host.dom.torn.nodes.get_view(n.ix) is .Some(raw) {
+        if is_torn_from(raw.view_of(), rt.host.doc.nodes[n.ix].text) { return .Some(raw.to_owned()) }
+    }
+    .None
+}
+
+/// What a script reads of a node with text of its own.
+priv fn node_text(mut rt: js.Runtime, n: base.NodeId) -> js.Value {
+    if move (torn_text(rt, n)) is .Some(raw) { return rt.str_wtf8(raw) }
+    let s = rt.host.doc.nodes[n.ix].text.clone()
+    rt.str(s)
+}
+
+/// The same for all the text in `n`.
+priv fn text_inside(mut rt: js.Runtime, n: base.NodeId) -> js.Value {
+    if rt.host.dom.torn.nodes.is_empty() {
+        let s = rt.host.doc.text_content(n)
+        return rt.str(s)
+    }
+    let out = std.bytes.Bytes.new()
+    let at = rt.host.doc.next_in(n, n)
+    while at.is_some() {
+        if rt.host.doc.nodes[at.ix].kind is .Text | .CData {
+            if move (torn_text(rt, at)) is .Some(raw) { out.push_bytes(raw) } else { out.push_str(rt.host.doc.nodes[at.ix].text) }
+        }
+        at = rt.host.doc.next_in(at, n)
+    }
+    rt.str_wtf8(out.view_of())
+}

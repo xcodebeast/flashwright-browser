@@ -1,0 +1,430 @@
+/// The origin's private file system (`navigator.storage.getDirectory`). Files live in memory with the
+/// browser context, whose pages each have a copy: shared_state.blood. A path is the names from the root
+/// down, joined by line breaks, which no name may hold.
+namespace web
+
+/// Together, of all origins.
+priv const FILE_BYTES: u64 = 268_435_456
+
+priv struct StoredFile {
+    dir: bool
+    data: Vec<u8> = []
+    modified: i64 = 0
+    /// Open writers, or -1 while an access handle has it for itself.
+    locks: i32 = 0
+}
+
+/// What a writer has so far. The file gets it when the writer closes.
+priv struct FileDraft { key: str, data: Vec<u8>, at: u64 = 0 }
+
+pub struct FileStore {
+    /// By origin and path.
+    priv files: Map<str, StoredFile> = Map.new()
+    priv drafts: Map<u32, FileDraft> = Map.new()
+    priv serial: u32 = 0
+}
+
+pub struct FileSystemHandle { pub origin: str = "", pub path: str = "", pub dir: bool = false }
+pub struct FileSystemSyncAccessHandle { pub key: str = "", pub at: u64 = 0, pub open: bool = true, pub changed: bool = false }
+
+priv fn file_key(origin: str, path: str) -> str { if path.is_empty() { base.own(origin) } else { "$origin\n$path" } }
+priv fn handle_key(rt: js.Runtime, h: Handle) -> str {
+    let f: view FileSystemHandle = rt.host.slots.file_system_handle.at[h.ix]
+    file_key(f.origin, f.path)
+}
+
+/// The root is always there.
+priv fn file_there(h: Host, key: str, dir: bool) -> bool {
+    if !key.contains("\n") { return dir }
+    if h.files.files.get_view(key) is .Some(f) { f.dir == dir } else { false }
+}
+
+priv fn files_below(h: Host, key: str) -> Vec<str> {
+    let start = "$key\n"
+    let out: Vec<str> = []
+    for name in h.files.files.keys() { if name.starts_with(start) { out.push(name.clone()) } }
+    out
+}
+
+priv fn share_file(mut h: Host, key: str) {
+    if !h.tools.on { return }
+    let body = ""
+    if h.files.files.get_view(key) is .Some(f) { body = if f.dir { "d" } else { "f${f.modified}:${std.enc.base64_str(f.data, .Standard)}" } }
+    h.share_out("file\n$key", move body)
+}
+
+priv fn receive_file(mut h: Host, key: str, body: str) {
+    if body.is_empty() {
+        for name in files_below(h, key) { let _ = h.files.files.shift_remove(name) }
+        let _ = h.files.files.shift_remove(key)
+        return
+    }
+    let locks = if h.files.files.get_view(key) is .Some(f) { f.locks } else { 0 }
+    if body == "d" { h.files.files.insert(base.own(key), StoredFile { dir: true, locks }); return }
+    let colon = body.find(":") ?? return
+    let data = std.enc.base64_decode_vec(body[colon + 1..], .Standard) catch { std.Malformed { .. } => return }
+    h.files.files.insert(base.own(key), StoredFile { dir: false, data: move data, modified: std.num.parse_i64(body[1..colon]) ?? 0, locks })
+}
+
+priv fn store_file(mut rt: js.Runtime, key: str, move data: Vec<u8>) fails { js.Throw } {
+    let total = data.len()
+    rt.host.files.files.for_each { name, f => if name != key { total += f.data.len() } }
+    if total > FILE_BYTES { fail win_error(mut rt, "QuotaExceededError", "The operation failed because it would cause the application to exceed its storage quota.") }
+    let locks = if rt.host.files.files.get_view(key) is .Some(f) { f.locks } else { 0 }
+    let modified = rt.host.io.now_ms().to_i64()
+    rt.host.files.files.insert(base.own(key), StoredFile { dir: false, data: move data, modified, locks })
+    share_file(mut rt.host, key)
+}
+
+priv fn lock_file(mut h: Host, key: str, by: i32) {
+    if h.files.files.index_of_opt(key) is .Some(i) { h.files.files.with_value_mut(i, { mut f => f.locks += by }) }
+}
+
+priv fn missing_file(mut rt: js.Runtime) -> js.Throw { dom_error(mut rt, "NotFoundError", "A requested file or directory could not be found at the time an operation was processed.") }
+priv fn busy_file(mut rt: js.Runtime) -> js.Throw { dom_error(mut rt, "NoModificationAllowedError", "An attempt was made to modify an object where modifications are not allowed.") }
+
+pub fn StorageManager_get_directory(mut rt: js.Runtime) -> js.Value fails { js.Throw } {
+    let origin = Window_origin(rt)
+    if origin == "null" || rt.host.view.opaque_origin { fail dom_error(mut rt, "SecurityError", "Storage directory access is denied.") }
+    file_handle(mut rt, origin, "", true)
+}
+
+priv fn file_handle(mut rt: js.Runtime, move origin: str, move path: str, dir: bool) -> js.Value {
+    let h = rt.host.slots.file_system_handle.add(FileSystemHandle { origin: move origin, path: move path, dir }, if dir { CLS_FILE_SYSTEM_DIRECTORY_HANDLE } else { CLS_FILE_SYSTEM_FILE_HANDLE })
+    wrap_file_system_handle(mut rt, h)
+}
+
+pub fn FileSystemHandle_kind(rt: js.Runtime, this: Handle) -> FileSystemHandleKind { if rt.host.slots.file_system_handle.at[this.ix].dir { .Directory } else { .File } }
+pub fn FileSystemHandle_name(rt: js.Runtime, this: Handle) -> str {
+    let path: view str = rt.host.slots.file_system_handle.at[this.ix].path
+    let from = if path.contains("\n") { (path.rfind("\n") ?? 0) + 1 } else { 0 }
+    base.own(path[from..])
+}
+pub fn FileSystemHandle_is_same_entry(rt: js.Runtime, this: Handle, other: Handle) -> js.Value {
+    js.Value.bool(handle_key(rt, this) == handle_key(rt, other) && rt.host.slots.file_system_handle.at[this.ix].dir == rt.host.slots.file_system_handle.at[other.ix].dir)
+}
+/// A page's own files need no permission.
+pub fn FileSystemHandle_query_permission(mut rt: js.Runtime, descriptor: js.Value) -> js.Value { rt.str("granted") }
+pub fn FileSystemHandle_request_permission(mut rt: js.Runtime, descriptor: js.Value) -> js.Value { rt.str("granted") }
+pub fn FileSystemHandle_remove(mut rt: js.Runtime, this: Handle, options: FileSystemRemoveOptions) -> js.Value fails { js.Throw } {
+    let key = handle_key(rt, this)
+    remove_file(mut rt, key, options.recursive)?
+    js.UNDEFINED
+}
+
+priv fn remove_file(mut rt: js.Runtime, key: str, recursive: bool) fails { js.Throw } {
+    let root = !key.contains("\n")
+    if !root && !rt.host.files.files.contains(key) { fail missing_file(mut rt) }
+    let below = files_below(rt.host, key)
+    if !below.is_empty() && !recursive { fail dom_error(mut rt, "InvalidModificationError", "The object can not be modified in this way.") }
+    let all = below.clone()
+    if !root { all.push(base.own(key)) }
+    for name in all { if rt.host.files.files.get_view(name) is .Some(f) && f.locks != 0 { fail busy_file(mut rt) } }
+    for name in all { let _ = rt.host.files.files.shift_remove(name) }
+    // The key of a folder takes along what is in it.
+    share_file(mut rt.host, key)
+}
+
+priv fn child_file(mut rt: js.Runtime, this: Handle, name: str, dir: bool, create: bool) -> js.Value fails { js.Throw } {
+    if name.is_empty() || name is "." | ".." || name.contains("/") || name.contains("\\") || name.contains("\n") { fail rt.type_error("Name is not allowed.") }
+    let folder = handle_key(rt, this)
+    if !file_there(rt.host, folder, true) { fail missing_file(mut rt) }
+    let origin = rt.host.slots.file_system_handle.at[this.ix].origin.clone()
+    let path = rt.host.slots.file_system_handle.at[this.ix].path.clone()
+    let inner = if path.is_empty() { base.own(name) } else { "$path\n$name" }
+    let key = file_key(origin, inner)
+    if file_there(rt.host, key, !dir) { fail dom_error(mut rt, "TypeMismatchError", "The path supplied exists, but was not an entry of requested type.") }
+    if !file_there(rt.host, key, dir) {
+        if !create { fail missing_file(mut rt) }
+        let modified = rt.host.io.now_ms().to_i64()
+        rt.host.files.files.insert(key.clone(), StoredFile { dir, modified })
+        share_file(mut rt.host, key)
+    }
+    file_handle(mut rt, move origin, move inner, dir)
+}
+
+pub fn FileSystemDirectoryHandle_get_file_handle(mut rt: js.Runtime, this: Handle, name: str, options: FileSystemGetFileOptions) -> js.Value fails { js.Throw } {
+    child_file(mut rt, this, name, false, options.create)?
+}
+pub fn FileSystemDirectoryHandle_get_directory_handle(mut rt: js.Runtime, this: Handle, name: str, options: FileSystemGetDirectoryOptions) -> js.Value fails { js.Throw } {
+    child_file(mut rt, this, name, true, options.create)?
+}
+pub fn FileSystemDirectoryHandle_remove_entry(mut rt: js.Runtime, this: Handle, name: str, options: FileSystemRemoveOptions) -> js.Value fails { js.Throw } {
+    if name.is_empty() || name is "." | ".." || name.contains("/") || name.contains("\\") { fail rt.type_error("Name is not allowed.") }
+    let folder = handle_key(rt, this)
+    remove_file(mut rt, "$folder\n$name", options.recursive)?
+    js.UNDEFINED
+}
+pub fn FileSystemDirectoryHandle_resolve(mut rt: js.Runtime, this: Handle, other: Handle) -> js.Value {
+    let from = handle_key(rt, this)
+    let to = handle_key(rt, other)
+    let out = rt.new_array([])
+    if from == to { return out }
+    if !to.starts_with("$from\n") { return js.NULL }
+    let below = base.own(to[from.len() + 1..])
+    for part in below.split("\n") { let v = rt.str(part); rt.array_push(out, v) }
+    out
+}
+
+pub fn FileSystemDirectoryHandle_entries(mut rt: js.Runtime, this: Handle) -> js.Value { list_files(mut rt, this, 0) }
+pub fn FileSystemDirectoryHandle_keys(mut rt: js.Runtime, this: Handle) -> js.Value { list_files(mut rt, this, 1) }
+pub fn FileSystemDirectoryHandle_values(mut rt: js.Runtime, this: Handle) -> js.Value { list_files(mut rt, this, 2) }
+
+/// `kind`: 0 for pairs, 1 for names, 2 for handles.
+priv fn list_files(mut rt: js.Runtime, this: Handle, kind: i32) -> js.Value {
+    let folder = wrap_file_system_handle(mut rt, this)
+    let it = rt.new_object_with(rt.proto(js.P_ASYNC_ITERATOR), js.CLASS_OBJECT, 0)
+    let state = rt.new_state_object(js.NULL, 0x46534c, [folder, js.UNDEFINED, js.Value.int(0), js.Value.int(kind)])
+    let next = stream_native(mut rt, 110, [state])
+    let end = stream_native(mut rt, 111, [state])
+    rt.define_flags(it, js.sym.NEXT, next, js.HIDDEN)
+    rt.define_flags(it, js.sym.RETURN, end, js.HIDDEN)
+    it
+}
+
+priv fn list_step(mut rt: js.Runtime, state: js.Value, stop: bool) -> js.Value {
+    if stop { rt.set_hidden(state, 2, js.NULL) }
+    let names = rt.hidden(state, 2)
+    if names.is_null() { let done = rt.iter_result(js.UNDEFINED, true); return fetch_ok(mut rt, done) }
+    let this = value_handle(rt, rt.hidden(state, 1))
+    let folder = handle_key(rt, this)
+    if names.is_undefined() {
+        if !file_there(rt.host, folder, true) { let e = missing_file(mut rt); return fetch_err(mut rt, e.v) }
+        let found: Vec<str> = []
+        for key in files_below(rt.host, folder) { let name = key[folder.len() + 1..]; if !name.contains("\n") { found.push(base.own(name)) } }
+        found.sort()
+        names = rt.new_array([])
+        for name in found { let v = rt.str(name); rt.array_push(names, v) }
+        rt.set_hidden(state, 2, names)
+    }
+    let i = rt.hidden(state, 3).as_num().to_u32()
+    while i < rt.array_len(names.ix()) {
+        let name = rt.get(names, js.Key.index(i)) catch { js.Throw { v } => return fetch_err(mut rt, v) }
+        i += 1
+        rt.set_hidden(state, 3, js.Value.uint(i.to_u64()))
+        let text = rt.to_text(name) ?? ""
+        let key = "$folder\n$text"
+        let dir = file_there(rt.host, key, true)
+        if !dir && !file_there(rt.host, key, false) { continue }
+        let kind = rt.hidden(state, 4).as_num().to_i32()
+        let value = name
+        if kind != 1 {
+            let origin = rt.host.slots.file_system_handle.at[this.ix].origin.clone()
+            let path = rt.host.slots.file_system_handle.at[this.ix].path.clone()
+            value = file_handle(mut rt, move origin, if path.is_empty() { text } else { "$path\n$text" }, dir)
+            if kind == 0 { value = rt.new_array([name, value]) }
+        }
+        let result = rt.iter_result(value, false)
+        return fetch_ok(mut rt, result)
+    }
+    rt.set_hidden(state, 2, js.NULL)
+    let done = rt.iter_result(js.UNDEFINED, true)
+    fetch_ok(mut rt, done)
+}
+
+pub fn FileSystemFileHandle_get_file(mut rt: js.Runtime, this: Handle) -> js.Value fails { js.Throw } {
+    let key = handle_key(rt, this)
+    let name = FileSystemHandle_name(rt, this)
+    let blob = Blob { mime: file_type(name), name }
+    if rt.host.files.files.get_view(key) is .Some(f) && !f.dir { blob.data = f.data.clone(); blob.modified = f.modified } else { fail missing_file(mut rt) }
+    rt.charge(blob.data.len())
+    let h = rt.host.slots.blob.add(move blob, CLS_FILE)
+    wrap_blob(mut rt, h)
+}
+
+priv fn file_type(name: str) -> str {
+    let dot = name.rfind(".") ?? return ""
+    match lower(name[dot + 1..]) {
+        "txt" | "text" => "text/plain", "html" | "htm" => "text/html", "css" => "text/css", "js" | "mjs" => "text/javascript", "json" => "application/json"
+        "csv" => "text/csv", "xml" => "text/xml", "md" => "text/markdown", "pdf" => "application/pdf", "zip" => "application/zip", "wasm" => "application/wasm"
+        "png" => "image/png", "jpg" | "jpeg" => "image/jpeg", "gif" => "image/gif", "webp" => "image/webp", "svg" => "image/svg+xml", "ico" => "image/x-icon", "avif" => "image/avif"
+        "mp3" => "audio/mpeg", "wav" => "audio/wav", "ogg" => "audio/ogg", "mp4" => "video/mp4", "webm" => "video/webm"
+        _ => ""
+    }
+}
+
+pub fn FileSystemFileHandle_create_writable(mut rt: js.Runtime, this: Handle, options: FileSystemCreateWritableOptions) -> js.Value fails { js.Throw } {
+    let key = handle_key(rt, this)
+    if !file_there(rt.host, key, false) { fail missing_file(mut rt) }
+    let draft = FileDraft { key: key.clone(), data: [] }
+    if rt.host.files.files.get_view(key) is .Some(f) {
+        if f.locks < 0 { fail busy_file(mut rt) }
+        if options.keep_existing_data { draft.data = f.data.clone() }
+    }
+    lock_file(mut rt.host, key, 1)
+    rt.host.files.serial += 1
+    let id = rt.host.files.serial
+    rt.host.files.drafts.insert(id, move draft)
+    let n = js.Value.uint(id.to_u64())
+    let write = stream_native(mut rt, 112, [n])
+    let close = stream_native(mut rt, 113, [n])
+    let abort = stream_native(mut rt, 114, [n])
+    write_new(mut rt, WritableStream { write, close, abort, file: true }, js.UNDEFINED, QueuingStrategy {})?
+}
+
+/// Native calls 112 to 114, from the stream of a writer.
+priv fn draft_call(mut rt: js.Runtime, id: u32, draft: u32, chunk: js.Value) fails { js.Throw } {
+    if id == 112 { draft_write(mut rt, draft, chunk)?; return }
+    let done = rt.host.files.drafts.shift_remove(draft)
+    if move done is .Some(d) {
+        lock_file(mut rt.host, d.key, -1)
+        if id == 114 { return }
+        if !file_there(rt.host, d.key, false) { fail missing_file(mut rt) }
+        let FileDraft { key, data, .. } = move d
+        store_file(mut rt, key, move data)?
+    }
+}
+
+priv fn byte_count(n: f64) -> u64 { if n > 0.0 { n.to_u64() } else { 0 } }
+
+priv fn draft_write(mut rt: js.Runtime, draft: u32, chunk: js.Value) fails { js.Throw } {
+    let kind = "write"
+    let data = chunk
+    let position = js.UNDEFINED
+    let size = js.UNDEFINED
+    let plain = !chunk.is_object() || rt.buffer_span(chunk).is_some() || unwrap(rt, chunk).cls is CLS_BLOB | CLS_FILE
+    if !plain {
+        let word = rt.get_str(chunk, "type")?
+        kind = rt.to_text(word)?
+        data = rt.get_str(chunk, "data")?
+        position = rt.get_str(chunk, "position")?
+        size = rt.get_str(chunk, "size")?
+    }
+    match kind {
+        "seek" => {
+            if position.is_nullish() { fail dom_error(mut rt, "SyntaxError", "Invalid params passed. seek requires a position argument") }
+            let n = rt.to_number(position)?
+            draft_with(mut rt, draft, { mut d => d.at = byte_count(n) })
+        }
+        "truncate" => {
+            if size.is_nullish() { fail dom_error(mut rt, "SyntaxError", "Invalid params passed. truncate requires a size argument") }
+            let n = byte_count(rt.to_number(size)?)
+            if n > FILE_BYTES { fail win_error(mut rt, "QuotaExceededError", "The operation failed because it would cause the application to exceed its storage quota.") }
+            draft_with(mut rt, draft, { mut d => resize_bytes(mut d.data, n); d.at = std.num.min(d.at, n) })
+        }
+        "write" => {
+            if data.is_nullish() && !plain { fail dom_error(mut rt, "SyntaxError", "Invalid params passed. write requires a data argument") }
+            let bytes = if rt.buffer_span(data).is_some() { source_bytes(mut rt, data)? }
+                else if data.is_object() && unwrap(rt, data).cls is CLS_BLOB | CLS_FILE { rt.host.slots.blob.at[unwrap(rt, data).ix].data.clone() }
+                else { std.bytes.of_str(rt.to_text(data)?) }
+            let at: Option<u64> = if position.is_nullish() { .None } else { .Some(byte_count(rt.to_number(position)?)) }
+            let end = bytes.len() + (at ?? 0)
+            if end > FILE_BYTES { fail win_error(mut rt, "QuotaExceededError", "The operation failed because it would cause the application to exceed its storage quota.") }
+            draft_with(mut rt, draft, { mut d =>
+                let from = at ?? d.at
+                put_bytes(mut d.data, from, bytes)
+                d.at = from + bytes.len()
+            })
+        }
+        _ => fail rt.type_error("The provided value '$kind' is not a valid enum value of type WriteCommandType.")
+    }
+}
+
+priv fn draft_with(mut rt: js.Runtime, draft: u32, change: (mut FileDraft) -> ()) {
+    if rt.host.files.drafts.index_of_opt(draft) is .Some(i) { rt.host.files.drafts.with_value_mut(i, change) }
+}
+
+priv fn resize_bytes(mut data: Vec<u8>, size: u64) {
+    if data.len() > size { data.truncate(size) }
+    while data.len() < size { data.push(0) }
+}
+
+/// A gap before `at` is filled with zeros.
+priv fn put_bytes(mut data: Vec<u8>, at: u64, bytes: [u8]) {
+    if at + bytes.len() > data.len() { resize_bytes(mut data, at + bytes.len()) }
+    let _ = std.slice.copy_bytes(mut data.slice_mut(at, at + bytes.len()), bytes)
+}
+
+pub fn FileSystemWritableFileStream_write(mut rt: js.Runtime, this: Handle, data: js.Value) -> js.Value fails { js.Throw } {
+    if WritableStream_locked(rt, this) { fail rt.type_error("Cannot write to a locked stream") }
+    write_queue(mut rt, this, data, false)?
+}
+pub fn FileSystemWritableFileStream_seek(mut rt: js.Runtime, this: Handle, position: u64) -> js.Value fails { js.Throw } {
+    let o = rt.new_object()
+    let kind = rt.str("seek")
+    win_put(mut rt, o, "type", kind)
+    win_put(mut rt, o, "position", js.Value.uint(position))
+    FileSystemWritableFileStream_write(mut rt, this, o)?
+}
+pub fn FileSystemWritableFileStream_truncate(mut rt: js.Runtime, this: Handle, size: u64) -> js.Value fails { js.Throw } {
+    let o = rt.new_object()
+    let kind = rt.str("truncate")
+    win_put(mut rt, o, "type", kind)
+    win_put(mut rt, o, "size", js.Value.uint(size))
+    FileSystemWritableFileStream_write(mut rt, this, o)?
+}
+
+pub fn FileSystemFileHandle_create_sync_access_handle(mut rt: js.Runtime, this: Handle, options: js.Value) -> js.Value fails { js.Throw } {
+    let key = handle_key(rt, this)
+    if !file_there(rt.host, key, false) { fail missing_file(mut rt) }
+    if rt.host.files.files.get_view(key) is .Some(f) && f.locks != 0 { fail busy_file(mut rt) }
+    lock_file(mut rt.host, key, -1)
+    let h = add_file_system_sync_access_handle(mut rt, FileSystemSyncAccessHandle { key })
+    wrap_file_system_sync_access_handle(mut rt, h)
+}
+
+priv fn open_access(mut rt: js.Runtime, this: Handle) -> str fails { js.Throw } {
+    let a: view FileSystemSyncAccessHandle = rt.host.slots.file_system_sync_access_handle.at[this.ix]
+    if !a.open { fail dom_error(mut rt, "InvalidStateError", "The access handle was already closed") }
+    a.key.clone()
+}
+priv fn access_size(h: Host, key: str) -> u64 { if h.files.files.get_view(key) is .Some(f) { f.data.len() } else { 0 } }
+
+pub fn FileSystemSyncAccessHandle_get_size(mut rt: js.Runtime, this: Handle) -> u64 fails { js.Throw } {
+    let key = open_access(mut rt, this)?
+    access_size(rt.host, key)
+}
+pub fn FileSystemSyncAccessHandle_read(mut rt: js.Runtime, this: Handle, buffer: js.Value, options: FileSystemReadWriteOptions) -> u64 fails { js.Throw } {
+    let key = open_access(mut rt, this)?
+    let .Some(span) = rt.buffer_span(buffer) else { fail rt.type_error("Expected a buffer") }
+    let at = options.at ?? rt.host.slots.file_system_sync_access_handle.at[this.ix].at
+    let n: u64 = 0
+    if rt.host.files.files.get_view(key) is .Some(f) && at < f.data.len() {
+        n = std.num.min(span.2, f.data.len() - at)
+        let _ = std.slice.copy_bytes(mut rt.buffers[span.0].slice_mut(span.1, span.1 + n), f.data[at..at + n])
+    }
+    rt.host.slots.file_system_sync_access_handle.at[this.ix].at = at + n
+    n
+}
+pub fn FileSystemSyncAccessHandle_write(mut rt: js.Runtime, this: Handle, buffer: js.Value, options: FileSystemReadWriteOptions) -> u64 fails { js.Throw } {
+    let key = open_access(mut rt, this)?
+    let bytes = source_bytes(mut rt, buffer)?
+    let at = options.at ?? rt.host.slots.file_system_sync_access_handle.at[this.ix].at
+    if at + bytes.len() > FILE_BYTES { fail win_error(mut rt, "QuotaExceededError", "The operation failed because it would cause the application to exceed its storage quota.") }
+    access_change(mut rt, this, key, { mut data => put_bytes(mut data, at, bytes) })
+    rt.host.slots.file_system_sync_access_handle.at[this.ix].at = at + bytes.len()
+    bytes.len()
+}
+pub fn FileSystemSyncAccessHandle_truncate(mut rt: js.Runtime, this: Handle, size: u64) fails { js.Throw } {
+    let key = open_access(mut rt, this)?
+    if size > FILE_BYTES { fail win_error(mut rt, "QuotaExceededError", "The operation failed because it would cause the application to exceed its storage quota.") }
+    access_change(mut rt, this, key, { mut data => resize_bytes(mut data, size) })
+    let at = rt.host.slots.file_system_sync_access_handle.at[this.ix].at
+    rt.host.slots.file_system_sync_access_handle.at[this.ix].at = std.num.min(at, size)
+}
+priv fn access_change(mut rt: js.Runtime, this: Handle, key: str, change: (mut Vec<u8>) -> ()) {
+    let modified = rt.host.io.now_ms().to_i64()
+    if rt.host.files.files.index_of_opt(key) is .Some(i) { rt.host.files.files.with_value_mut(i, { mut f => change(mut f.data); f.modified = modified }) }
+    rt.host.slots.file_system_sync_access_handle.at[this.ix].changed = true
+}
+pub fn FileSystemSyncAccessHandle_flush(mut rt: js.Runtime, this: Handle) fails { js.Throw } {
+    let key = open_access(mut rt, this)?
+    if rt.host.slots.file_system_sync_access_handle.at[this.ix].changed { share_file(mut rt.host, key) }
+    rt.host.slots.file_system_sync_access_handle.at[this.ix].changed = false
+}
+pub fn FileSystemSyncAccessHandle_close(mut rt: js.Runtime, this: Handle) {
+    if !rt.host.slots.file_system_sync_access_handle.at[this.ix].open { return }
+    let _ = try FileSystemSyncAccessHandle_flush(mut rt, this)
+    let key = rt.host.slots.file_system_sync_access_handle.at[this.ix].key.clone()
+    rt.host.slots.file_system_sync_access_handle.at[this.ix].open = false
+    lock_file(mut rt.host, key, 1)
+}
+
+/// The pickers. Nobody is there to choose, which is what a page hears.
+priv fn no_picker(mut rt: js.Runtime) -> js.Throw {
+    if !take_activation(mut rt.host) { return dom_error(mut rt, "SecurityError", "Must be handling a user gesture to show a file picker.") }
+    dom_error(mut rt, "AbortError", "The user aborted a request.")
+}
+pub fn Window_show_open_file_picker(mut rt: js.Runtime, options: js.Value) -> js.Value fails { js.Throw } { fail no_picker(mut rt) }
+pub fn Window_show_save_file_picker(mut rt: js.Runtime, options: js.Value) -> js.Value fails { js.Throw } { fail no_picker(mut rt) }
+pub fn Window_show_directory_picker(mut rt: js.Runtime, options: js.Value) -> js.Value fails { js.Throw } { fail no_picker(mut rt) }
