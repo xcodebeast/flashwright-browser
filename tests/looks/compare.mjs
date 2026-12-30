@@ -3,12 +3,20 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
 import { parentPort, workerData } from 'node:worker_threads';
 const { list, k, dir, refs, out, probe, dsf, mobile } = workerData;
 const { getComparator, PNG } = createRequire(import.meta.url)(join(out, 'comparators.cjs')), compare = getComparator('image/png');
-writeFileSync(join(dir, 'list' + k), list.map(p => [join(dir, p.name + '.html'), join(dir, p.name + '.png'), p.w, p.h, dsf, mobile ? 'mobile' : ''].join('\t')).join('\n'));
-if (list.length) execFileSync(probe, [join(dir, 'list' + k)], { stdio: 'inherit' });
-parentPort.postMessage(list.map(p => {
+setFlagsFromString('--expose-gc');
+const gc = runInNewContext('gc');
+// A few pages per process, which gives its memory back with them.
+for (let i = 0; i < list.length; i += 12) {
+  const file = join(dir, 'list' + k);
+  writeFileSync(file, list.slice(i, i + 12).map(p => [join(dir, p.name + '.html'), join(dir, p.name + '.png'), p.w, p.h, dsf, mobile ? 'mobile' : ''].join('\t')).join('\n'));
+  execFileSync(probe, [file], { stdio: 'inherit' });
+}
+function look(p) {
   const a = readFileSync(join(refs, p.name + '.png')), b = readFileSync(join(dir, p.name + '.png'));
   if (a.equals(b)) return { name: p.name, good: true, text: `ok   ${p.name}` };
   const r = compare(b, a), x = PNG.sync.read(a), y = PNG.sync.read(b);
@@ -22,4 +30,5 @@ parentPort.postMessage(list.map(p => {
   if (r?.diff) writeFileSync(join(dir, p.name + '.diff.png'), r.diff);
   const said = r ? /\d+ pixels/.exec(r.errorMessage)?.[0] ?? r.errorMessage : '';
   return { name: p.name, good: !r, text: [r ? 'FAIL' : 'ok  ', p.name, said, `${any} differ, by up to ${most}`, any ? 'in ' + box : ''].join(' ') };
-}));
+}
+parentPort.postMessage(list.map(p => { const line = look(p); gc(); return line; }));

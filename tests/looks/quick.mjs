@@ -32,8 +32,10 @@ for (const p of list) {
   writeFileSync(made, key);
 }
 await browser?.close();
-const lines = await Promise.all([0, 1, 2, 3].map(k => new Promise((done, failed) => {
-  const worker = new Worker(new URL('./compare.mjs', import.meta.url), { workerData: { list: list.filter((_, i) => i % 4 === k).map(({ html, ...p }) => p), k, dir, refs, out, probe, dsf, mobile } });
+// Pictures at a device scale are large: one at a time then.
+const at = dsf < 2 ? [0, 1] : [0];
+const lines = await Promise.all(at.map(k => new Promise((done, failed) => {
+  const worker = new Worker(new URL('./compare.mjs', import.meta.url), { workerData: { list: list.filter((_, i) => i % at.length === k).map(({ html, ...p }) => p), k, dir, refs, out, probe, dsf, mobile } });
   worker.on('message', done);
   worker.on('error', failed);
 })));
