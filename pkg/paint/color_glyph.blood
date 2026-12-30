@@ -10,6 +10,17 @@ priv fn strike_slant(y:f32) -> base.Affine {
     base.Affine { a:1.0,b:0.0,c:-SLANT,d:1.0,e:y*SLANT,f:0.0 }
 }
 
+/// A strike at the size it's shown in, `sub` of a pixel to the right. Its place is from the glyph's origin down.
+priv fn fitted_strike(s: Strike, size: f32, sub: f32) -> Strike {
+    let k = size/s.ppem
+    let r = rect(sub+s.left*k,-s.top*k,s.bm.w.to_f32()*k,s.bm.h.to_f32()*k)
+    let x = r.x.floor()
+    let y = r.y.floor()
+    let c = raster.Canvas.new((r.right().ceil()-x).to_u32(),(r.bottom().ceil()-y).to_u32())
+    c.image(s.bm,rect(0.0,0.0,s.bm.w.to_f32(),s.bm.h.to_f32()),r.offset(-x,-y),.Level,1.0,.SrcOver)
+    Strike { bm:c.finish(),left:x,top:y,ppem:size }
+}
+
 priv fn draw_color(mut p: Painter,mut db: fonts.FontDb,run: fonts.Run,glyph: u32,x: f32,y: f32,size: f32,color: base.Color) -> bool {
     let key = GlyphKey { face: run.face.ix,glyph,size: std.f32.to_bits(size),how: 0 }
     if !p.cache.strikes.contains(key) {
@@ -29,6 +40,27 @@ priv fn draw_color(mut p: Painter,mut db: fonts.FontDb,run: fonts.Run,glyph: u32
         }
     }
     if p.cache.strikes.get_view(key) is .Some(s) {
+        // Flashwright: Skia makes a picture of the glyph at whole pixels first, a quarter pixel off at most.
+        let even = p.m.b == 0.0 && p.m.c == 0.0 && p.m.a == p.m.d && p.m.a > 0.0
+        if even && !p.c.record && !run.synth_italic && size <= 256.0 {
+            let whole = db.hinting(run.face) is .Full
+            let at = p.m.apply(x,y)
+            let ax = at.x+(if whole { 0.5 } else { 0.125 })
+            let sub: u32 = if whole { 0 } else { ((ax-ax.floor())*4.0).to_u32() & 3 }
+            let small = GlyphKey { face:run.face.ix,glyph,size:std.f32.to_bits(size),how:1+sub }
+            if !p.cache.strikes.contains(small) {
+                let made = fitted_strike(s,size,sub.to_f32()/4.0)
+                p.cache.strike_bytes += made.bm.px.len()+64
+                p.cache.strikes.insert(small,move made)
+            }
+            if p.cache.strikes.get_view(small) is .Some(f) {
+                let k = 1.0/p.m.a
+                let all = rect(0.0,0.0,f.bm.w.to_f32(),f.bm.h.to_f32())
+                let dst = rect((ax.floor()+f.left-p.m.e)*k,((at.y+0.5).floor()+f.top-p.m.f)*k,all.w*k,all.h*k)
+                p.c.canvas.image(f.bm,all,dst,.Nearest,color.a.to_f32()/255.0,.SrcOver)
+            }
+            return true
+        }
         let k = run.size/s.ppem
         let src = rect(0.0,0.0,s.bm.w.to_f32(),s.bm.h.to_f32())
         let dst = rect(x+s.left*k,y-s.top*k,src.w*k,src.h*k)
