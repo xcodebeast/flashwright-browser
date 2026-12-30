@@ -8,6 +8,8 @@ priv struct TextLayers {
     /// By item and by scrolled box, whether their text is grey. Empty when everything is in the page's own layer.
     items: Vec<bool> = []
     ports: Map<u32,bool> = Map.new()
+    /// By box, for those painted after the caret in another layer than their item.
+    late: Map<u32,bool> = Map.new()
 }
 
 priv struct PageLayer {
@@ -30,12 +32,15 @@ priv struct LayerPlan {
     ports: Vec<u32> = []
     dense: bool
     rolls: bool
+    caret: Option<Blinking>
+    late: Vec<u32> = []
 }
 
 /// `bare`: the page has a dark scheme asked of it but neither takes it nor has a background.
-priv fn plan_text_layers(mut db: fonts.FontDb, v: View, dense: bool, bare: bool) -> TextLayers {
+priv fn plan_text_layers(mut db: fonts.FontDb, v: View, dense: bool, bare: bool, focus: Option<Caret>) -> TextLayers {
+    let caret: Option<Blinking> = if focus is .Some(c) { blinking(mut db,v,c) } else { .None }
     let rolls = v.tree.page.h > v.tree.viewport.h + 0.5 || v.tree.page.w > v.tree.viewport.w + 0.5
-    let any = bare
+    let any = bare || caret.is_some()
     for i in 1..v.scene.items.len() { if any { break }; any = moves_alone(v,i.to_u32(),rolls) }
     let ports = false
     for b in v.scene.order { if any && ports { break }; if port_of(v,b,dense) { ports = true; any = true } }
@@ -43,13 +48,14 @@ priv fn plan_text_layers(mut db: fonts.FontDb, v: View, dense: bool, bare: bool)
     let everything = rect(0.0-FAR,0.0-FAR,2.0*FAR,2.0*FAR)
     let plan = LayerPlan {
         layers: [PageLayer { area: everything, solid: if bare { EMPTY } else { everything }, group: 0 }]
-        boxes: [[] for _ in 0..v.scene.items.len()], of: Vec.filled(v.tree.boxes.len(),0), dense, rolls
+        boxes: [[] for _ in 0..v.scene.items.len()], of: Vec.filled(v.tree.boxes.len(),0), dense, rolls, caret
     }
     for b in v.scene.order { if v.scene.layer[b] != NONE { plan.boxes[v.scene.layer[b]].push(b) } }
     plan_item(mut plan,mut db,v,0,0,0)
     let out = TextLayers {}
     for i in 0..v.scene.items.len() { out.items.push(plan.layers[plan.of[v.scene.items[i].box]].grey) }
     for b in plan.ports { out.ports.insert(b,plan.layers[plan.of[b]].grey) }
+    for b in plan.late { out.late.insert(b,plan.layers[plan.of[b]].grey) }
     // Of a scrolled box that is an item too, only the content is in the layer it scrolls.
     out
 }
@@ -91,6 +97,7 @@ priv fn plan_item(mut plan: LayerPlan, mut db: fonts.FontDb, v: View, ix: u32, u
         plan.of[k] = into.to_u32()
         if below == 0 || k != b { note_solid(mut plan.layers[into],v,k) }
     }
+    plan_after_caret(mut plan,v,ix,at)
     for i in 0..count { note_text(mut plan,mut db,v,plan.boxes[ix][i]) }
     for i in below..kids.len() {
         let k = kids[i]
@@ -292,8 +299,7 @@ priv fn note_text(mut plan: LayerPlan, mut db: fonts.FontDb, v: View, b: u32) {
         for f in v.tree.lines[l].from..v.tree.lines[l].to {
             let fr = v.tree.frags[f]
             if fr.run == NONE || fr.w <= 0.0 || !visible(text_style(v,fr.box)) { continue }
-            // Letters of an inline item go with that item.
-            let into = if v.scene.layer[fr.box] == v.scene.layer[b] { plan.of[b] } else { plan.of[fr.box] }
+            let into = plan.of[fr.box]
             if plan.layers[into].grey { continue }
             let r = rect(ox + fr.x,oy + fr.y,fr.w,fr.h)
             let solid = grow(plan.layers[into].solid,0.01)

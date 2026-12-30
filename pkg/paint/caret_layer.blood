@@ -1,0 +1,163 @@
+/// Flashwright: what the focus does to the letters of a page. In Chromium the caret blinks in a layer of its own. What is
+/// painted after it and reaches over it goes to another layer above, as the ring around a field always does, and what
+/// follows nearby goes there too. That layer has no background it could know to be opaque, so its text is grey.
+namespace paint
+
+/// The field or the edited element with the caret, and where that is.
+priv struct Blinking { box: u32, at: base.Rect }
+
+/// How a box is painted, seen from another one before it in the same item.
+priv enum Late { No, Letters, All }
+
+/// Layers that cover this much more together than each does are kept apart, in pixels (paint's kMergeSparsityAreaTolerance).
+priv const SPARSE: f32 = 10000.0
+
+priv fn blinking(mut db: fonts.FontDb, v: View, c: Caret) -> Option<Blinking> {
+    if c.node.is_none() || c.node.ix >= v.tree.of_node.len() || c.node.ix >= v.doc.nodes.len() { return .None }
+    let field = v.doc.is_element(c.node,base.atom.INPUT)
+    let host = c.node
+    if !field && !v.doc.is_element(host,base.atom.TEXTAREA) {
+        while host.is_some() && !v.doc.has_attr(host,base.atom.CONTENTEDITABLE) { host = v.doc.at(host).parent }
+        if host.is_none() || host.ix >= v.tree.of_node.len() { return .None }
+    }
+    let b = v.tree.of_node[host.ix]
+    if b == 0 || b >= v.tree.boxes.len() || v.tree.boxes[b].style == NONE || v.scene.layer[b] == NONE { return .None }
+    let area = content_box(v,b)
+    let at = rect(area.x,area.y,1.0,area.h)
+    if field && c.at > 0 {
+        let value = attr(v.doc,host,"value")
+        at.x = clamp3(area.x + field_reach(mut db,text_style(v,b),value,char_byte(value,c.at)).0 - v.tree.boxes[b].scroll_x,area.x,max2(area.x,area.right() - 1.0))
+    }
+    .Some(Blinking { box: b, at })
+}
+
+/// Gives what item `ix` paints after the caret, in layer `under`, the layers it gets because of it.
+priv fn plan_after_caret(mut plan: LayerPlan, v: View, ix: u32, under: u64) {
+    let .Some(caret) = plan.caret else { return }
+    let f = caret.box
+    if v.scene.layer[f] != ix { return }
+    plan.layers.push(PageLayer { area: caret.at, pinned: plan.layers[under].pinned, group: plan.layers.len() })
+    let ring = EMPTY
+    if has_outline(style(v,f)) && visible(text_style(v,f)) {
+        ring = grow(border_box(v,f),max2(style(v,f).outline.width + style(v,f).outline_offset,0.0))
+    }
+    // The outline of a block comes last, that of a box in a line with it.
+    let at_once = v.scene.items[ix].box == f || !(painted_after(v,f,NONE) is .Letters)
+    let reach = if at_once { ring } else { EMPTY }
+    let letters = letter_boxes(v,ix)
+    let chunk: Vec<u32> = []
+    let fields: Vec<u32> = []
+    let seen = false
+    for i in 0..plan.boxes[ix].len() {
+        let k = plan.boxes[ix][i]
+        if k == f { seen = true; continue }
+        if !seen || v.tree.boxes[k].style == NONE || inside(v,k,f) { continue }
+        let how = painted_after(v,k,f)
+        if how is .No { continue }
+        if letters.lookup(k) is .Some(r) {
+            if visible(text_style(v,k)) { reach = join(reach,r); chunk.push(k) }
+            if v.tree.boxes[k].kind is .Text { continue }
+        }
+        if v.tree.boxes[k].kind is .Text | .Inline | .Break { continue }
+        if how is .All && visible(text_style(v,k)) { reach = join(reach,own_ink(style(v,k),border_box(v,k))); chunk.push(k) }
+        // What a box clips is painted apart from what's around it.
+        let writes = types_text(v,k)
+        if writes { fields.push(k) }
+        if writes || clips(v,k) { place_chunk(mut plan,v,under,mut reach,mut chunk) }
+    }
+    if !at_once { reach = join(reach,ring) }
+    place_chunk(mut plan,v,under,mut reach,mut chunk)
+    for k in fields {
+        let into = plan.of[k].to_u64()
+        if into > under && !within(content_box(v,k),grow(plan.layers[into].solid,0.01)) { plan.layers[into].grey = true }
+    }
+}
+
+priv fn place_chunk(mut plan: LayerPlan, v: View, under: u64, mut reach: base.Rect, mut chunk: Vec<u32>) {
+    let into = if reach.is_empty() { under } else { layer_near(mut plan,under,reach) }
+    if into != under {
+        for k in chunk {
+            if plan.of[k] != under.to_u32() { continue }
+            plan.of[k] = into.to_u32()
+            plan.late.push(k)
+            note_solid(mut plan.layers[into],v,k)
+        }
+    }
+    reach = EMPTY
+    chunk.clear()
+}
+
+/// The topmost layer that moves with `under` and is near, or a new one above whatever is in between.
+priv fn layer_near(mut plan: LayerPlan, under: u64, reach: base.Rect) -> u64 {
+    let group = plan.layers[under].group
+    let k = plan.layers.len()
+    while k > under + 1 {
+        k -= 1
+        let there = plan.layers[k].area
+        let both = there.union(reach)
+        if plan.layers[k].group == group && k != group && both.w * both.h - there.w * there.h - reach.w * reach.h <= SPARSE {
+            plan.layers[k].area = both
+            return k
+        }
+        if overlaps(there,reach) {
+            plan.layers.push(PageLayer { area: reach, pinned: plan.layers[under].pinned, group })
+            return plan.layers.len() - 1
+        }
+    }
+    under
+}
+
+/// What of `k`, which comes after `f` in the tree and shares its item, is painted after it: backgrounds of blocks come before
+/// all text, and floats too. Without an `f`, how the box itself is painted.
+priv fn painted_after(v: View, k: u32, f: u32) -> Late {
+    let how = Late.Letters
+    let at = k
+    while at != NONE && at != 0 && (f == NONE || !inside(v,f,at)) {
+        let box = v.tree.boxes[at]
+        if box.style == NONE { break }
+        let up = box.parent
+        if !(style(v,at).float is .None) && box.node.is_some() { return if f == NONE { .All } else { .No } }
+        let item = up != NONE && v.tree.boxes[up].kind is .Flex | .Grid
+        if item || box.inline_level && !(box.kind is .Text | .Inline | .Break | .WordBreak) { how = .All }
+        if f == NONE { break }
+        at = up
+    }
+    how
+}
+
+/// Whether `b` is `of` or in it.
+priv fn inside(v: View, b: u32, of: u32) -> bool {
+    let at = b
+    while at != NONE {
+        if at == of { return true }
+        at = v.tree.boxes[at].parent
+    }
+    false
+}
+
+/// Where the letters of an item are, by their box.
+priv fn letter_boxes(v: View, ix: u32) -> Map<u32,base.Rect> {
+    let out: Map<u32,base.Rect> = Map.new()
+    for b in v.scene.order {
+        if v.scene.layer[b] != ix { continue }
+        let box = v.tree.boxes[b]
+        for l in box.lines_from..box.lines_to {
+            for f in v.tree.lines[l].from..v.tree.lines[l].to {
+                let fr = v.tree.frags[f]
+                if fr.run == NONE || v.scene.layer[fr.box] != ix { continue }
+                let r = rect(v.scene.at[b].x - box.scroll_x + fr.x,v.scene.at[b].y - box.scroll_y + fr.y,fr.w,fr.h)
+                out.insert(fr.box,join(out.lookup(fr.box) ?? EMPTY,r))
+            }
+        }
+    }
+    out
+}
+
+/// A field that draws text of its own, clipped to it.
+priv fn types_text(v: View, b: u32) -> bool {
+    let n = v.tree.boxes[b].node
+    if n.is_none() || n.ix >= v.doc.nodes.len() { return false }
+    if v.doc.is_element(n,base.atom.TEXTAREA) || v.doc.is_element(n,base.atom.SELECT) { return true }
+    let kind = attr(v.doc,n,"type")
+    v.doc.is_element(n,base.atom.INPUT) && !["checkbox","radio","range","color","image","hidden"].any({ w => is_word(kind,w) })
+}

@@ -31,6 +31,8 @@ for (const p of list) {
   }
   await page.setViewportSize({ width: p.w, height: p.h });
   await page.setContent(p.html);
+  // A document only follows the first `autofocus` it gets.
+  if (/ autofocus/.test(p.html)) await page.locator('[autofocus]').first().focus();
   writeFileSync(join(refs, p.name + '.png'), await page.screenshot({ scale: 'device' }));
   writeFileSync(made, key);
 }
