@@ -33,7 +33,7 @@ async function shoot(browser, c) {
     await p.goto(bases[app ?? ''] + path);
     await p.evaluate(() => document.fonts.ready.then(() => {}));
     if (c.do) await c.do(p);
-    await p.waitForTimeout(c.wait ?? 100);
+    await p.waitForTimeout(c.wait ?? (c.kind === 'mui' ? 400 : 100)); // MUI measures its tabs again 166 ms after a font loads
     const o = { animations: 'disabled', caret: 'hide', scale: c.device ? 'device' : 'css' };
     return await (c.el ? p.locator(c.el).first().screenshot(o) : p.screenshot({ ...o, fullPage: !!c.full }));
   } finally { await context.close(); }
