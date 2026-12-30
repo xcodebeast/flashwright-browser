@@ -7,7 +7,7 @@ node build.mjs OUT FLASHWRIGHT                       # once: builds the pages (n
 node run.mjs OUT FLASHWRIGHT --browsers BROWSERS     # everything in the real browser, about 5 minutes
 ```
 
-`FLASHWRIGHT` is a built checkout of Flashwright, `BROWSERS` a `PLAYWRIGHT_BROWSERS_PATH` with both browsers. The pages are listed in `cases.mjs`. Pictures depend on the fonts installed, so set `FONTCONFIG_FILE` to a set of fonts like the one of the machine that tests run on.
+`FLASHWRIGHT` is a built checkout of Flashwright, `BROWSERS` a `PLAYWRIGHT_BROWSERS_PATH` with both browsers. The pages are listed in `cases.mjs`. Pictures depend on the fonts installed, so set `FONTCONFIG_FILE` to a set of fonts like the one of the machine that tests run on. Try a second set too, with another OUT: Ubuntu's fonts hide mistakes in choosing a font that show on a machine with few of them.
 
 For work on layout, text and painting there is a quick way without the whole browser:
 
