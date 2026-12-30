@@ -1,0 +1,109 @@
+/// Oscillators: tables of a waveform with ever fewer partials, so that none folds back over the highest frequency.
+namespace audio
+
+priv const PER_OCTAVE: u64 = 3
+
+@derive(Copy, Eq, Show)
+pub enum Shape { Sine, Square, Sawtooth, Triangle }
+
+priv fn wave_size(rate: f64) -> u64 { if rate <= 24000.0 { 2048 } else if rate <= 88200.0 { 4096 } else { 16384 } }
+
+/// A table is made when a pitch first needs it.
+pub struct Wave { pub id: u32, pub size: u64, rate: f64, real: Vec<f32>, imag: Vec<f32>, scale: f64, tables: Vec<Vec<f32>> }
+
+pub fn Wave.new(id: u32, rate: f64, move real: Vec<f32>, move imag: Vec<f32>, raw: bool) -> Wave {
+    let size = wave_size(rate)
+    let count: u64 = 0
+    let left = size
+    while left > 1 { count += PER_OCTAVE; left /= 2 }
+    Wave { id, size, rate, real: move real, imag: move imag, scale: if raw { 1.0 } else { 0.0 }, tables: Vec.filled(count, []) }
+}
+
+priv fn Wave.table(mut w: Wave, r: u64) {
+    if !w.tables[r].is_empty() { return }
+    let partials = (std.f64.exp2(0.0 - r.to_f64() / PER_OCTAVE.to_f64()) * (w.size / 2).to_f64()).to_u64()
+    let re: Vec<f64> = Vec.filled(w.size, 0.0)
+    let im: Vec<f64> = Vec.filled(w.size, 0.0)
+    // The sum of real * cos + imag * sin, as the real part of (real - i imag) * e^(i w t).
+    for k in 1..std.num.max(std.num.min(std.num.min(partials + 1, w.real.len()), w.size / 2), 1) {
+        re[k] = w.real[k].to_f64()
+        im[k] = 0.0 - w.imag[k].to_f64()
+    }
+    Fft.new(w.size).back(mut re, mut im)
+    if w.scale == 0.0 {
+        // The richest table decides how loud they all are.
+        if r > 0 { w.table(0) } else {
+            let top: f64 = 0.0
+            for v in re { top = std.f64.max(top, v.abs()) }
+            w.scale = if top > 0.0 { 1.0 / top } else { 1.0 }
+        }
+    }
+    let t: Vec<f32> = Vec.with_capacity(w.size)
+    for v in re { t.push((v * w.scale).to_f32()) }
+    w.tables[r] = move t
+}
+pub fn Wave.ready(mut w: Wave, near: (u64, u64, f64)) {
+    if w.tables[near.0].is_empty() { w.table(near.0) }
+    if w.tables[near.1].is_empty() { w.table(near.1) }
+}
+
+pub fn Wave.shape(id: u32, rate: f64, s: Shape) -> Wave {
+    let n: u64 = if s is .Sine { 2 } else if rate <= 24000.0 { 1024 } else if rate <= 88200.0 { 2048 } else { 8192 }
+    let real: Vec<f32> = Vec.filled(n, 0.0)
+    let imag: Vec<f32> = Vec.filled(n, 0.0)
+    for k in 1..n {
+        let p = 2.0 / (k.to_f64() * std.f64.PI)
+        let odd = k & 1 == 1
+        let b = match s {
+            .Sine => 1.0
+            .Square => if odd { 2.0 * p } else { 0.0 }
+            .Sawtooth => if odd { p } else { 0.0 - p }
+            .Triangle => if !odd { 0.0 } else if (k - 1) / 2 & 1 == 1 { 0.0 - 2.0 * p * p } else { 2.0 * p * p }
+        }
+        imag[k] = b.to_f32()
+    }
+    Wave.new(id, rate, move real, move imag, false)
+}
+
+/// The two tables next to a frequency and how much of the poorer one to take.
+pub fn Wave.pick(w: Wave, hz: f64) -> (u64, u64, f64) {
+    let ratio = if hz > 0.0 { hz * w.size.to_f64() / w.rate } else { 0.5 }
+    let last = (w.tables.len() - 1).to_f64()
+    let x = std.f64.max(0.0, std.f64.min(1.0 + std.f64.log2(ratio) * PER_OCTAVE.to_f64(), last))
+    let i = x.to_u64()
+    (i, std.num.min(i + 1, w.tables.len() - 1), x - i.to_f64())
+}
+
+pub fn Wave.read(w: Wave, at: f64, step: f64, pick: (u64, u64, f64)) -> f64 {
+    let mask = w.size - 1
+    let i = at.to_u64()
+    let x = at - i.to_f64()
+    let rich: view Vec<f32> = w.tables[pick.0]
+    let poor: view Vec<f32> = w.tables[pick.1]
+    let a: f64 = 0.0
+    let b: f64 = 0.0
+    // Slow waves are read with more points, or their steps would be heard.
+    if step >= 0.3 {
+        let j = (i + 1) & mask
+        a = rich[i].to_f64() * (1.0 - x) + rich[j].to_f64() * x
+        b = poor[i].to_f64() * (1.0 - x) + poor[j].to_f64() * x
+    } else if step >= 0.16 {
+        let c = [0.5 * x * (x - 1.0), 1.0 - x * x, 0.5 * x * (x + 1.0)]
+        for k in 0u64..3 {
+            let j = (i + mask + k) & mask
+            a += rich[j].to_f64() * c[k]
+            b += poor[j].to_f64() * c[k]
+        }
+    } else {
+        let c = [
+            x * (x * x - 1.0) * (x - 2.0) / 24.0, 0.0 - x * (x - 1.0) * (x * x - 4.0) / 6.0, (x * x - 1.0) * (x * x - 4.0) / 4.0
+            0.0 - x * (x + 1.0) * (x * x - 4.0) / 6.0, x * (x * x - 1.0) * (x + 2.0) / 24.0
+        ]
+        for k in 0u64..5 {
+            let j = (i + mask - 1 + k) & mask
+            a += rich[j].to_f64() * c[k]
+            b += poor[j].to_f64() * c[k]
+        }
+    }
+    a + (b - a) * pick.2
+}

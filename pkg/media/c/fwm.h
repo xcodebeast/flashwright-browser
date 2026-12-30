@@ -1,0 +1,88 @@
+// What the parts of the C side share. Messages are little-endian: a byte that says what it is, a u32 that says whose, and the rest.
+#pragma once
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+#include <stdlib.h>
+
+// From the page.
+enum {
+    IN_OPEN = 1, IN_DATA, IN_END, IN_CLOSE, IN_PCM, IN_FRAME, IN_DECODE,
+    IN_REC_OPEN = 10, IN_REC_AUDIO, IN_REC_VIDEO, IN_REC_FLUSH, IN_REC_CLOSE,
+    IN_RTC_FIRST = 20,
+};
+// To the page.
+enum {
+    OUT_INFO = 1, OUT_NEED, OUT_PCM, OUT_FRAME, OUT_DECODED, OUT_BROKEN, OUT_REC_DATA,
+    OUT_RTC_FIRST = 20,
+};
+
+typedef struct Msg { struct Msg *next; size_t len, cap; uint8_t *data; } Msg;
+typedef struct Port Port;
+
+// Builds a message for the page.
+typedef struct { uint8_t *p; size_t len, cap; } Out;
+void out_begin(Out *o, uint8_t op, uint32_t id);
+void out_bytes(Out *o, const void *p, size_t n);
+uint8_t *out_room(Out *o, size_t n);
+static inline void out_u8(Out *o, uint8_t v) { out_bytes(o, &v, 1); }
+static inline void out_u32(Out *o, uint32_t v) { out_bytes(o, &v, 4); }
+static inline void out_u64(Out *o, uint64_t v) { out_bytes(o, &v, 8); }
+static inline void out_f64(Out *o, double v) { out_bytes(o, &v, 8); }
+static inline void out_str(Out *o, const char *s) { uint32_t n = s ? strlen(s) : 0; out_u32(o, n); out_bytes(o, s, n); }
+void out_send(Port *port, Out *o);
+
+// Reads a message from the page. Reading past its end gives zeros.
+typedef struct { const uint8_t *p, *end; } In;
+static inline void in_get(In *i, void *to, size_t n) {
+    if ((size_t)(i->end - i->p) < n) { memset(to, 0, n); i->p = i->end; return; }
+    memcpy(to, i->p, n); i->p += n;
+}
+static inline uint8_t in_u8(In *i) { uint8_t v; in_get(i, &v, 1); return v; }
+static inline uint32_t in_u32(In *i) { uint32_t v; in_get(i, &v, 4); return v; }
+static inline uint64_t in_u64(In *i) { uint64_t v; in_get(i, &v, 8); return v; }
+static inline double in_f64(In *i) { double v; in_get(i, &v, 8); return v; }
+char *in_str(In *i); // a new string, never NULL
+
+// Runs `work(arg)` on a thread that fwm_close waits for.
+void port_run(Port *port, void *(*work)(void *), void *arg);
+void port_done(Port *port); // the last thing such a thread calls
+
+typedef struct Codecs Codecs;
+Codecs *codecs_new(Port *port);
+void codecs_message(Codecs *c, uint8_t op, uint32_t id, In in);
+void codecs_stop(Codecs *c); // ends waits; threads finish soon after
+void codecs_free(Codecs *c);
+
+typedef struct Recorders Recorders;
+Recorders *recorders_new(Port *port);
+void recorders_message(Recorders *r, uint8_t op, uint32_t id, In in);
+void recorders_free(Recorders *r);
+
+typedef struct Calls Calls;
+Calls *calls_new(Port *port);
+void calls_message(Calls *c, uint8_t op, uint32_t id, In in);
+void calls_stop(Calls *c); // its thread ends soon after
+void calls_free(Calls *c);
+
+// A decoded picture as opaque RGBA, false for a pixel format no web codec uses. `out` holds width * height * 4 bytes.
+struct AVFrame;
+bool picture_rgba(struct AVFrame *f, uint8_t *out);
+
+// VP8 encoding, for recordings and calls.
+typedef struct Vp8 Vp8;
+typedef void (*Vp8Out)(void *to, const uint8_t *data, size_t len, bool key);
+Vp8 *vp8_new(int w, int h, int kbps);
+void vp8_encode(Vp8 *v, const uint8_t *rgba, double ms, bool key, Vp8Out out, void *to);
+void vp8_rate(Vp8 *v, int kbps);
+void vp8_free(Vp8 *v);
+
+// Sound of any rate and channel count as 48 kHz Opus packets of 20 ms.
+typedef struct Voice Voice;
+typedef void (*VoiceOut)(void *to, const uint8_t *data, size_t len);
+Voice *voice_new(int rate, int channels, int out_channels, int bits, bool speech);
+void voice_encode(Voice *v, const float *pcm, size_t frames, VoiceOut out, void *to);
+int voice_delay(Voice *v);
+void voice_free(Voice *v);

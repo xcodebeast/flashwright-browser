@@ -1,0 +1,462 @@
+/// Flashwright: where the sound and the pictures of a `MediaStreamTrack` come from. A track and its clones share a source,
+/// and a source does nothing until somebody listens or looks. Its sound is stereo at 48 kHz by the page's clock.
+namespace web
+
+priv const STREAM_RATE: f64 = 48000.0
+/// How far behind now one reads sound, in frames, so that whoever makes it has made it: a context works in blocks.
+priv const STREAM_LAG: u64 = 4800
+priv const RECORD_LAG: u64 = 2880
+/// Sound older than this has been heard.
+priv const STREAM_PAST: u64 = 96_000
+/// How long the page may wait for the sound of a file or a call.
+priv const STREAM_PATIENCE: u64 = 40_000_000
+
+/// In the handle of a `.Media` callback: it is for streams, and it is their clock.
+priv const STREAM_CALL: u32 = 0x1000_0000
+priv const STREAM_TICK: u32 = 1
+priv const STREAM_STEP: u64 = 20_000_000
+
+@derive(Copy)
+priv enum TrackOrigin {
+    Nowhere
+    /// A context and its node there.
+    Node(u32, u32)
+    Element(u32)
+    Canvas(base.NodeId)
+    Microphone, Camera, Screen
+    /// The other side of a call: the connection's number at the C side, and the track's.
+    Far(u32, u32)
+}
+
+pub struct TrackSource {
+    priv origin: TrackOrigin = .Nowhere
+    priv doc: u32 = 0
+    priv device: str = ""
+    /// The frame of the page's clock at which `left` begins.
+    priv first: u64 = 0
+    priv left: Vec<f32> = []
+    priv right: Vec<f32> = []
+    priv fed: MediaFeed = MediaFeed {}
+    /// The newest picture and its number.
+    priv still: raster.Bitmap = raster.Bitmap { w: 0, h: 0, px: [] }
+    priv number: u64 = 0
+    priv drawn: u64 = 0
+    priv fps: f64 = 0.0
+    /// A canvas that gives a picture only when it's told to.
+    priv manual: bool = false
+    priv wanted: bool = false
+    priv watched: bool = false
+}
+
+pub struct StreamState {
+    priv sources: Vec<TrackSource> = []
+    priv later: Vec<(u32, Later)> = []
+    /// Recorders and calls that are at work, by document.
+    priv recorders: Vec<(u32, Handle)> = []
+    priv calls: Vec<(u32, Handle)> = []
+    /// Documents whose clock runs.
+    priv ticking: Vec<u32> = []
+}
+
+/// What streams, recorders and calls do in a task of its own, in the order in which they were asked to.
+priv enum Later {
+    Fire { target: js.Root, event: js.Root }
+    Settle { promise: js.Root, value: js.Root, ok: bool }
+    /// The sound and pictures of an element have come or gone.
+    Capture { element: u32, on: bool }
+    Call { call: js.Root, step: CallStep }
+}
+
+priv fn do_later(mut h: Host, move what: Later) {
+    let doc = h.at
+    h.html_api.streams.later.push((doc, move what))
+    h.schedule(.Media, STREAM_CALL, 0, false)
+}
+priv fn fire_later(mut rt: js.Runtime, target: js.Value, event: Handle) {
+    let a = rt.root(target)
+    let v = wrap_event(mut rt, event)
+    let b = rt.root(v)
+    do_later(mut rt.host, .Fire { target: a, event: b })
+}
+priv fn event_later(mut rt: js.Runtime, target: js.Value, name: str) {
+    let keep = rt.root(target)
+    let e = new_event(mut rt, CLS_EVENT, name, EventInit {})
+    fire_later(mut rt, target, e)
+    rt.unroot(keep)
+}
+priv fn settle_later(mut rt: js.Runtime, promise: js.Value, value: js.Value, ok: bool) {
+    let p = rt.root(promise)
+    let v = rt.root(value)
+    do_later(mut rt.host, .Settle { promise: p, value: v, ok })
+}
+
+priv fn stream_due(mut rt: js.Runtime, handle: u32) {
+    if handle & STREAM_TICK != 0 { stream_tick(mut rt); return }
+    let doc = rt.host.at
+    let k = rt.host.html_api.streams.later.find_index({ l => l.0 == doc }) ?? return
+    let (_, what) = rt.host.html_api.streams.later.remove(k) catch { NotFound {} => return }
+    match move what {
+        .Fire { target, event } => {
+            let t = rt.rooted(target)
+            let e = rt.rooted(event)
+            let to = unwrap(rt, t)
+            let _ = dispatch_event(mut rt, to, value_handle(rt, e), true)
+            rt.unroot(event)
+            rt.unroot(target)
+        }
+        .Settle { promise, value, ok } => {
+            let p = rt.rooted(promise)
+            let v = rt.rooted(value)
+            rt.unroot(value)
+            rt.unroot(promise)
+            if ok { rt.resolve(p, v) } else { rt.reject(p, v) }
+        }
+        .Capture { element, on } => capture_turn(mut rt, element, on)
+        .Call { call, step } => {
+            let v = rt.rooted(call)
+            call_step(mut rt, value_handle(rt, v), step)
+            rt.unroot(call)
+        }
+    }
+}
+
+/// Keep the clock of this document's streams going while a recorder or a call needs it.
+priv fn stream_clock(mut h: Host) {
+    let doc = h.at
+    if h.html_api.streams.ticking.contains(doc) { return }
+    if !h.html_api.streams.recorders.any({ r => r.0 == doc }) && !h.html_api.streams.calls.any({ c => c.0 == doc }) { return }
+    h.html_api.streams.ticking.push(doc)
+    let at = h.page_now() + STREAM_STEP
+    h.scheduler.alarms.push(Alarm { doc, kind: .Media, handle: STREAM_CALL | STREAM_TICK, at, interval: 0 })
+}
+priv fn stream_tick(mut rt: js.Runtime) {
+    let doc = rt.host.at
+    rt.host.html_api.streams.ticking.retain { d => d != doc }
+    for r in rt.host.html_api.streams.recorders.clone() { if r.0 == doc { recorder_go(mut rt, r.1, RECORD_LAG) } }
+    for c in rt.host.html_api.streams.calls.clone() { if c.0 == doc { call_send(mut rt, c.1) } }
+    stream_clock(mut rt.host)
+}
+/// The document is gone.
+priv fn streams_drop(mut h: Host, doc: u32) {
+    for r in h.html_api.streams.recorders { if r.0 == doc { let wire = h.slots.media_recorder.at[r.1.ix].wire; if wire != 0 { wire_send(mut h, wire_begin(TO_REC_CLOSE, wire)) } } }
+    for c in 0..h.slots.rtc_peer_connection.at.len() {
+        let wire = h.slots.rtc_peer_connection.at[c].wire
+        if h.slots.rtc_peer_connection.at[c].doc != doc || wire == 0 { continue }
+        h.slots.rtc_peer_connection.at[c].wire = 0
+        h.html_api.wire.owners.remove(wire)
+        if h.slots.rtc_peer_connection.at[c].opened { wire_send(mut h, wire_begin(TO_PC_CLOSE, wire)) }
+    }
+    h.html_api.streams.recorders.retain { r => r.0 != doc }
+    h.html_api.streams.calls.retain { c => c.0 != doc }
+    h.html_api.streams.later.retain { l => l.0 != doc }
+    h.html_api.streams.ticking.retain { d => d != doc }
+}
+
+// ---- Sources
+
+priv fn new_source(mut rt: js.Runtime, move s: TrackSource) -> u32 {
+    s.doc = rt.host.at
+    // The place of one that no track has any more.
+    let used: Vec<bool> = Vec.filled(rt.host.html_api.streams.sources.len(), false)
+    for i in 0..rt.host.slots.media_stream_track.at.len() {
+        let of = rt.host.slots.media_stream_track.at[i].source.to_u64()
+        if of < used.len() && rt.host.slots.media_stream_track.obj[i] != NO_OBJ { used[of] = true }
+    }
+    for i in 0..used.len() {
+        if used[i] { continue }
+        rt.host.html_api.streams.sources[i] = move s
+        return i.to_u32()
+    }
+    rt.host.html_api.streams.sources.push(move s)
+    (rt.host.html_api.streams.sources.len() - 1).to_u32()
+}
+
+priv fn stream_now(h: Host) -> u64 { (h.page_now().to_f64() / 1.0e9 * STREAM_RATE).to_u64() }
+
+// ---- Sound
+
+/// Have the sound of source `s` from frame `from` up to `to`. Where there is none it's silent.
+priv fn source_sound(mut rt: js.Runtime, s: u32, from: u64, to: u64) {
+    let end = rt.host.html_api.streams.sources[s].first + rt.host.html_api.streams.sources[s].left.len()
+    if from > end || rt.host.html_api.streams.sources[s].left.is_empty() {
+        rt.host.html_api.streams.sources[s].left.clear()
+        rt.host.html_api.streams.sources[s].right.clear()
+        rt.host.html_api.streams.sources[s].first = from
+        end = from
+    }
+    if end >= to { return }
+    match rt.host.html_api.streams.sources[s].origin {
+        .Microphone => for k in end..to { let v = beep(k); rt.host.html_api.streams.sources[s].left.push(v); rt.host.html_api.streams.sources[s].right.push(v) }
+        .Node(c, n) => node_sound(mut rt, s, Handle { ix: c }, n, end, to)
+        .Element(i) => element_sound(mut rt.host, s, i, end, to)
+        .Far(wire, track) => far_sound(mut rt.host, s, wire, track, (to - end).to_u32())
+        _ => {}
+    }
+    let n = (to - rt.host.html_api.streams.sources[s].first)
+    while rt.host.html_api.streams.sources[s].left.len() < n { rt.host.html_api.streams.sources[s].left.push(0.0); rt.host.html_api.streams.sources[s].right.push(0.0) }
+    if n > STREAM_PAST * 2 {
+        let gone = n - STREAM_PAST
+        let left = std.slice.to_vec(rt.host.html_api.streams.sources[s].left[gone..])
+        let right = std.slice.to_vec(rt.host.html_api.streams.sources[s].right[gone..])
+        rt.host.html_api.streams.sources[s].left = move left
+        rt.host.html_api.streams.sources[s].right = move right
+        rt.host.html_api.streams.sources[s].first += gone
+    }
+}
+
+/// Chromium's fake microphone: 20 ms of a 200 Hz square wave every half second.
+priv fn beep(k: u64) -> f32 { if k % 24_000 < 960 && k % 240 < 120 { 1.0 } else { 0.0 } }
+
+/// What went into a MediaStreamAudioDestinationNode. The context's frames and ours are two views of one clock.
+priv fn node_sound(mut rt: js.Runtime, s: u32, c: Handle, n: u32, from: u64, to: u64) {
+    rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].feed[0].wanted = true
+    audio_touch(mut rt, c)
+    let since = rt.host.slots.base_audio_context.at[c.ix].since
+    if since == 0 { return }
+    let rate = rt.host.slots.base_audio_context.at[c.ix].graph.rate
+    let start = rt.host.slots.base_audio_context.at[c.ix].base.to_f64() - since.to_f64() / 1.0e9 * rate
+    let first = rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].feed[0].first
+    let have = rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].feed[0].left.len()
+    let last: u64 = 0
+    for k in from..to {
+        let at = std.f64.max(0.0, if rate == STREAM_RATE { k.to_f64() + std.f64.floor(start + 0.5) } else { k.to_f64() / STREAM_RATE * rate + start })
+        let i = at.to_u64()
+        let part = (at - i.to_f64()).to_f32()
+        let (a, b): (f32, f32) = (0.0, 0.0)
+        if i >= first && i - first < have {
+            let f: view audio.Feed = rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].feed[0]
+            a = between(f.left, i - first, part)
+            b = between(f.right, i - first, part)
+            last = i - first
+        }
+        rt.host.html_api.streams.sources[s].left.push(a)
+        rt.host.html_api.streams.sources[s].right.push(b)
+    }
+    if last > 9600 {
+        let gone = last - 4
+        let left = std.slice.to_vec(rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].feed[0].left[gone..])
+        let right = std.slice.to_vec(rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].feed[0].right[gone..])
+        rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].feed[0].left = move left
+        rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].feed[0].right = move right
+        rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].feed[0].first = first + gone
+    }
+}
+/// The curve through the four samples around `i + part`.
+priv fn between(x: [f32], i: u64, part: f32) -> f32 {
+    let b = x[i]
+    if part == 0.0 { return b }
+    let a = if i > 0 { x[i - 1] } else { b }
+    let c = if i + 1 < x.len() { x[i + 1] } else { b }
+    let d = if i + 2 < x.len() { x[i + 2] } else { c }
+    b + 0.5 * part * (c - a + part * (2.0 * a - 5.0 * b + 4.0 * c - d + part * (3.0 * (b - c) + d - a)))
+}
+
+/// Of a media element, by its clock.
+priv fn element_sound(mut h: Host, s: u32, i: u32, from: u64, to: u64) {
+    let m: view HtmlMedia = h.html_api.media[i]
+    if m.since == 0 || !m.sound || m.file.wire == 0 { return }
+    let at = from.to_f64() / STREAM_RATE
+    let begun = m.ran.to_f64() / 1.0e9
+    let quiet = if at < begun { ((begun - at) * STREAM_RATE).to_u64() } else { 0 }
+    if quiet >= to - from { return }
+    for _ in 0..quiet { h.html_api.streams.sources[s].left.push(0.0); h.html_api.streams.sources[s].right.push(0.0) }
+    let speed = std.f64.max(m.rate, 0.0625)
+    let due = std.f64.max(0.0, m.time + (at + quiet.to_f64() / STREAM_RATE - m.since.to_f64() / 1.0e9) * speed)
+    if (h.html_api.streams.sources[s].fed.at - due).abs() > 0.1 { h.html_api.streams.sources[s].fed.at = due }
+    let wire = m.file.wire
+    let token = wire_token(mut h)
+    let b = wire_begin(TO_PCM, wire)
+    b.push_u32_le(token)
+    wire_f64(mut b, h.html_api.streams.sources[s].fed.at)
+    b.push_u32_le((to - from - quiet).to_u32())
+    b.push_u32_le((STREAM_RATE / speed).to_u32())
+    wire_send(mut h, move b)
+    let .Some(bytes) = wire_wait(mut h, wire, token, now() + STREAM_PATIENCE) else { return }
+    if bytes[0] != FROM_PCM { return }
+    let w = WireIn { bytes: move bytes, at: 9 }
+    let rate = w.u32()
+    let channels = w.u32()
+    let frames = w.u32()
+    let _ = w.u8()
+    if rate > 0 { h.html_api.streams.sources[s].fed.at += frames.to_f64() / rate.to_f64() }
+    source_take(mut h, s, w, channels, std.num.min(frames.to_u64(), to - from - quiet))
+}
+priv fn far_sound(mut h: Host, s: u32, wire: u32, track: u32, frames: u32) {
+    if !h.html_api.wire.owners.contains(wire) { return }
+    let token = wire_token(mut h)
+    let b = wire_begin(TO_PULL, wire)
+    b.push_u32_le(track)
+    b.push_u32_le(token)
+    b.push_u32_le(frames)
+    wire_send(mut h, move b)
+    let .Some(bytes) = wire_wait(mut h, wire, token, now() + STREAM_PATIENCE) else { return }
+    if bytes[0] != FROM_PULLED { return }
+    let w = WireIn { bytes: move bytes, at: 9 }
+    let n = w.u32()
+    source_take(mut h, s, w, 2, n.to_u64())
+}
+priv fn source_take(mut h: Host, s: u32, w: WireIn, channels: u32, frames: u64) {
+    let ch = channels.to_u64()
+    if ch == 0 || w.at + frames * ch * 4 > w.bytes.len() { return }
+    for k in 0..frames {
+        let at = w.at + k * ch * 4
+        let a = std.f32.from_bits(std.bytes.load_u32_le(w.bytes, at))
+        h.html_api.streams.sources[s].left.push(a)
+        h.html_api.streams.sources[s].right.push(if ch > 1 { std.f32.from_bits(std.bytes.load_u32_le(w.bytes, at + 4)) } else { a })
+    }
+}
+
+/// What track `t` plays from frame `from` up to `to`: left, right.
+priv fn track_sound(mut rt: js.Runtime, t: u32, from: u64, to: u64) -> (Vec<f32>, Vec<f32>) {
+    let n = to - from
+    if !rt.host.slots.media_stream_track.at[t].enabled || rt.host.slots.media_stream_track.at[t].ended { return (Vec.filled(n, 0.0), Vec.filled(n, 0.0)) }
+    let s = rt.host.slots.media_stream_track.at[t].source
+    source_sound(mut rt, s, from, to)
+    let first = rt.host.html_api.streams.sources[s].first
+    let left: Vec<f32> = Vec.with_capacity(n)
+    let right: Vec<f32> = Vec.with_capacity(n)
+    for k in from..to {
+        let here = k >= first && k - first < rt.host.html_api.streams.sources[s].left.len()
+        left.push(if here { rt.host.html_api.streams.sources[s].left[k - first] } else { 0.0 })
+        right.push(if here { rt.host.html_api.streams.sources[s].right[k - first] } else { 0.0 })
+    }
+    (move left, move right)
+}
+
+/// Bring the sound of track `t` into node `n` up to frame `to` of the context, which is now.
+priv fn feed_stream(mut rt: js.Runtime, c: Handle, n: u32, t: u32, to: u64) {
+    if !(rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].kind is .Feed) { return }
+    let since = rt.host.slots.base_audio_context.at[c.ix].since
+    if since == 0 { return }
+    let at = rt.host.slots.base_audio_context.at[c.ix].graph.frame
+    let end = feed_end(rt.host, c, n)
+    if end < at || rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].feed[0].left.is_empty() { feed_clear(mut rt.host, c, n, at); end = at }
+    if end >= to { return }
+    let rate = rt.host.slots.base_audio_context.at[c.ix].graph.rate
+    let start = since.to_f64() / 1.0e9 * STREAM_RATE - rt.host.slots.base_audio_context.at[c.ix].base.to_f64() / rate * STREAM_RATE - STREAM_LAG.to_f64()
+    if rate == STREAM_RATE { start = std.f64.floor(start + 0.5) }
+    let from = std.f64.max(1.0, end.to_f64() / rate * STREAM_RATE + start).to_u64() - 1
+    let until = std.f64.max(1.0, to.to_f64() / rate * STREAM_RATE + start).to_u64() + 3
+    let (left, right) = track_sound(mut rt, t, from, until)
+    for f in end..to {
+        let p = std.f64.max(from.to_f64(), f.to_f64() / rate * STREAM_RATE + start)
+        let i = p.to_u64()
+        let part = if rate == STREAM_RATE { 0.0 } else { (p - i.to_f64()).to_f32() }
+        let k = std.num.min(i - from, left.len() - 1)
+        rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].feed[0].left.push(between(left, k, part))
+        rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].feed[0].right.push(between(right, k, part))
+    }
+}
+
+// ---- Pictures
+
+/// Bring `still` up to now.
+priv fn source_look(mut h: Host, s: u32) {
+    let src: view TrackSource = h.html_api.streams.sources[s]
+    match src.origin {
+        .Canvas(n) => {
+            if src.manual && !src.wanted { return }
+            let r = h.canvases.nodes.lookup(cv_key(h, n)) ?? return
+            let drawn = cv_slots(h.slots, r).drawn
+            if drawn == src.drawn && !src.wanted || cv_slots(h.slots, r).tainted { return }
+            let shot = cv_snapshot(cv_slots(h.slots, r))
+            source_show(mut h, s, move shot.bm)
+            h.html_api.streams.sources[s].drawn = drawn
+            h.html_api.streams.sources[s].wanted = false
+        }
+        .Element(i) => {
+            let k = media_still(mut h, i, true) ?? return
+            let mark = h.html_api.media[i].stills[k].at.to_bits()
+            if mark == h.html_api.streams.sources[s].drawn && h.html_api.streams.sources[s].number != 0 { return }
+            let bm = h.html_api.media[i].stills[k].bm.clone()
+            source_show(mut h, s, move bm)
+            h.html_api.streams.sources[s].drawn = mark
+        }
+        .Camera => {
+            let k = (h.page_now().to_f64() / 1.0e9 * src.fps).to_u64() + 1
+            if k == src.drawn { return }
+            source_show(mut h, s, camera_picture(k, src.fps))
+            h.html_api.streams.sources[s].drawn = k
+        }
+        .Screen => if src.number == 0 { source_show(mut h, s, raster.Bitmap { w: 1280, h: 720, px: plain(1280 * 720, 0, 0, 0) }) }
+        .Far(wire, track) => if !src.watched {
+            h.html_api.streams.sources[s].watched = true
+            let b = wire_begin(TO_WATCH, wire)
+            b.push_u32_le(track)
+            b.push_byte(1)
+            wire_send(mut h, move b)
+        }
+        _ => {}
+    }
+}
+priv fn source_show(mut h: Host, s: u32, move bm: raster.Bitmap) {
+    h.html_api.streams.sources[s].still = move bm
+    h.html_api.streams.sources[s].number += 1
+}
+priv fn plain(count: u64, r: u8, g: u8, b: u8) -> Vec<u8> {
+    let px: Vec<u8> = Vec.filled(count * 4, 255)
+    for i in 0..count { px[4 * i] = r; px[4 * i + 1] = g; px[4 * i + 2] = b }
+    px
+}
+
+/// Chromium's fake camera: 640x480, green, with a disc that fills up every second.
+priv fn camera_picture(k: u64, fps: f64) -> raster.Bitmap {
+    let px = plain(640 * 480, 0, 135, 0)
+    let turn = std.f64.rem_euclid(k.to_f64() / fps, 1.0) * 2.0 * std.f64.PI
+    for y in 160u64..320 {
+        for x in 240u64..400 {
+            let dx = x.to_f64() - 319.5
+            let dy = y.to_f64() - 239.5
+            if dx * dx + dy * dy > 6400.0 { continue }
+            let a = std.f64.rem_euclid(std.f64.atan2(dx, 0.0 - dy), 2.0 * std.f64.PI)
+            if a <= turn { let i = (y * 640 + x) * 4; px[i] = 59; px[i + 1] = 232; px[i + 2] = 17 }
+        }
+    }
+    raster.Bitmap { w: 640, h: 480, px: move px }
+}
+
+/// The picture of track `t`, unless it's the one with the number `seen`.
+priv fn track_look(mut h: Host, t: u32, seen: u64) -> Option<(u64, raster.Bitmap)> {
+    let s = h.slots.media_stream_track.at[t].source
+    if !h.slots.media_stream_track.at[t].ended { source_look(mut h, s) }
+    let number = h.html_api.streams.sources[s].number
+    if number == 0 { return .None }
+    let (w, height) = track_size(h, t)
+    if !h.slots.media_stream_track.at[t].enabled {
+        if seen == u64.MAX { return .None }
+        return .Some((u64.MAX, raster.Bitmap { w, h: height, px: plain(w.to_u64() * height.to_u64(), 0, 0, 0) }))
+    }
+    if number == seen { return .None }
+    let bm: view raster.Bitmap = h.html_api.streams.sources[s].still
+    if bm.w == w && bm.h == height { let whole = h.html_api.streams.sources[s].still.clone(); return .Some((number, move whole)) }
+    .Some((number, cut_to(bm, w, height)))
+}
+/// What `resizeMode: crop-and-scale` does: the middle of the picture in the new shape.
+priv fn cut_to(bm: raster.Bitmap, w: u32, h: u32) -> raster.Bitmap {
+    let px: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4)
+    let k = std.f64.min(bm.w.to_f64() / w.to_f64(), bm.h.to_f64() / h.to_f64())
+    let left = (bm.w.to_f64() - k * w.to_f64()) / 2.0
+    let top = (bm.h.to_f64() - k * h.to_f64()) / 2.0
+    for y in 0..h {
+        let sy = std.num.min((top + (y.to_f64() + 0.5) * k).to_u64(), bm.h.to_u64() - 1)
+        for x in 0..w {
+            let sx = std.num.min((left + (x.to_f64() + 0.5) * k).to_u64(), bm.w.to_u64() - 1)
+            let i = (sy * bm.w.to_u64() + sx) * 4
+            for c in 0u64..4 { px.push(bm.px[i + c]) }
+        }
+    }
+    raster.Bitmap { w, h, px: move px }
+}
+priv fn track_size(h: Host, t: u32) -> (u32, u32) {
+    let x: view MediaStreamTrack = h.slots.media_stream_track.at[t]
+    if x.w > 0 && x.h > 0 { return (x.w, x.h) }
+    let s: view TrackSource = h.html_api.streams.sources[x.source]
+    match s.origin {
+        .Canvas(n) => if s.number == 0 { return (HTMLCanvasElement_width(h.doc, n), HTMLCanvasElement_height(h.doc, n)) }
+        .Element(i) => return (h.html_api.media[i].width, h.html_api.media[i].height)
+        .Camera => return (640, 480)
+        .Screen => return (1280, 720)
+        _ => {}
+    }
+    (s.still.w, s.still.h)
+}

@@ -13,7 +13,7 @@ chmod 755 "$dir/flashwright-browser"
 cp "$root/LICENSE" "$dir/LICENSE"
 {
     cat "$root/THIRD-PARTY.md"
-    for file in UNICODE-LICENSE.txt pkg/fonts/OFL.txt pkg/avif/NOTICE pkg/webcrypto/LICENSE packaging/blood-notices.md; do
+    for file in UNICODE-LICENSE.txt pkg/fonts/OFL.txt pkg/avif/NOTICE pkg/webcrypto/LICENSE packaging/blood-notices.md packaging/media-notices.md; do
         printf '\n\n======== %s ========\n\n' "$file"
         cat "$root/$file"
     done
