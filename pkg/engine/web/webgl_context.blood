@@ -134,25 +134,53 @@ priv fn gl_context(mut rt: js.Runtime, backing: js.Value, owner: js.Value, attrs
 }
 priv fn gl_apply(mut c: Drawing, name: str, args: webgl.Args, deadline: u64, pool: Option<webgl.Pool>) -> webgl.Reply {
     c.gl[0].state.deadline_ns = deadline
+    c.gl[0].state.renew(name)
     let result = if pool is .Some(p) { webgl.execute_with_pool(mut c.gl[0].state,name,args,p) }
         else { webgl.execute(mut c.gl[0].state,name,args) }
-    if c.gl[0].state.dirty() {
-        let state: view webgl.Context = c.gl[0].state
-        c.surface.edit_pixels() { mut px => state.present(mut px) }
-        c.gl[0].state.presented()
-    }
     move result
 }
+/// Flashwright: draws wait, so their time is known only after a later call or `gl_show`.
+priv fn gl_spent(mut s: Slots, r: Ref) -> u64 {
+    if r.cls == CLS_CANVAS_RENDERING_CONTEXT2_D { s.canvas_rendering_context2_d.at[r.ix].ctx.gl[0].state.take_spent() }
+    else { s.offscreen_canvas_rendering_context2_d.at[r.ix].ctx.gl[0].state.take_spent() }
+}
+/// Flashwright: a paint has taken the canvas.
+priv fn gl_composited(mut s: Slots, r: Ref) {
+    if r.cls == CLS_CANVAS_RENDERING_CONTEXT2_D && !s.canvas_rendering_context2_d.at[r.ix].ctx.gl.is_empty() { s.canvas_rendering_context2_d.at[r.ix].ctx.gl[0].state.composited() }
+}
+/// Flashwright: a WebGL canvas gets its pixels only when something looks at them: a paint, an export, or a draw of it on another canvas.
+/// Gives the time that drawing took.
+priv fn gl_show(mut s: Slots, r: Ref, deadline: u64, pool: Option<webgl.Pool>) -> u64 {
+    if !(r.cls is CLS_CANVAS_RENDERING_CONTEXT2_D | CLS_OFFSCREEN_CANVAS_RENDERING_CONTEXT2_D) { return 0 }
+    let drawn = false
+    edit_cv(mut s,r) { mut c =>
+        if !c.gl.is_empty() {
+            drawn = true
+            c.gl[0].state.deadline_ns = deadline
+            if pool is .Some(p) { webgl.flush(mut c.gl[0].state,p) }
+            if c.gl[0].state.dirty() {
+                let state: view webgl.Context = c.gl[0].state
+                c.surface.edit_pixels() { mut px => state.present(mut px) }
+                c.gl[0].state.presented()
+            }
+        }
+    }
+    if drawn { gl_spent(mut s,r) } else { 0 }
+}
 priv fn gl_run(mut rt: js.Runtime, r: Ref, name: str, args: webgl.Args) -> webgl.Reply {
-    let start = if name.starts_with("draw") { now() } else { 0 }
+    let drawing = webgl.draws(name) || name == "clear"
+    let start = if drawing { now() } else { 0 }
+    // Flashwright: the first draw of a page starts the thread that draws.
+    if drawing && rt.host.gl_pool is .Some(p) && p.asks() { rt.host.io.send(.Drawing) }
     let result = if r.cls == CLS_CANVAS_RENDERING_CONTEXT2_D {
         gl_apply(mut rt.host.slots.canvas_rendering_context2_d.at[r.ix].ctx,name,args,rt.deadline_ns,rt.host.gl_pool)
     } else {
         gl_apply(mut rt.host.slots.offscreen_canvas_rendering_context2_d.at[r.ix].ctx,name,args,rt.deadline_ns,rt.host.gl_pool)
     }
-    if start != 0 { rt.host.tools.drawing_ns += now().saturating_sub(start) }
+    let spent = gl_spent(mut rt.host.slots,r)
+    rt.host.tools.drawing_ns += if start != 0 && !gl_of(rt,r).state.native() { now().saturating_sub(start) } else { spent }
     if gl_of(rt,r).state.draw_cut_off && !gl_of(rt,r).state.warned_draw_cut_off {
-        let limit = if gl_of(rt,r).state.generous_draw_limit { "1.2 s" } else { "350 ms" }
+        let limit = if gl_of(rt,r).state.native() { "10 s" } else if gl_of(rt,r).state.generous_draw_limit { "1.2 s" } else { "350 ms" }
         let text = "WebGL draw was cut off by the $limit renderer safety limit; partial output may be visible"
         // Report through both the browser console and the inspector. This is not
         // a JS call, so page code cannot intercept or suppress the warning.
