@@ -1,0 +1,400 @@
+/// Flashwright: AudioWorklet. The scope of a context's worklet is a realm in the page's heap, a world without a
+/// document (dom_world.blood), and works when the context does.
+namespace web
+
+/// What Chrome's scope has besides the language.
+priv const WORKLET_NAMES: [str; 22] = [
+    "QuotaExceededError", "WritableStreamDefaultWriter", "WritableStreamDefaultController", "WritableStream", "WorkletGlobalScope"
+    "UserActivation", "TransformStreamDefaultController", "TransformStream", "ReadableStreamDefaultReader", "ReadableStreamDefaultController"
+    "ReadableStreamBYOBRequest", "ReadableStreamBYOBReader", "ReadableStream", "ReadableByteStreamController", "MessagePort"
+    "MessageEvent", "EventTarget", "Event", "CountQueuingStrategy", "ByteLengthQueuingStrategy", "AudioWorkletProcessor", "AudioWorkletGlobalScope"
+]
+
+pub struct Worklet { priv context: Handle = NO_OWNER, priv owner: js.Value = js.NULL }
+pub fn Worklet.trace(w: Worklet, mut m: Trace) { m.value(w.owner) }
+pub struct AudioWorkletProcessor { priv port: Handle = NO_HANDLE, priv keep: js.Value = js.NULL }
+pub fn AudioWorkletProcessor.trace(p: AudioWorkletProcessor, mut m: Trace) { m.value(p.keep) }
+pub struct AudioParamMap { priv node: Handle = NO_HANDLE, priv keep: js.Value = js.NULL }
+pub fn AudioParamMap.trace(p: AudioParamMap, mut m: Trace) { m.value(p.keep) }
+
+priv struct WorkletParam { name: str, first: f64, min: f64, max: f64, k_rate: bool }
+priv struct WorkletClass { name: str, make: js.Value, params: Vec<WorkletParam> }
+
+priv fn install_worklet(mut rt: js.Runtime) {
+    install_bindings(mut rt, true, WORKLET_NAMES)
+    let p = prototype(mut rt, CLS_AUDIO_WORKLET_GLOBAL_SCOPE)
+    let g = rt.global()
+    rt.change_proto(g.ix(), p.ix())
+    web.bind.members(mut rt, CLS_AUDIO_WORKLET_GLOBAL_SCOPE, g, js.UNDEFINED, true)
+}
+
+pub fn BaseAudioContext_audio_worklet(mut rt: js.Runtime, this: Handle) -> Handle {
+    let kept = rt.host.slots.base_audio_context.at[this.ix].worklet
+    if kept.is_object() { return value_handle(rt, kept) }
+    let owner = wrap_base_audio_context(mut rt, this)
+    let h = rt.host.slots.worklet.add(Worklet { context: this, owner }, CLS_AUDIO_WORKLET)
+    let v = wrap_worklet(mut rt, h)
+    rt.host.slots.base_audio_context.at[this.ix].worklet = v
+    h
+}
+
+priv const LOADED: u32 = 0
+priv const FAILED: u32 = 1
+
+pub fn Worklet_add_module(mut rt: js.Runtime, this: Handle, url: str, opts: WorkletOptions) -> js.Value {
+    let _ = opts
+    let c = rt.host.slots.worklet.at[this.ix].context
+    let p = rt.new_promise()
+    let .Some(address) = rt.host.resolve(url) else {
+        let e = dom_error(mut rt, "SyntaxError", "Failed to execute 'addModule' on 'Worklet': The URL '$url' is invalid.")
+        rt.reject(p, e.v)
+        return p
+    }
+    let scope = rt.host.slots.base_audio_context.at[c.ix].scope
+    if scope is .None {
+        scope = open_world(mut rt, "\u{0}worklet ${rt.host.bindings.worlds.len()}", true)
+        rt.host.slots.base_audio_context.at[c.ix].scope = scope
+    }
+    let .Some(realm) = scope else {
+        let e = dom_error(mut rt, "AbortError", "Unable to make a scope for the worklet.")
+        rt.reject(p, e.v)
+        return p
+    }
+    keep_module(mut rt.host, address)
+    let done = rt.import_into(realm, address)
+    let m = rt.add_mod(js.NativeMod { f: worklet_native })
+    let u = rt.str(address)
+    let yes = rt.new_native_with(m, LOADED, "", 1, [p, u])
+    let no = rt.new_native_with(m, FAILED, "", 1, [p, u])
+    let _ = rt.then(done, yes, no)
+    p
+}
+/// The text of a module is dropped once it's parsed. A worklet needs it again for its next context, so one that the page
+/// itself has loaded is asked for once more.
+priv fn keep_module(mut h: Host, url: str) {
+    if h.view.scripts.modules.lookup(url) is .Some(k) && !h.view.scripts.items[k].kept && !(h.view.scripts.items[k].state is .Loading) {
+        let _ = h.view.scripts.modules.remove(url)
+    }
+    let ix = module_dependency(mut h, url, false)
+    if ix != NO_SLOT { h.view.scripts.items[ix].kept = true }
+}
+priv fn worklet_native(mut rt: js.Runtime, id: u32, base: u32, argc: u32) -> bool {
+    let a = js.Args { base, argc }
+    let p = rt.hidden(rt.callee(a), 2)
+    let u = rt.hidden(rt.callee(a), 3)
+    let url = rt.to_utf8(u)
+    let v = rt.arg(a, 0)
+    rt.ret = js.UNDEFINED
+    if id == LOADED { rt.resolve(p, js.UNDEFINED); return true }
+    let failed = false
+    let fault: Option<str> = .None
+    if rt.host.view.scripts.modules.lookup(url) is .Some(k) {
+        for i in execution_order(rt.host.view.scripts, k) ?? [k] {
+            if !(rt.host.view.scripts.items[i].state is .Failed) { continue }
+            failed = true
+            if i == k && rt.host.view.scripts.items[i].fault is .Some(why) && why.0 { fault = .Some(why.1.clone()) }
+        }
+    } else { failed = true }
+    // A module that loads and then throws has been added.
+    if !failed { report_script_error(mut rt, v, NO_SLOT); rt.resolve(p, js.UNDEFINED); return true }
+    let e = if fault is .Some(text) { rt.syntax_error(text) }
+        else { dom_error(mut rt, "AbortError", "Failed to load worklet module script: $url (a dependency or cross-origin script failed to load)") }
+    rt.reject(p, e.v)
+    true
+}
+
+// ---- Inside the scope
+
+priv fn scope_context(rt: js.Runtime) -> Handle {
+    for i in 0..rt.host.slots.base_audio_context.at.len() {
+        if rt.host.slots.base_audio_context.at[i].scope == .Some(rt.realm) { return Handle { ix: i.to_u32() } }
+    }
+    NO_HANDLE
+}
+pub fn AudioWorkletGlobalScope_current_frame(rt: js.Runtime) -> u64 { let c = scope_context(rt); if c.is_none() { 0 } else { rt.host.slots.base_audio_context.at[c.ix].graph.frame } }
+pub fn AudioWorkletGlobalScope_current_time(rt: js.Runtime) -> f64 { AudioWorkletGlobalScope_current_frame(rt).to_f64() / AudioWorkletGlobalScope_sample_rate(rt) }
+pub fn AudioWorkletGlobalScope_sample_rate(rt: js.Runtime) -> f64 { let c = scope_context(rt); if c.is_none() { 48000.0 } else { rt.host.slots.base_audio_context.at[c.ix].graph.rate } }
+pub fn AudioWorkletGlobalScope_render_quantum_size() -> u32 { 128 }
+
+pub fn AudioWorkletGlobalScope_register_processor(mut rt: js.Runtime, name: str, make: js.Value) fails { js.Throw } {
+    let start = "Failed to execute 'registerProcessor' on 'AudioWorkletGlobalScope':"
+    if !rt.is_callable(make) { fail rt.type_error("$start parameter 2 is not of type 'Function'.") }
+    if name.is_empty() { fail dom_error(mut rt, "NotSupportedError", "$start The processor name cannot be empty.") }
+    let c = scope_context(rt)
+    if c.is_none() { return }
+    if rt.host.slots.base_audio_context.at[c.ix].names.any({ n => n.name == name }) {
+        fail dom_error(mut rt, "NotSupportedError", "$start An AudioWorkletProcessor with name:\"$name\" is already registered.")
+    }
+    if !rt.is_constructor(make) { fail rt.type_error("$start The provided class definition of \"$name\" AudioWorkletProcessor is not a constructor.") }
+    if !rt.get_str(make, "prototype")?.is_object() { fail rt.type_error("$start constructor prototype is not an object") }
+    let params: Vec<WorkletParam> = []
+    let given = rt.get_str(make, "parameterDescriptors")?
+    if !given.is_undefined() {
+        if !given.is_object() { fail rt.type_error("$start The provided value cannot be converted to a sequence.") }
+        for d in rt.iterate_to_vec(given)? {
+            let p = worklet_param(mut rt, d, start)?
+            if params.any({ q => q.name == p.name }) { fail dom_error(mut rt, "NotSupportedError", "$start Found a duplicate name \"${p.name}\" in parameterDescriptors() from the AudioWorkletProcessor definition of \"$name\".") }
+            if p.first < p.min || p.first > p.max {
+                let (low, high) = (short_float(p.min), short_float(p.max))
+                fail dom_error(mut rt, "InvalidStateError", "$start The default value, ${short_float(p.first)}, in \"${p.name}\" parameterDescriptors() from the AudioWorkletProcessor is out of the range [$low, $high].")
+            }
+            params.push(move p)
+        }
+    }
+    rt.host.slots.base_audio_context.at[c.ix].names.push(WorkletClass { name: base.own(name), make, params: move params })
+}
+priv fn short_float(v: f64) -> str {
+    if v == FLOAT_MAX { "3.40282e+38" } else if v == 0.0 - FLOAT_MAX { "-3.40282e+38" } else { js.num.to_text(v) }
+}
+priv fn worklet_param(mut rt: js.Runtime, d: js.Value, start: str) -> WorkletParam fails { js.Throw } {
+    let name = rt.get_str(d, "name")?
+    if name.is_undefined() { fail rt.type_error("$start Failed to read the 'name' property from 'AudioParamDescriptor': Required member is undefined.") }
+    let text = rt.to_text(name)?
+    let first = worklet_number(mut rt, d, "defaultValue", 0.0)?
+    let min = worklet_number(mut rt, d, "minValue", 0.0 - FLOAT_MAX)?
+    let max = worklet_number(mut rt, d, "maxValue", FLOAT_MAX)?
+    let pace = rt.get_str(d, "automationRate")?
+    let k_rate = !pace.is_undefined() && rt.to_text(pace)? == "k-rate"
+    WorkletParam { name: text, first, min, max, k_rate }
+}
+priv fn worklet_number(mut rt: js.Runtime, d: js.Value, key: str, other: f64) -> f64 fails { js.Throw } {
+    let v = rt.get_str(d, key)?
+    if v.is_undefined() { return other }
+    rt.to_number(v)?.to_f32().to_f64()
+}
+
+pub fn AudioWorkletProcessor_new(mut rt: js.Runtime) -> Handle fails { js.Throw } {
+    let c = scope_context(rt)
+    let keep = if c.is_none() { js.NULL } else { rt.host.slots.base_audio_context.at[c.ix].making }
+    if !keep.is_object() { fail rt.type_error("Failed to construct 'AudioWorkletProcessor': Illegal invocation of AudioWorkletProcessor constructor.") }
+    rt.host.slots.base_audio_context.at[c.ix].making = js.NULL
+    add_audio_worklet_processor(mut rt, AudioWorkletProcessor { port: value_handle(rt, keep), keep })
+}
+pub fn AudioWorkletProcessor_port(rt: js.Runtime, this: Handle) -> Handle { rt.host.slots.audio_worklet_processor.at[this.ix].port }
+
+// ---- Nodes
+
+pub fn AudioWorkletNode_new(mut rt: js.Runtime, c: Handle, name: str, o: AudioWorkletNodeOptions) -> Handle fails { js.Throw } {
+    let start = "Failed to construct 'AudioWorkletNode':"
+    let none = "$start AudioWorkletNode cannot be created:"
+    if o.number_of_inputs == 0 && o.number_of_outputs == 0 { fail dom_error(mut rt, "NotSupportedError", "$none Number of inputs and number of outputs cannot be both zero.") }
+    let widths: Vec<u32> = if o.output_channel_count is .Some(list) { list.clone() } else { [] }
+    if o.output_channel_count is .Some(_) {
+        for w in widths { if w == 0 || w > 32 { fail dom_error(mut rt, "NotSupportedError", "$start The channel count provided ($w) is outside the range [1, 32].") } }
+        if widths.len() != o.number_of_outputs.to_u64() { fail dom_error(mut rt, "IndexSizeError", "$none Length of specified 'outputChannelCount' (${widths.len()}) does not match the given number of outputs (${o.number_of_outputs}).") }
+    }
+    let .Some(realm) = rt.host.slots.base_audio_context.at[c.ix].scope else { fail dom_error(mut rt, "InvalidStateError", "$none AudioWorklet does not have a valid AudioWorkletGlobalScope. Load a script via audioWorklet.addModule() first.") }
+    let .Some(k) = rt.host.slots.base_audio_context.at[c.ix].names.find_index({ n => n.name == name }) else { fail dom_error(mut rt, "InvalidStateError", "$none The node name '$name' is not defined in AudioWorkletGlobalScope.") }
+    // What the script gets is copied here, where a failure is the page's to hear about.
+    let extra = js.UNDEFINED
+    if o.processor_options.is_object() {
+        extra = WindowOrWorkerGlobalScope_structured_clone(mut rt, o.processor_options, StructuredSerializeOptions {}) catch {
+            js.Throw { v } => {
+                let why = rt.get_str(v, "message")?
+                let text = rt.to_text(why)?
+                fail dom_error(mut rt, "DataCloneError", "$start $text")
+            }
+        }
+    }
+    let kept = rt.root(extra)
+    defer rt.unroot(kept)
+    let params: Vec<audio.Param> = []
+    let names: Vec<str> = []
+    for p in rt.host.slots.base_audio_context.at[c.ix].names[k].params {
+        params.push(audio.Param.new(p.first, p.min, p.max, p.k_rate))
+        names.push(p.name.clone())
+    }
+    let h = add_node(mut rt, c, CLS_AUDIO_WORKLET_NODE, audio.Node { kind: .Worklet, inputs: Vec.filled(o.number_of_inputs.to_u64(), []), outputs: o.number_of_outputs, params: move params })
+    let me = wrap_audio_node(mut rt, h)
+    let root = rt.root(me)
+    defer rt.unroot(root)
+    rt.host.slots.audio_node.at[h.ix].widths = move widths
+    rt.host.slots.audio_node.at[h.ix].names = move names
+    node_options(mut rt, h, o.base, "AudioWorkletNode")?
+    if o.parameter_data is .Some(list) {
+        for e in list {
+            let .Some(at) = rt.host.slots.audio_node.at[h.ix].names.find_index({ x => x == e.0 }) else { continue }
+            let p = node_param(mut rt, h, at.to_u32())
+            AudioParam_set_value(mut rt, p, e.1.to_f32())?
+        }
+    }
+    let ch = MessageChannel_new(mut rt)
+    let (near, far) = (rt.host.slots.message_channel.at[ch.ix].first, rt.host.slots.message_channel.at[ch.ix].second)
+    rt.host.slots.audio_node.at[h.ix].port = near
+    rt.host.slots.base_audio_context.at[c.ix].making = far
+    let back = rt.realm
+    let there = into_world(mut rt, extra, realm)
+    rt.realm = realm
+    let _ = make_processor(mut rt, c, h, k, o, there) catch { js.Throw { v } => worklet_threw(mut rt, c, h, v) }
+    rt.host.slots.base_audio_context.at[c.ix].making = js.NULL
+    rt.realm = back
+    node_works(mut rt, h)
+    h
+}
+priv fn make_processor(mut rt: js.Runtime, c: Handle, h: Handle, k: u64, o: AudioWorkletNodeOptions, extra: js.Value) fails { js.Throw } {
+    let given = rt.new_object()
+    let root = rt.root(given)
+    defer rt.unroot(root)
+    rt.set_str(given, "numberOfInputs", js.Value.uint(o.number_of_inputs.to_u64()))?
+    rt.set_str(given, "numberOfOutputs", js.Value.uint(o.number_of_outputs.to_u64()))?
+    if o.output_channel_count is .Some(list) {
+        let vs: Vec<js.Value> = []
+        for w in list { vs.push(js.Value.uint(w.to_u64())) }
+        let v = rt.new_array(vs)
+        rt.set_str(given, "outputChannelCount", v)?
+    }
+    if o.parameter_data is .Some(list) {
+        let v = rt.new_object()
+        rt.set_str(given, "parameterData", v)?
+        for e in list { rt.set_str(v, e.0, js.Value.num(e.1))? }
+    }
+    if !extra.is_undefined() { rt.set_str(given, "processorOptions", extra)? }
+    let made = rt.construct(rt.host.slots.base_audio_context.at[c.ix].names[k].make, [given])?
+    if unwrap(rt, made).cls != CLS_AUDIO_WORKLET_PROCESSOR {
+        let name = rt.host.slots.base_audio_context.at[c.ix].names[k].name.clone()
+        worklet_fails(mut rt, c, h, "$name: Constructor did not return an AudioWorkletProcessor.", .None)
+        return
+    }
+    rt.host.slots.audio_node.at[h.ix].processor = made
+}
+/// The node's script is over and the page is told.
+priv fn worklet_threw(mut rt: js.Runtime, c: Handle, h: Handle, v: js.Value) {
+    let text = rt.describe(v)
+    let place = rt.error_place(v)
+    worklet_fails(mut rt, c, h, "Uncaught $text", move place)
+}
+priv fn worklet_fails(mut rt: js.Runtime, c: Handle, h: Handle, message: str, move place: Option<(str, u32, u32)>) {
+    rt.host.slots.audio_node.at[h.ix].processor = js.NULL
+    let (file, line, column) = move place ?? ("", 0, 0)
+    let me = wrap_audio_node(mut rt, h)
+    let root = rt.root(me)
+    audio_task(mut rt.host, c, .Broken { root, message: base.own(message), file, line, column })
+}
+pub fn AudioWorkletNode_port(rt: js.Runtime, this: Handle) -> Handle { value_handle(rt, rt.host.slots.audio_node.at[this.ix].port) }
+pub fn AudioWorkletNode_parameters(mut rt: js.Runtime, this: Handle) -> Handle {
+    let v = rt.host.slots.audio_node.at[this.ix].data
+    if v.is_object() { return value_handle(rt, v) }
+    let keep = wrap_audio_node(mut rt, this)
+    let h = add_audio_param_map(mut rt, AudioParamMap { node: this, keep })
+    let made = wrap_audio_param_map(mut rt, h)
+    rt.host.slots.audio_node.at[this.ix].data = made
+    h
+}
+pub fn AudioParamMap_pair_at(mut rt: js.Runtime, this: Handle, i: u32) -> Option<(str, Handle)> {
+    let n = rt.host.slots.audio_param_map.at[this.ix].node
+    if i.to_u64() >= rt.host.slots.audio_node.at[n.ix].names.len() { return .None }
+    let name = rt.host.slots.audio_node.at[n.ix].names[i].clone()
+    .Some((name, node_param(mut rt, n, i)))
+}
+pub fn AudioParamMap_size(rt: js.Runtime, this: Handle) -> u32 { rt.host.slots.audio_node.at[rt.host.slots.audio_param_map.at[this.ix].node.ix].names.len().to_u32() }
+pub fn AudioParamMap_has(rt: js.Runtime, this: Handle, key: str) -> bool { rt.host.slots.audio_node.at[rt.host.slots.audio_param_map.at[this.ix].node.ix].names.any({ x => x == key }) }
+pub fn AudioParamMap_get(mut rt: js.Runtime, this: Handle, key: str) -> js.Value {
+    let n = rt.host.slots.audio_param_map.at[this.ix].node
+    let .Some(k) = rt.host.slots.audio_node.at[n.ix].names.find_index({ x => x == key }) else { return js.UNDEFINED }
+    let p = node_param(mut rt, n, k.to_u32())
+    wrap_audio_param(mut rt, p)
+}
+
+// ---- Work
+
+/// Whether anything that can still sound goes into input `k` of node `n`.
+priv fn input_lives(g: audio.Graph, n: u32, k: u64) -> bool { g.nodes[n].inputs[k].any({ e => !g.nodes[e.0].over }) }
+
+/// Have a worklet node's script work on this quantum.
+priv fn audio_process(mut rt: js.Runtime, c: Handle, n: u32) {
+    let slot = rt.host.slots.base_audio_context.at[c.ix].slots[n]
+    let ins = rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].inputs.len()
+    let outs = rt.host.slots.base_audio_context.at[c.ix].graph.outs[n].len()
+    let taken: Vec<u32> = []
+    let fed = false
+    for k in 0..ins {
+        let lives = input_lives(rt.host.slots.base_audio_context.at[c.ix].graph, n, k)
+        if lives { fed = true }
+        taken.push(if lives { rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].inp[k].channels } else { 0 })
+    }
+    let widths: Vec<u32> = []
+    for k in 0..outs {
+        let w: u32 = if slot != NO_SLOT && rt.host.slots.audio_node.at[slot].widths.len() > k { rt.host.slots.audio_node.at[slot].widths[k] }
+            else if ins == 1 && outs == 1 { std.num.max(taken[0], 1) } else { 1 }
+        widths.push(w)
+        rt.host.slots.base_audio_context.at[c.ix].graph.outs[n][k].clear(w)
+    }
+    if slot == NO_SLOT || !rt.host.slots.audio_node.at[slot].processor.is_object() || rt.host.slots.audio_node.at[slot].idle && !fed { return }
+    let .Some(realm) = rt.host.slots.base_audio_context.at[c.ix].scope else { return }
+    let back = rt.realm
+    rt.realm = realm
+    let h = Handle { ix: slot }
+    let goes_on = run_processor(mut rt, c, h, n, taken, widths) catch { js.Throw { v } => { worklet_threw(mut rt, c, h, v); true } }
+    rt.realm = back
+    rt.host.slots.audio_node.at[slot].idle = !goes_on
+    // Nothing goes in and it has nothing to add: the page may let go of it.
+    if !goes_on && !fed { rt.host.slots.base_audio_context.at[c.ix].busy.retain { b => b.0 != n } }
+}
+priv fn run_processor(mut rt: js.Runtime, c: Handle, h: Handle, n: u32, taken: [u32], widths: [u32]) -> bool fails { js.Throw } {
+    let me = rt.host.slots.audio_node.at[h.ix].processor
+    let f = rt.get_str(me, "process")?
+    if !rt.is_callable(f) {
+        let name = rt.host.slots.audio_node.at[h.ix].processor
+        let made = rt.get_str(name, "constructor")?
+        let known = rt.host.slots.base_audio_context.at[c.ix].names.find_index({ x => x.make == made })
+        let text = if known is .Some(k) { rt.host.slots.base_audio_context.at[c.ix].names[k].name.clone() } else { "" }
+        worklet_fails(mut rt, c, h, "TypeError: $text process() method is not callable.", .None)
+        return false
+    }
+    let q: u64 = 128
+    let (given, parts) = sound_lists(mut rt, taken)?
+    let root = rt.root(given)
+    defer rt.unroot(root)
+    let j: u64 = 0
+    for k in 0..taken.len() {
+        for ch in 0..taken[k].to_u64() {
+            let px = std.slice.to_vec(rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].inp[k].px[ch * q..(ch + 1) * q])
+            if !rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].inp[k].silent { floats_to(mut rt, parts[j], px) }
+            j += 1
+        }
+    }
+    let (said, sounds) = sound_lists(mut rt, widths)?
+    let kept = rt.root(said)
+    defer rt.unroot(kept)
+    let params = rt.new_object()
+    let held = rt.root(params)
+    defer rt.unroot(held)
+    for k in 0..rt.host.slots.audio_node.at[h.ix].names.len() {
+        let vs: Vec<f32> = []
+        let varies = rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].params[k].varies
+        for i in 0..(if varies { q } else { 1 }) { vs.push(rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].params[k].at(i).to_f32()) }
+        let v = new_floats(mut rt, vs)?
+        let key = rt.key(rt.host.slots.audio_node.at[h.ix].names[k])
+        rt.define_flags(params, key, v, js.ENUMERABLE)
+    }
+    let _ = rt.prevent_extensions(params.ix())?
+    let r = rt.call(f, me, [given, said, params])?
+    j = 0
+    for k in 0..widths.len() {
+        for ch in 0..widths[k].to_u64() {
+            let px = floats_of(rt, sounds[j])
+            j += 1
+            if px.len() < q { continue }
+            for i in 0..q {
+                if px[i] != 0.0 { rt.host.slots.base_audio_context.at[c.ix].graph.outs[n][k].silent = false }
+                rt.host.slots.base_audio_context.at[c.ix].graph.outs[n][k].px[ch * q + i] = px[i]
+            }
+        }
+    }
+    rt.truthy(r)
+}
+/// For each of `widths` a frozen list of that many arrays of a quantum, and all those arrays.
+priv fn sound_lists(mut rt: js.Runtime, widths: [u32]) -> (js.Value, Vec<js.Value>) fails { js.Throw } {
+    let all: Vec<js.Value> = []
+    let ports: Vec<js.Value> = []
+    for w in widths {
+        let list: Vec<js.Value> = []
+        for _ in 0..w {
+            let v = rt.new_float32_array(128)?
+            list.push(v)
+            all.push(v)
+        }
+        ports.push(web.bind.array(mut rt, move list, true))
+    }
+    (web.bind.array(mut rt, move ports, true), move all)
+}

@@ -117,7 +117,7 @@ See `tools/idl/test/sample.blood` for more signatures.
 
 Pages test for these and then rely on them, so they stay away until they work:
 WebGPU, WebRTC, WebTransport, MediaSource, WebCodecs, XR, USB, Bluetooth, file
-pickers, push, view transitions, AudioContext. Also `Highlight` and
+pickers, push, view transitions. Also `Highlight` and
 `CSS.highlights`: the registry is easy, but `::highlight()` isn't painted, and
 editors and search boxes that find it no longer mark anything themselves.
 

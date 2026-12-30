@@ -1,0 +1,109 @@
+/// Flashwright: the sound of `<audio>` and `<video>` in a context. The element's clock is arithmetic and so is the
+/// context's, so sound is fetched from the decoder for the stretch that is looked at, and somewhat more.
+namespace web
+
+/// Seconds fetched ahead of what is asked for.
+priv const FEED_AHEAD: f64 = 0.5
+/// How long the page may wait for the decoder. What comes later is heard later.
+priv const FEED_PATIENCE: u64 = 60_000_000
+
+priv struct MediaFeed {
+    /// The answer that is on its way.
+    token: u32 = 0
+    /// The element's time of the sample after the last one that is here.
+    at: f64 = 0.0
+    over: bool = false
+}
+
+priv fn element_source(mut rt: js.Runtime, c: Handle, n: base.NodeId, start: str) -> Handle fails { js.Throw } {
+    let i = media_ix(mut rt.host, n)
+    if rt.host.html_api.media[i].tap is .Some(_) { fail dom_error(mut rt, "InvalidStateError", "$start HTMLMediaElement already connected previously to a different MediaElementSourceNode.") }
+    let h = add_node(mut rt, c, CLS_MEDIA_ELEMENT_AUDIO_SOURCE_NODE, audio.Node { kind: .Feed, feed: [audio.Feed {}] })
+    let v = wrap_node(mut rt, n)
+    rt.host.slots.audio_node.at[h.ix].data = v
+    let node = rt.host.slots.audio_node.at[h.ix].node
+    rt.host.html_api.media[i].tap = .Some((c.ix, node))
+    rt.host.slots.base_audio_context.at[c.ix].elements.push((node, i))
+    h
+}
+pub fn AudioContext_create_media_element_source(mut rt: js.Runtime, this: Handle, n: base.NodeId) -> Handle fails { js.Throw } {
+    element_source(mut rt, this, n, "Failed to execute 'createMediaElementSource' on 'AudioContext':")?
+}
+pub fn MediaElementAudioSourceNode_new(mut rt: js.Runtime, c: Handle, o: MediaElementAudioSourceOptions) -> Handle fails { js.Throw } {
+    element_source(mut rt, c, o.media_element, "Failed to construct 'MediaElementAudioSourceNode':")?
+}
+pub fn MediaElementAudioSourceNode_media_element(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.audio_node.at[this.ix].data }
+
+/// Bring the sound of element `i` into node `n` up to frame `to`, which is now.
+priv fn feed_element(mut rt: js.Runtime, c: Handle, n: u32, i: u32, to: u64) {
+    if !(rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].kind is .Feed) { return }
+    let m: view HtmlMedia = rt.host.html_api.media[i]
+    let plays = m.since != 0 && m.sound && m.file.wire != 0
+    if !plays || media_tainted(mut rt, i) {
+        feed_clear(mut rt.host, c, n, rt.host.slots.base_audio_context.at[c.ix].graph.frame)
+        return
+    }
+    let speed = std.f64.max(rt.host.html_api.media[i].rate, 0.0625)
+    let hz = rt.host.slots.base_audio_context.at[c.ix].graph.rate
+    let gain = if rt.host.html_api.media[i].muted { 0.0 } else { rt.host.html_api.media[i].volume }
+    rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].feed[0].gain = gain.to_f32()
+    let time = media_time(rt.host, i)
+    let end = feed_end(rt.host, c, n)
+    let due = time - (to.to_f64() - end.to_f64()) / hz * speed
+    let have = !rt.host.slots.base_audio_context.at[c.ix].graph.nodes[n].feed[0].left.is_empty()
+    if !have || (rt.host.html_api.media[i].fed.at - due).abs() > 0.1 {
+        // It has begun, or jumped.
+        let ran = rt.host.page_now().saturating_sub(rt.host.html_api.media[i].ran).to_f64() / 1.0e9
+        let since = (std.f64.min(ran, time / speed) * hz).to_u64()
+        let first = std.num.max(rt.host.slots.base_audio_context.at[c.ix].graph.frame, to - std.num.min(to, since))
+        feed_clear(mut rt.host, c, n, first)
+        rt.host.html_api.media[i].fed = MediaFeed { at: std.f64.max(0.0, time - (to - first).to_f64() / hz * speed) }
+    }
+    if rt.host.html_api.media[i].fed.over { return }
+    let left = feed_end(rt.host, c, n).to_f64() - to.to_f64()
+    if left > FEED_AHEAD / 2.0 * hz { return }
+    if rt.host.html_api.media[i].fed.token == 0 {
+        let token = wire_token(mut rt.host)
+        rt.host.html_api.media[i].fed.token = token
+        let b = wire_begin(TO_PCM, rt.host.html_api.media[i].file.wire)
+        b.push_u32_le(token)
+        wire_f64(mut b, rt.host.html_api.media[i].fed.at)
+        b.push_u32_le((FEED_AHEAD * hz - left).to_u32())
+        b.push_u32_le((hz / speed).to_u32())
+        wire_send(mut rt.host, move b)
+    }
+    if left >= 0.0 { return }
+    let wire = rt.host.html_api.media[i].file.wire
+    let token = rt.host.html_api.media[i].fed.token
+    let .Some(bytes) = wire_wait(mut rt.host, wire, token, now() + FEED_PATIENCE) else { return }
+    if bytes[0] != FROM_PCM { rt.host.html_api.media[i].fed.over = true; return }
+    let w = WireIn { bytes: move bytes, at: 9 }
+    feed_came(mut rt.host, i, mut w)
+}
+priv fn feed_end(h: Host, c: Handle, n: u32) -> u64 {
+    let f: view audio.Feed = h.slots.base_audio_context.at[c.ix].graph.nodes[n].feed[0]
+    f.first + f.left.len()
+}
+priv fn feed_clear(mut h: Host, c: Handle, n: u32, first: u64) {
+    h.slots.base_audio_context.at[c.ix].graph.nodes[n].feed[0].left.clear()
+    h.slots.base_audio_context.at[c.ix].graph.nodes[n].feed[0].right.clear()
+    h.slots.base_audio_context.at[c.ix].graph.nodes[n].feed[0].first = first
+}
+/// Sound from the decoder, from the rate on.
+priv fn feed_came(mut h: Host, i: u32, mut w: WireIn) {
+    h.html_api.media[i].fed.token = 0
+    let rate = w.u32()
+    let channels = w.u32().to_u64()
+    let frames = w.u32().to_u64()
+    h.html_api.media[i].fed.over = w.u8() != 0
+    let .Some(tap) = h.html_api.media[i].tap else { return }
+    let c = Handle { ix: tap.0 }
+    if rate == 0 || channels == 0 || w.at + frames * channels * 4 > w.bytes.len() { return }
+    h.html_api.media[i].fed.at += frames.to_f64() / rate.to_f64()
+    h.slots.base_audio_context.at[c.ix].graph.nodes[tap.1].feed[0].channels = std.num.min(channels, 2).to_u32()
+    for k in 0..frames {
+        let at = w.at + k * channels * 4
+        h.slots.base_audio_context.at[c.ix].graph.nodes[tap.1].feed[0].left.push(std.f32.from_bits(std.bytes.load_u32_le(w.bytes, at)))
+        if channels > 1 { h.slots.base_audio_context.at[c.ix].graph.nodes[tap.1].feed[0].right.push(std.f32.from_bits(std.bytes.load_u32_le(w.bytes, at + 4))) }
+    }
+}

@@ -1,0 +1,566 @@
+/// Flashwright: Web Audio. `pkg/audio` works out the sound, on the page's thread and only when something can tell: a
+/// context plays to nobody, so its clock is arithmetic and its nodes stand still until an analyser is read, a script node or a
+/// stream has to be fed, or a source ends.
+namespace web
+
+priv const NO_OWNER: Handle = Handle { ix: NO_SLOT }
+/// In the handle of a `.Media` callback: it is for a context, and it is its clock.
+priv const AUDIO_CALL: u32 = 0x4000_0000
+priv const AUDIO_TICK: u32 = 0x2000_0000
+priv const FLOAT_MAX: f64 = 3.4028234663852886e38
+/// After a longer silence only this much of the past is worked out, in seconds.
+priv const AUDIO_PAST: f64 = 1.0
+/// How long an offline context may hold up the page at a time.
+priv const AUDIO_SLICE: u64 = 8_000_000
+
+priv enum AudioTask { Settle(js.Root), Fail { root: js.Root, name: str, message: str }, Turn { state: AudioContextState, root: js.Root }, Event(str), Ended(js.Root)
+    /// The script of a worklet node threw.
+    Broken { root: js.Root, message: str, file: str, line: u32, column: u32 }
+}
+
+pub struct BaseAudioContext {
+    pub graph: audio.Graph = audio.Graph { rate: 48000.0 }
+    pub offline: bool = false
+    pub state: AudioContextState = .Suspended
+    pub channels: u32 = 2
+    pub length: u32 = 0
+    pub sink: js.Value = js.EMPTY_STRING
+    /// The page's time at which frame `base` was current; 0 when the clock stands.
+    priv since: u64 = 0
+    priv base: u64 = 0
+    /// For each node of the graph the slot of its object.
+    priv slots: Vec<u32> = []
+    /// Objects that live on for what they do: playing sources, nodes that are scripts.
+    priv busy: Vec<(u32, js.Value)> = []
+    priv root: Option<js.Root> = .None
+    priv destination: js.Value = js.NULL
+    priv listener: js.Value = js.NULL
+    priv worklet: js.Value = js.NULL
+    /// Of its worklet: the realm, the classes registered there, and the port for the one being made.
+    priv scope: Option<u32> = .None
+    priv names: Vec<WorkletClass> = []
+    priv making: js.Value = js.NULL
+    /// Nodes that play an element, and which.
+    priv elements: Vec<(u32, u32)> = []
+    priv tasks: Vec<AudioTask> = []
+    priv alarm: u64 = 0
+    priv rendering: bool = false
+    /// Something is read that needs the past, like a compressor's reduction.
+    priv watched: bool = false
+    priv made: u32 = 0
+    /// Offline: where it stops for whom, and what it has made.
+    priv pauses: Vec<(u64, js.Root)> = []
+    priv begun: bool = false
+    priv done: Option<js.Root> = .None
+    priv sound: js.Value = js.NULL
+}
+pub fn BaseAudioContext.trace(c: BaseAudioContext, mut m: Trace) {
+    m.value(c.sink)
+    m.value(c.destination)
+    m.value(c.listener)
+    m.value(c.worklet)
+    m.value(c.sound)
+    for b in c.busy { m.value(b.1) }
+    m.value(c.making)
+    for n in c.names { m.value(n.make) }
+}
+
+priv fn audio_block(rate: f64) -> u64 { std.num.max((2048.0 * rate / 48000.0 / 128.0).to_u64(), 1) * 128 }
+
+/// The frame a context is at now. It goes in steps, like a sound card that asks for a block at a time.
+priv fn audio_now(h: Host, c: Handle) -> u64 {
+    let x: view BaseAudioContext = h.slots.base_audio_context.at[c.ix]
+    if x.offline { return x.graph.frame }
+    if x.since == 0 { return x.base }
+    let block = audio_block(x.graph.rate)
+    let frames = (h.page_now().saturating_sub(x.since).to_f64() / 1.0e9 * x.graph.rate).to_u64()
+    x.base + frames / block * block
+}
+priv fn audio_time(h: Host, c: Handle) -> f64 { audio_now(h, c).to_f64() / h.slots.base_audio_context.at[c.ix].graph.rate }
+
+/// Whether nodes that are scripts take part: those work at their own times, not in the middle of another script.
+priv fn audio_scripted(h: Host, c: Handle) -> bool { h.slots.base_audio_context.at[c.ix].graph.nodes.any({ n => n.used && n.kind is .Script | .Worklet }) }
+priv fn audio_observed(h: Host, c: Handle) -> bool {
+    h.slots.base_audio_context.at[c.ix].watched || h.slots.base_audio_context.at[c.ix].graph.nodes.any({ n => n.used && n.kind is .Analyser | .Tap })
+}
+
+/// Bring the graph up to now, before it is changed or looked at.
+priv fn audio_touch(mut rt: js.Runtime, c: Handle) {
+    let x: view BaseAudioContext = rt.host.slots.base_audio_context.at[c.ix]
+    if x.offline || x.rendering { return }
+    let to = audio_now(rt.host, c)
+    if x.graph.frame >= to || audio_scripted(rt.host, c) { return }
+    audio_go(mut rt, c, to)
+}
+priv fn audio_go(mut rt: js.Runtime, c: Handle, to: u64) {
+    if audio_observed(rt.host, c) || audio_scripted(rt.host, c) {
+        let from = rt.host.slots.base_audio_context.at[c.ix].graph.frame
+        let past = (AUDIO_PAST * rt.host.slots.base_audio_context.at[c.ix].graph.rate / 128.0).to_u64() * 128
+        if to - from > past { rt.host.slots.base_audio_context.at[c.ix].graph.skip(to - past) }
+        for e in rt.host.slots.base_audio_context.at[c.ix].elements.clone() { feed_element(mut rt, c, e.0, e.1, to) }
+        rt.host.slots.base_audio_context.at[c.ix].rendering = true
+        while rt.host.slots.base_audio_context.at[c.ix].graph.frame < to { audio_quantum(mut rt, c) }
+        rt.host.slots.base_audio_context.at[c.ix].rendering = false
+    } else { rt.host.slots.base_audio_context.at[c.ix].graph.skip(to) }
+    audio_ended(mut rt, c)
+}
+priv fn audio_quantum(mut rt: js.Runtime, c: Handle) {
+    loop {
+        match rt.host.slots.base_audio_context.at[c.ix].graph.step() {
+            .Done => return
+            .Samples(n) => audio_samples(mut rt, c, n)
+            .Script(n) => audio_script(mut rt, c, n)
+            .Worklet(n) => audio_process(mut rt, c, n)
+        }
+    }
+}
+/// Buffers are read where the page keeps them, so what it writes there later is heard.
+priv fn audio_samples(mut rt: js.Runtime, c: Handle, n: u32) {
+    let slot = rt.host.slots.base_audio_context.at[c.ix].slots[n]
+    if slot == NO_SLOT { return }
+    let buffer = value_handle(rt, rt.host.slots.audio_node.at[slot].data)
+    if buffer.ix >= rt.host.slots.audio_buffer.at.len() { return }
+    for ch in 0..rt.host.slots.audio_buffer.at[buffer.ix].views.len() {
+        let v = rt.host.slots.audio_buffer.at[buffer.ix].views[ch]
+        if rt.buffer_span(v) is .Some(s) { rt.host.slots.base_audio_context.at[c.ix].graph.play(n, ch.to_u32(), rt.buffers[s.0][s.1..s.1 + s.2]) }
+    }
+}
+
+/// Tell the sources that ended, as tasks.
+priv fn audio_ended(mut rt: js.Runtime, c: Handle) {
+    let over = std.mem.take(mut rt.host.slots.base_audio_context.at[c.ix].graph.over)
+    for n in over {
+        let .Some(k) = rt.host.slots.base_audio_context.at[c.ix].busy.find_index({ b => b.0 == n }) else { continue }
+        let v = rt.host.slots.base_audio_context.at[c.ix].busy[k].1
+        let root = rt.root(v)
+        rt.host.slots.base_audio_context.at[c.ix].busy.retain { b => b.0 != n }
+        audio_task(mut rt.host, c, .Ended(root))
+    }
+}
+
+priv fn audio_task(mut h: Host, c: Handle, move task: AudioTask) {
+    h.slots.base_audio_context.at[c.ix].tasks.push(move task)
+    h.schedule(.Media, c.ix | AUDIO_CALL, 0, false)
+}
+
+/// Keep a node's object, and with it the context, for as long as it does something.
+priv fn audio_hold(mut rt: js.Runtime, c: Handle, n: u32, v: js.Value) {
+    if rt.host.slots.base_audio_context.at[c.ix].state is .Closed || rt.host.slots.base_audio_context.at[c.ix].busy.any({ b => b.0 == n }) { return }
+    rt.host.slots.base_audio_context.at[c.ix].busy.push((n, v))
+}
+
+/// Set the clock for when something is due next.
+priv fn audio_plan(mut rt: js.Runtime, c: Handle) {
+    let x: view BaseAudioContext = rt.host.slots.base_audio_context.at[c.ix]
+    if x.offline { return }
+    let at: u64 = 0
+    if x.since != 0 && !x.busy.is_empty() {
+        let block = audio_block(x.graph.rate)
+        let due: Option<u64> = if audio_scripted(rt.host, c) { .Some(audio_now(rt.host, c) + block) } else { x.graph.ends() }
+        if due is .Some(f) {
+            let blocks = (f.saturating_sub(x.base) + block - 1) / block
+            at = x.since + ((blocks * block).to_f64() / x.graph.rate * 1.0e9).to_u64() + 50_000
+        }
+    }
+    let keep = !x.busy.is_empty() && !(x.state is .Closed)
+    if keep && x.root is .None {
+        let v = wrap_base_audio_context(mut rt, c)
+        rt.host.slots.base_audio_context.at[c.ix].root = .Some(rt.root(v))
+    } else if !keep && x.root is .Some(r) {
+        rt.unroot(r)
+        rt.host.slots.base_audio_context.at[c.ix].root = .None
+    }
+    if at == rt.host.slots.base_audio_context.at[c.ix].alarm { return }
+    rt.host.slots.base_audio_context.at[c.ix].alarm = at
+    let handle = c.ix | AUDIO_CALL | AUDIO_TICK
+    rt.host.cancel_callback(.Media, handle)
+    if at == 0 { return }
+    let doc = rt.host.at
+    rt.host.scheduler.alarms.push(Alarm { doc, kind: .Media, handle, at, interval: 0 })
+}
+
+priv fn audio_due(mut rt: js.Runtime, handle: u32) {
+    let c = Handle { ix: handle & 0x1fff_ffff }
+    if c.ix >= rt.host.slots.base_audio_context.at.len() { return }
+    if handle & AUDIO_TICK != 0 {
+        rt.host.slots.base_audio_context.at[c.ix].alarm = 0
+        let to = audio_now(rt.host, c)
+        if to > rt.host.slots.base_audio_context.at[c.ix].graph.frame { audio_go(mut rt, c, to) }
+        audio_plan(mut rt, c)
+        return
+    }
+    if rt.host.slots.base_audio_context.at[c.ix].tasks.is_empty() { offline_go(mut rt, c); return }
+    let task = rt.host.slots.base_audio_context.at[c.ix].tasks.remove(0) catch { NotFound {} => return }
+    let target = Ref { cls: rt.host.slots.base_audio_context.cls[c.ix], ix: c.ix }
+    match move task {
+        .Settle(root) => audio_settle(mut rt, root)
+        .Fail { root, name, message } => {
+            let p = rt.rooted(root)
+            rt.unroot(root)
+            let e = dom_error(mut rt, name, message)
+            rt.reject(p, e.v)
+        }
+        .Turn { state, root } => { audio_turn(mut rt, c, state); audio_settle(mut rt, root) }
+        .Event(name) => { let _ = fire_event(mut rt, target, name, false, false, false) }
+        .Broken { root, message, file, line, column } => {
+            let v = rt.rooted(root)
+            rt.unroot(root)
+            let e = ErrorEvent_new(mut rt, "processorerror", ErrorEventInit { message, filename: file, lineno: line, colno: column, error: js.NULL })
+            let _ = dispatch_event(mut rt, unwrap(rt, v), e, true)
+        }
+        .Ended(root) => {
+            let v = rt.rooted(root)
+            rt.unroot(root)
+            let _ = fire_event(mut rt, unwrap(rt, v), "ended", false, false, false)
+        }
+    }
+}
+priv fn audio_settle(mut rt: js.Runtime, root: js.Root) {
+    let p = rt.rooted(root)
+    rt.unroot(root)
+    rt.resolve(p, js.UNDEFINED)
+}
+
+priv fn audio_turn(mut rt: js.Runtime, c: Handle, state: AudioContextState) {
+    if rt.host.slots.base_audio_context.at[c.ix].state is .Closed || rt.host.slots.base_audio_context.at[c.ix].state == state { return }
+    audio_touch(mut rt, c)
+    let now = audio_now(rt.host, c)
+    let clock = rt.host.page_now()
+    rt.host.slots.base_audio_context.at[c.ix].base = now
+    rt.host.slots.base_audio_context.at[c.ix].since = if state is .Running && !rt.host.slots.base_audio_context.at[c.ix].offline { clock } else { 0 }
+    rt.host.slots.base_audio_context.at[c.ix].state = state
+    if state is .Closed { rt.host.slots.base_audio_context.at[c.ix].busy.clear() }
+    audio_task(mut rt.host, c, .Event("statechange"))
+    audio_plan(mut rt, c)
+}
+
+// ---- Contexts
+
+priv fn new_context(mut rt: js.Runtime, move x: BaseAudioContext, cls: u16) -> Handle {
+    let count = x.channels
+    let c = rt.host.slots.base_audio_context.add(move x, cls)
+    let v = wrap_base_audio_context(mut rt, c)
+    let root = rt.root(v)
+    let d = add_node(mut rt, c, CLS_AUDIO_DESTINATION_NODE, audio.Node { kind: .Destination, count, mode: .Explicit, inputs: [[]], outputs: 0 })
+    let destination = wrap_audio_node(mut rt, d)
+    rt.host.slots.base_audio_context.at[c.ix].destination = destination
+    rt.unroot(root)
+    c
+}
+priv fn check_rate(mut rt: js.Runtime, rate: f64, what: str) fails { js.Throw } {
+    if rate < 3000.0 || rate > 768000.0 { fail dom_error(mut rt, "NotSupportedError", "$what (${js.num.to_text(rate)}) is outside the range [3000, 768000].") }
+}
+
+pub fn AudioContext_new(mut rt: js.Runtime, opts: AudioContextOptions) -> Handle fails { js.Throw } {
+    let rate = (opts.sample_rate ?? 48000.0).to_f64()
+    check_rate(mut rt, rate, "Failed to construct 'AudioContext': The hardware sample rate provided")?
+    let since = rt.host.page_now()
+    let c = new_context(mut rt, BaseAudioContext { graph: audio.Graph { rate }, state: .Running, since }, CLS_AUDIO_CONTEXT)
+    if !opts.sink_id.is_undefined() { rt.host.slots.base_audio_context.at[c.ix].sink = opts.sink_id }
+    audio_task(mut rt.host, c, .Event("statechange"))
+    c
+}
+pub fn AudioContext_base_latency(rt: js.Runtime, this: Handle) -> f64 {
+    let rate = rt.host.slots.base_audio_context.at[this.ix].graph.rate
+    audio_block(rate).to_f64() / rate
+}
+pub fn AudioContext_output_latency() -> f64 { 0.0 }
+pub fn AudioContext_sink_id(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.base_audio_context.at[this.ix].sink }
+pub fn AudioContext_set_sink_id(mut rt: js.Runtime, this: Handle, id: js.Value) -> js.Value {
+    let p = rt.new_promise()
+    let root = rt.root(p)
+    let text = if id.is_string() { rt.to_utf8(id) } else { "" }
+    if !text.is_empty() && text != "default" {
+        audio_task(mut rt.host, this, .Fail { root, name: "NotFoundError", message: "Failed to execute 'setSinkId' on 'AudioContext': failed to access the given device" })
+        return p
+    }
+    rt.host.slots.base_audio_context.at[this.ix].sink = id
+    audio_task(mut rt.host, this, .Settle(root))
+    audio_task(mut rt.host, this, .Event("sinkchange"))
+    p
+}
+pub fn AudioContext_get_output_timestamp(mut rt: js.Runtime, this: Handle) -> AudioTimestamp {
+    AudioTimestamp { context_time: .Some(audio_time(rt.host, this)), performance_time: .Some(Performance_now(rt)) }
+}
+priv fn context_turn(mut rt: js.Runtime, this: Handle, state: AudioContextState, what: str) -> js.Value {
+    let p = rt.new_promise()
+    if rt.host.slots.base_audio_context.at[this.ix].state is .Closed {
+        let e = dom_error(mut rt, "InvalidStateError", "Cannot $what a closed AudioContext.")
+        rt.reject(p, e.v)
+        return p
+    }
+    let root = rt.root(p)
+    audio_task(mut rt.host, this, .Turn { state, root })
+    p
+}
+pub fn AudioContext_resume(mut rt: js.Runtime, this: Handle) -> js.Value { context_turn(mut rt, this, .Running, "resume") }
+pub fn AudioContext_suspend(mut rt: js.Runtime, this: Handle) -> js.Value { context_turn(mut rt, this, .Suspended, "suspend") }
+pub fn AudioContext_close(mut rt: js.Runtime, this: Handle) -> js.Value { context_turn(mut rt, this, .Closed, "close") }
+
+pub fn BaseAudioContext_destination(rt: js.Runtime, this: Handle) -> Handle { value_handle(rt, rt.host.slots.base_audio_context.at[this.ix].destination) }
+pub fn BaseAudioContext_sample_rate(rt: js.Runtime, this: Handle) -> f64 { rt.host.slots.base_audio_context.at[this.ix].graph.rate }
+pub fn BaseAudioContext_current_time(rt: js.Runtime, this: Handle) -> f64 { audio_time(rt.host, this) }
+pub fn BaseAudioContext_state(rt: js.Runtime, this: Handle) -> AudioContextState { rt.host.slots.base_audio_context.at[this.ix].state }
+pub fn BaseAudioContext_render_quantum_size() -> u32 { 128 }
+
+// ---- Offline contexts
+
+pub fn OfflineAudioContext_new_2(mut rt: js.Runtime, channels: u32, length: u32, hz: f32) -> Handle fails { js.Throw } {
+    let start = "Failed to construct 'OfflineAudioContext': The"
+    let rate = hz.to_f64()
+    if channels == 0 || channels > 32 { fail dom_error(mut rt, "NotSupportedError", "$start number of channels provided ($channels) is outside the range [1, 32].") }
+    if length == 0 { fail dom_error(mut rt, "NotSupportedError", "$start number of frames provided (0) is less than the minimum bound (1).") }
+    check_rate(mut rt, rate, "$start sampleRate provided")?
+    new_context(mut rt, BaseAudioContext { graph: audio.Graph { rate }, offline: true, channels, length }, CLS_OFFLINE_AUDIO_CONTEXT)
+}
+pub fn OfflineAudioContext_new(mut rt: js.Runtime, opts: OfflineAudioContextOptions) -> Handle fails { js.Throw } {
+    OfflineAudioContext_new_2(mut rt, opts.number_of_channels, opts.length, opts.sample_rate)?
+}
+pub fn OfflineAudioContext_length(rt: js.Runtime, this: Handle) -> u32 { rt.host.slots.base_audio_context.at[this.ix].length }
+pub fn OfflineAudioContext_start_rendering(mut rt: js.Runtime, this: Handle) -> js.Value fails { js.Throw } {
+    let p = rt.new_promise()
+    let root = rt.root(p)
+    let x: view BaseAudioContext = rt.host.slots.base_audio_context.at[this.ix]
+    if x.begun {
+        let how = if x.state is .Closed { "in a stopped state." } else { "more than once" }
+        let message = if x.state is .Closed { "Failed to execute 'startRendering' on 'OfflineAudioContext': cannot call startRendering on an OfflineAudioContext $how" }
+            else { "Failed to execute 'startRendering' on 'OfflineAudioContext': cannot call startRendering $how" }
+        rt.unroot(root)
+        let e = dom_error(mut rt, "InvalidStateError", message)
+        rt.reject(p, e.v)
+        return p
+    }
+    let (channels, length, rate) = (x.channels, x.length, x.graph.rate)
+    let sound = new_sound(mut rt, channels, length, rate) catch { js.Throw { v } => { rt.unroot(root); fail js.Throw { v } } }
+    let v = wrap_audio_buffer(mut rt, sound)
+    rt.host.slots.base_audio_context.at[this.ix].sound = v
+    rt.host.slots.base_audio_context.at[this.ix].begun = true
+    rt.host.slots.base_audio_context.at[this.ix].done = .Some(root)
+    let me = wrap_base_audio_context(mut rt, this)
+    rt.host.slots.base_audio_context.at[this.ix].root = .Some(rt.root(me))
+    audio_turn(mut rt, this, .Running)
+    rt.host.schedule(.Media, this.ix | AUDIO_CALL, 0, false)
+    p
+}
+pub fn OfflineAudioContext_suspend(mut rt: js.Runtime, this: Handle, time: f64) -> js.Value {
+    let p = rt.new_promise()
+    let x: view BaseAudioContext = rt.host.slots.base_audio_context.at[this.ix]
+    let start = "Failed to execute 'suspend' on 'OfflineAudioContext':"
+    let frame = if time < 0.0 { 0 } else { audio.frame_of(time, x.graph.rate).div_ceil(128) * 128 }
+    let total = x.length.to_f64() / x.graph.rate
+    let wrong = if time < 0.0 { "$start negative suspend time (${js.num.to_text(time)}) is not allowed" }
+        else if time >= total { "$start cannot schedule a suspend at ${js.num.to_text(time)} seconds because it is greater than or equal to the total render duration of ${x.length} frames (${js.num.to_text(total)} seconds)" }
+        else if frame < x.graph.frame || x.state is .Closed { "$start cannot schedule a suspend at frame $frame (${js.num.to_text(time)} seconds) because it is earlier than the current frame of ${x.graph.frame} (${js.num.to_text(x.graph.frame.to_f64() / x.graph.rate)} seconds)" }
+        else if x.pauses.any({ s => s.0 == frame }) { "$start cannot schedule more than one suspend at frame $frame (${js.num.to_text(time)} seconds)" }
+        else { "" }
+    if !wrong.is_empty() {
+        let e = dom_error(mut rt, "InvalidStateError", wrong)
+        rt.reject(p, e.v)
+        return p
+    }
+    let root = rt.root(p)
+    rt.host.slots.base_audio_context.at[this.ix].pauses.push((frame, root))
+    p
+}
+pub fn OfflineAudioContext_resume(mut rt: js.Runtime, this: Handle) -> js.Value {
+    let p = rt.new_promise()
+    let x: view BaseAudioContext = rt.host.slots.base_audio_context.at[this.ix]
+    if !x.begun || x.state is .Closed {
+        let how = if x.begun { "a closed offline context" } else { "an offline context that has not started" }
+        let e = dom_error(mut rt, "InvalidStateError", "Failed to execute 'resume' on 'OfflineAudioContext': cannot resume $how")
+        rt.reject(p, e.v)
+        return p
+    }
+    if x.state is .Suspended {
+        audio_turn(mut rt, this, .Running)
+        rt.host.schedule(.Media, this.ix | AUDIO_CALL, 0, false)
+    }
+    rt.resolve(p, js.UNDEFINED)
+    p
+}
+
+/// Work on an offline context for a while.
+priv fn offline_go(mut rt: js.Runtime, c: Handle) {
+    if !rt.host.slots.base_audio_context.at[c.ix].begun || !(rt.host.slots.base_audio_context.at[c.ix].state is .Running) { return }
+    let sound = value_handle(rt, rt.host.slots.base_audio_context.at[c.ix].sound)
+    let length = rt.host.slots.base_audio_context.at[c.ix].length.to_u64()
+    let stop = now() + AUDIO_SLICE
+    loop {
+        let at = rt.host.slots.base_audio_context.at[c.ix].graph.frame
+        if at >= length { break }
+        if rt.host.slots.base_audio_context.at[c.ix].pauses.find_index({ s => s.0 == at }) is .Some(k) {
+            let root = rt.host.slots.base_audio_context.at[c.ix].pauses[k].1
+            rt.host.slots.base_audio_context.at[c.ix].pauses.retain { s => s.0 != at }
+            audio_turn(mut rt, c, .Suspended)
+            audio_settle(mut rt, root)
+            return
+        }
+        if now() >= stop { rt.host.schedule(.Media, c.ix | AUDIO_CALL, 0, false); return }
+        rt.host.slots.base_audio_context.at[c.ix].rendering = true
+        audio_quantum(mut rt, c)
+        rt.host.slots.base_audio_context.at[c.ix].rendering = false
+        audio_ended(mut rt, c)
+        for ch in 0..rt.host.slots.audio_buffer.at[sound.ix].views.len() {
+            let .Some(s) = rt.buffer_span(rt.host.slots.audio_buffer.at[sound.ix].views[ch]) else { continue }
+            let from: view audio.Bus = rt.host.slots.base_audio_context.at[c.ix].graph.nodes[0].inp[0]
+            if from.silent { continue }
+            for i in 0..std.num.min(128, length - at) { write_float(mut rt.buffers[s.0], s.1 + (at + i) * 4, from.px[ch * 128 + i]) }
+        }
+    }
+    audio_turn(mut rt, c, .Closed)
+    let e = new_event(mut rt, CLS_OFFLINE_AUDIO_COMPLETION_EVENT, "complete", EventInit {})
+    let v = rt.host.slots.base_audio_context.at[c.ix].sound
+    event_field(mut rt, e, "renderedBuffer", v)
+    let _ = dispatch_event(mut rt, Ref { cls: CLS_OFFLINE_AUDIO_CONTEXT, ix: c.ix }, e, true)
+    if rt.host.slots.base_audio_context.at[c.ix].done is .Some(root) {
+        let p = rt.rooted(root)
+        rt.unroot(root)
+        rt.host.slots.base_audio_context.at[c.ix].done = .None
+        rt.resolve(p, v)
+    }
+    if rt.host.slots.base_audio_context.at[c.ix].root is .Some(r) { rt.unroot(r); rt.host.slots.base_audio_context.at[c.ix].root = .None }
+}
+priv fn write_float(mut to: Vec<u8>, at: u64, v: f32) {
+    let b = v.to_bits()
+    for k in 0u64..4 { to[at + k] = (b >> (8 * k).to_u32()).to_u8() }
+}
+
+pub fn OfflineAudioCompletionEvent_new(mut rt: js.Runtime, name: str, init: OfflineAudioCompletionEventInit) -> Handle {
+    let h = new_event(mut rt, CLS_OFFLINE_AUDIO_COMPLETION_EVENT, name, init.base)
+    let v = wrap_audio_buffer(mut rt, init.rendered_buffer)
+    event_field(mut rt, h, "renderedBuffer", v)
+    h
+}
+pub fn OfflineAudioCompletionEvent_rendered_buffer(mut rt: js.Runtime, this: Handle) -> Handle { let v = field_or(mut rt, this, "renderedBuffer", js.NULL); value_handle(rt, v) }
+
+// ---- Buffers
+
+pub struct AudioBuffer {
+    pub length: u32 = 0
+    pub sample_rate: f64 = 0.0
+    pub views: Vec<js.Value> = []
+}
+pub fn AudioBuffer.trace(b: AudioBuffer, mut m: Trace) { for v in b.views { m.value(v) } }
+
+priv fn new_sound(mut rt: js.Runtime, channels: u32, length: u32, rate: f64) -> Handle fails { js.Throw } {
+    let h = add_audio_buffer(mut rt, AudioBuffer { length, sample_rate: rate })
+    let keep = wrap_audio_buffer(mut rt, h)
+    let root = rt.root(keep)
+    defer rt.unroot(root)
+    for _ in 0..channels {
+        let v = rt.new_float32_array(length)?
+        rt.host.slots.audio_buffer.at[h.ix].views.push(v)
+    }
+    h
+}
+priv fn check_sound(mut rt: js.Runtime, channels: u32, length: u32, rate: f64, start: str) fails { js.Throw } {
+    if channels == 0 || channels > 32 { fail dom_error(mut rt, "NotSupportedError", "$start The number of channels provided ($channels) is outside the range [1, 32].") }
+    if length == 0 { fail dom_error(mut rt, "NotSupportedError", "$start The number of frames provided (0) is less than or equal to the minimum bound (0).") }
+    check_rate(mut rt, rate, "$start The sample rate provided")?
+}
+pub fn AudioBuffer_new(mut rt: js.Runtime, opts: AudioBufferOptions) -> Handle fails { js.Throw } {
+    let rate = opts.sample_rate.to_f64()
+    check_sound(mut rt, opts.number_of_channels, opts.length, rate, "Failed to construct 'AudioBuffer':")?
+    new_sound(mut rt, opts.number_of_channels, opts.length, rate)?
+}
+pub fn BaseAudioContext_create_buffer(mut rt: js.Runtime, channels: u32, length: u32, hz: f32) -> Handle fails { js.Throw } {
+    let rate = hz.to_f64()
+    check_sound(mut rt, channels, length, rate, "Failed to execute 'createBuffer' on 'BaseAudioContext':")?
+    new_sound(mut rt, channels, length, rate)?
+}
+pub fn AudioBuffer_sample_rate(rt: js.Runtime, this: Handle) -> f64 { rt.host.slots.audio_buffer.at[this.ix].sample_rate }
+pub fn AudioBuffer_length(rt: js.Runtime, this: Handle) -> u32 { rt.host.slots.audio_buffer.at[this.ix].length }
+pub fn AudioBuffer_number_of_channels(rt: js.Runtime, this: Handle) -> u32 { rt.host.slots.audio_buffer.at[this.ix].views.len().to_u32() }
+pub fn AudioBuffer_duration(rt: js.Runtime, this: Handle) -> f64 { rt.host.slots.audio_buffer.at[this.ix].length.to_f64() / rt.host.slots.audio_buffer.at[this.ix].sample_rate }
+pub fn AudioBuffer_get_channel_data(mut rt: js.Runtime, this: Handle, channel: u32) -> js.Value fails { js.Throw } {
+    let n = rt.host.slots.audio_buffer.at[this.ix].views.len()
+    if channel.to_u64() >= n { fail dom_error(mut rt, "IndexSizeError", "Failed to execute 'getChannelData' on 'AudioBuffer': channel index ($channel) exceeds number of channels ($n)") }
+    rt.host.slots.audio_buffer.at[this.ix].views[channel]
+}
+priv fn sound_channel(mut rt: js.Runtime, this: Handle, channel: u32, what: str) -> js.Value fails { js.Throw } {
+    let n = rt.host.slots.audio_buffer.at[this.ix].views.len()
+    if channel.to_u64() >= n { fail dom_error(mut rt, "IndexSizeError", "Failed to execute '$what' on 'AudioBuffer': The channelNumber provided ($channel) is outside the range [0, ${n - 1}].") }
+    rt.host.slots.audio_buffer.at[this.ix].views[channel]
+}
+pub fn AudioBuffer_copy_from_channel(mut rt: js.Runtime, this: Handle, to: js.Value, channel: u32, offset: u32) fails { js.Throw } {
+    let from = sound_channel(mut rt, this, channel, "copyFromChannel")?
+    let n = rt.host.slots.audio_buffer.at[this.ix].length
+    if offset < n { rt.float32_samples(to, 0, from, offset, n - offset, false, 1.0)? }
+}
+pub fn AudioBuffer_copy_to_channel(mut rt: js.Runtime, this: Handle, from: js.Value, channel: u32, offset: u32) fails { js.Throw } {
+    let to = sound_channel(mut rt, this, channel, "copyToChannel")?
+    let n = rt.host.slots.audio_buffer.at[this.ix].length
+    if offset < n { rt.float32_samples(to, offset, from, 0, n - offset, false, 1.0)? }
+}
+
+/// The samples of a buffer, as they are now.
+priv fn sound_copy(rt: js.Runtime, b: Handle) -> Vec<Vec<f32>> {
+    let out: Vec<Vec<f32>> = []
+    for v in rt.host.slots.audio_buffer.at[b.ix].views { out.push(floats_of(rt, v)) }
+    out
+}
+priv fn floats_of(rt: js.Runtime, v: js.Value) -> Vec<f32> {
+    let .Some(s) = rt.buffer_span(v) else { return [] }
+    let out: Vec<f32> = Vec.with_capacity(s.2 / 4)
+    for i in 0..s.2 / 4 { out.push(std.f32.from_bits(std.bytes.load_u32_le(rt.buffers[s.0], s.1 + i * 4))) }
+    out
+}
+priv fn floats_to(mut rt: js.Runtime, v: js.Value, from: [f32]) {
+    let .Some(s) = rt.buffer_span(v) else { return }
+    for i in 0..std.num.min(s.2 / 4, from.len()) { write_float(mut rt.buffers[s.0], s.1 + i * 4, from[i]) }
+}
+priv fn new_floats(mut rt: js.Runtime, from: [f32]) -> js.Value fails { js.Throw } {
+    let v = rt.new_float32_array(from.len().to_u32())?
+    floats_to(mut rt, v, from)
+    v
+}
+
+// ---- Decoding
+
+pub fn BaseAudioContext_decode_audio_data(mut rt: js.Runtime, this: Handle, data: js.Value, ok: js.Value, bad: js.Value) -> js.Value {
+    let p = rt.new_promise()
+    let .Some(s) = rt.buffer_span(data) else {
+        let e = dom_error(mut rt, "DataCloneError", "Failed to execute 'decodeAudioData' on 'BaseAudioContext': Cannot decode detached ArrayBuffer")
+        rt.reject(p, e.v)
+        if rt.is_callable(bad) { let _ = invoke_later(mut rt, bad, e.v) }
+        return p
+    }
+    let list = rt.new_array([p, ok, bad])
+    let root = rt.root(list)
+    let rate = rt.host.slots.base_audio_context.at[this.ix].graph.rate
+    let id = wire_new(mut rt.host, .Decode(root, rate))
+    let b = wire_begin(TO_DECODE, id)
+    b.push_u32_le(rate.to_u32())
+    b.push_bytes(rt.buffers[s.0][s.1..s.1 + s.2])
+    wire_send(mut rt.host, move b)
+    js.platform_detach(mut rt, data)
+    p
+}
+priv fn decoded(mut rt: js.Runtime, id: u32, root: js.Root, rate: f64, mut w: WireIn) {
+    rt.host.html_api.wire.owners.remove(id)
+    let list = rt.rooted(root)
+    defer rt.unroot(root)
+    let p = rt.get_str(list, "0") ?? js.UNDEFINED
+    let channels = w.u32()
+    let frames = w.u32()
+    if channels > 0 && frames > 0 && (try new_sound(mut rt, channels, frames, rate)) is .Ok(h) {
+        let v = wrap_audio_buffer(mut rt, h)
+        for c in 0..channels.to_u64() {
+            let s = rt.buffer_span(rt.host.slots.audio_buffer.at[h.ix].views[c]) ?? continue
+            let from = w.at + c * frames.to_u64() * 4
+            if from + s.2 <= w.bytes.len() { for i in 0..s.2 { rt.buffers[s.0][s.1 + i] = w.bytes[from + i] } }
+        }
+        rt.resolve(p, v)
+        let ok = rt.get_str(list, "1") ?? js.UNDEFINED
+        if rt.is_callable(ok) { let _ = invoke_later(mut rt, ok, v) }
+        return
+    }
+    let e = dom_error(mut rt, "EncodingError", "Unable to decode audio data")
+    rt.reject(p, e.v)
+    let bad = rt.get_str(list, "2") ?? js.UNDEFINED
+    if rt.is_callable(bad) { let _ = invoke_later(mut rt, bad, e.v) }
+}
+/// Call back; what it throws is the page's to hear about.
+priv fn invoke_later(mut rt: js.Runtime, f: js.Value, v: js.Value) {
+    let _ = rt.call(f, js.UNDEFINED, [v]) catch { js.Throw { v } => { report_script_error(mut rt, v, NO_SLOT); js.UNDEFINED } }
+}

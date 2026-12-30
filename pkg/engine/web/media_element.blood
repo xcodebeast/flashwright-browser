@@ -109,6 +109,11 @@ pub struct HtmlMedia {
     priv picture: Option<u32> = .None
     priv frame_calls: Vec<(u32, js.Root)> = []
     priv last_shown: f64 = 0.0 - 1.0
+    /// The context and the node its sound goes to instead of the speakers, and how far that has got: audio_element.blood.
+    priv tap: Option<(u32, u32)> = .None
+    priv fed: MediaFeed = MediaFeed {}
+    /// When the clock began to run.
+    priv ran: u64 = 0
     /// Seconds of video that have gone by, for the counters.
     priv gone: f64 = 0.0
 }
@@ -136,6 +141,7 @@ priv fn media_event(mut h: Host, i: u32, name: str) { media_task(mut h, i, .Even
 /// `.Media` callbacks: a queued task or the clock.
 priv fn media_due(mut rt: js.Runtime, handle: u32) {
     if handle & MEDIA_TICK != 0 { media_tick(mut rt, handle & 0x7fff_ffff); return }
+    if handle & AUDIO_CALL != 0 { audio_due(mut rt, handle); return }
     let i = handle
     if i >= rt.host.html_api.media.len() || rt.host.html_api.media[i].tasks.is_empty() { return }
     let (generation, task) = rt.host.html_api.media[i].tasks.remove(0) catch { NotFound {} => return }
@@ -204,7 +210,7 @@ priv fn media_stop(mut h: Host, i: u32) {
 priv fn media_clock(mut h: Host, i: u32) {
     let m: view HtmlMedia = h.html_api.media[i]
     let runs = !m.paused && !m.seeking && m.ready >= HAVE_FUTURE && m.error == 0 && !media_ended(h, i)
-    if !runs { media_stop(mut h, i) } else if m.since == 0 { h.html_api.media[i].since = h.page_now() }
+    if !runs { media_stop(mut h, i) } else if m.since == 0 { h.html_api.media[i].since = h.page_now(); h.html_api.media[i].ran = h.page_now() }
     h.cancel_callback(.Media, i | MEDIA_TICK)
     if !runs && !(h.html_api.media[i].frame_calls.len() > 0 && h.html_api.media[i].ready >= HAVE_CURRENT) { return }
     let wait: f64 = if runs { 0.25 } else { 0.0 }
@@ -291,7 +297,7 @@ priv fn media_load(mut h: Host, i: u32) {
     edit_media(mut h, i) { mut m =>
         m.network = EMPTY; m.ready = HAVE_NOTHING; m.seeking = false; m.time = 0.0; m.start_at = 0.0; m.duration = std.f64.NAN
         m.width = 0; m.height = 0; m.played = []; m.url = ""; m.rate = m.default_rate; m.autoplaying = true; m.heard_data = false
-        m.probe = 0; m.stills = []; m.asked = 0; m.last_shown = 0.0 - 1.0; m.gone = 0.0; m.deferred = false; m.sound = false; m.fps = 0.0
+        m.probe = 0; m.stills = []; m.asked = 0; m.last_shown = 0.0 - 1.0; m.gone = 0.0; m.deferred = false; m.sound = false; m.fps = 0.0; m.fed = MediaFeed {}
     }
     media_resized(mut h, i)
     media_begin(mut h, i)
@@ -608,6 +614,7 @@ priv fn element_message(mut h: Host, i: u32, op: u8, mut w: WireIn) {
         }
         FROM_PCM => {
             let token = w.u32()
+            if token == h.html_api.media[i].fed.token { feed_came(mut h, i, mut w); return }
             let rate = w.u32()
             let _ = w.u32()
             let frames = w.u32()
@@ -846,13 +853,17 @@ priv fn media_sizes(h: Host, mut out: Map<u32, layout.Replaced>) {
 priv fn media_bitmap(mut rt: js.Runtime, n: base.NodeId) -> Option<(raster.Bitmap, bool)> {
     let i = media_known(rt.host, n)?
     let k = media_still(mut rt.host, i, true)?
+    let tainted = media_tainted(mut rt, i)
+    .Some((rt.host.html_api.media[i].stills[k].bm.clone(), tainted))
+}
+/// Whether it comes from elsewhere without having been allowed to be read.
+priv fn media_tainted(mut rt: js.Runtime, i: u32) -> bool {
     let origin = WindowOrWorkerGlobalScope_origin(rt)
     let m: view HtmlMedia = rt.host.html_api.media[i]
     let url: view str = m.url
     let local = url.starts_with("data:") || url.starts_with("blob:")
     let same = (try std.url.parse(url)).ok() is .Some(u) && u.origin() == origin && origin != "null"
-    let tainted = m.file.opaque || !local && !same && !rt.host.doc.has_attr(n, base.atom.CROSSORIGIN)
-    .Some((m.stills[k].bm.clone(), tainted))
+    m.file.opaque || !local && !same && !rt.host.doc.has_attr(m.node, base.atom.CROSSORIGIN)
 }
 
 priv fn frames_gone(h: Host, i: u32) -> u32 {
@@ -885,7 +896,7 @@ priv fn media_show(mut rt: js.Runtime, i: u32) {
         let f = rt.rooted(c.1)
         rt.unroot(c.1)
         let arg = rt.rooted(kept)
-        if (try rt.call(f, js.UNDEFINED, [js.Value.num(t), arg])) is .Err(e) { report_exception(mut rt, e.v) }
+        if (try rt.call(f, js.UNDEFINED, [js.Value.num(t), arg])) is .Err(e) { report_script_error(mut rt, e.v, NO_SLOT) }
     }
     rt.unroot(kept)
 }
