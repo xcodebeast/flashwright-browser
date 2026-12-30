@@ -55,19 +55,82 @@ priv fn tool_scan(h:web.Host,args:std.json.Value,kind:str) -> Vec<base.NodeId> f
         if label != "" || text != "" {
             let name = ax_text(h,labels,n)
             if label != "" && name != label { continue }
-            if text != "" && !lower_ascii(name).contains(text) {
-                let k = d.at(n).first
-                let hit = false
-                while k.is_some() {
-                    if d.at(k).kind is .Text && lower_ascii(d.at(k).text).contains(text) { hit = true; break }
-                    k = d.at(k).next
-                }
-                if !hit { continue }
-            }
+            if text != "" && !lower_ascii(name).contains(text) && tool_own_text(d,n,text) == "" { continue }
         }
         out.push(n)
     }
     out
+}
+
+/// The first text directly in `n` that contains `text`, "" for none.
+priv fn tool_own_text(d:dom.Document,n:base.NodeId,text:str) -> str {
+    let k = d.at(n).first
+    while k.is_some() {
+        if d.at(k).kind is .Text && lower_ascii(d.at(k).text).contains(text) { return base.own(d.at(k).text) }
+        k = d.at(k).next
+    }
+    ""
+}
+
+/// Controls that the words inside of them belong to: a click on the words is a click on the control.
+priv fn tool_press(role:str) -> bool {
+    role is "button" | "link" | "checkbox" | "radio" | "switch" | "tab" | "option" | "menuitem" | "menuitemcheckbox" | "menuitemradio" | "DisclosureTriangle" | "DisclosureTriangleGrouped"
+}
+/// Controls that hold a value of their own.
+priv fn tool_field(role:str) -> bool {
+    role is "textbox" | "searchbox" | "combobox" | "listbox" | "spinbutton" | "slider" | "ColorWell" | "Date" | "DateTime" | "InputTime"
+}
+
+/// Words on the page can match more than once: by the span they are in, by the button around it that
+/// they name, by a label and by its field. Keep one element for the same words: the control, or else the
+/// innermost element. What matches by other words, or is a control of its own, stays.
+priv fn tool_merge(h:web.Host,mut found:Vec<base.NodeId>,text:str) {
+    // Each match looks at what it's in. More matches than this are not one control.
+    if found.len() < 2 || found.len() > 32 { return }
+    let d: view dom.Document = h.doc
+    let labels = ax_labels(h)
+    let roles: Vec<str> = []
+    let said: Vec<str> = []
+    for i in 0..found.len() {
+        roles.push(ax_role(h,labels,found[i]))
+        let words = lower_ascii(web.collapse(ax_text(h,labels,found[i])))
+        if !words.contains(text) { words = lower_ascii(web.collapse(tool_own_text(d,found[i],text))) }
+        said.push(words)
+    }
+    let gone: Set<u32> = Set.new()
+    for i in 0..found.len() {
+        let x = found[i]
+        // Until a control or a label is met, `x` is only words.
+        let loose = true
+        let at = x
+        for _i in 0..512 {
+            if at.is_none() || !(d.at(at).kind is .Element) { break }
+            for k in 0..found.len() {
+                if k == i || found[k] != at { continue }
+                // Something around `x` that matches by nothing but the words of `x`.
+                let same = if tool_press(roles[k]) { tool_press(roles[i]) && said[k] == said[i] } else {
+                    // A generic ancestor can still be a keyboard target. Leave that lookup ambiguous.
+                    !tool_field(roles[k]) && !tool_interactive(d,at,roles[k]) &&
+                        said[i] != "" && said[k].contains(said[i]) && tool_own_text(d,at,text) == ""
+                }
+                if same { let _ = gone.insert(at.ix) }
+            }
+            if loose {
+                let role = ax_role(h,labels,at)
+                if tool_press(role) || tool_field(role) || tool_interactive(d,at,role) {
+                    loose = false
+                    if at != x && tool_press(role) && found.contains(at) { let _ = gone.insert(x.ix) }
+                } else if labels.control.lookup(at.ix) is .Some(field) {
+                    loose = false
+                    for k in 0..found.len() {
+                        if found[k].ix == field && (tool_press(roles[k]) || tool_field(roles[k])) { let _ = gone.insert(x.ix) }
+                    }
+                }
+            }
+            at = ax_up(h,at)
+        }
+    }
+    found.retain { n => !gone.contains(n.ix) }
 }
 
 priv fn tool_ref(c:Cdp,mut p:web.Page,args:std.json.Value) -> NodeAt fails { DriverError } {
@@ -94,7 +157,10 @@ priv fn tool_nodes(c:Cdp,mut p:web.Page,args:std.json.Value,unique:bool) -> Vec<
         p.host.enter(doc)
         // Names are made of the words that have a box; a selector alone needs no layout.
         if j_str(args,"role") != "" || j_str(args,"name") != "" || j_str(args,"text") != "" { p.host.ensure_layout() } else { p.host.ensure_style() }
-        for node in tool_scan(p.host,args,"find")? {
+        let found = tool_scan(p.host,args,"find")?
+        let text = lower_ascii(j_str(args,"text"))
+        if unique && text != "" { tool_merge(p.host,mut found,text) }
+        for node in found {
             out.push(NodeAt { doc,node })
             if !unique || out.len() >= 2 { p.host.enter(p.top); return out }
         }

@@ -74,7 +74,12 @@ priv fn module_imports(mut h: Host, ix: u32) {
             return
         }
         let dep = module_dependency(mut h, url, json)
-        if dep == NO_SLOT { h.view.scripts.items[ix].state = .Failed; return }
+        if dep == NO_SLOT {
+            h.view.scripts.items[ix].state = .Failed
+            // One module too many is an error of the page, so window.onerror hears of it.
+            if !h.view.scripts.modules.contains(url) { h.view.scripts.items[ix].fault = .Some((false, "Module graph limit")) }
+            return
+        }
         h.view.scripts.items[ix].deps.push(dep)
     }
     h.view.scripts.items[ix].program.push(move tree)
@@ -107,10 +112,30 @@ priv fn graph_loaded(s: Scripts, root: u32) -> bool {
     true
 }
 
-priv fn runnable(s: Scripts, ix: u32) -> bool {
+/// A module that is still on its way, among `root` and what it needs. The last import is looked at first: it tends to
+/// come last.
+priv fn loading_module(s: Scripts, root: u32) -> u32 {
+    let todo: Vec<u32> = [root]
+    let seen: Set<u32> = Set.new()
+    while !todo.is_empty() {
+        let k = todo.pop() ?? root
+        if !seen.insert(k) { continue }
+        if s.items[k].state is .Loading { return k }
+        for dep in s.items[k].deps { todo.push(dep) }
+    }
+    NO_SLOT
+}
+
+/// Asked again after every answer, so a script remembers one module it waits for. Once that has come, look at what it
+/// needs itself, and only then at the whole graph.
+priv fn runnable(mut s: Scripts, ix: u32) -> bool {
     if s.items[ix].state is .Loading { return false }
     if !s.items[ix].module { return true }
-    execution_order(s, ix).is_some()
+    let awaited = s.items[ix].awaited
+    if awaited != NO_SLOT { awaited = loading_module(s, awaited) }
+    if awaited == NO_SLOT { awaited = loading_module(s, ix) }
+    s.items[ix].awaited = awaited
+    awaited == NO_SLOT
 }
 
 
@@ -118,7 +143,7 @@ priv fn module_dependency(mut h: Host, url: str, json: bool) -> u32 {
     if h.view.scripts.modules.lookup(url) is .Some(dep) {
         return if h.view.scripts.items[dep].json == json { dep } else { NO_SLOT }
     }
-    if h.view.scripts.modules.len() >= 1024 { h.note("too many module imports"); return NO_SLOT }
+    if h.view.scripts.modules.len() >= js.MAX_MODULES { h.note("too many module imports"); return NO_SLOT }
     let dep = h.view.scripts.items.len().to_u32()
     h.view.scripts.modules.insert(base.own(url), dep)
     h.view.scripts.items.push(Script {

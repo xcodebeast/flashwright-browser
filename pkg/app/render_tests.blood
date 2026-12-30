@@ -35,6 +35,14 @@ test "render maps policy failures rather than returning an empty document" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let o = render(Job { what: .Html, url: "file:///unavailable", allow_file: false })
         assert o.fail is .Blocked && o.body.is_empty()
+        // Refused before anything is dialed, the proxy included.
+        for url in ["http://localhost:65000/", "http://169.254.169.254/"] {
+            assert render(Job { what: .Html, url: url.clone(), allow_private: false }).fail is .Blocked
+            for proxy in ["http://127.0.0.1:65001", "socks5://127.0.0.1:65001", "socks5h://127.0.0.1:65001"] {
+                assert render(Job { what: .Html, url: url.clone(), proxy: proxy.clone(), allow_private: false }).fail is .Blocked
+            }
+        }
+        assert render(Job { what: .Html, url: "http://127.0.0.1:65000/", allow_origins: ["https://example.test"] }).fail is .Blocked
     }
 }
 
@@ -541,6 +549,16 @@ test "fill, check and wait_function steps run in order" {
     }
 }
 
+test "a click waits for its target as long as the job may take" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Longer than the five seconds an action has without a job.
+        let o = render(Job { what: .Evaluate, until: .Load, timeout_ms: 20000
+            html: .Some("<p>Wait</p><script>setTimeout(()=>{const b=document.createElement('button');b.textContent='Go';b.onclick=()=>{window.hit=7};document.body.append(b)},5500)</script>")
+            actions: [.Click("button")], source: "window.hit" })
+        assert o.ok() && std.text.from_utf8(o.body)? == "7"
+    }
+}
+
 test "a wait_function step has the limits of the wait before the steps" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let first = render(Job { what: .Evaluate, settle_ms: 100, timeout_ms: 3000, html: .Some("<p>x</p>"), wait_function: "false", source: "1" })
@@ -652,5 +670,35 @@ test "timezone reaches an iframe before its first dispatched task" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let o = render(Job { what:.Evaluate, timezone:"Asia/Tokyo", source:"let f=document.createElement('iframe');document.body.append(f);[f.contentWindow.eval('new Date(0).getHours()'),f.contentWindow.eval('Intl.DateTimeFormat().resolvedOptions().timeZone')]", html:.Some("<body>") })
         assert std.bytes.to_str(o.body)? == "[9,\"Asia/Tokyo\"]"
+    }
+}
+
+test "a soft settle cutoff cannot satisfy an explicit wait or skip requested actions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let j = Job { what: .Text, settle_ms: 100, timeout_ms: 2500,
+            html: .Some("<p>Hi</p><script>1</script>"), wait_selector: "#never" }
+        assert render(j).fail is .NoSuchElement
+        j.wait_selector = ""
+        j.wait_function = "false"
+        assert render(j).fail is .Timeout
+        j.wait_function = "true"
+        j.wait_selector = "p"
+        assert render(j).ok()
+        j.wait_selector = ""
+        j.wait_function = ""
+        j.actions = [.WaitFor("#never"), .Click("p")]
+        assert render(j).fail is .NoSuchElement
+        j.html = .Some("<p>Hi</p><script>function again(){Promise.resolve().then(again)}again()</script>")
+        j.actions = [.Click("p")]
+        assert render(j).fail is .Timeout
+        j.actions = []
+        j.wait_function = "true"
+        let snapshot = render(j)
+        assert snapshot.ok() && snapshot.notes.contains("page did not settle")
+        j.wait_function = "false"
+        assert render(j).fail is .Timeout
+        j.timeout_ms = 1000
+        j.wait_function = "() => { while (true) {} }"
+        assert render(j).fail is .Timeout
     }
 }

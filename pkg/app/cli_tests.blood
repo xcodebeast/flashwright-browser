@@ -29,6 +29,19 @@ test "cookie files" {
     assert r.job.cookies.len() == 3 && r.job.cookies[1].value == "x=y; Domain=example.com; Path=/; Secure; HttpOnly"
 }
 
+test "only results that come from the layout warn about a page that was cut short" {
+    let cut = Output { notes: ["page did not settle", web.CUT_NOTE.clone()] }
+    let whole = Output { notes: ["page did not settle"] }
+    for what in [What.Screenshot, What.Pdf, What.Evaluate, What.Render] {
+        assert cut_short(Job { what }, cut) && !cut_short(Job { what }, whole)
+    }
+    for what in [What.Text, What.Markdown, What.Html, What.Links, What.Metadata, What.Extract, What.Tables] {
+        assert !cut_short(Job { what }, cut)
+    }
+    assert cut_short(Job { what: .Render, outputs: [.Text, .Evaluate] }, cut)
+    assert !cut_short(Job { what: .Render, outputs: [.Text, .Html] }, cut)
+}
+
 test "URL lists skip comments and empty lines and accept Windows text files" {
     let urls: Vec<str> = ["https://first.test"]
     listed_urls(mut urls, "\u{feff}# Shops\r\n\r\n  example.com/a#top \r\n\t# later\r\nlocalhost:3000\r\nhttp://b.test/?q=1#x")?
@@ -148,6 +161,27 @@ test "pdf text tagging is opt-in on the command line" {
         let plain = batch(.Pdf, cli.matches(page_spec(), ["example.com"])?)?
         let tagged = batch(.Pdf, cli.matches(page_spec(), ["--tagged-pdf", "example.com"])?)?
         assert !plain.job.tagged_pdf && tagged.job.tagged_pdf
+    }
+}
+
+test "network limits reach the job and refuse local files" {
+    provide { std.sys.Host } {
+        let open = batch(.Markdown, cli.matches(page_spec(), ["example.test", "--dark"])?)?
+        assert open.job.allow_private && open.job.allow_file && open.job.allow_origins.is_empty()
+        let public = batch(.Markdown, cli.matches(page_spec(), ["example.test", "--block-private-networks"])?)?
+        assert !public.job.allow_private && !public.job.allow_file && public.job.allow_origins.is_empty()
+        let listed = batch(.Markdown, cli.matches(page_spec(), ["example.test", "--allow-origin", "https://EXAMPLE.test:443", "--allow-origin=http://127.0.0.1:5000/"])?)?
+        assert listed.job.allow_private && !listed.job.allow_file
+        assert listed.job.allow_origins == ["https://example.test", "http://127.0.0.1:5000"]
+        // Pages of a batch get their job over a pipe.
+        let c = net_config(Job.decode(listed.job.encode())?)?
+        assert c.allow_origins == listed.job.allow_origins && !c.allow_file
+        assert !net_config(Job.decode(public.job.encode())?)?.allow_private
+        for origin in ["example.test", "https://example.test/shop", "https://example.test/?q", "https://user@example.test", "ftp://example.test", "https://a.test,https://b.test"] {
+            let m = cli.matches(page_spec(), ["example.test", "--allow-origin", origin.clone()])?
+            let parsed: Option<Batch> = try batch(.Markdown, m)
+            assert parsed.is_none()
+        }
     }
 }
 

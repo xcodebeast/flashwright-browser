@@ -35,6 +35,22 @@ test "tool windows advance across UTF-8 boundaries and queries are data" {
     assert tool_query("a? &x=#") == "a%3F%20%26x%3D%23"
 }
 
+test "tool pagination tracks next_offset out of band without stripping page content" {
+    let whole = tool_sliced("nextOffset=100\n\n",std.json.Value.parse("{\"limit\":64000}")?)
+    assert whole.next_offset == 0 && whole.text == "nextOffset=100\n\n"
+    assert agent_page_body(whole.text,whole.next_offset) == "nextOffset=100\n\n"
+
+    let multi = "nextOffset=1\nnextOffset=99\ntail"
+    let first = tool_sliced(multi,std.json.Value.parse("{\"limit\":13}")?)
+    assert first.next_offset == 13 && first.text == "nextOffset=13\nnextOffset=1\n"
+    let second = tool_sliced(multi,std.json.Value.parse("{\"offset\":13,\"limit\":64000}")?)
+    assert second.next_offset == 0 && second.text == "nextOffset=99\ntail"
+    assert "${agent_page_body(first.text,first.next_offset)}${agent_page_body(second.text,second.next_offset)}" == multi
+
+    let masked = tool_output(ToolBrowser { context:"test",masks:["secret"] },tool_sliced("secret-more",std.json.Value.parse("{\"limit\":6}")?))
+    assert masked.next_offset == 6 && agent_page_body(masked.text,masked.next_offset) == "[redacted]"
+}
+
 test "MCP names are decoded, then matched exactly" {
     assert mcp_name_matches("=?base64?dHJlZQ==?=","tree")
     assert !mcp_name_matches("=?base64?dHJlZQ==?=","click")
@@ -75,6 +91,44 @@ test "controls are found by name on a page that was never laid out" {
         let _ = q.set_content(html, "https://names.test/")
         assert tool_tree(mut c, mut q, "find", args)?.contains("${ask.0} \"${ask.1}\"")
     }
+}
+
+test "a text finds one control when only its own words or its label match too" {
+    // The page, the text, and the id of the one match, or how many are left when the call is to be refused.
+    let cases = [
+        ("<button id=w><span>Sign in</span></button>", "Sign in", "w"),
+        ("<a id=w href=/z><h3>Tea</h3><p>Green tea</p></a>", "tea", "w"),
+        ("<label>Name <input id=w></label>", "Name", "w"),
+        ("<label for=w><span>Name</span></label><input id=w>", "Name", "w"),
+        ("<label><input id=w type=checkbox> <span>Remember me</span></label>", "Remember", "w"),
+        ("<h2><a id=w href=/z>News</a></h2>", "News", "w"),
+        ("<div role=menuitem><a id=w href=/z>Open</a></div>", "Open", "w"),
+        ("<div aria-label=Save><span id=w>Save</span></div>", "Save", "w"),
+        ("<div tabindex=0 aria-label=Save onkeydown='save()'><span>Save</span></div>", "Save", "2"),
+        ("<button>Save</button><button>Save</button>", "Save", "2"),
+        ("<button><span>Save</span></button><p>Save</p>", "Save", "2"),
+        ("<label>Name <input></label><label>Name <input></label>", "Name", "2"),
+        ("<label><input type=checkbox> I accept the terms <a href=/z>terms</a></label>", "terms", "2"),
+        ("<h2>News <a href=/z>News</a></h2>", "News", "2"),
+        ("<div role=button>Save <a href=/z>Save as</a></div>", "Save", "2")
+    ]
+    let wrong = ""
+    for t in cases {
+        let c = Cdp {
+            id: "target", config: CdpPageConfig {}, objects: Map.new(), functions: Map.new()
+            net: NetLog { reqs: Map.new() }, streams: Map.new(), cover: Coverage { used: Set.new() }
+            trace: Trace { events: std.bytes.Bytes.new(), before: Map.new() }, tx: std.bytes.Bytes.new(), rng: 0
+        }
+        c.frames.push(FrameRec { doc: 0, id: "target", loader: "first" })
+        let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+        defer p.close()
+        let _ = p.set_content("<!doctype html>${t.0}", "https://words.test/")
+        let args = std.json.Value.parse("{\"text\":${q(t.1)}}")?
+        let nodes = tool_nodes(c, mut p, args, true)?
+        let got = if nodes.len() == 1 { attr_text(p.host.doc, nodes[0].node, "id") } else { "${nodes.len()}" }
+        if got != t.2 { wrong.push("${t.0}: wanted ${t.2}, got $got; ") }
+    }
+    assert wrong == ""
 }
 
 test "fill sets dates, sliders and colors, and refuses what they can't hold" {

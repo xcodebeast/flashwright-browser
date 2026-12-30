@@ -180,7 +180,17 @@ pub struct Document {
     pub shadows: u32 = 0
     /// Elements whose `style` attribute a policy keeps from counting.
     pub unstyled: Set<u32> = Set.new()
+    /// Small direct-mapped cache of parsed `class` attribute token lists, lazily initialized.
+    priv class_cache: Vec<ClassCache> = []
 }
+
+priv struct ClassCache {
+    seen: u64 = 0
+    key: str = ""
+    atoms: Vec<base.Atom> = []
+}
+
+priv const CLASS_CACHE_SLOTS: u64 = 64
 
 /// An HTML document with only its document node.
 pub fn Document.new() -> Document {
@@ -332,11 +342,28 @@ pub fn Document.attr_in(d: Document, n: base.NodeId, name: base.Atom, ns: Ns) ->
 
 pub fn Document.has_attr(d: Document, n: base.NodeId, name: base.Atom) -> bool { d.attr(n, name).is_some() }
 
+priv fn hash_class_key(b: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for i in 0..b.len() {
+        h = (h ^ b[i].to_u64()).wrapping_mul(0x100000001b3)
+    }
+    h
+}
+
 /// The ASCII-whitespace-separated words of a class or token list, without repeats.
 priv fn tokens(mut atoms: base.Atoms, s: str) -> Vec<base.Atom> {
-    let out: Vec<base.Atom> = []
     let b: [u8] = s
+    if b.len() == 0 { return [] }
+    // Fast path: single token without surrounding or internal ASCII whitespace.
     let i: u64 = 0
+    while i < b.len() && !(b[i] == ' ' || (b[i] >= 9 && b[i] <= 13 && b[i] != 11)) { i += 1 }
+    if i == b.len() {
+        let out: Vec<base.Atom> = Vec.with_capacity(1)
+        out.push(atoms.intern(s))
+        return out
+    }
+    let out: Vec<base.Atom> = []
+    if i > 0 { out.push(atoms.intern(s[0..i])) }
     while i < b.len() {
         while i < b.len() && (b[i] == ' ' || (b[i] >= 9 && b[i] <= 13 && b[i] != 11)) { i += 1 }
         let from = i
@@ -347,6 +374,30 @@ priv fn tokens(mut atoms: base.Atoms, s: str) -> Vec<base.Atom> {
         }
     }
     out
+}
+
+priv fn cached_tokens(mut d: Document, s: str) -> Vec<base.Atom> {
+    let b: [u8] = s
+    if b.len() == 0 { return [] }
+    if b.len() > 256 { return tokens(mut d.atoms, s) }
+    if d.class_cache.is_empty() {
+        d.class_cache = Vec.with_capacity(CLASS_CACHE_SLOTS)
+        for _ in 0..CLASS_CACHE_SLOTS { d.class_cache.push(ClassCache {}) }
+    }
+    let hash = hash_class_key(b) ^ b.len()
+    let slot = hash & (CLASS_CACHE_SLOTS - 1)
+    if d.class_cache[slot].key == s {
+        return d.class_cache[slot].atoms.clone()
+    }
+    // Avoid copying one-off class lists. A hash hit only admits an entry;
+    // a cached result still requires an exact key match above.
+    if d.class_cache[slot].seen != hash {
+        d.class_cache[slot].seen = hash
+        return tokens(mut d.atoms, s)
+    }
+    let list = tokens(mut d.atoms, s)
+    d.class_cache[slot] = ClassCache { seen: hash, key: base.own(s), atoms: list.clone() }
+    list
 }
 
 /// Add or change an attribute. Every write goes through here so `id`, `classes`, `version` and
@@ -361,26 +412,64 @@ pub fn Document.set_attr_ns(mut d: Document, n: base.NodeId, name: base.Atom, ns
 
 /// The same for any namespace.
 pub fn Document.set_attr_in(mut d: Document, n: base.NodeId, name: base.Atom, space: Namespace, prefix: base.Atom, value: str) {
+    d.set_attr_in_owned(n, name, space, prefix, base.own(value))
+}
+
+/// Like `set_attr_in`, taking ownership of `value` without an extra copy.
+pub fn Document.set_attr_in_owned(mut d: Document, n: base.NodeId, name: base.Atom, space: Namespace, prefix: base.Atom, move value: str) {
     let ns = space.ns
     if name == base.atom.FORM && ns is .None && !d.parser_forms.is_empty() { let _ = d.parser_forms.remove(n.ix) }
     let old: Option<str> = .None
     let at: Option<u64> = .None
-    for i in 0..d.nodes[n.ix].attrs.len() {
-        if d.nodes[n.ix].attrs[i].name == name && d.nodes[n.ix].attrs[i].ns == ns && d.nodes[n.ix].attrs[i].uri == space.uri { at = .Some(i) }
-    }
-    if at is .Some(i) {
-        let was = std.mem.replace(mut d.nodes[n.ix].attrs[i].value, base.own(value))
-        if d.log_mutations { old = .Some(move was) }
-    } else {
-        d.nodes[n.ix].attrs.push(Attr { name, value: base.own(value), ns, prefix, uri: space.uri })
+    let attrs_len = d.nodes[n.ix].attrs.len()
+    for i in 0..attrs_len {
+        if d.nodes[n.ix].attrs[i].name == name && d.nodes[n.ix].attrs[i].ns == ns && d.nodes[n.ix].attrs[i].uri == space.uri { at = .Some(i); break }
     }
     if ns is .None { index_attr(mut d, n, name, value) }
+    if at is .Some(i) {
+        let was = std.mem.replace(mut d.nodes[n.ix].attrs[i].value, move value)
+        if d.log_mutations { old = .Some(move was) }
+    } else {
+        d.nodes[n.ix].attrs.push(Attr { name, value: move value, ns, prefix, uri: space.uri })
+    }
     d.version += 1
     if name == base.atom.STYLE && ns is .None {
         d.inline_version = d.version
         d.inline_target = n
     }
     if d.log_mutations { d.changes.push(.Attr { target: n, name, ns, old: move old }); changed_at(mut d, n, name.ix) }
+}
+
+/// Fast path for `Element.setAttribute` with an unprefixed name: single attribute scan, moves `value`.
+/// Returns whether the updated attribute has `Ns.None`.
+pub fn Document.set_attr_plain_owned(mut d: Document, n: base.NodeId, name: base.Atom, move value: str) -> bool {
+    let old: Option<str> = .None
+    let ns: Ns = .None
+    let at: Option<u64> = .None
+    let attrs_len = d.nodes[n.ix].attrs.len()
+    for i in 0..attrs_len {
+        if d.nodes[n.ix].attrs[i].name == name && d.nodes[n.ix].attrs[i].prefix == base.NO_ATOM {
+            ns = d.nodes[n.ix].attrs[i].ns
+            at = .Some(i)
+            break
+        }
+    }
+    if name == base.atom.FORM && ns is .None && !d.parser_forms.is_empty() { let _ = d.parser_forms.remove(n.ix) }
+    let plain = ns is .None
+    if plain { index_attr(mut d, n, name, value) }
+    if at is .Some(i) {
+        let was = std.mem.replace(mut d.nodes[n.ix].attrs[i].value, move value)
+        if d.log_mutations { old = .Some(move was) }
+    } else {
+        d.nodes[n.ix].attrs.push(Attr { name, value: move value })
+    }
+    d.version += 1
+    if name == base.atom.STYLE && plain {
+        d.inline_version = d.version
+        d.inline_target = n
+    }
+    if d.log_mutations { d.changes.push(.Attr { target: n, name, ns, old: move old }); changed_at(mut d, n, name.ix) }
+    plain
 }
 
 pub fn Document.remove_attr(mut d: Document, n: base.NodeId, name: base.Atom, ns: Ns) {
@@ -407,17 +496,20 @@ pub fn Document.remove_attr_in(mut d: Document, n: base.NodeId, name: base.Atom,
 }
 
 priv fn index_attr(mut d: Document, n: base.NodeId, name: base.Atom, value: str) {
+    if name == base.atom.CLASS {
+        let list = cached_tokens(mut d, value)
+        d.nodes[n.ix].classes = move list
+        return
+    }
     if name == base.atom.ID {
         let a = d.atoms.intern(value)
         reindex_id(mut d, n, a)
+        if !value.is_empty() { let _ = d.names.insert(a.ix) }
+        return
     }
-    if (name == base.atom.NAME || name == base.atom.ID) && !value.is_empty() {
+    if name == base.atom.NAME && !value.is_empty() {
         let a = d.atoms.intern(value)
-        d.names.insert(a.ix)
-    }
-    if name == base.atom.CLASS {
-        let list = tokens(mut d.atoms, value)
-        d.nodes[n.ix].classes = move list
+        let _ = d.names.insert(a.ix)
     }
 }
 

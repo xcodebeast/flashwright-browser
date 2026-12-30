@@ -60,6 +60,7 @@ priv fn open_top(mut h: Host, opener: bool, name: str, size: base.Size) -> u32 {
     let v = View.new(h.o, size)
     let by = if opener { h.window_of(from) } else { NO_SLOT }
     v.creator = if opener { from } else { NO_SLOT }
+    if opener { v.referer_policy = h.view.referer_policy.clone() }
     if h.view.boxed && !h.view.free_popups {
         v.boxed = true
         v.sandbox_scripts = h.view.sandbox_scripts
@@ -108,14 +109,19 @@ priv fn decides_itself(h: Host, doc: u32) -> bool {
     let v: view View = frame_view(h, doc)
     h.o.scripts && v.scripts.realm != NO_SLOT && !v.sandbox_scripts && !v.retired && !v.blank
 }
-priv fn send_to(mut h: Host, doc: u32, url: str) {
+priv fn send_to(mut h: Host, doc: u32, url: str, referer_policy: str) {
     if is_unloading(h, doc) { return }
-    let from = h.at
+    let source = NavigationSource { doc: h.at, url: h.doc.url.clone(), policy: base.own(referer_policy) }
     let itself = decides_itself(h, doc)
     h.view_at(doc) { v =>
         v.script_urls.clear()
-        v.initiator = from
-        if itself { v.script_urls.push(base.own(url)) } else { v.refresh = .Some((0.0, base.own(url))); v.arrival = .Auto }
+        if itself {
+            v.script_urls.push((base.own(url), source.clone()))
+        } else {
+            v.initiator = source.doc
+            v.refresh = .Some((0.0, base.own(url), source.clone()))
+            v.arrival = .Auto
+        }
     }
 }
 
@@ -199,14 +205,18 @@ priv fn read_features(text: str) -> Features {
 
 /// Open a page nobody here can reach. Automation gives it a process of its own.
 /// With `alone` clients don't hear who opened it either: a person did, with a key held.
-priv fn open_apart(mut h: Host, url: str, quiet: bool, name: str, alone: bool = false) {
+priv fn open_apart(mut h: Host, url: str, quiet: bool, name: str, alone: bool = false, referer_policy: str = "") {
     if is_script_url(url) { return }
-    let referrer = if quiet { "" } else { h.doc.url.clone() }
-    if h.tools.on { h.tools.popups.push(Detached { window: h.window_of(h.at), url: base.own(url), referrer, alone }); return }
+    let policy = if quiet { "no-referrer" } else { referer_policy }
+    if h.tools.on {
+        let referrer = document_referrer_policy(h.doc.url, url, policy)
+        h.tools.popups.push(Detached { window: h.window_of(h.at), url: base.own(url), referrer, alone })
+        return
+    }
     if h.tops.len() >= MAX_WINDOWS { return }
     let size = h.view.size
     let c = open_top(mut h, false, name, size)
-    if url != "about:blank" { send_to(mut h, c, url) }
+    if url != "about:blank" { send_to(mut h, c, url, policy) }
 }
 
 pub fn Window_open(mut rt: js.Runtime, url: str, target: str, features: str) -> js.Value fails { js.Throw } {
@@ -216,11 +226,12 @@ pub fn Window_open(mut rt: js.Runtime, url: str, target: str, features: str) -> 
         let .Some(u) = rt.host.resolve(url) else { fail dom_error(mut rt, "SyntaxError", "Unable to open a window with invalid URL '$url'.\n") }
         to = u.clone()
     }
+    let policy = if f.quiet { "no-referrer" } else { rt.host.view.referer_policy.clone() }
     let blank = target.is_empty() || target.ascii_lower_str() == "_blank"
     if !blank {
         let doc = find_window(rt.host, target)
         if doc != NO_SLOT {
-            if is_script_url(to) { send_script_url(mut rt.host, doc, to) } else if !to.is_empty() { send_to(mut rt.host, doc, to) }
+            if is_script_url(to) { send_script_url(mut rt.host, doc, to) } else if !to.is_empty() { send_to(mut rt.host, doc, to, policy.clone()) }
             if f.apart { return js.NULL }
             return peer_window(mut rt, doc)?
         }
@@ -230,7 +241,7 @@ pub fn Window_open(mut rt: js.Runtime, url: str, target: str, features: str) -> 
     // window rather than freezing two windows without a safe independent clock.
     if rt.host.scheduler.virtual_ns != 0 { rt.host.note("window.open blocked while virtual time is paused"); return js.NULL }
     let name = if blank { "" } else { base.own(target) }
-    if f.apart { open_apart(mut rt.host, if to.is_empty() { "about:blank" } else { to }, f.quiet, name); return js.NULL }
+    if f.apart { open_apart(mut rt.host, if to.is_empty() { "about:blank" } else { to }, f.quiet, name, false, policy.clone()); return js.NULL }
     if rt.host.tops.len() >= MAX_WINDOWS { rt.host.note("window.open blocked: too many windows"); return js.NULL }
     let page = frame_view(rt.host, frame_top(rt.host, rt.host.at)).size
     let size = base.Size { w: if f.w > 0.0 { std.f32.clamp(f.w, 100.0, 16384.0) } else { page.w }, h: if f.h > 0.0 { std.f32.clamp(f.h, 100.0, 16384.0) } else { page.h } }
@@ -240,7 +251,7 @@ pub fn Window_open(mut rt: js.Runtime, url: str, target: str, features: str) -> 
     if is_script_url(to) {
         if top_index(rt.host, context) is .Some(i) { rt.host.tops[i].scripted = true }
         send_script_url(mut rt.host, context, to)
-    } else if !to.is_empty() && to != "about:blank" { send_to(mut rt.host, context, to) }
+    } else if !to.is_empty() && to != "about:blank" { send_to(mut rt.host, context, to, policy) }
     hold_window(mut rt.host, context)
     peer_window(mut rt, context)?
 }
@@ -255,18 +266,19 @@ priv fn follow_elsewhere(mut rt: js.Runtime, n: base.NodeId, url: str) -> bool {
     let quiet = has_word(rel, "noreferrer")
     let blank = target.ascii_lower_str() == "_blank"
     let apart = quiet || has_word(rel, "noopener") || (blank && !has_word(rel, "opener"))
+    let policy = navigation_referrer_policy(rt.host.doc, n, rt.host.view.referer_policy.clone())
     if !blank {
         let doc = find_window(rt.host, target)
         if doc == rt.host.at { return false }
-        if doc != NO_SLOT { if is_script_url(url) { send_script_url(mut rt.host, doc, url) } else { send_to(mut rt.host, doc, url) }; return true }
+        if doc != NO_SLOT { if is_script_url(url) { send_script_url(mut rt.host, doc, url) } else { send_to(mut rt.host, doc, url, policy.clone()) }; return true }
     }
     if rt.host.view.no_popups { rt.host.note("popup blocked: $url"); return true }
     let name = if blank { "" } else { target }
-    if apart { open_apart(mut rt.host, url, quiet, name); return true }
+    if apart { open_apart(mut rt.host, url, quiet, name, false, policy.clone()); return true }
     if rt.host.tops.len() >= MAX_WINDOWS || !rt.host.o.scripts { return true }
     let size = frame_view(rt.host, frame_top(rt.host, rt.host.at)).size
     let context = open_top(mut rt.host, true, name, size)
-    if is_script_url(url) { send_script_url(mut rt.host, context, url) } else if url != "about:blank" { send_to(mut rt.host, context, url) }
+    if is_script_url(url) { send_script_url(mut rt.host, context, url) } else if url != "about:blank" { send_to(mut rt.host, context, url, policy) }
     true
 }
 

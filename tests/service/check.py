@@ -66,7 +66,8 @@ def check_cli(tmp):
         cli(cmd, expect=2)
     for k, v in [("viewport", "a"), ("scale", "0"), ("width", "0"), ("height", "-1"),
                  ("header", "Host: bad"), ("cookie", "x"), ("format", "gif"), ("block", "oops"),
-                 ("wait-until", "never"), ("timeout", "0"), ("concurrency", "0"), ("proxy", "abc://x")]:
+                 ("wait-until", "never"), ("timeout", "0"), ("concurrency", "0"), ("proxy", "abc://x"),
+                 ("allow-origin", "example.org")]:
         cli("text", "about:blank", "--" + k, v, expect=2)
     cli("text", "about:blank", "--viewport", "800x600", "--width", "10", expect=2)
     cli("text", "about:blank", "--cookie-file", tmp/"missing", expect=3)
@@ -320,6 +321,13 @@ def rules(tmp):
         if args.fixture:
             job = json.loads(s.call("/v1/metadata?url=localhost"))
             assert not job["allow_file"] and job["allow_private"]
+    with serve("--block-private-networks") as s:
+        s.call("/v1/html", {"url":"http://localhost"}, 403)
+        s.call("/v1/html", {"html":"hi","proxy":"localhost:1234"}, 403)
+        if args.fixture:
+            job = json.loads(s.call("/v1/metadata", {"html":secret}))
+            assert not job["allow_file"] and not job["allow_private"]
+    cli("serve", "--allow-private-networks", "--block-private-networks", expect=2)
 
 
 def limits():

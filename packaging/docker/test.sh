@@ -36,18 +36,49 @@ check 'fonts and CA roots (doctor)' sh -c "docker run --rm $platform $image doct
 check 'mcp over stdin and stdout' node "$here/glibc/mcp-check.mjs" docker run --rm -i $platform "$image" mcp
 check 'read-only root, no capabilities (as compose.yaml)' sh -c "docker run --rm $platform --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true $image html example.com | grep -q 'Example Domain'"
 
-# Without a token the container makes one up and says so; nothing answers without it.
+# Without a token the container makes one up and writes it to a file, not the log; nothing answers without it.
 port=$(docker port "$name-open" 9222/tcp | head -1 | sed 's/.*://')
 for _ in $(seq 50); do
-    token=$(docker logs "$name-open" 2>&1 | sed -n 's/^No BLOOD_BROWSER_TOKEN given. Token for this run: //p')
+    token_file=$(docker logs "$name-open" 2>&1 | sed -n 's/^Generated token file: //p')
+    token=$(docker exec "$name-open" cat -- "$token_file" 2>/dev/null || :)
     if test -n "$token" && curl -fsS -H "Authorization: Bearer $token" "http://127.0.0.1:$port/json/version" >/dev/null 2>&1; then
         break
     fi
     sleep 0.2
 done
-check 'no token given: one is made up and printed' test -n "$token"
+check 'no token given: one is made up and written to a file' test -n "$token"
+token_not_logged() {
+    logs=$(docker logs "$name-open" 2>&1) || return 1
+    case "$logs" in *"$token"*) return 1;; esac
+}
+check 'the made-up token is not in the log' token_not_logged
+check 'private token directory' test "$(docker exec "$name-open" stat -c %a "${token_file%/*}")" = 700
+check 'the token file is readable only by its owner' test "$(docker exec "$name-open" stat -c %a "$token_file")" = 600
 check 'CDP refuses a request without the token' sh -c "! curl -fsS http://127.0.0.1:$port/json/version"
 check 'CDP answers with the made-up token' curl -fsS -H "Authorization: Bearer $token" "http://127.0.0.1:$port/json/version"
+
+# Exercise the entrypoint without starting another listener.
+check 'a fresh path despite a pre-existing file or symlink' docker exec -i "$name-open" sh -e <<'SH'
+    TMPDIR=$(mktemp -d)
+    export TMPDIR
+    old=$TMPDIR/blood-browser-token
+    echo keep > "$old"
+    chmod 644 "$old"
+    docker-entrypoint.sh api --help >/dev/null 2>&1
+    mv "$old" "$TMPDIR/original"
+    ln -s original "$old"
+    docker-entrypoint.sh api --help >/dev/null 2>&1
+    test "$(cat "$TMPDIR/original")" = keep
+    test -L "$old"
+    set -- "$TMPDIR"/blood-browser.*/token
+    test "$#" = 2
+SH
+read_only_token() {
+    if output=$(docker run --rm ${platform:+"$platform"} --read-only "$image" api --help 2>&1); then return 1; fi
+    case "$output" in *BLOOD_BROWSER_TOKEN_FILE*) ;; *) return 1;; esac
+    ! printf '%s\n' "$output" | grep -Eq '[0-9a-f]{32}'
+}
+check 'unwritable /tmp: fail without logging a token' read_only_token
 
 # CDP with a token of our own: a DevTools client loads a page. The health check turns healthy.
 port=$(docker port "$name" 9222/tcp | head -1 | sed 's/.*://')

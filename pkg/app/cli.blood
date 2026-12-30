@@ -63,7 +63,7 @@ For several URLs the highest error code wins.
 """
 
 priv fn option(mut s: cli.Spec, name: str, short: str, help: str) {
-    let kind: cli.Kind = if name is "header" | "cookie" | "block" | "block-hosts" { .Many } else { .Maybe }
+    let kind: cli.Kind = if name is "header" | "cookie" | "block" | "block-hosts" | "allow-origin" { .Many } else { .Maybe }
     let _ = cli.arg(mut s, cli.ROOT_CMD, name.clone(), kind, cli.Attrs {
         role: .Option { long: name.clone(), short: short.clone(), aliases: match name { "timeout" => ["timeout-ms"], "wait-for" => ["wait-selector"], _ => [] } }, help: help.clone()
     })
@@ -120,6 +120,8 @@ priv fn page_spec_with_intro(move intro: str) -> cli.Spec {
     option(mut s, "language", "", "Accept-Language header")
     option(mut s, "proxy", "", "HTTP(S) or SOCKS5 proxy URL")
     option(mut s, "no-proxy", "", "Comma-separated hosts to bypass proxy")
+    flag(mut s, "block-private-networks", "Refuse private, loopback and link-local addresses, and local files")
+    option(mut s, "allow-origin", "", "Contact only this exact origin, and no local files: https://example.org (repeatable)")
     flag(mut s, "insecure", "Skip TLS certificate verification")
     flag(mut s, "no-javascript", "Disable page scripts")
     flag(mut s, "dark", "Prefer dark mode")
@@ -239,6 +241,14 @@ priv fn batch(what: What, m: cli.Matches) -> Batch needs { std.sys.Fs, std.sys.S
     }
     if has(m, "block") { set_field(mut r, "block", .Str(std.text.join(values(m, "block"), ",")), true)? }
     if has(m, "block-hosts") { set_field(mut r, "block_hosts", .Str(std.text.join(values(m, "block-hosts"), ",")), true)? }
+    for v in values(m, "allow-origin") {
+        let site = exact_origin(v)?
+        if r.job.allow_origins.len() >= 128 { fail bad("At most 128 allowed origins") }
+        r.job.allow_origins.push(site)
+    }
+    if has(m, "block-private-networks") { r.job.allow_private = false }
+    // A file: URL has neither a network address nor an origin to check, so either limit refuses it.
+    r.job.allow_file = r.job.allow_private && r.job.allow_origins.is_empty()
     r.job.links = !has(m, "no-links")
     r.job.images = !has(m, "no-images")
     r.job.scripts = !has(m, "no-javascript")
@@ -284,6 +294,7 @@ priv fn emit(b: Batch, n: u64, move o: Output) -> u8 needs { std.sys.Host, std.o
         }
         let pending = pending_request_note(o.pending_requests)
         if pending != "" { std.sys.Stdio.eprintln("blood-browser: $pending") }
+        if cut_short(b.job, o) { std.sys.Stdio.eprintln("blood-browser: page $n: ${web.CUT_NOTE}") }
     }
     if code != 0 {
         std.sys.Stdio.eprintln("blood-browser: page $n: ${fail_code(o.fail)}: ${o.message}")
@@ -303,6 +314,17 @@ priv fn emit(b: Batch, n: u64, move o: Output) -> u8 needs { std.sys.Host, std.o
         }
     }
     code
+}
+
+/// Whether the end of the page is missing from the result. Text, Markdown and the like are read from the document,
+/// so they are complete even if a script had such a page laid out.
+priv fn cut_short(job: Job, o: Output) -> bool {
+    let laid_out = match job.what {
+        .Screenshot | .Pdf | .Evaluate => true
+        .Render => job.outputs.is_empty() || job.outputs.contains(.Screenshot) || job.outputs.contains(.Evaluate)
+        _ => false
+    }
+    laid_out && o.notes.any({ note => note == web.CUT_NOTE })
 }
 
 /// A bare URL needs neither the option grammar nor a copy of the arguments.

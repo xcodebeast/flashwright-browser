@@ -281,10 +281,11 @@ pub fn Page.close_heap(mut p: Page, h: Heap) {
 }
 
 /// Where a script asked the document `doc` to go, and forget it. A `<meta>` refresh waits its time.
-pub fn Page.take_refresh(mut p: Page, doc: u32) -> Option<(f64, str)> {
+pub fn Page.take_refresh(mut p: Page, doc: u32) -> Option<(f64, str, NavigationSource)> {
     let back = p.host.at
     p.host.enter(doc)
-    let r = std.mem.replace(mut p.host.view.refresh, Option<(f64, str)>.None)
+    let r = std.mem.take(mut p.host.view.refresh)
+    if r is .Some(queued) { p.host.view.initiator = queued.2.doc }
     p.host.enter(back)
     r
 }
@@ -409,15 +410,43 @@ priv fn user_unload(mut rt: js.Runtime) -> bool {
     free && !rt.truthy(asked)
 }
 
+/// A full batch can arrive during a script, before buffered replies go out.
+/// Put both full batches and the remaining changes on the same writer in order.
+pub fn Tools.send_cookie_changes(t: Tools, win: u32, changes: Vec<net.Cookie>) {
+    if !t.on || t.out.is_none() || changes.is_empty() { return }
+    t.tell_front(win,"{\"op\":\"cookie_changes\",\"list\":${std.json.encode(changes)}}")
+}
+
+pub fn Host.publish_cookie_batch(h: Host, cookies: Vec<net.Cookie>) {
+    let win = if top_index(h,h.window_of(h.at)) is .Some(i) { h.tops[i].number } else { 0 }
+    h.tools.send_cookie_changes(win,cookies)
+}
+
+/// A synchronous wait can defer HTTP batches with unrelated responses. Drain
+/// those batches before newer ones or the remaining network journal tail.
+pub fn Host.drain_cookie_batches(mut h: Host) {
+    if !h.backlog.any({ ev => ev is .CookieBatch(_) }) { return }
+    let deferred = std.mem.take(mut h.backlog)
+    for event in move deferred {
+        if event is .CookieBatch(batch) { h.publish_cookie_batch(batch) }
+        else { h.backlog.push(move event) }
+    }
+}
+
 /// Every cookie the page's jar holds. Other events that come first wait in the backlog.
-pub fn Page.all_cookies(mut p: Page) -> Vec<net.Cookie> {
+pub fn Page.all_cookies(mut p: Page) -> Vec<net.Cookie> { page_cookies(mut p,false) }
+/// Drain only local script and HTTP mutations. Replicated cookies never enter this journal.
+pub fn Page.cookie_changes(mut p: Page) -> Vec<net.Cookie> { page_cookies(mut p,true) }
+priv fn page_cookies(mut p: Page, changes: bool) -> Vec<net.Cookie> {
+    p.host.drain_cookie_batches()
     let id = p.host.io.fresh_id()
-    p.host.io.send(.AllCookies(id))
+    p.host.io.send(if changes { .CookieChanges(id) } else { .AllCookies(id) })
     let until = now() + 2_000_000_000
     while now() < until {
         let t = now()
         if p.host.io.next(if until > t { until - t } else { 0 }) is .Some(ev) {
             match ev {
+                .CookieBatch(cookies) => { p.host.drain_cookie_batches(); p.host.publish_cookie_batch(cookies) }
                 .CookieList { id: x, cookies } if x == id => return cookies.clone()
                 _ => p.host.backlog.push(ev.clone())
             }
@@ -506,11 +535,25 @@ priv fn inert_world(script: ToolScript) -> bool {
     true
 }
 
+priv fn tool_module(mut rt: js.Runtime) -> u32 {
+    if rt.host.platform.realm.tool_mod == NO_SLOT {
+        rt.host.platform.realm.tool_mod = rt.add_mod(js.NativeMod { f: tool_call })
+    }
+    rt.host.platform.realm.tool_mod
+}
+
+priv fn auth_module(mut rt: js.Runtime) -> u32 {
+    if rt.host.platform.realm.auth_mod == NO_SLOT {
+        rt.host.platform.realm.auth_mod = rt.add_mod(js.NativeMod { f: virtual_auth_call })
+    }
+    rt.host.platform.realm.auth_mod
+}
+
 /// The same for the world that runs, without the scripts.
 priv fn tools_world(mut rt: js.Runtime) {
     if !rt.host.tools.on { return }
     let window = rt.host.platform.realm.worker_cls == 0
-    let m = rt.add_mod(js.NativeMod { f: tool_call })
+    let m = tool_module(mut rt)
     let g = rt.global()
     let c = rt.new_object()
     for i in 0..CONSOLE_CALLS.len() {
@@ -537,7 +580,7 @@ priv fn tools_world(mut rt: js.Runtime) {
 
 /// Make `globalThis[name]` report its calls. The heap must have been made with tools on.
 pub fn tools_bind(mut rt: js.Runtime, name: str) {
-    let m = rt.add_mod(js.NativeMod { f: tool_call })
+    let m = tool_module(mut rt)
     let n = rt.str(name)
     let f = rt.new_native_with(m, TOOL_BINDING, name, 1, [n])
     rt.define_global(name, f)
@@ -551,7 +594,7 @@ pub fn expose_adapter(mut rt: js.Runtime) {
     if (rt.get_own(nav.ix(),key) ?? return).is_some() { return }
     let radio = rt.new_object()
     rt.set_tag(radio,"Bluetooth")
-    let m = rt.add_mod(js.NativeMod { f: tool_call })
+    let m = tool_module(mut rt)
     rt.install(radio,m,[js.Def { name: "getAvailability", id: TOOL_AVAILABILITY }, js.Def { name: "requestDevice", id: TOOL_REQUEST_DEVICE, len: 0 }])
     rt.define(nav,key,radio)
 }
@@ -967,7 +1010,7 @@ pub fn expose_test_credentials(mut rt: js.Runtime) {
     let u = std.url.parse(rt.host.doc.url) ?? return
     if !(u.host is "localhost" | "127.0.0.1" | "[::1]" || u.host.ends_with(".localhost")) { return }
     if !rt.host.tools.local_identity && !rt.host.tools.test_devices.any({ d => d.window == win }) { return }
-    let m = rt.add_mod(js.NativeMod { f: virtual_auth_call })
+    let m = auth_module(mut rt)
     let nav = Window_navigator(mut rt)
     let key = rt.key("credentials")
     if (rt.get_own(nav.ix(),key) ?? return).is_some() { return }

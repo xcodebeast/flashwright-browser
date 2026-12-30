@@ -12,6 +12,7 @@ priv fn event_id(ev: net.Event) -> u64 {
         .Failed { id, .. } => id.raw
         .Cookies { id, .. } => id.raw
         .CookieList { id, .. } => id.raw
+        .CookieBatch(_) => 0
         .Fonts { id, .. } => id.raw
         .EncodedSize { id, .. } | .WsHandshake { id, .. } => id.raw
         .WsOpened { id, .. } => id.raw
@@ -22,6 +23,7 @@ priv fn event_id(ev: net.Event) -> u64 {
 
 /// Handle one event. Events of loads that were given up are dropped.
 pub fn Host.on_event(mut h: Host, move ev: net.Event) {
+    if ev is .CookieBatch(cookies) { h.publish_cookie_batch(cookies); return }
     if ev is .EncodedSize { .. } | .WsHandshake { .. } { return }
     let id = event_id(ev)
     if id == net.WIRE.raw {
@@ -51,6 +53,7 @@ pub fn Host.on_event(mut h: Host, move ev: net.Event) {
     }
     timing_event(mut h, id, doc, ev)
     if bound is .Some(b) {
+        if b.1 == API_WS && ev is .WsOpened { .. } { h.tools.cookies_dirty = true }
         if ev is .Head { head, .. } && essence(header(head, "content-type")) == "text/event-stream" {
             if h.loads.index_of_opt(id) is .Some(i) { h.loads.with_value_mut(i, { mut r => r.data_start = 0 }) }
         }
@@ -70,9 +73,9 @@ pub fn Host.on_event(mut h: Host, move ev: net.Event) {
                 preload_heard(mut h, id, ok)
             }
         }
-        .Failed { kind, message, .. } => {
+        .Failed { kind, message, blocked_url, .. } => {
             if finish_load(mut h, id) is .Some(p) {
-                on_failed(mut h, move p, kind, message)
+                on_failed(mut h, move p, kind, message, blocked_url)
                 preload_heard(mut h, id, false)
             }
         }
@@ -167,15 +170,11 @@ priv fn on_head(mut h: Host, id: u64, move head: net.Head) {
     journal_address(mut h, doc, url)
     let attached = std.text.eq_ignore_ascii_case(header(head, "content-disposition").trim(), "attachment")
         || lower(header(head, "content-disposition")).starts_with("attachment;")
-    // A policy list falls back to its last understood directive.
-    for field in head.headers {
-        if field.name != "referrer-policy" { continue }
-        for item in field.value.split(",") {
-            let rule = lower(item.trim())
-            if rule is "no-referrer" | "no-referrer-when-downgrade" | "same-origin" | "origin" | "strict-origin" | "origin-when-cross-origin" | "strict-origin-when-cross-origin" | "unsafe-url" {
-                h.view.referer_policy = move rule
-            }
-        }
+    if head.navigation_referrer is .Some(value) { h.view.referrer = value.clone() }
+    // Local documents keep their creator's policy. A new HTTP response
+    // replaces it (even with the default) before declaring a refresh.
+    if !url.starts_with("blob:") && !url.starts_with("data:") {
+        h.view.referer_policy = net.response_referrer_policy(head.headers)
     }
     // The header asks for the same as `<meta http-equiv=refresh>`, and comes before one.
     if !attached && parse_refresh(header(head, "refresh")) is .Some(r) {
@@ -358,30 +357,64 @@ priv fn css_charset(b: [u8]) -> str {
     std.text.from_utf8_lossy(b[10..i])
 }
 
-priv fn on_failed(mut h: Host, move p: Pending, kind: net.ErrorKind, message: str) {
+priv fn csp_redirect_note(mut h: Host, name: str, node: base.NodeId, blocked_url: str) {
+    if blocked_url.is_empty() { return }
+    let _ = csp_url(mut h, name, blocked_url, node, false, false, true)
+}
+
+priv fn on_failed(mut h: Host, move p: Pending, kind: net.ErrorKind, message: str, blocked_url: str) {
     match p.what {
         .Document => {
+            if !blocked_url.is_empty() && h.view.parent != NO_SLOT {
+                let child = h.at
+                let parent = h.view.parent
+                let owner = h.view.owner
+                h.enter(parent)
+                let object = holds_document(h.doc, owner)
+                csp_redirect_note(mut h, if object { "object-src" } else { "frame-src" }, owner, blocked_url.clone())
+                h.enter(child)
+            }
             if h.view.parent != NO_SLOT && !(kind is .Aborted) && !h.view.retired { h.note("frame: $message") }
             fail_document(mut h, .Net(kind), message)
         }
-        .Sheet(ix) => { for k in sheet_and_twins(h, ix) { sheet_lost(mut h, k, message) } }
+        .Sheet(ix) => {
+            let node = if ix.to_u64() < h.view.sheets.len() { h.view.sheets[ix].owner } else { base.NO_NODE }
+            csp_redirect_note(mut h, "style-src-elem", node, blocked_url.clone())
+            for k in sheet_and_twins(h, ix) { sheet_lost(mut h, k, message) }
+        }
         .Image(ix) => {
+            csp_redirect_note(mut h, "img-src", base.NO_NODE, blocked_url.clone())
             let url: view str = h.images[ix].url
             let short: str = url[..url.floor_char_boundary(200)]
             h.note("image $short: $message")
             image_arrived(mut h, ix, .None, "")
         }
-        .Font(ix) => h.font_arrived(ix, .None)
+        .Font(ix) => {
+            csp_redirect_note(mut h, "font-src", base.NO_NODE, blocked_url.clone())
+            h.font_arrived(ix, .None)
+        }
         .FontFile(read) => h.font_file_arrived(read, .None)
         .FontIndex => {}
         .Preload(i) => {
+            if i.to_u64() < h.view.spec.entries.len() {
+                let dest = h.view.spec.entries[i].dest
+                let name = csp_directive_for(dest)
+                if !name.is_empty() { csp_redirect_note(mut h, name, base.NO_NODE, blocked_url.clone()) }
+            }
             let owner = h.view.spec.entries[i].owner
             if owner.is_some() && h.o.scripts { h.view.scripts.resources.push((owner, false)) }
             h.view.spec.entries[i].used = true
             h.view.spec.entries[i].failed = true
         }
-        .Script(ix) => h.view.scripts.items[ix].state = .Failed
-        .Media { ix, generation } => media_arrived(mut h, ix, generation, .None)
+        .Script(ix) => {
+            let node = if ix.to_u64() < h.view.scripts.items.len() { h.view.scripts.items[ix].node } else { base.NO_NODE }
+            csp_redirect_note(mut h, "script-src-elem", node, blocked_url.clone())
+            h.view.scripts.items[ix].state = .Failed
+        }
+        .Media { ix, generation } => {
+            csp_redirect_note(mut h, "media-src", base.NO_NODE, blocked_url.clone())
+            media_arrived(mut h, ix, generation, .None)
+        }
         .Bound { .. } => {}
     }
 }
@@ -422,7 +455,8 @@ priv fn document_parsed(mut h: Host) {
 /// The delay counts from the end of the load, as in Chrome: nothing of the page is cut off.
 priv fn declare_refresh(mut h: Host, r: Refresh) {
     let .Some(u) = h.resolve(r.url) else { return }
-    if h.view.phase is .Complete { h.view.refresh = .Some((r.seconds, u.clone())) } else { h.view.declared = .Some((r.seconds, u.clone())) }
+    let queued = (r.seconds, u.clone(), navigation_source(h))
+    if h.view.phase is .Complete { h.view.refresh = .Some(move queued) } else { h.view.declared = .Some(move queued) }
     h.view.arrival = .Replace
 }
 

@@ -95,7 +95,8 @@ provider. The tests use a local search endpoint, not a live provider.
   send it to a server, or transform it; text redaction cannot prevent a
   malicious recipient from disclosing it. Never put secrets in other
   tool arguments, URLs, prompts or debug logs.
-- 2 MiB maximum request, 8 MiB maximum base64 screenshot, normally 8,000
+- 2 MiB maximum request (a larger one gets an error and the server keeps
+  running), 8 MiB maximum base64 screenshot, normally 8,000
   bytes per text page (up to 64,000, rounded to code point boundaries).
   Calls default to 30 seconds; `timeoutMs` is capped at 60 seconds. Up to
   64 browser contexts with a 15-minute idle lifetime on HTTP. The front

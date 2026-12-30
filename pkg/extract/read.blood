@@ -32,6 +32,7 @@ priv struct Reader {
     at: base.NodeId
     slot: base.NodeId = base.NO_NODE
     prune: bool = false
+    deduplicate: bool = true
     /// A sign was left out here.
     mark: bool = false
 }
@@ -62,7 +63,7 @@ priv fn read_event(mut r: Reader, d: dom.Document, st: Option<view css.Styles>, 
             if e.tag is .Skip | .Script | .Rp && x.name != base.atom.AREA { continue }
             if r.prune && noise(d, n) { continue }
             if e.tag is .Dialog && st.is_none() && !d.has_attr(n, base.atom.OPEN) { continue }
-            let v = shows(d, st, n, e.tag, known)
+            let v = shows(d, st, n, e.tag, tags, known, r.deduplicate)
             if v is .Mark && !d.text_content(n).trim().is_empty() { r.mark = true }
             if v is .No | .Mark { continue }
             e.mute = v is .Invisible
@@ -119,8 +120,19 @@ priv fn collapse(s: str) -> str {
     p.bytes.into_str_lossy()
 }
 
-priv fn visible_text(d: dom.Document, st: Option<view css.Styles>, top: base.NodeId, tags: [Tag], known: [ClassFlag], prune: bool, alt: bool) -> str {
-    let r = Reader { at: top, prune }
+priv fn text_mode(st: Option<view css.Styles>, n: base.NodeId, fallback: (css.WhiteSpace, css.TextTransform)) -> (css.WhiteSpace, css.TextTransform) {
+    if st is .Some(styles) && n.ix.to_u64() < styles.of_node.len() {
+        let ix = styles.of_node[n.ix]
+        if ix != css.NO_STYLE {
+            let t: view css.TextStyle = styles.texts[styles.pool[ix].text]
+            return (t.white_space, t.transform)
+        }
+    }
+    fallback
+}
+
+priv fn visible_text(d: dom.Document, st: Option<view css.Styles>, top: base.NodeId, tags: [Tag], known: [ClassFlag], prune: bool, alt: bool, deduplicate: bool = true) -> str {
+    let r = Reader { at: top, prune, deduplicate }
     let p = Plain { bytes: std.bytes.Bytes.new() }
     let modes: Vec<(css.WhiteSpace, css.TextTransform)> = [(.Normal, .None)]
     while read_event(mut r, d, st, tags, known) is .Some(e) {
@@ -129,6 +141,8 @@ priv fn visible_text(d: dom.Document, st: Option<view css.Styles>, top: base.Nod
         if r.mark { r.mark = false; p.gap = true }
         if x.kind is .Text | .CData {
             let mode = modes[modes.len()-1]
+            // A standalone text sibling has no parent event to set its inherited style.
+            if n == top && x.parent.is_some() { mode = text_mode(st, x.parent, mode) }
             match mode.1 {
                 .Uppercase => plain_run(mut p, std.text.upper(x.text), mode.0)
                 .Lowercase => plain_run(mut p, std.text.lower(x.text), mode.0)
@@ -141,13 +155,7 @@ priv fn visible_text(d: dom.Document, st: Option<view css.Styles>, top: base.Nod
         } else {
             let mode = modes[modes.len()-1]
             if e.tag is .Pre { mode.0 = .Pre }
-            if st is .Some(styles) && n.ix.to_u64() < styles.of_node.len() {
-                let ix = styles.of_node[n.ix]
-                if ix != css.NO_STYLE {
-                    let t: view css.TextStyle = styles.texts[styles.pool[ix].text]
-                    mode = (t.white_space, t.transform)
-                }
-            }
+            mode = text_mode(st, n, mode)
             modes.push(mode)
             if e.tag is .Br && !e.mute {
                 p.gap = false

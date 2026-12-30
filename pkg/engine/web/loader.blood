@@ -148,9 +148,36 @@ pub fn Host.request(mut h: Host, move req: net.Request, move what: Load, frame_b
         req.top = request_client(h, frame_top(h, h.at))
         req.above = frames_between(h, h.at)
     }
-    if what is .Script(_) | .Image(_) | .Sheet(_) | .Font(_) {
+    if req.csp_redirect.is_none() {
+        if what is .Document {
+            if req.dest == .Frame && h.view.parent != NO_SLOT && object_owner(h).is_none() {
+                let child = h.at
+                let owner = h.view.owner
+                h.enter(h.view.parent)
+                req.csp_redirect = csp_redirect_policy(h, "frame-src", owner)
+                h.enter(child)
+            }
+        } else if !h.view.csp.is_empty() {
+            let name = csp_directive_for(req.dest)
+            if !name.is_empty() {
+                let node = base.NO_NODE
+                if what is .Script(ix) {
+                    if ix.to_u64() < h.view.scripts.items.len() { node = h.view.scripts.items[ix].node }
+                } else if what is .Sheet(ix) {
+                    if ix.to_u64() < h.view.sheets.len() { node = h.view.sheets[ix].owner }
+                }
+                req.csp_redirect = csp_redirect_policy(h, name, node)
+            }
+        }
+    }
+    // A speculative request may already have followed redirects. Only reuse it
+    // under the same policy, including any nonce or integrity authorization.
+    if what is .Preload(i) {
+        h.view.spec.entries[i].csp_redirect = req.csp_redirect.clone()
+    } else if what is .Script(_) | .Image(_) | .Sheet(_) | .Font(_) {
         for i in 0..h.view.spec.entries.len() {
-            if !h.view.spec.entries[i].used && matches_request(h.view.spec.entries[i], req) {
+            let entry: view Preload = h.view.spec.entries[i]
+            if !entry.used && matches_request(entry, req) && entry.csp_redirect == req.csp_redirect {
                 return claim(mut h, req, move what, i)
             }
         }
@@ -181,25 +208,36 @@ pub fn Host.note(mut h: Host, text: str) {
     if h.notes.len() < 200 { h.notes.push(base.own(text)) }
 }
 
+/// Reserve one entry each for layout and settle warnings beyond the 200 page messages.
+/// Neither warning may evict the other or overwrite a counted promise rejection.
+priv fn note_once(mut h: Host, text: str) {
+    if !h.notes.contains(text) { h.notes.push(base.own(text)) }
+}
+
 /// Start loading `url` into the current document, which must be new.
-pub fn Host.navigate(mut h: Host, url: str, referrer: str, frame_blob: bool = false) {
+pub fn Host.navigate(mut h: Host, url: str, referrer: str, frame_blob: bool = false, referer_policy: str = "") {
     h.clock.start()
     if h.at == 0 { h.quiet_two_since = now() }
     h.view.phase = .Requested
-    h.view.referrer = base.own(referrer)
+    h.view.referrer = document_referrer_policy(referrer, if url.is_empty() { "about:blank" } else { url }, referer_policy)
     h.doc.url = base.own(url)
     if url == "about:blank" || url.is_empty() {
+        h.view.referer_policy = base.own(referer_policy)
         h.set_content("", "about:blank")
         return
     }
     if url == "about:srcdoc" && h.view.parent == NO_SLOT {
         // Only frames can show one: for a window it's an address that doesn't work, with an origin of its own.
         h.view.opaque_origin = true
+        h.view.referer_policy = base.own(referer_policy)
         h.set_content("", url)
         return
     }
     let dest: net.Dest = if h.view.parent == NO_SLOT { .Document } else { .Frame }
-    let _ = h.request(net.Request { url: base.own(url), dest, mode: .Navigate, stream: true, referrer: base.own(referrer) }, .Document, frame_blob)
+    // A blob or data frame already has its creator's policy. An element
+    // override governs the navigation, not the new document's subrequests.
+    if !url.starts_with("blob:") && !url.starts_with("data:") { h.view.referer_policy = "" }
+    let _ = h.request(net.Request { url: base.own(url), dest, mode: .Navigate, stream: true, referrer: base.own(referrer), referer_policy: base.own(referer_policy) }, .Document, frame_blob)
 }
 
 /// Make the current document from text that needs no request.

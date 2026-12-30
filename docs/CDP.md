@@ -195,6 +195,19 @@ Rules that keep it whole: a command's function answers `Some(json)`, or `None` w
 - **Missing**: targets for cross-site frames (they stay in the page's target), prerendering, DevTools windows, installed web apps, WebMCP, WebRTC, WebTransport.
 - `Browser.getVersion` says `Chrome/151` because both libraries read a version there. The `User-Agent` stays the engine's own.
 
+## Restrict network origins
+
+Pass `--allow-origin=https://shop.example` at launch or with `serve --cdp`.
+Repeat the flag for each HTTP, HTTPS, WS or WSS origin the pages may contact
+(up to 128). The scheme, host and port must match, including on redirects.
+For example, a page that opens a WebSocket also needs
+`--allow-origin=wss://shop.example`. Omit the flag to leave origins unrestricted.
+
+The same [origin rules as MCP](MCP.md#trust-boundaries-and-limits) apply.
+The list applies to page traffic. It leaves access to private networks,
+local files and the DevTools listener unchanged. To block specific methods
+or resource types on an allowed origin, add [request rules](#blocking-requests-at-startup).
+
 ## Blocking requests at startup
 
 Pass `--block-request=HOST,METHOD,TYPE` to `serve --cdp`, `serve --webdriver`

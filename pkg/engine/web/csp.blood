@@ -200,6 +200,42 @@ priv fn csp_url(mut h: Host, name: str, url: str, node: base.NodeId, parser: boo
     csp_url_from(mut h, name, url, net.csp_origin(origin) ?? net.CspOrigin {}, node, parser, quiet, redirected)
 }
 
+/// The directive that governs a request of this destination, or "" when none does.
+pub fn csp_directive_for(dest: net.Dest) -> str {
+    match dest {
+        .Image => "img-src", .Font => "font-src", .Media => "media-src"
+        .Fetch | .Xhr | .WebSocket => "connect-src", .Worker => "worker-src"
+        .Script => "script-src-elem", .Style => "style-src-elem", .Frame => "frame-src"
+        _ => ""
+    }
+}
+
+/// The enforced policies' sources for `name`, for judging redirect targets without paths.
+/// Nonces, integrity hashes and `'strict-dynamic'` already authorize the request whatever its URL.
+pub fn csp_redirect_policy(h: Host, name: str, node: base.NodeId) -> Option<net.CspRedirectPolicy> {
+    if h.view.csp.is_empty() { return .None }
+    let origin = if h.view.opaque_origin { fetch_origin(h.doc.url) } else { frame_origin(h, h.at) }
+    let policy = net.CspRedirectPolicy { own: net.csp_origin(origin) ?? net.CspOrigin {} }
+    let nonce = if name is "script-src-elem" | "style-src-elem" { csp_nonce(h, node) } else { "" }
+    let sums = if name == "script-src-elem" { integrity_sums(h, node) } else { [] }
+    for p in h.view.csp {
+        if p.report { continue }
+        let k = csp_rule(p, name) ?? continue
+        let rule: view CspRule = p.rules[k]
+        if nonce != "" && rule.sources.contains("'nonce-$nonce'") { continue }
+        if !sums.is_empty() && sums.all({ s => rule.sources.contains(s) }) { continue }
+        if csp_strict(rule, name) { continue }
+        let sources: Vec<str> = []
+        for s in rule.sources {
+            let from = if (try s.find("://")) is .Ok(i) { i + 3 } else { 0 }
+            let end = s.find_from("/", from) ?? s.len()
+            sources.push(base.own(s[..end]))
+        }
+        policy.sources.push(move sources)
+    }
+    if policy.sources.is_empty() { .None } else { .Some(move policy) }
+}
+
 /// Whether text in the document may be used: a script, a handler, a sheet or a `style` attribute.
 priv fn csp_inline(mut h: Host, name: str, node: base.NodeId, text: str) -> bool {
     if h.view.csp.is_empty() { return true }
@@ -290,6 +326,25 @@ pub fn csp_eval(mut rt: js.Runtime) -> Option<str> {
         csp_say(mut rt.host, if report { "info" } else { "error" }, "$start\"$all\".\n${if report { "The policy is report-only, so the violation has been logged but no further action has been taken." } else { " The action has been blocked." }}", url)
         csp_breach(mut rt.host, "script-src", all, "eval", report, base.NO_NODE)
         if !report && out.is_none() { out = .Some("$start$all\".\n") }
+    }
+    out
+}
+
+/// Why a script may not compile or instantiate a WebAssembly module now, `None` when it may.
+pub fn csp_wasm(mut rt: js.Runtime) -> Option<str> {
+    if rt.host.view.csp.is_empty() || rt.host.tools.asked { return .None }
+    let out: Option<str> = .None
+    for i in 0..rt.host.view.csp.len() {
+        let k = csp_rule(rt.host.view.csp[i], "script-src") ?? continue
+        let r: view CspRule = rt.host.view.csp[i].rules[k]
+        if r.sources.any({ s => base.own(s).ascii_lower_str() == "'wasm-unsafe-eval'" }) || r.sources.any({ s => base.own(s).ascii_lower_str() == "'unsafe-eval'" }) { continue }
+        let report = rt.host.view.csp[i].report
+        let all = csp_text(r)
+        let start = "Compiling or instantiating WebAssembly module violates the following Content Security Policy directive because 'unsafe-eval' is not an allowed source of script in the following Content Security Policy directive: "
+        let url = rt.host.doc.url.clone()
+        csp_say(mut rt.host, if report { "info" } else { "error" }, "$start\"$all\".\n${if report { "The policy is report-only, so the violation has been logged but no further action has been taken." } else { " The action has been blocked." }}", url)
+        csp_breach(mut rt.host, "script-src", all, "wasm-eval", report, base.NO_NODE)
+        if !report && out.is_none() { out = .Some("$start\"$all\".\n") }
     }
     out
 }

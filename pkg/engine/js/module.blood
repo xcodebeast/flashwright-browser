@@ -13,6 +13,9 @@ pub struct ModuleLoader {
     pub request: Option<fn(mut web.Host, str, bool) -> u32> = .None
 }
 
+/// How many modules a runtime takes. Walks through their graph keep their own stack, so a chain can be as long as this.
+pub const MAX_MODULES: u64 = 8192
+
 priv const IMPORT_META: u32 = 96
 priv const IMPORT_CALL: u32 = 97
 
@@ -164,16 +167,15 @@ priv fn module_key(realm: u32, url: str, json: bool) -> str {
     if json { "$realm:json:$url" } else { "$realm:js:$url" }
 }
 
-// Publish a record before descending. Cyclic edges then name exactly the
-// same environment, even before a single declaration has executed.
-priv fn fetch_graph(mut rt: Runtime, url: str, json: bool, entry: Option<view str>, inline: bool, depth: u32) -> u32 fails { Throw } {
+/// The record of one module, without its dependencies, and whether it was made just now.
+priv fn open_module(mut rt: Runtime, url: str, json: bool, entry: Option<view str>, inline: bool) -> (u32, bool) fails { Throw } {
     let key = module_key(rt.realm, url, json)
     if !inline && rt.modules.ids.lookup(key) is .Some(id) {
         let error = rt.modules.entries[id].failure
         if !error.is_empty() { fail Throw { v: error } }
-        return id
+        return (id, false)
     }
-    if depth > 192 || rt.modules.entries.len() >= 8192 { fail rt.range_error("Module graph limit") }
+    if rt.modules.entries.len() >= MAX_MODULES { fail rt.range_error("Module graph limit") }
     rt.poll()?
     let address: view str = if inline { "" } else { url }
     let id = if entry is .Some(src) { parse_module(mut rt, src, url, json)? }
@@ -192,8 +194,26 @@ priv fn fetch_graph(mut rt: Runtime, url: str, json: bool, entry: Option<view st
             parse_module(mut rt, text, url, json)?
         }
     if !inline { rt.modules.ids.insert(move key, id) }
-    let unit = rt.modules.entries[id].unit
-    for i in 0..rt.units[unit].tree.requests.len() {
+    (id, true)
+}
+
+// Publish a record before descending. Cyclic edges then name exactly the
+// same environment, even before a single declaration has executed.
+priv fn fetch_graph(mut rt: Runtime, url: str, json: bool, entry: Option<view str>, inline: bool) -> u32 fails { Throw } {
+    let (root, made) = open_module(mut rt, url, json, entry, inline)?
+    if !made { return root }
+    // The importers from the root down to the module at hand. Each takes a dependency only once that is complete, so
+    // `deps` says how far it is, and load_graph sees by it which ones failed.
+    let path: Vec<u32> = [root]
+    while !path.is_empty() {
+        let id = path[path.len() - 1]
+        let unit = rt.modules.entries[id].unit
+        let i = rt.modules.entries[id].deps.len()
+        if i == rt.units[unit].tree.requests.len() {
+            path.truncate(path.len() - 1)
+            if !path.is_empty() { rt.modules.entries[path[path.len() - 1]].deps.push(id) }
+            continue
+        }
         let req = rt.units[unit].tree.requests[i]
         let name = rt.to_utf8(rt.units[unit].names[req.specifier])
         if req.phase == js.ast.F_SOURCE {
@@ -223,10 +243,10 @@ priv fn fetch_graph(mut rt: Runtime, url: str, json: bool, entry: Option<view st
         if as_json && (attrs.len() != 2 || !rt.units[unit].tree.str(attrs[0]).eq("type") || !rt.units[unit].tree.str(attrs[1]).eq("json")) {
             fail rt.syntax_error("Unsupported import attributes")
         }
-        let dep = fetch_graph(mut rt, child, as_json, .None, false, depth + 1)?
-        rt.modules.entries[id].deps.push(dep)
+        let (dep, fresh) = open_module(mut rt, child, as_json, .None, false)?
+        if fresh { path.push(dep) } else { rt.modules.entries[id].deps.push(dep) }
     }
-    id
+    root
 }
 
 priv fn load_graph(mut rt: Runtime, url: str, json: bool, entry: Option<view str>, inline: bool) -> u32 fails { Throw } {
@@ -235,7 +255,7 @@ priv fn load_graph(mut rt: Runtime, url: str, json: bool, entry: Option<view str
         rt.modules.dispatcher = m
     }
     let first = rt.modules.entries.len()
-    let id = fetch_graph(mut rt, url, json, entry, inline, 0) catch {
+    let id = fetch_graph(mut rt, url, json, entry, inline) catch {
         Throw { v } => {
             // Only incomplete records failed to fetch. A valid dependency
             // of a broken importer can still be imported independently.
@@ -252,9 +272,7 @@ priv fn load_graph(mut rt: Runtime, url: str, json: bool, entry: Option<view str
         }
     }
     if rt.modules.entries[id].linked { return id }
-    let order: Vec<u32> = []
-    let seen: Set<u32> = []
-    link_order(mut rt, id, mut seen, mut order, 0)?
+    let order = link_order(rt, id)?
     for i in order {
         make_namespace(mut rt, i)?
     }
@@ -273,16 +291,35 @@ priv fn load_graph(mut rt: Runtime, url: str, json: bool, entry: Option<view str
     id
 }
 
-priv fn link_order(mut rt: Runtime, id: u32, mut seen: Set<u32>, mut order: Vec<u32>, depth: u32) fails { Throw } {
+priv struct LinkFrame { id: u32, next: u64 = 0 }
+
+priv fn start_link(rt: Runtime, id: u32, mut seen: Set<u32>, mut path: Vec<LinkFrame>) fails { Throw } {
     if rt.modules.entries[id].linked || !seen.insert(id) { return }
-    if depth > 192 { fail rt.range_error("Module graph limit") }
     let failure = rt.modules.entries[id].failure
     if !failure.is_empty() { fail Throw { v: failure } }
-    for i in 0..rt.modules.entries[id].deps.len() {
-        let child = rt.modules.entries[id].deps[i]
-        link_order(mut rt, child, mut seen, mut order, depth + 1)?
+    path.push(LinkFrame { id })
+}
+
+/// The modules to link, each after those it imports.
+priv fn link_order(rt: Runtime, root: u32) -> Vec<u32> fails { Throw } {
+    let order: Vec<u32> = []
+    let seen: Set<u32> = []
+    // Keep only the active path, not a pending entry for every shared import.
+    let path: Vec<LinkFrame> = []
+    start_link(rt, root, mut seen, mut path)?
+    while !path.is_empty() {
+        let top = path.len() - 1
+        let id = path[top].id
+        let i = path[top].next
+        if i == rt.modules.entries[id].deps.len() {
+            order.push(id)
+            path.truncate(top)
+        } else {
+            path[top].next += 1
+            start_link(rt, rt.modules.entries[id].deps[i], mut seen, mut path)?
+        }
     }
-    order.push(id)
+    order
 }
 
 @derive(Copy, Eq, Hash)
@@ -505,8 +542,7 @@ priv fn execute_module(mut rt: Runtime, id: u32) {
 // components. Back edges never block, but a later import of any member
 // waits on the component root (including its recorded evaluation error).
 priv fn evaluate_graph(mut rt: Runtime, id: u32) -> Value fails { Throw } {
-    let stack: Vec<u32> = []
-    visit_module(mut rt, id, mut stack, 0)?
+    visit_modules(mut rt, id)?
     let root = rt.modules.entries[id].cycle_root
     let p = rt.modules.entries[if root == NIL { id } else { root }].promise
     if rt.terminated && rt.hidden(p, 0).bits == 2 {
@@ -516,57 +552,78 @@ priv fn evaluate_graph(mut rt: Runtime, id: u32) -> Value fails { Throw } {
     p
 }
 
-priv fn visit_module(mut rt: Runtime, id: u32, mut stack: Vec<u32>, depth: u32) fails { Throw } {
-    if rt.modules.entries[id].started { return }
-    if depth > 192 { fail rt.range_error("Module graph limit") }
+/// A module whose dependencies are being evaluated, and how many of them are through.
+priv struct Visit { id: u32, index: u32, deps: Vec<u32>, next: u64 = 0 }
+
+priv fn start_visit(mut rt: Runtime, id: u32, mut stack: Vec<u32>) -> Visit fails { Throw } {
     rt.poll()?
     rt.modules.entries[id].started = true
     rt.modules.entries[id].visiting = true
     let index = stack.len().to_u32()
     rt.modules.entries[id].ancestor = index
     stack.push(id)
-    let p = rt.modules.entries[id].promise
     let deps: Vec<u32> = []
     let seen: Set<u32> = []
     let unit = rt.modules.entries[id].unit
     for i in 0..rt.modules.entries[id].deps.len() {
         let dep = rt.modules.entries[id].deps[i]
         if rt.units[unit].tree.requests[i].phase == js.ast.F_DEFER {
-            async_deps(mut rt, dep, mut deps, mut seen, 0)?
+            async_deps(rt, dep, mut deps, mut seen)
         } else { deps.push(dep) }
     }
-    for dep in deps {
-        visit_module(mut rt, dep, mut stack, depth + 1)?
-        let root = rt.modules.entries[dep].cycle_root
-        if root == NIL {
-            let ancestor = std.num.min(rt.modules.entries[id].ancestor, rt.modules.entries[dep].ancestor)
-            rt.modules.entries[id].ancestor = ancestor
-            if rt.modules.entries[dep].visiting { continue }
+    Visit { id, index, deps }
+}
+
+priv fn visit_modules(mut rt: Runtime, first: u32) fails { Throw } {
+    if rt.modules.entries[first].started { return }
+    let stack: Vec<u32> = []
+    let path: Vec<Visit> = []
+    path.push(start_visit(mut rt, first, mut stack)?)
+    while !path.is_empty() {
+        let top = path.len() - 1
+        let id = path[top].id
+        let p = rt.modules.entries[id].promise
+        if path[top].next < path[top].deps.len() {
+            let dep = path[top].deps[path[top].next]
+            if !rt.modules.entries[dep].started {
+                // Once it is through, this one goes on with what became of it.
+                path.push(start_visit(mut rt, dep, mut stack)?)
+                continue
+            }
+            path[top].next += 1
+            let root = rt.modules.entries[dep].cycle_root
+            if root == NIL {
+                let ancestor = std.num.min(rt.modules.entries[id].ancestor, rt.modules.entries[dep].ancestor)
+                rt.modules.entries[id].ancestor = ancestor
+                if rt.modules.entries[dep].visiting { continue }
+            }
+            let q = rt.modules.entries[if root == NIL { dep } else { root }].promise
+            let state = rt.hidden(q, 0).bits
+            if state == 2 {
+                let reason = rt.hidden(q, 1)
+                let handled = rt.new_native_with(rt.modules.dispatcher, 4, "", 1, [UNDEFINED])
+                let _ = rt.then(q, UNDEFINED, handled)
+                rt.reject(p, reason)
+                path[top].next = path[top].deps.len()
+            } else if state == 0 {
+                rt.modules.entries[id].pending += 1
+                let key = Value.raw(id.to_u64())
+                let yes = rt.new_native_with(rt.modules.dispatcher, 1, "", 0, [key])
+                let no = rt.new_native_with(rt.modules.dispatcher, 2, "", 1, [key])
+                let _ = rt.then(q, yes, no)
+            }
+            continue
         }
-        let q = rt.modules.entries[if root == NIL { dep } else { root }].promise
-        let state = rt.hidden(q, 0).bits
-        if state == 2 {
-            let reason = rt.hidden(q, 1)
-            let handled = rt.new_native_with(rt.modules.dispatcher, 4, "", 1, [UNDEFINED])
-            let _ = rt.then(q, UNDEFINED, handled)
-            rt.reject(p, reason)
-            break
+        let index = path[top].index
+        path.truncate(top)
+        if rt.modules.entries[id].pending == 0 && rt.hidden(p, 0).bits == 0 { execute_module(mut rt, id) }
+        rt.modules.entries[id].visiting = false
+        if rt.modules.entries[id].ancestor == index {
+            for i in index.to_u64()..stack.len() {
+                rt.modules.entries[stack[i]].cycle_root = id
+            }
+            stack.truncate(index.to_u64())
         }
-        if state == 0 {
-            rt.modules.entries[id].pending += 1
-            let key = Value.raw(id.to_u64())
-            let yes = rt.new_native_with(rt.modules.dispatcher, 1, "", 0, [key])
-            let no = rt.new_native_with(rt.modules.dispatcher, 2, "", 1, [key])
-            let _ = rt.then(q, yes, no)
-        }
-    }
-    if rt.modules.entries[id].pending == 0 && rt.hidden(p, 0).bits == 0 { execute_module(mut rt, id) }
-    rt.modules.entries[id].visiting = false
-    if rt.modules.entries[id].ancestor == index {
-        for i in index.to_u64()..stack.len() {
-            rt.modules.entries[stack[i]].cycle_root = id
-        }
-        stack.truncate(index.to_u64())
     }
 }
 
@@ -652,7 +709,7 @@ priv fn fulfill_import(mut rt: Runtime, p: Value, url: str, json: bool, phase: u
         let ns = deferred_namespace(mut rt, id)
         let deps: Vec<u32> = []
         let seen: Set<u32> = []
-        async_deps(mut rt, id, mut deps, mut seen, 0)?
+        async_deps(rt, id, mut deps, mut seen)
         if deps.is_empty() { rt.resolve(p, ns); return }
         let ok = rt.new_native_with(rt.modules.dispatcher, 6, "", 0, [p, ns, Value.raw(deps.len())])
         let err = rt.new_native_with(rt.modules.dispatcher, 7, "", 1, [p])
@@ -677,7 +734,7 @@ pub fn Runtime.add_module_bytes(mut rt: Runtime, url: str, move data: Vec<u8>) {
 priv fn data_module(mut rt: Runtime, url: str, binary: bool) -> u32 fails { Throw } {
     let key = if binary { "${rt.realm}:bytes:$url" } else { "${rt.realm}:text:$url" }
     if rt.modules.ids.lookup(key) is .Some(id) { return id }
-    if rt.modules.entries.len() >= 8192 { fail rt.range_error("Module graph limit") }
+    if rt.modules.entries.len() >= MAX_MODULES { fail rt.range_error("Module graph limit") }
     let value = if binary {
         let .Some(data) = rt.modules.binary.get_cloned(url) else { fail rt.type_error("Missing binary module") }
         let array = rt.bytes_object(move data, true)?
@@ -710,25 +767,34 @@ priv fn deferred_namespace(mut rt: Runtime, id: u32) -> Value {
 
 // Flatten only paths through synchronous modules. A TLA node evaluates
 // its own dependencies in the ordinary DFS, preserving source order.
-priv fn async_deps(mut rt: Runtime, id: u32, mut out: Vec<u32>, mut seen: Set<u32>, depth: u32) fails { Throw } {
-    if !seen.insert(id) { return }
-    if depth > 192 { fail rt.range_error("Module graph limit") }
-    let unit = rt.modules.entries[id].unit
-    if rt.units[unit].tree.has_top_await { out.push(id); return }
-    for i in 0..rt.modules.entries[id].deps.len() {
-        let dep = rt.modules.entries[id].deps[i]
-        async_deps(mut rt, dep, mut out, mut seen, depth + 1)?
+priv fn async_deps(rt: Runtime, root: u32, mut out: Vec<u32>, mut seen: Set<u32>) {
+    let todo: Vec<u32> = [root]
+    while !todo.is_empty() {
+        let id = todo.pop() ?? root
+        if !seen.insert(id) { continue }
+        let unit = rt.modules.entries[id].unit
+        if rt.units[unit].tree.has_top_await { out.push(id); continue }
+        let i = rt.modules.entries[id].deps.len()
+        while i > 0 {
+            i -= 1
+            todo.push(rt.modules.entries[id].deps[i])
+        }
     }
 }
 
-priv fn ready_sync(rt: Runtime, id: u32, mut seen: Set<u32>, depth: u32) -> bool {
-    if !seen.insert(id) { return true }
-    if depth > 192 { return false }
-    let rec: view ModuleRecord = rt.modules.entries[id]
-    if rec.started { return rt.hidden(rec.promise, 0).bits != 0 }
-    if rt.units[rec.unit].tree.has_top_await { return false }
-    for child in rec.deps {
-        if !ready_sync(rt, child, mut seen, depth + 1) { return false }
+priv fn ready_sync(rt: Runtime, root: u32) -> bool {
+    let seen: Set<u32> = []
+    let todo: Vec<u32> = [root]
+    while !todo.is_empty() {
+        let id = todo.pop() ?? root
+        if !seen.insert(id) { continue }
+        let rec: view ModuleRecord = rt.modules.entries[id]
+        if rec.started {
+            if rt.hidden(rec.promise, 0).bits == 0 { return false }
+            continue
+        }
+        if rt.units[rec.unit].tree.has_top_await { return false }
+        for child in rec.deps { todo.push(child) }
     }
     true
 }
@@ -736,8 +802,7 @@ priv fn ready_sync(rt: Runtime, id: u32, mut seen: Set<u32>, depth: u32) -> bool
 priv fn demand_namespace(mut rt: Runtime, o: u32) fails { Throw } {
     let id = rt.hidden(Value.object(o), 0).ix()
     if rt.modules.entries[id].deferred != Value.object(o) { return }
-    let seen: Set<u32> = []
-    if !ready_sync(rt, id, mut seen, 0) { fail rt.type_error("Module is not ready for synchronous evaluation") }
+    if !ready_sync(rt, id) { fail rt.type_error("Module is not ready for synchronous evaluation") }
     let p = evaluate_graph(mut rt, id)?
     if rt.hidden(p, 0).bits == 2 { fail Throw { v: rt.hidden(p, 1) } }
 }

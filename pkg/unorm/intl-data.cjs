@@ -156,6 +156,14 @@ table("months",l=>{
     const f=dt(l,{weekday})
     for(let i=0;i<7;i++)a.push(value(f.formatToParts(Date.UTC(2020,2,i+1)),"weekday"))
   }
+  // Names used next to a year, for the widths where they aren't the ones above.
+  const named=widths3.map((month,w)=>{
+    const f=dt(l,{month,year:"numeric"})
+    const names=Array.from({length:12},(_,i)=>value(f.formatToParts(Date.UTC(2020,i+(l==="fa"?3:0),9)),"month"))
+    const same=names.every((s,i)=>s===a[36+w*12+i]||/^\p{Nd}+$/u.test(s))
+    return same?Array(12).fill(""):names
+  })
+  if(named.flat().some(Boolean))a.push(...named.flat())
   return a
 })
 table("periods",l=>{

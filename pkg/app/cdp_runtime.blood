@@ -60,7 +60,6 @@ priv fn run_code(mut rt: js.Runtime, code: Code, mut made: Option<js.Root>) -> j
             if known is .Some(k) { f = rt.rooted(k) } else {
                 f = rt.eval_script("($text\n)", source_name(text))?
                 if !rt.is_callable(f) { fail rt.type_error("Given expression does not evaluate to a function") }
-                made = .Some(rt.root(f))
             }
             let this = arg_value(mut rt, on)
             let values: Vec<js.Value> = []
@@ -114,12 +113,12 @@ priv fn run_keep(mut c: Cdp, mut p: web.Page, session: u32, id: i64, how: Give, 
         p.runtimes[h.ix].set_deadline(0)
         if late {
             p.close_heap(h)
-            c.keep(b, doc, how.ctx, how.group)
+            c.keep(b, doc, how.ctx, how.group, session)
             fail cdp_fail("Execution was terminated")
         }
     }
     p.close_heap(h)
-    c.keep(b, doc, how.ctx, how.group)
+    c.keep(b, doc, how.ctx, how.group, session)
     match got {
         .Json(t) => .Some(t.clone())
         .Failed(e) => fail CdpError { code: e.code, message: e.message.clone() }
@@ -165,12 +164,13 @@ priv fn check_waits(mut c: Cdp, mut p: web.Page) {
         let promise = c.waits[i].promise
         let how = c.waits[i].how.clone()
         let doc = c.waits[i].doc
+        let sess = c.waits[i].session
         let b = Book { next: c.next_object, made: [] }
         let n = c.exceptions + 1
         let h = open_context(c, mut p, how.ctx) catch { CdpError { .. } => { i += 1; continue } }
         let got = settled(mut p.runtimes[h.ix], promise, how, n, mut b)
         p.close_heap(h)
-        c.keep(b, doc, how.ctx, how.group)
+        c.keep(b, doc, how.ctx, how.group, sess)
         if got is .Wait(_) { i += 1; continue }
         let w = c.waits.remove(i) catch { NotFound {} => return }
         match got {
@@ -372,22 +372,26 @@ priv fn runtime_command(mut c: Cdp, mut p: web.Page, session: u32, id: i64, meth
             return run_in(mut c, mut p, session, id, how, j_bool(v, "awaitPromise", false), .Script { source, name })?
         }
         "Runtime.callFunctionOn" => return call_function(mut c, mut p, session, id, v)?
-        "Runtime.getProperties" => return .Some(get_properties(mut c, mut p, v)?)
+        "Runtime.getProperties" => return .Some(get_properties(mut c, mut p, session, v)?)
         "Runtime.releaseObject" => {
             let o = j_str(v, "objectId")
             let _ = find_object(c, o)?
             let n = object_number(o)
             if c.objects.remove(n) is .Some(r) { p.unroot(r.doc, r.root) }
         }
-        "Runtime.releaseObjectGroup" => { let g = j_str(v, "objectGroup"); forget_objects(mut c, mut p, { r => r.group == g }, true) }
+        "Runtime.releaseObjectGroup" => {
+            let g = j_str(v, "objectGroup")
+            forget_objects(mut c, mut p, { r => r.group == g && (r.session == session || r.session == 0) }, .CurrentTarget)
+        }
         "Runtime.discardConsoleEntries" => {
             let home = c.home
             c.past.retain { x => x.home != home }
-            forget_objects(mut c, mut p, { r => r.group == "console" }, true)
+            forget_objects(mut c, mut p, { r => r.group == "console" }, .CurrentTarget)
         }
         "Runtime.awaitPromise" => {
             let r = find_object(c, j_str(v, "promiseObjectId"))?
             let how = give_of(c, v, r.ctx)
+            if !j_has(v, "objectGroup") { how.group = r.group.clone() }
             return run_in(mut c, mut p, session, id, how, true, .Held(r.root))?
         }
         "Runtime.addBinding" => {
@@ -427,7 +431,7 @@ priv fn runtime_command(mut c: Cdp, mut p: web.Page, session: u32, id: i64, meth
             if p.open_heap(doc) is .Some(h) { used = p.runtimes[h.ix].live_bytes + p.runtimes[h.ix].debt; p.close_heap(h) }
             return .Some("{\"usedSize\":$used,\"totalSize\":$used,\"embedderHeapUsedSize\":0,\"backingStorageSize\":0}")
         }
-        "Runtime.queryObjects" => return .Some(query_objects(mut c, mut p, v)?)
+        "Runtime.queryObjects" => return .Some(query_objects(mut c, mut p, session, v)?)
         "Runtime.setAsyncCallStackDepth" | "Runtime.setMaxCallStackSizeToCapture" | "Runtime.setCustomObjectFormatterEnabled" => {}
         "Runtime.collectGarbage" => for f in 0..c.frames.len() { if c.frames[f].live { p.collect_garbage(c.frames[f].doc) } }
         "Runtime.terminateExecution" | "Runtime.runIfWaitingForDebugger" => {}
@@ -440,16 +444,17 @@ priv fn call_function(mut c: Cdp, mut p: web.Page, session: u32, id: i64, v: std
     let text = j_str(v, "functionDeclaration")
     let on: Arg = .Missing
     let ctx: u32 = 0
+    let inherited_group = ""
     if j_has(v, "objectId") {
         let r = find_object(c, j_str(v, "objectId"))?
         ctx = r.ctx
+        inherited_group = r.group.clone()
         on = .Held(r.root)
     } else {
         if !j_has(v, "executionContextId") && !j_has(v, "uniqueContextId") { fail cdp_params("Either objectId or executionContextId or uniqueContextId must be specified") }
         ctx = world_param(c, v, "executionContextId")?
     }
-    let frame = find_world(c, ctx) ?? fail cdp_fail("Cannot find context with specified id")
-    let doc = c.frames[frame].doc
+    let _ = find_world(c, ctx) ?? fail cdp_fail("Cannot find context with specified id")
     let args: Vec<Arg> = []
     let list = j_at(v, "arguments")
     for i in 0..list.len() {
@@ -463,22 +468,11 @@ priv fn call_function(mut c: Cdp, mut p: web.Page, session: u32, id: i64, v: std
         }
     }
     let how = give_of(c, v, ctx)
-    // Libraries send the same functions over and over.
-    let key = "$ctx $text"
-    let known: Option<js.Root> = if c.functions.get_view(key) is .Some(f) { .Some(f.root) } else { .None }
-    let made: Option<js.Root> = .None
-    let r = try run_keep(mut c, mut p, session, id, how, j_bool(v, "awaitPromise", false), .Call { text, known, on, args }, mut made)
-    if made is .Some(m) {
-        if c.functions.len() >= 256 {
-            c.functions.for_each { _, f => p.unroot(f.doc, f.root) }
-            c.functions = Map.new()
-        }
-        c.functions.insert(key, CachedFn { root: m, doc })
-    }
-    match r { .Ok(x) => x.clone(), .Err(e) => fail CdpError { code: e.code, message: e.message.clone() } }
+    if !j_has(v, "objectGroup") && inherited_group != "" { how.group = inherited_group }
+    run_in(mut c, mut p, session, id, how, j_bool(v, "awaitPromise", false), .Call { text, known: .None, on, args })?
 }
 
-priv fn get_properties(mut c: Cdp, mut p: web.Page, v: std.json.Value) -> str fails { CdpError } {
+priv fn get_properties(mut c: Cdp, mut p: web.Page, session: u32, v: std.json.Value) -> str fails { CdpError } {
     let r = find_object(c, j_str(v, "objectId"))?
     let own = j_bool(v, "ownProperties", false)
     let accessors = j_bool(v, "accessorPropertiesOnly", false)
@@ -487,7 +481,7 @@ priv fn get_properties(mut c: Cdp, mut p: web.Page, v: std.json.Value) -> str fa
     let o = p.runtimes[h.ix].rooted(r.root)
     let text = properties(mut p.runtimes[h.ix], o, r.ctx, own, accessors, mut b)
     p.close_heap(h)
-    c.keep(b, r.doc, r.ctx, "")
+    c.keep(b, r.doc, r.ctx, r.group, if r.session != 0 { r.session } else { session })
     text
 }
 
