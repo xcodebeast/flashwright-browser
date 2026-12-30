@@ -1,0 +1,134 @@
+/// Flashwright: three box blurs in one go, sixteen channels at a time. Sums are whole numbers, so nothing is rounded before the end.
+namespace raster
+
+priv const LANES: u64 = 16
+
+/// Lines side by side: byte `i * 16 + c` is number `i` of line `c`.
+priv struct Boxes {
+    r: [u64; 3]
+    n: u64
+    line: Vec<u8>
+    /// What each of the last two boxes has to take away again.
+    late: Vec<u32>
+}
+
+/// Nothing if the sums could get too large.
+priv fn Boxes.of(g: Blur, n: u64) -> Option<Boxes> {
+    if !g.weights.is_empty() || n == 0 { return .None }
+    let r: [u64; 3] = [g.r, g.r, g.r]
+    for j in 0u64..3 { if j < g.wide { r[j] += 1 } }
+    if r[0] > 100 { return .None }
+    .Some(Boxes { r, n, line: Vec.zeroed_u8(n * LANES), late: Vec.filled((r[1] + r[2] + 1) * 2 * 8, 0u32) })
+}
+
+@inline(always)
+priv fn wide8(b: [u8], at: u64) -> simd<u32, 8> {
+    let t: [u8; 32] = [0; 32]
+    std.bytes.store_u64_le_slice(mut t, 0, std.bytes.load_u64_le(b, at))
+    std.bytes.store_u64_le_slice(mut t, 16, std.bytes.load_u64_le(b, at))
+    std.simd.u32x8.load(std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.from_array(t), std.simd.u8x32.from_array(SPREAD_BYTES))), 0)
+}
+
+/// Places from 16 on give 0.
+priv const SPREAD_BYTES: [u8; 32] = [0, 128, 128, 128, 1, 128, 128, 128, 2, 128, 128, 128, 3, 128, 128, 128, 4, 128, 128, 128, 5, 128, 128, 128, 6, 128, 128, 128, 7, 128, 128, 128]
+
+@inline(always)
+priv fn narrow8(v: simd<u32, 8>, mut b: [u8], at: u64) {
+    let t: [u8; 32] = [0; 32]
+    std.simd.u32x8.store(v, mut t, 0)
+    std.simd.u8x32.store(std.simd.u8x32.swizzle(std.simd.u8x32.load(t, 0), std.simd.u8x32.from_array(FIRST_BYTES)), mut t, 0)
+    std.bytes.store_u32_le_slice(mut b, at, std.bytes.load_u32_le(t, 0))
+    std.bytes.store_u32_le_slice(mut b, at + 4, std.bytes.load_u32_le(t, 16))
+}
+
+/// The number itself, rounded once.
+@inline(always)
+priv fn whole_f32(v: simd<u32, 8>) -> simd<f32, 8> { byte_f32(v >> 16) * splat8(65536.0) + byte_f32(v & std.simd.u32x8.splat(0xFFFF)) }
+
+/// Blurs the lines where they are. What is before and after them counts as 0.
+@overflow(wrap)
+priv fn Boxes.run(mut b: Boxes) {
+    b.half_of(0)
+    b.half_of(8)
+}
+
+@overflow(wrap)
+priv fn Boxes.half_of(mut b: Boxes, side: u64) {
+    let n = b.n
+    let (w0, w1, w2) = (b.r[0] * 2 + 1, b.r[1] * 2 + 1, b.r[2] * 2 + 1)
+    let reach = b.r[0] + b.r[1] + b.r[2]
+    let k = splat8(1.0 / (w0 * w1 * w2).to_f32())
+    let zero = std.simd.u32x8.splat(0)
+    let half = splat8(0.5)
+    let (sum0, sum1, sum2) = (zero, zero, zero)
+    for x in mut b.late { x = 0 }
+    // The last `w0` bytes, because narrow boxes have already written over them.
+    let kept: [u8; 1616] = [0; 1616]
+    let (at0, at1, at2) = (0u64, 0u64, 0u64)
+    for j in 0..n + reach {
+        let new = zero
+        if j < n { new = wide8(b.line, j * LANES + side) }
+        let old = wide8(kept, at0 * 8)
+        if j < n { std.bytes.store_u64_le_slice(mut kept, at0 * 8, std.bytes.load_u64_le(b.line, j * LANES + side)) }
+        else { std.bytes.store_u64_le_slice(mut kept, at0 * 8, 0) }
+        at0 += 1
+        if at0 == w0 { at0 = 0 }
+        sum0 = sum0 + new - old
+        let from1 = at1 * 8
+        sum1 = sum1 + sum0 - std.simd.u32x8.load_slice(b.late, from1)
+        std.simd.u32x8.store_slice(sum0, mut b.late, from1)
+        at1 += 1
+        if at1 == w1 { at1 = 0 }
+        let from2 = (w1 + at2) * 8
+        sum2 = sum2 + sum1 - std.simd.u32x8.load_slice(b.late, from2)
+        std.simd.u32x8.store_slice(sum1, mut b.late, from2)
+        at2 += 1
+        if at2 == w2 { at2 = 0 }
+        if j >= reach { narrow8(cut(whole_f32(sum2) * k + half), mut b.line, (j - reach) * LANES + side) }
+    }
+}
+
+/// Blurs lines of which `unit` bytes are next to each other, `count` times with `gap` bytes in between. `step` leads to a line's next byte.
+priv fn Boxes.lines(mut b: Boxes, mut d: [u8], at: u64, step: u64, unit: u64, count: u64, gap: u64) {
+    if unit * count < LANES { for x in mut b.line { x = 0 } }
+    for i in 0..b.n {
+        for c in 0..count { copy_few(mut b.line, i * LANES + c * unit, d, at + i * step + c * gap, unit) }
+    }
+    b.run()
+    for i in 0..b.n {
+        for c in 0..count { copy_few(mut d, at + i * step + c * gap, b.line, i * LANES + c * unit, unit) }
+    }
+}
+
+@inline(always)
+priv fn copy_few(mut to: [u8], at: u64, from: [u8], start: u64, n: u64) {
+    if n == 16 { std.simd.u8x16.store(std.simd.u8x16.load(from, start), mut to, at) }
+    else if n == 4 { std.bytes.store_u32_le_slice(mut to, at, std.bytes.load_u32_le(from, start)) }
+    else { for i in 0..n { to[at + i] = from[start + i] } }
+}
+
+/// Blurs rows `top..end` from pixel `l` to `r`, unless it's a blur for `Blur`.
+fn boxes_across(mut d: [u8], stride: u64, channels: u64, l: u64, r: u64, top: u64, end: u64, sigma: f32) -> bool {
+    if r <= l || (channels != 1 && channels != 4) { return false }
+    let .Some(b) = Boxes.of(blur_plan(r - l, sigma, false), r - l) else { return false }
+    let y = top
+    while y < end {
+        let rows = std.num.min(LANES / channels, end - y)
+        b.lines(mut d, y * stride + l * channels, channels, channels, rows, stride)
+        y += rows
+    }
+    true
+}
+
+/// Blurs the bytes from `x` to `end` of each row down the rows `t..b`.
+fn boxes_down(mut d: [u8], stride: u64, x: u64, end: u64, t: u64, b: u64, sigma: f32) -> bool {
+    if b <= t { return false }
+    let .Some(all) = Boxes.of(blur_plan(b - t, sigma, false), b - t) else { return false }
+    let at = x
+    while at < end {
+        let n = std.num.min(LANES, end - at)
+        all.lines(mut d, t * stride + at, stride, n, 1, 0)
+        at += n
+    }
+    true
+}
