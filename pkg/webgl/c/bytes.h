@@ -67,7 +67,7 @@ INL void depth_pair(const float *depth, vi row, vi x0, vi x1, bool side, vf *a, 
         *a = (vf)_mm256_permute4x64_epi64(_mm256_castps_si256(_mm256_shuffle_ps(p, q, 0x88)), 0xd8); *b = (vf)_mm256_permute4x64_epi64(_mm256_castps_si256(_mm256_shuffle_ps(p, q, 0xdd)), 0xd8);
     } else { *a = (vf)vgather((const uint8_t *)depth, row + x0); *b = (vf)vgather((const uint8_t *)depth, row + x1); }
 }
-static void shadow_plain(vf *area, const Unit *u) {
+static bool shadow_plain(vf *area, const Unit *u) {
     const Surface *s = u->levels[0]; int w = (int)s->w, h = (int)s->h; bool rx = u->s.wrap[0] == 10497, ry = u->s.wrap[1] == 10497; vf ref = area[4], r;
     if (s->depth_bits < 32) ref = vclamp01(ref);
     if (u->linear_mag) {
@@ -76,7 +76,7 @@ static void shadow_plain(vf *area, const Unit *u) {
         a = pick(u->func, ref, a); b = pick(u->func, ref, b); c = pick(u->func, ref, c); d = pick(u->func, ref, d);
         a = vfma(b - a, fx, a); c = vfma(d - c, fx, c); r = vfma(c - a, fy, a);
     } else r = pick(u->func, ref, (vf)vgather((const uint8_t *)s->depth, one_axis(area[1], h, ry) * w + one_axis(area[0], w, rx)));
-    area[RESULT] = area[RESULT + 1] = area[RESULT + 2] = r; area[RESULT + 3] = vset(1);
+    area[RESULT] = area[RESULT + 1] = area[RESULT + 2] = r; area[RESULT + 3] = vset(1); return true;
 }
 /* The square of the longer side that a step to the next pixel covers, in texels of the first level. */
 INL vf cover_plain(const Surface *s, vf x, vf y, bool flipped) {
@@ -114,6 +114,6 @@ static bool sample_plain(vf *area, const Look *l, const Unit *u, bool flipped) {
 #undef SECOND
 #undef EVERY
 #else
-static void shadow_plain(vf *area, const Unit *u) { (void)area; (void)u; }
+static bool shadow_plain(vf *area, const Unit *u) { (void)area; (void)u; return false; }
 static bool sample_plain(vf *area, const Look *l, const Unit *u, bool flipped) { (void)area; (void)l; (void)u; (void)flipped; return false; }
 #endif

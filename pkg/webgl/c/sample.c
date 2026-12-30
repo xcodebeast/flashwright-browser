@@ -153,8 +153,7 @@ void sample_call(vf *area, const Look *l, Thread *t) {
     vf one = l->kind == 5126 ? vset(1) : (vf)viset(1); Color out = {{vset(0), vset(0), vset(0), l->shadow ? vset(0) : one}};
     if (!u || !u->chain) { put(area, out); return; }
     if (u->plain && l->how < 2 && !(l->offset[0] | l->offset[1]) && l->kind == 5126) {
-        if (l->shadow) { if (u->shadow) { shadow_plain(area, u); return; } }
-        else if (!u->shadow && sample_plain(area, l, u, ((vi)t->order[K_DX1])[0] == 3)) return;
+        if (l->shadow ? u->shadow && shadow_plain(area, u) : !u->shadow && sample_plain(area, l, u, ((vi)t->order[K_DX1])[0] == 3)) return;
     }
     if (l->how == 3) {
         vi level = (vi)area[3], x = (vi)area[0] + l->offset[0], y = (vi)area[1] + l->offset[1], z = (vi)area[2] + l->offset[2]; int left = 255;
