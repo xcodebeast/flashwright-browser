@@ -1,0 +1,95 @@
+name: Probe
+# Temporary: which unit test the compiler doesn't get through.
+on:
+  push:
+    branches: [workers]
+
+permissions:
+  contents: read
+
+jobs:
+  linux-x64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [threads, others]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Memory for the compiler
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift
+          packaging/ci/provision-compiler-memory.sh
+          sudo fallocate -l 12G /more.swap
+          sudo chmod 600 /more.swap
+          sudo mkswap /more.swap
+          sudo swapon /more.swap
+      - name: Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld fonts-liberation binutils zip nasm cmake ninja-build pkg-config >/dev/null
+          echo "BLOOD_SYSROOT=$(packaging/glibc/sysroot.sh x64 "$RUNNER_TEMP/sysroot")" >>"$GITHUB_ENV"
+          echo "BLOOD_CC=$PWD/packaging/glibc/clang" >>"$GITHUB_ENV"
+          echo "$HOME/.blood/bin" >>"$GITHUB_PATH"
+      # Saved by steps of their own: a run that fails keeps them too.
+      - uses: actions/cache/restore@v5
+        id: compiler
+        with:
+          path: compiler-cache
+          key: compiler-linux-x64-${{ hashFiles('packaging/flashwright/compiler.*', 'workspace.blood') }}
+      - run: packaging/flashwright/compiler.sh "$PWD/compiler-cache"
+      - uses: actions/cache/save@v5
+        if: steps.compiler.outputs.cache-hit != 'true'
+        with:
+          path: compiler-cache
+          key: ${{ steps.compiler.outputs.cache-primary-key }}
+      # The C libraries behind sound, video and calls.
+      - uses: actions/cache/restore@v5
+        id: media
+        with:
+          path: |
+            pkg/media/vendor
+            .media/prefix
+            .media/stamps
+          key: media-linux-x64-${{ hashFiles('packaging/flashwright/media.sh') }}
+      - name: Sound, video and calls
+        timeout-minutes: 30
+        run: test -f pkg/media/vendor/lib/libfwmedia.a || MEDIA_WORK="$PWD/.media" MEDIA_JOBS=4 packaging/flashwright/media.sh
+      - uses: actions/cache/save@v5
+        if: steps.media.outputs.cache-hit != 'true'
+        with:
+          path: |
+            pkg/media/vendor
+            .media/prefix
+            .media/stamps
+          key: ${{ steps.media.outputs.cache-primary-key }}
+      - uses: actions/cache/restore@v5
+        with:
+          path: .blood
+          key: store-none
+          restore-keys: |
+            store-workers-
+      - name: Test
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          sudo apt-get install -y -qq gdb >/dev/null
+          one() {
+            echo "=== $*"; date -u
+            (sleep 9m; ps aux --sort=-%cpu | head -8 | cut -c1-250; free -m; sudo timeout 100 gdb -p "$(pgrep -xo blood)" -batch -ex 'set pagination off' -ex 'thread apply all bt 14' 2>/dev/null | grep -E '^(Thread|#)' | cut -c1-200 | head -150) &
+            w=$!
+            timeout -k 10 12m blood test "$@" --slowest 5 2>&1 | tail -40 | cut -c1-400 || true
+            kill $w 2>/dev/null || true; date -u
+          }
+          if test "$PART" = threads; then one pkg/app/worker_thread_tests.blood; one pkg/app/worker_thread_tests.blood -k "after close"
+          else
+            one pkg/engine/web/host_lend_tests.blood pkg/engine/js/{lib_weak,perf_ic_gc,pressure,collection_pressure,checkpoint}_tests.blood
+            one pkg/engine/web/{blob_url,dom_weak,html_frame}_tests.blood
+          fi
