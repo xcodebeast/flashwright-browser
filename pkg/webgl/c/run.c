@@ -8,8 +8,15 @@
 #include <time.h>
 #include <unistd.h>
 #if defined(__x86_64__)
-/* Before `fwgl.h`, which lets the compiler use AVX2 for everything after it. */
-static int fits(void) { __builtin_cpu_init(); return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c"); }
+/* Before `fwgl.h`, which lets the compiler use AVX2 for everything after it. Asks the processor itself:
+ * `__builtin_cpu_supports("f16c")` is false everywhere with the runtime library of some compilers. */
+#include <cpuid.h>
+static int fits(void) {
+    unsigned a, b, c, d, kept, high; const unsigned need = bit_FMA | bit_F16C | bit_AVX | bit_OSXSAVE;
+    if (!__get_cpuid(1, &a, &b, &c, &d) || (c & need) != need) return 0;
+    __asm__("xgetbv" : "=a"(kept), "=d"(high) : "c"(0)); if ((kept & 6) != 6) return 0; /* The system keeps the wide registers. */
+    return __get_cpuid_count(7, 0, &a, &b, &c, &d) && (b & bit_AVX2);
+}
 #else
 static int fits(void) { return 1; }
 #endif
