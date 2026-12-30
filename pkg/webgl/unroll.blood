@@ -1,0 +1,107 @@
+/// Flashwright: a `for` whose number of passes is known, like those over lights or the taps of a blur, as one pass after the other. The
+/// counter is a constant in each, so what depends on it and on uniforms alone moves out of the pixels (`draw_constants`).
+namespace webgl
+
+priv const MOST_PASSES: u64 = 32
+/// Instructions of all passes together.
+priv const MOST_UNROLLED: u64 = 1536
+
+/// Lowers the loop at the current token both ways: errors come from the usual one, which stays when the other doesn't work out.
+fn C.loop_best(mut p: C, mark: u64) fails { Bad } {
+    let from = p.i
+    let start = p.s.code.len()
+    let prev = p.mask
+    let counted = p.t[from] == "for"
+    p.looped(mark)?
+    let size = p.s.code.len()-start
+    if !counted || p.live != 1 || size > MOST_UNROLLED || p.steps < 4000000 || p.s.seed.len() > 16384 { return }
+    let kept: Vec<Ins> = []
+    for k in start..p.s.code.len() { kept.push(p.s.code[k]) }
+    p.s.code.truncate(start)
+    let (end,after,depth,scope) = (p.i,p.mask,p.depth,p.scope)
+    let (outer,body,within) = (p.loop_mask,p.body_mask,p.in_switch)
+    let (frame,result,early,indexed) = (p.frame,p.result,p.early,p.indexed.len())
+    p.i = from+1
+    p.scope = mark
+    p.mask = prev
+    // `break` and `continue` have no loop now, which makes them errors.
+    p.loop_mask = 0
+    p.body_mask = 0
+    p.in_switch = false
+    let done = p.unroll(size) catch { Bad { .. } => false }
+    p.locals.truncate(mark)
+    p.indexed.truncate(indexed)
+    p.i = end
+    p.depth = depth
+    p.scope = scope
+    p.frame = frame
+    p.result = result
+    p.early = early
+    p.live = 1
+    p.loop_mask = outer
+    p.body_mask = body
+    p.in_switch = within
+    p.mask = if done { prev } else { after }
+    if !done {
+        p.s.code.truncate(start)
+        for x in kept { p.s.code.push(x) }
+    }
+}
+fn C.unroll(mut p: C, size: u64) -> bool fails { Bad } {
+    let mark = p.locals.len()
+    let prev = p.mask
+    p.need("(")?
+    let _ = p.qual()
+    if !(p.peek() is "int" | "uint" | "float") { return false }
+    let ty = p.type()?
+    let name = p.name()?
+    if !p.eat("=") { return false }
+    let v = p.assignment()?
+    if !p.eat(";") || !same_type(ty,v) || !p.fixed(v) { return false }
+    let cond = p.i
+    while p.peek() != ";" { let _ = p.take()? }
+    let step = p.i+1
+    p.i = step
+    p.skip("(",")")?
+    let body = p.i
+    v.lv = false
+    v.why = 0
+    p.bind(name,v)?
+    let values: Vec<Val> = []
+    loop {
+        p.locals[mark].v = v
+        p.i = cond
+        let go = p.truthy()?
+        if p.peek() != ";" || !p.known[go] { return false }
+        if p.s.seed[go] == 0.0 { break }
+        values.push(v)
+        if values.len() > MOST_PASSES || values.len()*size > MOST_UNROLLED { return false }
+        p.i = step
+        if move p.stepped(name,v)? is .Some(next) { v = next } else { return false }
+    }
+    if values.is_empty() { return false }
+    for x in values {
+        p.locals[mark].v = x
+        p.i = body
+        p.mask = prev
+        p.block_of()?
+    }
+    true
+}
+/// The counter after `i++`, `--i`, `i += 2` and the like.
+fn C.stepped(mut p: C, name: str, v: Val) -> Option<Val> fails { Bad } {
+    let op = if p.peek() is "++" | "--" { p.take()? } else { "" }
+    if !p.eat(name) { return .None }
+    if op == "" { op = p.take()? }
+    let by = if op is "++" | "--" { if v.kind == FLOAT { p.constant(1.0)? } else { p.integer(1,v.kind)? } } else { p.cond()? }
+    let sum = match op {
+        "++" | "+=" => p.binary("+",v,by)?
+        "--" | "-=" => p.binary("-",v,by)?
+        "*=" => p.binary("*",v,by)?
+        _ => return .None
+    }
+    if p.peek() != ")" || !same_type(v,sum) || !p.fixed(sum) { return .None }
+    sum.lv = false
+    sum.why = 0
+    .Some(sum)
+}
