@@ -66,6 +66,8 @@ priv fn save_profile(c: Config, name: str, bytes: [u8]) needs { std.sys.Fs } {
 priv struct Watch {
     entries: Vec<FontFile> = []
     valid: bool = true
+    /// Flashwright: what the files say about families, in their order.
+    rules: Vec<base.FontRule> = []
 }
 
 priv fn watched_stat(mut w: Watch, path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
@@ -96,15 +98,17 @@ priv fn unchanged(files: Vec<FontFile>) -> bool needs { std.sys.Fs } {
     true
 }
 
-/// Read the directory and include elements of a fontconfig file. Do not expand
+/// Read the directory and include elements of a fontconfig file, and its family rules. Do not expand
 /// entities or execute external tools. Bound includes, symlink cycles and tree depth.
 priv fn font_config(c: Config, path: str, mut dirs: Vec<str>, mut seen: Set<str>, mut watch: Watch, depth: u64) needs { std.sys.Fs } {
     if depth > 8 || seen.len() >= 512 || !seen.insert(path.clone()) { return }
     let .Some(s) = watched_stat(mut watch,path) else { return }
     if s.kind is .Dir {
         let entries = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => { watch.valid = false; return } }
+        // Flashwright: the order of the files decides between their rules, and those without a number don't count.
+        entries.sort_by { a, b => a.name.cmp(b.name) }
         for entry in entries {
-            if entry.name.ends_with(".conf") { font_config(c, std.path.join(path, entry.name), mut dirs, mut seen, mut watch, depth + 1) }
+            if entry.name.ends_with(".conf") && entry.name.byte(0) >= '0' && entry.name.byte(0) <= '9' { font_config(c, std.path.join(path, entry.name), mut dirs, mut seen, mut watch, depth + 1) }
         }
         return
     }
@@ -112,6 +116,7 @@ priv fn font_config(c: Config, path: str, mut dirs: Vec<str>, mut seen: Set<str>
     let xml = std.sys.Fs.read_text(path) catch { _ => { watch.valid = false; return } }
     let parent = std.path.parent(path) ?? "/etc/fonts"
     let pos: u64 = 0
+    let reader = RuleReader {}
     while (try xml.find_from("<", pos)).ok() is .Some(i) {
         if xml[i..].starts_with("<!--") {
             let .Some(end) = (try xml.find_from("-->", i + 4)).ok() else { break }
@@ -119,8 +124,9 @@ priv fn font_config(c: Config, path: str, mut dirs: Vec<str>, mut seen: Set<str>
             continue
         }
         let .Some(end) = (try xml.find_from(">", i + 1)).ok() else { break }
-        pos = end + 1
         let tag = net.own(xml[i + 1..end])
+        read_font_tag(mut reader, tag, xml[pos..i], mut watch.rules)
+        pos = end + 1
         let include = tag.starts_with("include")
         if !include && !tag.starts_with("dir") { continue }
         let .Some(stop) = (try xml.find_from("<", pos)).ok() else { break }

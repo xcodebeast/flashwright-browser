@@ -1,0 +1,163 @@
+// Flashwright: web fonts without instructions. Chrome fits those with all of FreeType's autofitter: stems get whole
+// widths in both directions and the advance follows. `autofit.blood` has the light version for installed fonts, and
+// the parts that both share. Sideways it's the same work on an outline with its coordinates swapped.
+namespace fonts
+
+/// How to fit one direction of a glyph.
+@derive(Copy)
+priv struct FitWay {
+    /// Stems get widths that look even.
+    stems: bool = false
+    across: bool = false
+    size: f32 = 0.0
+    /// The usual stem in 64ths of a pixel, 0 if unknown.
+    usual: i64 = 0
+    /// Flat runs shorter than this are too short, in font units.
+    least: i64 = 0
+}
+
+priv fn full_way(m: FitMetrics, scale: i64, size: f32, across: bool, least: i64) -> FitWay {
+    // Stems thinner than 5/8 of a pixel stay as they are.
+    FitWay { stems: fixed_mul(m.stem, scale) >= 40, across, size, usual: if m.known { fixed_mul(m.stem, scale) } else { 0 }, least }
+}
+
+/// The width of a stem that measures `width`, whose first side moved by `moved`.
+priv fn stem_width(width: i64, moved: i64, first: FitEdge, second: FitEdge, how: FitWay) -> i64 {
+    if !how.stems { return width }
+    let sign: i64 = if width < 0 { -1 } else { 1 }
+    let w = i_abs(width)
+    if second.serifed && !how.across && w < 192 { return width }
+    if first.round { if w < 80 { w = 64 } } else if w < 56 { w = 56 }
+    if how.usual == 0 { return w * sign }
+    if i_abs(w - how.usual) < 40 { return i_max(how.usual, 48) * sign }
+    if w < 192 {
+        let part = w & 63
+        w -= part
+        return (w + (if part < 10 { part } else if part < 32 { 10 } else if part < 54 { 54 } else { part })) * sign
+    }
+    let less: i64 = 0
+    if width > 0 && moved > 0 || width < 0 && moved < 0 {
+        if how.size < 10.0 { less = moved } else if how.size < 30.0 { less = moved * (30.0 - how.size).to_i64() / 20 }
+    }
+    ((w - i_abs(less) + 32) >> 6 << 6) * sign
+}
+
+/// The length of a run, a little more when the outline goes on in the same direction.
+priv fn run_length(g: FitGlyph, r: FitRun) -> i64 {
+    let first = g.points[r.first]
+    let last = g.points[r.last]
+    let before = g.points[first.prev]
+    let after = g.points[last.next]
+    let sign: i64 = if first.x < last.x { 1 } else { -1 }
+    let out = r.right - r.left
+    if (first.x - before.x) * sign > 0 { out += (i_abs(first.x - before.x)) >> 1 }
+    if (after.x - last.x) * sign > 0 { out += (i_abs(after.x - last.x)) >> 1 }
+    out
+}
+
+/// Keep the three stems of an `m` evenly spaced.
+priv fn even_stems(mut edges: Vec<FitEdge>, order: Vec<u32>) {
+    let n = order.len()
+    if n != 6 && n != 12 { return }
+    let a = edges[order[if n == 6 { 0 } else { 1 }]]
+    let b = edges[order[if n == 6 { 2 } else { 5 }]]
+    let k = order[if n == 6 { 4 } else { 9 }]
+    let c = edges[k]
+    if i_abs((b.old - a.old) - (c.old - b.old)) >= 8 { return }
+    let by = c.new - (2 * b.new - a.new)
+    edges[k].new -= by
+    edges[k].done = true
+    if c.link != NO_EDGE { edges[c.link].new -= by; edges[c.link].done = true }
+    if n == 12 { edges[order[8]].new -= by; edges[order[11]].new -= by }
+}
+
+priv fn turn(mut c: Contours) {
+    for i in 0..c.xs.len() {
+        let x = c.xs[i]
+        c.xs[i] = c.ys[i]
+        c.ys[i] = x
+    }
+}
+
+/// The outline of a web font's glyph fitted at `size` device pixels, in ems, and its advance in pixels.
+pub fn FontDb.autofit_full(mut db: FontDb, f: FaceId, glyph: u32, size: f32) -> Option<(raster.Path, f32)> {
+    if !db_ready(mut db, f) || !(size > 0.0) { return .None }
+    let i = f.ix.to_u64()
+    if !has(db.faces[i].font.tabs.glyf) { return .None }
+    let slanted = !(db.info(f).slant is .Normal)
+    let mono = db.info(f).mono
+    let fitter = db.faces[i].fitter.pop() ?? new_fitter()
+    let out = fit_fully(db.files[db.faces[i].file.to_u64()].data, db.faces[i].font, mut fitter, glyph, size * db.faces[i].size_adjust, slanted, mono)
+    db.faces[i].fitter.push(move fitter)
+    let adjust = db.faces[i].size_adjust
+    if move out is .Some(made) {
+        let p = made.0
+        if adjust != 1.0 { for q in mut p.pts { q.x *= adjust; q.y *= adjust } }
+        return .Some((move p, made.1))
+    }
+    .None
+}
+
+priv fn fit_fully(d: [u8], font: Font, mut fitter: Fitter, glyph: u32, size: f32, slanted: bool, mono: bool) -> Option<(raster.Path, f32)> {
+    let list = fit_scripts()
+    sort_glyphs(d, font, list, mut fitter)
+    let which = fitter.scripts.lookup(glyph) ?? fitter.main
+    if which == 255 { return .None }
+    let script = (which & 127).to_u32()
+    if !fitter.metrics.contains(script) { fitter.metrics.insert(script, fit_metrics(d, font, list[script], false)) }
+    if !fitter.across.contains(script) { fitter.across.insert(script, fit_metrics(d, font, list[script], true)) }
+    let .Some(m) = fitter.metrics.get_view(script) else { return .None }
+    let .Some(side) = fitter.across.get_view(script) else { return .None }
+    if m.zones.is_empty() { return .None }
+    let upem = font.upem.to_i64()
+    let scale = fixed_div((size * 64.0).to_i64(), upem)
+    let tall = zone_scale(m, scale)
+    let c = Contours {}
+    let up = read_fit_glyph(d, font, glyph, mut c, false)
+    fit_heights(mut up, m, upem, tall, which & 128 != 0, full_way(m, tall, size, false, 0))
+    let raw = units_advance(d, font, glyph)
+    let wide = fixed_mul(std.f32.round(raw).to_i64(), scale)
+    let start: i64 = 0
+    let end = pixel_round(wide)
+    if slanted { for i in 0..up.points.len() { c.xs[i] = fixed_mul(up.points[i].x, scale).to_f32() } } else {
+        let turned = Contours {}
+        let g = read_fit_glyph(d, font, glyph, mut turned, true)
+        if fit_heights(mut g, side, upem, scale, true, full_way(side, scale, size, true, fixed_div(64, tall))) is .Some(e) {
+            let (left, left_old, right, right_old) = e
+            let after = wide - right_old
+            start = left - left_old
+            end = right + after
+            if left_old < 24 { start -= 8 }
+            if after < 24 { end += 8 }
+            start = pixel_round(start)
+            end = pixel_round(end)
+            if start >= left && left_old > 0 { start -= 64 }
+            if end <= right && after > 0 { end += 64 }
+        }
+        for i in 0..g.points.len() { c.xs[i] = (g.points[i].new - start).to_f32() }
+    }
+    for i in 0..up.points.len() { c.ys[i] = up.points[i].new.to_f32() }
+    if mono || digits_alike(d, font, mut fitter) && is_digit_glyph(d, font, glyph) { end = wide; start = 0 }
+    let out = raster.Path.new()
+    contours_to_path(c, 1.0 / (64.0 * size), mut out)
+    .Some((move out, if raw == 0.0 { 0.0 } else { pixel_round(end - start).to_f32() / 64.0 }))
+}
+
+priv fn is_digit_glyph(d: [u8], f: Font, glyph: u32) -> bool {
+    for ch in 48u32..58 { if glyph_for(d, f, ch) == glyph { return true } }
+    false
+}
+
+priv fn digits_alike(d: [u8], f: Font, mut fitter: Fitter) -> bool {
+    if fitter.even is .Some(known) { return known }
+    let first: f32 = -1.0
+    let same = true
+    for ch in 48u32..58 {
+        let g = glyph_for(d, f, ch)
+        if g == 0 { continue }
+        let w = units_advance(d, f, g)
+        if first < 0.0 { first = w } else if w != first { same = false; break }
+    }
+    fitter.even = .Some(same)
+    same
+}

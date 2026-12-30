@@ -84,7 +84,10 @@ priv fn shape_uncached(mut db:FontDb,text:str,f:FaceId,o:ShapeOptions,ok:bool) -
         let file = db.faces[i].file.to_u64()
         run.synth_bold = db.faces[i].synth_bold
         run.synth_italic = db.faces[i].synth_italic
-        shape_text(db.files[file].data, mut db.faces[i], mut db.buf, b, o, mut run.glyphs)
+        // Flashwright: advances depend on how the font is rendered.
+        let widths = db.widths(f, o.size)
+        shape_text(db.files[file].data, mut db.faces[i], mut db.buf, b, o, widths, mut run.glyphs)
+        db.hinted_widths(f, o.size, widths, mut run.glyphs)
     } else {
         let i: u64 = 0
         while i < b.len() {
@@ -126,12 +129,11 @@ priv fn plan_for(d: [u8], mut face: Face, script: u32, lang: u32, o: ShapeOption
 }
 
 /// Glyphs of `text` in logical order, in px.
-priv fn shape_text(d: [u8], mut face: Face, mut buf: Buf, text: [u8], o: ShapeOptions, mut out: Vec<Glyph>) {
+priv fn shape_text(d: [u8], mut face: Face, mut buf: Buf, text: [u8], o: ShapeOptions, k: Widths, mut out: Vec<Glyph>) {
     if !face.font.shapeable {
         face.font.classes = read_classes(d, face.font)
         face.font.shapeable = true
     }
-    let k = advance_scale(o.size * face.size_adjust, face.font.upem)
     let design = o.size * face.size_adjust / face.font.upem.to_f32()
     let lang = lang_tag(o.lang)
     let opts = opts_hash(o)
@@ -158,7 +160,7 @@ priv fn shape_text(d: [u8], mut face: Face, mut buf: Buf, text: [u8], o: ShapeOp
         for i in 0..buf.items.len() {
             let g = buf.items[i]
             let q = buf.places[i]
-            let adv: f32 = if q.adv == 0.0 { 0.0 } else { scale_advance(q.nominal, k) + scale_advance(q.adv - q.nominal, design) }
+            let adv: f32 = if q.adv == 0.0 { 0.0 } else { nominal_advance(q.nominal, k) + scale_advance(q.adv - q.nominal, design) }
             out.push(Glyph { id: g.id, cluster: g.cluster, advance: adv, dx: q.dx * design, dy: q.dy * design })
         }
         from = to
@@ -188,7 +190,7 @@ priv fn kin(a: u32, b: u32) -> bool {
 /// Fast path with per-word fallback when `' '` is a proven shaping barrier.
 /// Returns the byte offset reached (`text.len()` when completely shaped); any remaining
 /// non-ASCII tail starts at the returned offset (or 0 if a safety check bails out).
-priv fn ascii_segmented(d: [u8], mut face: Face, mut buf: Buf, p: u64, text: [u8], k: f32, design: f32, mut out: Vec<Glyph>) -> u64 {
+priv fn ascii_segmented(d: [u8], mut face: Face, mut buf: Buf, p: u64, text: [u8], k: Widths, design: f32, mut out: Vec<Glyph>) -> u64 {
     let n = text.len()
     let pos: u64 = 0
     let sp_glyph = face.plans[p].table.glyph[32].to_u32()
@@ -234,7 +236,7 @@ priv fn ascii_segmented(d: [u8], mut face: Face, mut buf: Buf, p: u64, text: [u8
             for i in 0..m - 1 {
                 let g = buf.items[i]
                 let q = buf.places[i]
-                let adv: f32 = if q.adv == 0.0 { 0.0 } else { scale_advance(q.nominal, k) + scale_advance(q.adv - q.nominal, design) }
+                let adv: f32 = if q.adv == 0.0 { 0.0 } else { nominal_advance(q.nominal, k) + scale_advance(q.adv - q.nominal, design) }
                 out.push(Glyph { id: g.id, cluster: g.cluster, advance: adv, dx: q.dx * design, dy: q.dy * design })
             }
             pos = end
@@ -242,7 +244,7 @@ priv fn ascii_segmented(d: [u8], mut face: Face, mut buf: Buf, p: u64, text: [u8
             for i in 0..m {
                 let g = buf.items[i]
                 let q = buf.places[i]
-                let adv: f32 = if q.adv == 0.0 { 0.0 } else { scale_advance(q.nominal, k) + scale_advance(q.adv - q.nominal, design) }
+                let adv: f32 = if q.adv == 0.0 { 0.0 } else { nominal_advance(q.nominal, k) + scale_advance(q.adv - q.nominal, design) }
                 out.push(Glyph { id: g.id, cluster: g.cluster, advance: adv, dx: q.dx * design, dy: q.dy * design })
             }
             return n
@@ -251,7 +253,7 @@ priv fn ascii_segmented(d: [u8], mut face: Face, mut buf: Buf, p: u64, text: [u8
     n
 }
 
-priv fn ascii_run_from(d: [u8], mut face: Face, mut buf: Buf, p: u64, text: [u8], start: u64, k: f32, design: f32, mut out: Vec<Glyph>) -> (u64, u64, u64) {
+priv fn ascii_run_from(d: [u8], mut face: Face, mut buf: Buf, p: u64, text: [u8], start: u64, k: Widths, design: f32, mut out: Vec<Glyph>) -> (u64, u64, u64) {
     let n = text.len()
     if start >= n { return (n, start, out.len()) }
     let last_sp = start
@@ -268,7 +270,7 @@ priv fn ascii_run_from(d: [u8], mut face: Face, mut buf: Buf, p: u64, text: [u8]
         if next >= 128 { return (i + 1, last_sp, out_at_sp) }
         let id = face.plans[p].table.glyph[c]
         if id == SLOW_GLYPH { return (i, last_sp, out_at_sp) }
-        let adv = scale_advance(face.plans[p].table.adv[c], k)
+        let adv = nominal_advance(face.plans[p].table.adv[c], k)
         if has_pair && i + 1 < n {
             let e = face.plans[p].table.pair[c * 128 + next]
             if e >= PAIR_NEW {
@@ -284,7 +286,7 @@ priv fn ascii_run_from(d: [u8], mut face: Face, mut buf: Buf, p: u64, text: [u8]
 }
 
 /// The fast path. False when the text needs the long way after all.
-priv fn ascii_run(d: [u8], mut face: Face, mut buf: Buf, p: u64, text: [u8], k: f32, design: f32, mut out: Vec<Glyph>) -> bool {
+priv fn ascii_run(d: [u8], mut face: Face, mut buf: Buf, p: u64, text: [u8], k: Widths, design: f32, mut out: Vec<Glyph>) -> bool {
     let n = text.len()
     if n == 0 { return true }
     let c = text[0].to_u64()
@@ -295,7 +297,7 @@ priv fn ascii_run(d: [u8], mut face: Face, mut buf: Buf, p: u64, text: [u8], k: 
         if next >= 128 { return false }
         let id = face.plans[p].table.glyph[c]
         if id == SLOW_GLYPH { return false }
-        let adv = scale_advance(face.plans[p].table.adv[c], k)
+        let adv = nominal_advance(face.plans[p].table.adv[c], k)
         if has_pair && i + 1 < n {
             let e = face.plans[p].table.pair[c * 128 + next]
             if e >= PAIR_NEW {

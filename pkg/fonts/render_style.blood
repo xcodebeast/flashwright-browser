@@ -1,0 +1,125 @@
+/// Flashwright: how Chrome's headless shell renders each font on Linux. Playwright takes its screenshots with it, so
+/// text only looks the same with the same choices:
+/// - Installed fonts are fitted to the pixel rows, lightly, and letters start on quarters of a pixel. On a screen
+///   with more than one device pixel per CSS pixel they aren't fitted.
+/// - Web fonts have all their hints followed, on any screen. Their letters are whole device pixels wide and start on one.
+/// Line heights round in device pixels.
+namespace fonts
+
+@derive(Copy, Eq, Show)
+pub enum Hinting { None, Slight, Full }
+
+/// Device pixels per CSS pixel in layout. Screenshots at another scale don't change it.
+pub fn FontDb.set_device_scale(mut db: FontDb, scale: f32) {
+    let s = if scale.is_finite() && scale >= 0.001 && scale <= 1024.0 { scale } else { 1.0 }
+    if s == db.device_scale { return }
+    db.device_scale = s
+    db.words.clear()
+}
+
+pub fn FontDb.hinting(db: FontDb, f: FaceId) -> Hinting {
+    if f.ix.to_u64() < db.faces.len() && db.files[db.faces[f.ix.to_u64()].file.to_u64()].web { return .Full }
+    if db.device_scale > 1.0 { .None } else { .Slight }
+}
+
+pub fn FontDb.dots(db: FontDb) -> f32 { db.device_scale }
+
+/// The nearest whole device pixel.
+pub fn FontDb.snap(db: FontDb, v: f32) -> f32 { (v * db.device_scale + 0.5).floor() / db.device_scale }
+
+/// How advances in font units become CSS pixels.
+@derive(Copy)
+priv struct Widths {
+    k: f32
+    /// Device pixels per CSS pixel for advances that are whole device pixels, 0 for others.
+    whole: f32 = 0.0
+}
+
+priv fn FontDb.widths(db: FontDb, f: FaceId, size: f32) -> Widths {
+    let face = db.faces[f.ix.to_u64()]
+    let device = size * face.size_adjust * db.device_scale
+    let k = advance_scale(device, face.font.upem) / db.device_scale
+    if !(db.hinting(f) is .Full) { return Widths { k } }
+    if has(face.font.tabs.glyf) && !has(face.font.tabs.colr) {
+        let d: [u8] = db.files[face.file.to_u64()].data
+        if has_programs(d, face.font.tabs) { k = advance_scale(tt_pixels(d, face.font, device).to_f32() / 64.0, face.font.upem) / db.device_scale }
+    }
+    Widths { k, whole: db.device_scale }
+}
+
+@inline
+priv fn nominal_advance(adv: f32, w: Widths) -> f32 {
+    if w.whole == 0.0 { return scale_advance(adv, w.k) }
+    let fine = (adv * w.k * w.whole * 64.0 + 0.5).floor()
+    ((fine + 32.0) / 64.0).floor() / w.whole
+}
+
+/// Instructions of a few fonts change advances. Correct the ones that shaping took from the tables.
+priv fn FontDb.hinted_widths(mut db: FontDb, f: FaceId, size: f32, w: Widths, mut out: Vec<Glyph>) {
+    if w.whole == 0.0 { return }
+    let i = f.ix.to_u64()
+    let file = db.faces[i].file.to_u64()
+    let d: [u8] = db.files[file].data
+    let tabs = db.faces[i].font.tabs
+    if !has(tabs.glyf) || has(tabs.colr) { return }
+    if !has_programs(d, tabs) { db.autofit_widths(f, size, w, mut out); return }
+    let device = size * db.faces[i].size_adjust * w.whole
+    let k = tt_size(d, mut db.faces[i], device)
+    if !db.faces[i].sizes[k].metric { return }
+    for g in mut out {
+        if g.advance == 0.0 { continue }
+        let plain = nominal_advance(units_advance(d, db.faces[i].font, g.id), w)
+        let wide = plain
+        if db.faces[i].sizes[k].advances.lookup(g.id) is .Some(v) { wide = v } else {
+            if tt_glyph(d, mut db.faces[i], g.id, device) is .Some(made) {
+                let v = made.1.round() / w.whole
+                if v != 0.0 { wide = v }
+            }
+            db.faces[i].sizes[k].advances.insert(g.id, wide)
+        }
+        g.advance += wide - plain
+    }
+}
+
+priv fn FontDb.autofit_widths(mut db: FontDb, f: FaceId, size: f32, w: Widths, mut out: Vec<Glyph>) {
+    let i = f.ix.to_u64()
+    let bits = (size * w.whole).to_bits()
+    for g in mut out {
+        if g.advance == 0.0 { continue }
+        let plain = nominal_advance(units_advance(db.files[db.faces[i].file.to_u64()].data, db.faces[i].font, g.id), w)
+        let wide = plain
+        if db.faces[i].fitted.lookup((g.id, bits)) is .Some(v) { wide = v } else {
+            if db.autofit_full(f, g.id, size * w.whole) is .Some(made) { wide = made.1 / w.whole }
+            db.faces[i].fitted.insert((g.id, bits), wide)
+        }
+        g.advance += wide - plain
+    }
+}
+
+/// The outline of a web font's glyph in ems, hinted for `size` device pixels. `.None` for one that isn't.
+pub fn FontDb.hinted_outline(mut db: FontDb, f: FaceId, glyph: u32, size: f32) -> Option<raster.Path> {
+    if !db_ready(mut db, f) || !(size > 0.0) { return .None }
+    let i = f.ix.to_u64()
+    let file = db.faces[i].file.to_u64()
+    let tabs = db.faces[i].font.tabs
+    if !has(tabs.glyf) { return .None }
+    if !has_programs(db.files[file].data, tabs) {
+        if db.autofit_full(f, glyph, size) is .Some(made) { return .Some(made.0.clone()) }
+        return .None
+    }
+    let adjust = db.faces[i].size_adjust
+    let made = tt_glyph(db.files[file].data, mut db.faces[i], glyph, size * adjust)
+    if move made is .Some(m) {
+        let p = m.0
+        if adjust != 1.0 { for q in mut p.pts { q.x *= adjust; q.y *= adjust } }
+        return .Some(move p)
+    }
+    .None
+}
+
+/// Whether the font's outlines are CFF, which has hints of its own kind.
+pub fn FontDb.has_cff(mut db: FontDb, f: FaceId) -> bool {
+    if !db_ready(mut db, f) { return false }
+    let t = db.faces[f.ix.to_u64()].font.tabs
+    has(t.cff) && !has(t.glyf)
+}

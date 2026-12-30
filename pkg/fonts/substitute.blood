@@ -1,0 +1,329 @@
+/// Flashwright: the installed font that stands in for a family, and the order in which fonts are tried for a character no
+/// named family has, as fontconfig answers Chromium on this machine.
+///
+/// The rules of the machine turn a name into a list of families, some of them strong (as good as asked for) and some weak.
+/// Skia takes the first installed one, but only if it's what was asked for, what the rules put in first place, or a font
+/// with the same widths. Otherwise the page's next family gets its turn.
+namespace fonts
+
+priv struct Wish { text: str, strong: bool }
+
+priv struct Property { name: str, values: Vec<Wish> }
+
+/// Where in a property the edits of a rule work.
+priv struct Spot { property: str, at: u64 }
+
+/// Every installed face for one language, best first.
+priv struct Order { lang: str, faces: Vec<u32> }
+
+priv struct Rank { entry: u32, strong: u64, weak: u64, off: f32, revision: u32 }
+
+priv const FAR: u64 = 0xFFFF_FFFF
+
+/// SkFontConfigInterface_direct.cpp, kFontEquivMap. A name in two rows belongs to the first.
+priv const COMPATIBLE: [[str; 5]; 16] = [
+    ["arial", "arimo", "liberation sans", "", ""], ["times new roman", "tinos", "liberation serif", "", ""]
+    ["courier new", "cousine", "liberation mono", "", ""], ["symbol", "symbol neu", "", "", ""]
+    ["ms pgothic", "ＭＳ Ｐゴシック", "noto sans cjk jp", "ipapgothic", "motoyag04gothic"]
+    ["ms gothic", "ＭＳ ゴシック", "noto sans mono cjk jp", "ipagothic", "motoyag04gothicmono"]
+    ["ms pmincho", "ＭＳ Ｐ明朝", "noto serif cjk jp", "ipapmincho", "motoyag04mincho"]
+    ["ms mincho", "ＭＳ 明朝", "", "ipamincho", "motoyag04minchomono"]
+    ["simsun", "宋体", "noto serif cjk sc", "msung gb18030", "song asc"], ["nsimsun", "新宋体", "", "", "n song asc"]
+    ["simhei", "黑体", "noto sans cjk sc", "myingheigb18030", "myingheib5hk"]
+    ["pmingliu", "新細明體", "noto serif cjk tc", "msung b5hk", ""], ["mingliu", "細明體", "", "", ""]
+    ["pmingliu_hkscs", "新細明體_hkscs", "", "", ""], ["cambria", "caladea", "", "", ""], ["calibri", "carlito", "", "", ""]
+]
+
+/// The rules for families of this machine. Without any, `match.blood` has the choices of a common setup.
+pub fn FontDb.set_rules(mut db: FontDb, move rules: Vec<base.FontRule>) {
+    db.rules = move rules
+    db.stand_ins = Map.new()
+    db.orders.clear()
+    db_changed(mut db)
+}
+
+pub fn FontDb.take_rules(mut db: FontDb) -> Vec<base.FontRule> { std.mem.take(mut db.rules) }
+
+priv fn substitutes(rules: Vec<base.FontRule>, family: str, lang: str) -> Vec<Wish> {
+    let p: Vec<Property> = [
+        Property { name: "family", values: [] }
+        Property { name: "lang", values: [Wish { text: base.own(lang), strong: true }] }
+    ]
+    if !family.is_empty() { p[0].values.push(Wish { text: base.own(family), strong: true }) }
+    if lang != "en" { p[1].values.push(Wish { text: "en", strong: false }) }
+    for r in rules { apply_rule(mut p, r) }
+    std.mem.take(mut p[0].values)
+}
+
+priv fn property_at(p: Vec<Property>, name: str) -> Option<u64> {
+    for i in 0..p.len() { if p[i].name == name { return .Some(i) } }
+    .None
+}
+
+priv fn apply_rule(mut p: Vec<Property>, r: base.FontRule) {
+    let hits: Vec<u64> = []
+    for t in r.tests {
+        hits.push(FAR)
+        let at = property_at(p, t.property)
+        if at.is_none() || p[at ?? 0].values.is_empty() {
+            if t.qual is .All { continue }
+            return
+        }
+        let .Some(hit) = matched(p, p[at ?? 0].values, t) else { return }
+        if (t.qual is .First && hit != 0) || (t.qual is .NotFirst && hit == 0) { return }
+        hits[hits.len() - 1] = hit
+    }
+    let spots: Vec<Spot> = []
+    for i in 0..hits.len() {
+        if hits[i] == FAR { continue }
+        let name = r.tests[i].property
+        let known = false
+        for s in spots { if s.property == name { known = true } }
+        if !known { spots.push(Spot { property: name.clone(), at: hits[i] }) }
+    }
+    for e in r.edits { edit_property(mut p, mut spots, e) }
+}
+
+/// The first value a test holds for.
+priv fn matched(p: Vec<Property>, values: Vec<Wish>, t: base.FontTest) -> Option<u64> {
+    let hit: Option<u64> = .None
+    let family = t.property == "family" && !t.without
+    for term in t.terms {
+        let want = term.text.clone()
+        if term.property {
+            let .Some(at) = property_at(p, term.text) else { continue }
+            if p[at].values.is_empty() { continue }
+            want = p[at].values[0].text.clone()
+        }
+        let any = false
+        for i in 0..values.len() {
+            if meets(values[i].text, want, t, term.language) {
+                any = true
+                if hit.is_none() { hit = .Some(i) }
+                if !(t.qual is .All) { break }
+            } else if t.qual is .All {
+                hit = .None
+                break
+            }
+        }
+        // Of several families every one has to be there.
+        if family && t.compare is .Is && !any { hit = .None }
+    }
+    hit
+}
+
+priv fn meets(have: str, want: str, t: base.FontTest, language: bool) -> bool {
+    if t.without { return speaks(have, want) }
+    match t.compare {
+        .Is => same_name(have, want, t.ignore_blanks)
+        .IsNot => !same_name(have, want, t.ignore_blanks)
+        .Has => includes(have, want, t, language)
+        .HasNot => !includes(have, want, t, language)
+        .Never => false
+    }
+}
+
+priv fn includes(have: str, want: str, t: base.FontTest, language: bool) -> bool {
+    if t.property == "genericfamily" { have == want } else if language { speaks(have, want) } else { have.contains(want) }
+}
+
+priv fn speaks(have: str, lang: str) -> bool {
+    have.starts_with(lang) && (have.len() == lang.len() || have.byte(lang.len()) == '-')
+}
+
+priv fn same_name(a: str, b: str, ignore_blanks: bool) -> bool {
+    if !ignore_blanks { return a == b }
+    let i: u64 = 0
+    let j: u64 = 0
+    while true {
+        while i < a.len() && a.byte(i) == ' ' { i += 1 }
+        while j < b.len() && b.byte(j) == ' ' { j += 1 }
+        if i == a.len() || j == b.len() { return i == a.len() && j == b.len() }
+        if a.byte(i) != b.byte(j) { return false }
+        i += 1
+        j += 1
+    }
+    false
+}
+
+priv fn edit_property(mut p: Vec<Property>, mut spots: Vec<Spot>, e: base.FontEdit) {
+    let spot: Option<u64> = .None
+    for i in 0..spots.len() { if spots[i].property == e.property { spot = .Some(i) } }
+    let at = property_at(p, e.property) ?? p.len()
+    if at == p.len() { p.push(Property { name: e.property.clone(), values: [] }) }
+    let here = if spot is .Some(s) { spots[s].at } else { FAR }
+    let beside = here != FAR && e.place is .Assign | .Prepend | .Append
+    let strong = e.binding is .Strong || (e.binding is .Same && beside && p[at].values[here].strong)
+    let fresh: Vec<Wish> = []
+    for t in e.terms {
+        if !t.property { fresh.push(Wish { text: t.text.clone(), strong }); continue }
+        let .Some(from) = property_at(p, t.text) else { continue }
+        if !p[from].values.is_empty() { fresh.push(Wish { text: p[from].values[0].text.clone(), strong }) }
+    }
+    let n = fresh.len()
+    let len = p[at].values.len()
+    // What the new values take the place of.
+    let from: u64 = 0
+    let to: u64 = 0
+    match e.place {
+        .Assign | .Delete => if here != FAR { from = here; to = here + 1 } else { to = len }
+        .Replace | .DeleteAll => to = len
+        .Prepend => if here != FAR { from = here; to = here }
+        .PrependFirst => {}
+        .Append => { from = if here != FAR { here + 1 } else { len }; to = from }
+        .AppendLast => { from = len; to = len }
+    }
+    if e.place is .Delete | .DeleteAll { fresh.clear() }
+    let old = std.mem.take(mut p[at].values)
+    let i: u64 = 0
+    for w in move old {
+        if i == from { for f in fresh { p[at].values.push(Wish { text: f.text.clone(), strong: f.strong }) } }
+        if i < from || i >= to { p[at].values.push(move w) }
+        i += 1
+    }
+    if from >= len { for f in move fresh { p[at].values.push(move f) } }
+    let .Some(s) = spot else { return }
+    match e.place {
+        .Prepend | .PrependFirst => spots[s].at = here + n
+        .Assign if n > 0 => {}
+        .Append | .AppendLast => {}
+        _ => spots[s].at = FAR
+    }
+}
+
+/// The installed family for a name in a page's list, as Blink and Skia find it: empty for none.
+priv fn FontDb.stand_in(mut db: FontDb, folded: str) -> str {
+    if db.stand_ins.get_view_str(folded) is .Some(known) { return known.clone() }
+    // The generic names have a font in the settings of the headless shell.
+    let name = match folded {
+        "serif" => "times new roman", "sans-serif" => "arial", "system-ui" | "blinkmacsystemfont" => "sans"
+        "cursive" => "comic sans ms", "fantasy" => "impact", "math" => "latin modern math"
+        _ => base.own(folded)
+    }
+    let found = db.accepted(name)
+    if found.is_empty() {
+        for a in ALTERNATES { if a.0 == name { found = db.accepted(a.1) } }
+    }
+    db.stand_ins.insert(base.own(folded), found.clone())
+    found
+}
+
+priv fn FontDb.accepted(db: FontDb, name: str) -> str {
+    let wishes = substitutes(db.rules, name, "en")
+    let at: Option<u64> = .None
+    for i in 0..wishes.len() {
+        if !db.by_family.contains_str(wishes[i].text) { continue }
+        if wishes[i].strong { at = .Some(i); break }
+        if at.is_none() { at = .Some(i) }
+    }
+    let .Some(i) = at else { return "" }
+    let found = wishes[i].text.clone()
+    if name == "sans" || name == "serif" || name == "monospace" { return found }
+    let .Some(entries) = db.by_family.get_view_str(found) else { return "" }
+    let class = metric_class(name)
+    for family in db.entries[entries[0].to_u64()].info.families {
+        let f = fold_name(family)
+        if f == wishes[0].text || f == name || (class != 0 && metric_class(f) == class) { return found }
+    }
+    ""
+}
+
+priv fn metric_class(name: str) -> u64 {
+    for i in 0..COMPATIBLE.len() { for n in COMPATIBLE[i] { if !n.is_empty() && n == name { return i + 1 } } }
+    0
+}
+
+priv fn FontDb.stand_in_entry(mut db: FontDb, folded: str, weight: f32, slant: base.Slant, stretch: f32) -> Option<u32> {
+    if folded == "monospace" && !db.fixed_family.is_empty() && db.nearest(db.fixed_family, weight, slant, stretch) is .Some(e) { return .Some(e) }
+    let family = db.stand_in(folded)
+    if family.is_empty() { .None } else { db.nearest(family, weight, slant, stretch) }
+}
+
+/// The list for a language, by its place in `orders`.
+priv fn FontDb.order_for(mut db: FontDb, lang: str) -> u64 {
+    // Pages without a language have that of the browser.
+    let tag = if lang.is_empty() { "en-us" } else { fold_name(lang) }
+    for i in 0..db.orders.len() { if db.orders[i].lang == tag { return i } }
+    let strong: Map<str, u64> = Map.new()
+    let weak: Map<str, u64> = Map.new()
+    let wishes = substitutes(db.rules, "", tag)
+    for i in 0..wishes.len() {
+        let name = wishes[i].text
+        if wishes[i].strong { if !strong.contains_str(name) { strong.insert(name.clone(), i) } }
+        else if !weak.contains_str(name) { weak.insert(name.clone(), i) }
+    }
+    let ranks: Vec<Rank> = []
+    for i in 0..db.entries.len() {
+        if db.files[db.entries[i].file.to_u64()].web { continue }
+        let info = db.entries[i].info
+        let r = Rank { entry: i.to_u32(), strong: FAR, weak: FAR, off: 0.0, revision: info.revision }
+        for family in info.families {
+            let f = fold_name(family)
+            r.strong = std.num.min(r.strong, strong.lookup_str(f) ?? FAR)
+            r.weak = std.num.min(r.weak, weak.lookup_str(f) ?? FAR)
+        }
+        // Symbol fonts last, then upright before slanted, then by weight, then by width.
+        if info.symbol { r.off += 1000000.0 }
+        if info.slant != .Normal { r.off += 100000.0 }
+        r.off += std.f32.max(0.0, system_weight_rank(400.0, info.weight_min, info.weight_max)) * 100.0
+        r.off += std.f32.min(99.0, css_stretch_rank(100.0, info.stretch_min, info.stretch_max) / 20.0)
+        ranks.push(move r)
+    }
+    ranks.sort_by { a, b =>
+        if a.strong != b.strong { a.strong.cmp(b.strong) }
+        else if a.weak != b.weak { a.weak.cmp(b.weak) }
+        else if a.off != b.off { if a.off < b.off { .Less } else { .Greater } }
+        else if a.revision != b.revision { b.revision.cmp(a.revision) }
+        else { a.entry.cmp(b.entry) }
+    }
+    let faces: Vec<u32> = []
+    // The best font for the language comes right after the strong families.
+    let sample = letter_of(tag)
+    let spoken = false
+    let moved: Option<u32> = .None
+    for r in ranks {
+        if r.strong == FAR && !spoken {
+            spoken = true
+            for s in ranks { if s.strong == FAR && db.entries[s.entry.to_u64()].info.covers(sample) { moved = .Some(s.entry); break } }
+            if moved is .Some(e) { faces.push(e) }
+        }
+        if r.strong != FAR && db.entries[r.entry.to_u64()].info.covers(sample) { spoken = true }
+        if moved != .Some(r.entry) { faces.push(r.entry) }
+    }
+    if db.orders.len() >= 16 {
+        db.orders.clear()
+        db.miss.clear()
+    }
+    db.orders.push(Order { lang: move tag, faces: move faces })
+    db.orders.len() - 1
+}
+
+/// A letter that a font for this language has and others don't.
+priv fn letter_of(tag: str) -> u32 {
+    let main = tag.split("-")[0].clone()
+    match main {
+        "ar" => 0x639, "fa" => 0x67E, "ur" => 0x679, "he" | "yi" => 0x5D0, "hi" | "mr" | "ne" | "sa" | "mai" | "kok" => 0x915
+        "bn" | "as" => 0x995, "pa" => 0xA15, "gu" => 0xA95, "or" => 0xB15, "ta" => 0xB95, "te" => 0xC15, "kn" => 0xC95
+        "ml" => 0xD15, "si" => 0xD9A, "th" => 0xE01, "lo" => 0xE81, "my" => 0x1000, "ka" => 0x10D0, "am" | "ti" => 0x1200
+        "km" => 0x1780, "hy" => 0x561, "el" => 0x3B1, "ru" | "uk" | "bg" | "sr" | "be" | "mk" | "kk" => 0x436
+        "ja" => 0x3042, "ko" => 0xAC00, "zh" | "yue" => 0x4E00
+        _ => 'a'
+    }
+}
+
+/// The face for a character none of the page's fonts has. Bold and slanted text tries the upright regular face of its own
+/// first family before other fonts.
+priv fn FontDb.configured_fallback(mut db: FontDb, q: Query, ch: u32, order: u64) -> FaceId {
+    let weight = q.weight.to_f32()
+    if (weight >= 600.0 || q.slant != .Normal) && !q.families.is_empty() {
+        let first = fold_name(q.families[0])
+        if db.stand_in_entry(first, 400.0, .Normal, q.stretch) is .Some(e) && db.entries[e.to_u64()].info.covers(ch) {
+            return db.styled(e, weight, q.slant, q.stretch)
+        }
+    }
+    for i in 0..db.orders[order].faces.len() {
+        let e = db.orders[order].faces[i]
+        if db.entries[e.to_u64()].info.covers(ch) { return db.styled(e, weight, q.slant, q.stretch) }
+    }
+    NO_FACE
+}

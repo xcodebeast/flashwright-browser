@@ -358,7 +358,9 @@ pub fn FontDb.set_fixed_family(mut db: FontDb, name: str) {
 }
 
 /// The system face for a folded family name, following Chrome's replacements.
-priv fn FontDb.system_entry(db: FontDb, folded: str, weight: f32, slant: base.Slant, stretch: f32) -> Option<u32> {
+priv fn FontDb.system_entry(mut db: FontDb, folded: str, weight: f32, slant: base.Slant, stretch: f32) -> Option<u32> {
+    // Flashwright: as this machine is set up, when that's known.
+    if !db.rules.is_empty() { return db.stand_in_entry(folded, weight, slant, stretch) }
     if (db.nearest(folded, weight, slant, stretch)) is .Some(e) { return .Some(e) }
     if folded == "monospace" && !db.fixed_family.is_empty() &&
         db.nearest(db.fixed_family,weight,slant,stretch) is .Some(e) { return .Some(e) }
@@ -469,7 +471,8 @@ pub fn FontDb.primary_face(mut db:FontDb,q:Query,lang:str) -> FaceId {
 priv fn FontDb.choose_language(mut db:FontDb,q:Query,ch:u32,lang:str,primary:bool) -> FaceId {
     // `monospace` alone has its own rule below.
     let mono = q.families.len() == 1 && q.families[0] == "monospace"
-    if !mono && native_family(lang, false) is .Some(native) {
+    // Flashwright: Chromium doesn't tell fontconfig the language of a family's name, only that of a missing character.
+    if !mono && db.rules.is_empty() && native_family(lang, false) is .Some(native) {
         let face = db.select_in(localized(q,lang,native),ch,lang,primary)
         // The Devanagari generic does not itself cover Latin. The added
         // sans companion is a coverage fallback, not an author request
@@ -527,7 +530,7 @@ priv fn FontDb.select_in(mut db: FontDb, q: Query, ch: u32, lang: str, primary:b
     // The primary generic sets the strut and the ASCII glyphs too. In
     // Japanese, deferring the regional preference until a missing Han
     // character leaves Latin code spans too wide and pushes lines down.
-    if !(std.os.target() is .MacOs) && q.families.len() == 1 && q.families[0] == "monospace" && lang.len() >= 2 {
+    if db.rules.is_empty() && !(std.os.target() is .MacOs) && q.families.len() == 1 && q.families[0] == "monospace" && lang.len() >= 2 {
         let family = fixed_locale(lang)
         if family != "" && db.nearest(family,q.weight.to_f32(),q.slant,q.stretch) is .Some(e)
             && (ch == 32 || db.entries[e].info.covers(ch)) {
@@ -547,13 +550,13 @@ priv fn FontDb.select_in(mut db: FontDb, q: Query, ch: u32, lang: str, primary:b
         }
         if primary || (ch == 32 && p.web.is_none()) || db.has_glyph(p.face, ch) { return p.face }
     }
-    if east_asian(ch) && !(std.os.target() is .MacOs) {
+    if db.rules.is_empty() && east_asian(ch) && !(std.os.target() is .MacOs) {
         let family = cjk_fallback(q,lang)
         if db.nearest(family,q.weight.to_f32(),q.slant,q.stretch) is .Some(e) && db.entries[e].info.covers(ch) {
             return db.styled(e,q.weight.to_f32(),q.slant,q.stretch)
         }
     }
-    db.fall_back(s, q, ch)
+    db.fall_back(s, q, ch, lang)
 }
 
 priv fn fixed_locale(lang:str) -> str {
@@ -613,10 +616,12 @@ priv fn private_use(ch:u32) -> bool {
         (ch >= 0x100000 && ch <= 0x10FFFD)
 }
 
-priv fn FontDb.fall_back(mut db: FontDb, stack: u32, q: Query, ch: u32) -> FaceId {
-    for m in db.miss { if m.stack == stack && m.ch == ch { return FaceId { ix: m.face } } }
+priv fn FontDb.fall_back(mut db: FontDb, stack: u32, q: Query, ch: u32, lang: str = "") -> FaceId {
+    let ruled = !db.rules.is_empty()
+    let list = if ruled { db.order_for(lang) } else { 0 }
+    for m in db.miss { if m.stack == stack && m.ch == ch && m.order == list { return FaceId { ix: m.face } } }
     let found = NO_FACE
-    if !private_use(ch) {
+    if ruled && !private_use(ch) { found = db.configured_fallback(q, ch, list) } else if !private_use(ch) {
         ensure_order(mut db, stack, q)
         for j in 0..db.stacks[stack].order.len() {
             let e = db.stacks[stack].order[j]
@@ -639,15 +644,20 @@ priv fn FontDb.fall_back(mut db: FontDb, stack: u32, q: Query, ch: u32) -> FaceI
         if found == NO_FACE || db.has_glyph(last, ch) { found = last }
     }
     if db.miss.len() >= 512 { db.miss.clear() }
-    db.miss.push(Miss { stack, ch, face: found.ix })
+    db.miss.push(Miss { stack, ch, face: found.ix, order: list })
     found
 }
 
-/// Family preferences measured with fc-match -s on Ubuntu. Coverage chooses a regular fallback first, but the
+/// Without rules of the machine: family preferences measured with fc-match -s on Ubuntu. Coverage chooses a regular fallback first, but the
 /// returned face still receives the query's style: bold is synthesized when that fallback has no bold face.
 /// Extra faces stay in the list, regular ones first: coverage differs between weights.
 priv fn ensure_order(mut db: FontDb, stack: u32, q: Query) {
     if !db.stacks[stack].order.is_empty() { return }
+    if !db.rules.is_empty() {
+        let o = db.order_for("")
+        db.stacks[stack].order = db.orders[o].faces.clone()
+        return
+    }
     let order: Vec<u32> = []
     // Resolve script families by style before the PostScript-name tie
     // breaker: otherwise Bold sorts before Regular even for normal text.

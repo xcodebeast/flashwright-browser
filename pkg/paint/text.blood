@@ -15,6 +15,8 @@ priv struct GlyphKey {
 priv struct Glyphs {
     zones: Map<u32,Zones> = Map.new()
     fitters: Map<u32,fonts.Fitter> = Map.new()
+    /// Flashwright: see `ink_gaps`.
+    cuts: Map<CutKey, (f32, f32)> = Map.new()
     index: Map<GlyphKey, u32>
     masks: Vec<raster.Mask>
     bytes: u64
@@ -180,6 +182,10 @@ priv fn draw_run(mut p: Painter, mut db: fonts.FontDb, run: fonts.Run, x: f32, y
     if !(size > 0.05) { return }
     let style: u32 = (level << 2) | (if run.synth_bold { 32 } else { 0 }) | (if run.synth_italic { 64 } else { 0 })
     let pen = x
+    // Flashwright: Chrome starts the letters of a web font on whole pixels.
+    let hinting = db.hinting(run.face)
+    let whole = hinting is .Full
+    if hinting is .None { style |= 256 }
     // Large glyphs are drawn as shapes: caching them would only cost memory.
     let cached = !p.c.record && upright && size <= 256.0
     let rgb = cached && lcd_size(size) && p.lcd && !p.text_mask && color.a == 255
@@ -202,9 +208,9 @@ priv fn draw_run(mut p: Painter, mut db: fonts.FontDb, run: fonts.Run, x: f32, y
         }
         // Chrome places glyphs on quarter pixels across and whole pixels down.
         let at = p.m.apply(gx, y - g.dy)
-        let ax = at.x + 0.125
+        let ax = at.x + (if whole { 0.5 } else { 0.125 })
         let ix = std.f32.floor(ax)
-        let sub = ((ax - ix) * 4.0).to_u32() & 3
+        let sub = if whole { 0 } else { ((ax - ix) * 4.0).to_u32() & 3 }
         let key = GlyphKey { face: run.face.ix, glyph: g.id, size: std.f32.to_bits(size), how: sub | style }
         let slot: u32 = NONE
         if p.cache.glyphs.index.get_view(key) is .Some(s) { slot = s.to_owned() }
@@ -230,6 +236,30 @@ priv fn draw_run(mut p: Painter, mut db: fonts.FontDb, run: fonts.Run, x: f32, y
     }
 }
 
+/// A glyph's outline in ems, fitted to the pixels of a size as its face wants it.
+priv fn sized_outline(mut gs: Glyphs, mut db: fonts.FontDb, run: fonts.Run, glyph: u32, size: f32) -> raster.Path {
+    let q = db.outline(run.face,glyph)
+    // Slanted synthetic outlines are transformed before rasterization,
+    // without the axis-aligned hinter. Real italic faces still get fitted.
+    // Flashwright: neither are any on a dense screen, and web fonts bring their own hints.
+    let hinting = db.hinting(run.face)
+    if hinting is .None {} else if !run.synth_italic && hinting is .Full && !db.has_cff(run.face) {
+        if db.hinted_outline(run.face,glyph,size) is .Some(hinted) { q = move hinted }
+    } else if !run.synth_italic && !q.pts.is_empty() && size <= 100.0 {
+        if !gs.zones.contains(run.face.ix) { gs.zones.insert(run.face.ix,read_zones(mut db,run.face)) }
+        if gs.zones.get_view(run.face.ix) is .Some(z) {
+            if z.unhinted_small && size <= 18.0 {} else if db.fitted_outline(run.face,glyph,size) is .Some(fitted) { q = move fitted }
+            else {
+                let fitter = gs.fitters.remove(run.face.ix) ?? fonts.new_fitter()
+                if db.autofit(run.face,mut fitter,glyph,size) is .Some(fitted) { q = move fitted } else { grid_fit(mut q,z,size) }
+                gs.fitters.insert(run.face.ix,move fitter)
+            }
+        }
+    }
+    if run.synth_bold { synthetic_weight(mut q,size) }
+    q
+}
+
 @cold
 priv fn add_glyph(mut gs: Glyphs, mut db: fonts.FontDb, key: GlyphKey, run: fonts.Run, size: f32, sub: u32, level: u32) -> u32 {
     if gs.bytes > GLYPH_BYTES {
@@ -237,21 +267,7 @@ priv fn add_glyph(mut gs: Glyphs, mut db: fonts.FontDb, key: GlyphKey, run: font
         gs.masks.clear()
         gs.bytes = 0
     }
-    let q = db.outline(run.face,key.glyph)
-    // Slanted synthetic outlines are transformed before rasterization,
-    // without the axis-aligned hinter. Real italic faces still get fitted.
-    if !run.synth_italic && !q.pts.is_empty() && size <= 100.0 {
-        if !gs.zones.contains(run.face.ix) { gs.zones.insert(run.face.ix,read_zones(mut db,run.face)) }
-        if gs.zones.get_view(run.face.ix) is .Some(z) {
-            if z.unhinted_small && size <= 18.0 {} else if db.fitted_outline(run.face,key.glyph,size) is .Some(fitted) { q = move fitted }
-            else {
-                let fitter = gs.fitters.remove(run.face.ix) ?? fonts.new_fitter()
-                if db.autofit(run.face,mut fitter,key.glyph,size) is .Some(fitted) { q = move fitted } else { grid_fit(mut q,z,size) }
-                gs.fitters.insert(run.face.ix,move fitter)
-            }
-        }
-    }
-    if run.synth_bold { synthetic_weight(mut q,size) }
+    let q = sized_outline(mut gs, mut db, run, key.glyph, size)
     if size > 0.0 && key.how & 128 == 0 { sample_outline(mut q,size) }
     let m = base.Affine { a: size, b: 0.0, c: if run.synth_italic { size * SLANT } else { 0.0 }, d: 0.0 - size, e: sub.to_f32() / 4.0, f: 0.0 }
     let mask = if key.how & 128 != 0 { lcd_mask(q,m) } else { raster.mask(q, m) }
@@ -317,7 +333,7 @@ priv fn decorations(v: View, b: u32) -> Vec<DecoLine> {
 priv fn deco_thickness(v: View, d: DecoLine) -> f32 {
     match d.d.thickness {
         .Len(l) => max2(v.css.resolve(l, d.size), 1.0 / v.scale)
-        _ => max2(d.size / 10.0, 1.0)
+        _ => max2(d.size / 10.0, 1.0 / v.scale)
     }
 }
 
@@ -341,7 +357,7 @@ priv fn paint_text(mut p: Painter, mut db: fonts.FontDb, v: View, f: u32, l: u32
         top = 0.0
         std.mem.swap(mut fr.w,mut fr.h)
         // Layout centres vertical text; its letters still sit on their baseline.
-        if stands { fr.ascent = primary_metrics(mut db,ts).ascent.round() }
+        if stands { fr.ascent = db.snap(primary_metrics(mut db,ts).ascent) }
         if level {
             // The baseline is on a whole pixel, as it is in horizontal text.
             let at = p.m.apply(0.0,fr.ascent).x
@@ -432,7 +448,7 @@ priv fn paint_emphasis(mut p:Painter,mut db:fonts.FontDb,v:View,ts:css.TextStyle
     small.letter_spacing = 0.0
     let mark = shape_line(mut db,small,ts.emphasis)
     let m = primary_metrics(mut db,small)
-    let y = if ts.emphasis_under { top + fr.h + m.ascent.round() } else { top - m.descent.round() }
+    let y = if ts.emphasis_under { top + fr.h + db.snap(m.ascent) } else { top - db.snap(m.descent) }
     let pen = x
     for i in 0..run.glyphs.len() {
         let g = run.glyphs[i]
@@ -559,16 +575,33 @@ priv fn underline_gap(v: View, d: DecoLine, t: f32) -> f32 {
 
 priv fn underline(mut p: Painter, mut db: fonts.FontDb, v: View, run: fonts.Run, d: DecoLine, x: f32, y: f32, w: f32, color: base.Color, skip: bool) {
     let t = deco_thickness(v, d)
-    let top = y + underline_gap(v, d, t)
+    let gap = underline_gap(v, d, t)
+    let top = y + gap
     if color.a == 0 { return }
-    let height = line_height_px(t, v.scale)
-    let reach = if d.d.style is .Double { height * 2.0 + 1.0 } else if d.d.style is .Wavy { t * 4.0 + 2.0 } else { height }
-    let gaps: Vec<(f32, f32)> = if skip { ink_gaps(mut db, run, x, y, top, top + reach, min2(t, 13.0)) } else { [] }
+    // Flashwright: what the gaps are measured on is the line itself, before it goes to whole pixels.
+    let px = t * v.scale
+    let band = (gap * v.scale, gap * v.scale + px)
+    match d.d.style {
+        .Double => band.1 += px + 1.0
+        .Dotted | .Dashed => {
+            let whole = std.f32.floor(px + 0.5)
+            let mid = std.f32.floor(top * v.scale + max2(px / 2.0, 0.5)) - y * v.scale
+            band = (mid - whole / 2.0, mid + whole / 2.0)
+        }
+        .Wavy => {
+            let swing = (0.5 + std.f32.floor(3.0 * px + 1.0)) * 0.288675 + px / 2.0
+            let line = band.0 + px + 1.0
+            band = (line + std.f32.floor(0.5 - swing), line + std.f32.ceil(0.5 + swing))
+        }
+        .Solid => {}
+    }
+    let gaps: Vec<(f32, f32)> = if skip { ink_gaps(mut p.cache.glyphs, mut db, run, x * v.scale, band.0, band.1, px, v.scale) } else { [] }
     if gaps.len() == 0 { deco_line(mut p, v, d, x, top, w, t, color, 1.0); return }
     // Paint the pieces between descenders. Patterned lines keep their phase, so clip those instead.
+    let reach = max2(band.1 - band.0, px) / v.scale
     let at = x
     for i in 0..gaps.len() + 1 {
-        let to = if i < gaps.len() { min2(gaps[i].0, x + w) } else { x + w }
+        let to = if i < gaps.len() { min2(gaps[i].0 / v.scale, x + w) } else { x + w }
         if to > at + 0.01 {
             if d.d.style is .Solid | .Double { deco_line(mut p, v, d, at, top, to - at, t, color, 1.0) } else {
                 save(mut p)
@@ -577,7 +610,7 @@ priv fn underline(mut p: Painter, mut db: fonts.FontDb, v: View, run: fonts.Run,
                 restore(mut p)
             }
         }
-        if i < gaps.len() { at = max2(at, gaps[i].1) }
+        if i < gaps.len() { at = max2(at, gaps[i].1 / v.scale) }
     }
 }
 
@@ -613,14 +646,14 @@ priv fn deco_line(mut p: Painter, v: View, d: DecoLine, x: f32, y: f32, w: f32, 
     match d.d.style {
         .Solid => p.c.fill_rect(rect(x, top, w, h), color)
         .Double => {
-            let far = std.f32.floor((y + side * (t + 1.0)) * v.scale + 0.5) / v.scale
+            let far = std.f32.floor((y + side * (t + 1.0 / v.scale)) * v.scale + 0.5) / v.scale
             p.c.fill_rect(rect(x, top, w, h), color)
-            p.c.fill_rect(rect(x, if side == 0.0 { top + h + 1.0 } else { far }, w, h), color)
+            p.c.fill_rect(rect(x, if side == 0.0 { top + h + 1.0 / v.scale } else { far }, w, h), color)
         }
         .Dotted | .Dashed => {
             let unit = max2(std.f32.floor(t * v.scale + 0.5), 1.0) / v.scale
             let dotted = d.d.style is .Dotted
-            let size = if dotted { (unit, unit) } else if t >= 3.0 { (unit * 2.0, unit) } else { (unit * 3.0, unit * 2.0) }
+            let size = if dotted { (unit, unit) } else if unit * v.scale >= 3.0 { (unit * 2.0, unit) } else { (unit * 3.0, unit * 2.0) }
             let left = std.f32.floor(x*v.scale)/v.scale
             let width = std.f32.floor(w*v.scale)/v.scale
             let round = dotted && unit*v.scale > 3.0
@@ -638,8 +671,8 @@ priv fn deco_line(mut p: Painter, v: View, d: DecoLine, x: f32, y: f32, w: f32, 
             p.c.fill(q, .NonZero, .Solid(color), .SrcOver)
         }
         .Wavy => {
-            let wave = 1.0 + 2.0 * std.f32.floor(2.0 * t + 1.0)
-            let cp = 0.5 + std.f32.floor(3.0 * t + 1.0)
+            let wave = (1.0 + 2.0 * std.f32.floor(2.0 * t * v.scale + 1.0)) / v.scale
+            let cp = (0.5 + std.f32.floor(3.0 * t * v.scale + 1.0)) / v.scale
             let mid = wave_center(top,h,side)
             let q = raster.Path.new()
             let at = x + max2(std.f32.floor((p.cull.x - x) / wave) - 1.0, 0.0) * wave
@@ -654,96 +687,6 @@ priv fn deco_line(mut p: Painter, v: View, d: DecoLine, x: f32, y: f32, w: f32, 
             restore(mut p)
         }
     }
-}
-
-/// Where the glyphs cross the band `top..bottom`, widened by `pad`: an underline skips these.
-priv fn ink_gaps(mut db: fonts.FontDb, run: fonts.Run, x: f32, y: f32, top: f32, bottom: f32, pad: f32) -> Vec<(f32, f32)> {
-    let out: Vec<(f32, f32)> = []
-    if run.size <= 0.0 { return out }
-    // The band in em units above the baseline, for the untransformed outlines.
-    let hi = (y - top) / run.size
-    let lo = (y - bottom) / run.size
-    let pen = x
-    for i in 0..run.glyphs.len() {
-        let g = run.glyphs[i]
-        let gx = pen + g.dx
-        pen += g.advance
-        let q = db.outline(run.face, g.id)
-        let l: f32 = FAR
-        let r: f32 = 0.0 - FAR
-        cross_band(q, lo - (0.0 - g.dy) / run.size, hi - (0.0 - g.dy) / run.size, mut l, mut r)
-        if l > r { continue }
-        if run.synth_italic { l += lo * SLANT; r += hi * SLANT }
-        let from = gx + l * run.size - pad
-        let to = gx + r * run.size + pad
-        let n = out.len()
-        if n > 0 && from <= out[n - 1].1 { out[n - 1] = (min2(out[n - 1].0, from), max2(out[n - 1].1, to)) } else { out.push((from, to)) }
-    }
-    out
-}
-
-/// Horizontal reach of the part of an outline between `lo` and `hi`.
-priv fn cross_band(q: raster.Path, lo: f32, hi: f32, mut l: f32, mut r: f32) {
-    let below = false
-    for pt in q.pts { if pt.y < hi { below = true; break } }
-    if !below { return }
-    let at: u64 = 0
-    let cur = base.Point { x: 0.0, y: 0.0 }
-    let start = cur
-    for vb in q.verbs {
-        match vb {
-            .Move => { cur = q.pts[at]; start = cur; at += 1 }
-            .Line => { band_line(cur, q.pts[at], lo, hi, mut l, mut r); cur = q.pts[at]; at += 1 }
-            .Quad => {
-                let c = q.pts[at]
-                let e = q.pts[at + 1]
-                let prev = cur
-                for k in 1u32..9 {
-                    let t = k.to_f32() / 8.0
-                    let u = 1.0 - t
-                    let n = base.Point { x: u * u * cur.x + 2.0 * u * t * c.x + t * t * e.x, y: u * u * cur.y + 2.0 * u * t * c.y + t * t * e.y }
-                    band_line(prev, n, lo, hi, mut l, mut r)
-                    prev = n
-                }
-                cur = e
-                at += 2
-            }
-            .Cubic => {
-                let a = q.pts[at]
-                let b = q.pts[at + 1]
-                let e = q.pts[at + 2]
-                let prev = cur
-                for k in 1u32..9 {
-                    let t = k.to_f32() / 8.0
-                    let u = 1.0 - t
-                    let n = base.Point {
-                        x: u * u * u * cur.x + 3.0 * u * u * t * a.x + 3.0 * u * t * t * b.x + t * t * t * e.x
-                        y: u * u * u * cur.y + 3.0 * u * u * t * a.y + 3.0 * u * t * t * b.y + t * t * t * e.y
-                    }
-                    band_line(prev, n, lo, hi, mut l, mut r)
-                    prev = n
-                }
-                cur = e
-                at += 3
-            }
-            .Close => { band_line(cur, start, lo, hi, mut l, mut r); cur = start }
-        }
-    }
-}
-
-priv fn band_line(a: base.Point, b: base.Point, lo: f32, hi: f32, mut l: f32, mut r: f32) {
-    if (a.y <= lo && b.y <= lo) || (a.y >= hi && b.y >= hi) { return }
-    let x0 = a.x
-    let x1 = b.x
-    let dy = b.y - a.y
-    if dy != 0.0 {
-        let t0 = clamp3((lo - a.y) / dy, 0.0, 1.0)
-        let t1 = clamp3((hi - a.y) / dy, 0.0, 1.0)
-        x0 = a.x + (b.x - a.x) * t0
-        x1 = a.x + (b.x - a.x) * t1
-    }
-    l = min2(l, min2(x0, x1))
-    r = max2(r, max2(x0, x1))
 }
 
 /// The first shadow is on top, so they go down in reverse.

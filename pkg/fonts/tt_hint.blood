@@ -1,0 +1,968 @@
+/// Flashwright: the instructions of TrueType fonts. Chrome's headless shell runs them for web fonts, with the rules of
+/// FreeType's version 40 interpreter for smooth text: points move up and down, and sideways only in fonts that ask for it.
+/// Numbers are 26.6 pixels or 2.14 vectors in an `i64`, and never larger than an `i32`, so products can't overflow.
+namespace fonts
+
+/// The points instructions move. Zone 1 has those of the glyph, zone 0 ones that instructions make up.
+priv struct TtZone {
+    /// In font units. For a composite glyph, in pixels, as its parts were placed.
+    ux: Vec<i64> = [], uy: Vec<i64> = []
+    /// Before any instruction.
+    ox: Vec<i64> = [], oy: Vec<i64> = []
+    x: Vec<i64> = [], y: Vec<i64> = []
+    /// `MOVED_X`, `MOVED_Y`.
+    moved: Vec<u8> = []
+    on: Vec<bool> = []
+    ends: Vec<u32> = []
+}
+
+priv const MOVED_X: u8 = 1
+priv const MOVED_Y: u8 = 2
+
+/// What `prep` sets for all glyphs.
+@derive(Copy)
+priv struct TtKept {
+    flip: bool = true, cut_in: i64 = 68, delta_base: i64 = 9, delta_shift: u32 = 3, control: u32 = 0, least: i64 = 64
+    single_cut: i64 = 0, single: i64 = 0
+}
+
+@derive(Copy)
+priv struct TtDef { key: i64 = 0, from: u64 = 0, stop: u64 = 0, live: bool = false }
+
+@derive(Copy)
+priv struct TtCall { back: u64, stop: u64, from: u64, left: i64 }
+
+@derive(Copy, Eq)
+priv enum TtProgram { Font, Prep, Glyph }
+
+@derive(Copy, Eq)
+priv enum TtRound { Grid, Half, Double, Down, Up, Off, Super, Super45 }
+
+/// Which coordinate a vector takes: one along an axis needs no multiplication.
+@derive(Copy, Eq)
+priv enum TtAxis { Both, X, Y }
+
+/// The font at one size, and the state of the program that runs.
+priv struct Tt {
+    scale: i64 = 0
+    ppem: i64 = 0
+    coords: Vec<i64> = []
+    functions: Vec<TtDef> = []
+    opcodes: Vec<TtDef> = []
+    cvt: Vec<i64> = []
+    store: Vec<i64> = []
+    kept: TtKept = TtKept {}
+    zones: Vec<TtZone> = [TtZone {}, TtZone {}]
+    most: u64 = 0
+
+    program: TtProgram = .Font
+    /// The program ended with an error.
+    bad: bool = false
+    pc: u64 = 0
+    stop: u64 = 0
+    stack: Vec<i64> = []
+    calls: Vec<TtCall> = []
+    limit: u64 = 0
+    jumps: u64 = 0
+    looped: u64 = 0
+    composite: bool = false
+    /// Sideways moves count for nothing.
+    upright: bool = false
+    done_x: bool = false
+    done_y: bool = false
+    px: i64 = 0x4000, py: i64 = 0, dx: i64 = 0x4000, dy: i64 = 0, fx: i64 = 0x4000, fy: i64 = 0
+    along: TtAxis = .X
+    dual: TtAxis = .X
+    free: TtAxis = .X
+    dot: i64 = 0x4000
+    round: TtRound = .Grid
+    period: i64 = 64, phase: i64 = 0, threshold: i64 = 0
+    rp0: u64 = 0, rp1: u64 = 0, rp2: u64 = 0
+    zp0: u64 = 1, zp1: u64 = 1, zp2: u64 = 1
+    loops: i64 = 1
+}
+
+priv const TT_STEPS: u64 = 1_000_000
+
+@inline
+priv fn w32(v: i64) -> i64 { v.to_i32().to_i64() }
+
+priv fn px_floor(x: i64) -> i64 { x >> 6 << 6 }
+
+/// `a * b / c`, rounded.
+priv fn tt_ratio(a: i64, b: i64, c: i64) -> i64 {
+    if c == 0 { return 0x7FFF_FFFF }
+    let v = (i_abs(a * b) + i_abs(c) / 2) / i_abs(c)
+    w32(if ((a < 0) != (b < 0)) != (c < 0) { 0 - v } else { v })
+}
+
+priv fn mul14(a: i64, b: i64) -> i64 {
+    let v = a * b
+    w32((v + 0x2000 + (v >> 63)) >> 14)
+}
+
+priv fn dot14(ax: i64, ay: i64, bx: i64, by: i64) -> i64 {
+    let v = ax * bx + ay * by
+    w32((v + 0x2000 + (v >> 63)) >> 14)
+}
+
+/// The vector with a length of 1.0, by the steps FreeType takes, which decide its last bit.
+@overflow(wrap)
+priv fn unit14(x: i64, y: i64) -> (i64, i64) {
+    if x == 0 { return (0, if y > 0 { 0x4000 } else if y < 0 { -0x4000 } else { 0 }) }
+    if y == 0 { return (if x > 0 { 0x4000 } else { -0x4000 }, 0) }
+    let ux = i_abs(x).to_u32()
+    let uy = i_abs(y).to_u32()
+    let long: u32 = if ux > uy { ux + (uy >> 1) } else { uy + (ux >> 1) }
+    let zeros: u32 = 0
+    while zeros < 32 && (long << zeros) & 0x8000_0000 == 0 { zeros += 1 }
+    let shift = zeros.to_i32() - 15 - (if long >= 0xAAAA_AAAAu32 >> zeros { 1 } else { 0 })
+    if shift > 0 {
+        ux = ux << shift.to_u32()
+        uy = uy << shift.to_u32()
+        long = if ux > uy { ux + (uy >> 1) } else { uy + (ux >> 1) }
+    } else {
+        let s = (0 - shift).to_u32()
+        ux = ux >> s
+        uy = uy >> s
+        long = long >> s
+    }
+    let b: i32 = 0x10000 - long.to_i32()
+    let ix = ux.to_i32()
+    let iy = uy.to_i32()
+    let u: i32 = 0
+    let v: i32 = 0
+    loop {
+        u = ix + ((ix * b) >> 16)
+        v = iy + ((iy * b) >> 16)
+        let z: i32 = (0 - (u * u + v * v)) / 0x200
+        z = z * ((0x10000 + b) >> 8) / 0x10000
+        b += z
+        if z <= 0 { break }
+    }
+    let gx = u.to_i64() / 4
+    let gy = v.to_i64() / 4
+    (if x < 0 { 0 - gx } else { gx }, if y < 0 { 0 - gy } else { gy })
+}
+
+priv fn Tt.push(mut t: Tt, v: i64) { if t.stack.len() >= t.most { t.bad = true } else { t.stack.push(w32(v)) } }
+
+/// The top of the stack, 0 when there is nothing left on it.
+@inline
+priv fn Tt.pop(mut t: Tt) -> i64 { t.stack.pop() ?? 0 }
+
+/// As an index, one below 0 is far past any end.
+@inline
+priv fn Tt.pop_ix(mut t: Tt) -> u64 { t.pop().to_u64() }
+
+priv fn Tt.holds(t: Tt, zone: u64, i: u64) -> bool { i < t.zones[zone].x.len() }
+
+/// Whether the point exists. If not, the program ends here.
+priv fn Tt.need(mut t: Tt, zone: u64, i: u64) -> bool {
+    if t.holds(zone, i) { return true }
+    t.bad = true
+    false
+}
+
+priv fn Tt.set_axes(mut t: Tt) {
+    let one: i64 = 0x4000
+    t.dot = if t.fx == one { t.px } else if t.fy == one { t.py } else { (t.px * t.fx + t.py * t.fy) >> 14 }
+    t.along = if t.px == one { .X } else if t.py == one { .Y } else { .Both }
+    t.dual = if t.dx == one { .X } else if t.dy == one { .Y } else { .Both }
+    t.free = if t.dot == one && t.fx == one { .X } else if t.dot == one && t.fy == one { .Y } else { .Both }
+    if i_abs(t.dot) < 0x400 { t.dot = one }
+}
+
+/// A distance along the projection vector.
+@inline
+priv fn Tt.project(t: Tt, x: i64, y: i64) -> i64 {
+    match t.along { .X => w32(x), .Y => w32(y), .Both => dot14(w32(x), w32(y), t.px, t.py) }
+}
+
+@inline
+priv fn Tt.project_dual(t: Tt, x: i64, y: i64) -> i64 {
+    match t.dual { .X => w32(x), .Y => w32(y), .Both => dot14(w32(x), w32(y), t.dx, t.dy) }
+}
+
+/// From point `b` to point `a`, where they are now.
+priv fn Tt.gap(t: Tt, za: u64, a: u64, zb: u64, b: u64) -> i64 {
+    t.project(t.zones[za].x[a] - t.zones[zb].x[b], t.zones[za].y[a] - t.zones[zb].y[b])
+}
+
+/// Where they were.
+priv fn Tt.gap_before(t: Tt, za: u64, a: u64, zb: u64, b: u64) -> i64 {
+    t.project_dual(t.zones[za].ox[a] - t.zones[zb].ox[b], t.zones[za].oy[a] - t.zones[zb].oy[b])
+}
+
+/// In font units.
+priv fn Tt.gap_units(t: Tt, za: u64, a: u64, zb: u64, b: u64) -> i64 {
+    let p = t.zones[za].units(a)
+    let q = t.zones[zb].units(b)
+    t.project_dual(p.0 - q.0, p.1 - q.1)
+}
+
+/// Made-up points have none.
+priv fn TtZone.units(z: TtZone, i: u64) -> (i64, i64) { if i < z.ux.len() { (z.ux[i], z.uy[i]) } else { (0, 0) } }
+
+priv fn Tt.unit_scale(t: Tt) -> i64 { if t.composite { 0x10000 } else { t.scale } }
+
+priv fn Tt.settled(t: Tt) -> bool { t.upright && t.done_x && t.done_y }
+
+/// Move a point so that its projection changes by `by`.
+priv fn Tt.shift(mut t: Tt, zone: u64, i: u64, by: i64) {
+    if !t.need(zone, i) { return }
+    let settled = t.settled()
+    match t.free {
+        .X => nudge(mut t.zones[zone], i, if t.upright { 0 } else { by }, 0, MOVED_X)
+        .Y => nudge(mut t.zones[zone], i, 0, if settled { 0 } else { by }, MOVED_Y)
+        .Both => {
+            let dx = if t.fx != 0 && (!t.upright || t.py == 0) { tt_ratio(by, t.fx, t.dot) } else { 0 }
+            let dy = if t.fy != 0 && (!settled || t.py == 0) { tt_ratio(by, t.fy, t.dot) } else { 0 }
+            nudge(mut t.zones[zone], i, dx, dy, t.marks())
+        }
+    }
+}
+
+/// The directions in which points can move now.
+priv fn Tt.marks(t: Tt) -> u8 { (if t.fx != 0 { MOVED_X } else { 0 }) | (if t.fy != 0 { MOVED_Y } else { 0 }) }
+
+priv fn nudge(mut z: TtZone, i: u64, dx: i64, dy: i64, marks: u8) {
+    z.x[i] = w32(z.x[i] + dx)
+    z.y[i] = w32(z.y[i] + dy)
+    z.moved[i] |= marks
+}
+
+/// Put a made-up point somewhere.
+priv fn put_made(mut z: TtZone, i: u64, x: i64, y: i64) {
+    z.ox[i] = w32(x)
+    z.oy[i] = w32(y)
+    z.x[i] = z.ox[i]
+    z.y[i] = z.oy[i]
+}
+
+/// Move a point of `zp2` by a given step.
+priv fn Tt.step(mut t: Tt, i: u64, dx: i64, dy: i64, mark: bool) {
+    if !t.need(t.zp2, i) { return }
+    let x = if t.fx != 0 && !t.upright { dx } else { 0 }
+    let y = if t.fy != 0 && !t.settled() { dy } else { 0 }
+    nudge(mut t.zones[t.zp2], i, x, y, if mark { t.marks() } else { 0 })
+}
+
+priv fn Tt.rounded(t: Tt, v: i64) -> i64 {
+    let a = i_abs(v)
+    let r: i64 = match t.round {
+        .Off => { return v }
+        .Grid => px_floor(a + 32)
+        .Half => px_floor(a) + 32
+        .Double => (a + 16) >> 5 << 5
+        .Down => px_floor(a)
+        .Up => px_floor(a + 63)
+        .Super => {
+            let r = ((a + t.threshold - t.phase) & (0 - t.period)) + t.phase
+            if r < 0 { t.phase } else { r }
+        }
+        .Super45 => {
+            if t.period == 0 { return v }
+            let r = (a + t.threshold - t.phase) / t.period * t.period + t.phase
+            if r < 0 { t.phase } else { r }
+        }
+    }
+    w32(if v < 0 { 0 - r } else { r })
+}
+
+priv fn Tt.super_round(mut t: Tt, grid: i64, how: i64) {
+    let period = match how & 0xC0 { 0 => grid / 2, 0x80 => grid * 2, _ => grid }
+    let phase = match how & 0x30 { 0 => 0, 0x10 => period / 4, 0x20 => period / 2, _ => period * 3 / 4 }
+    let threshold = if how & 15 == 0 { period - 1 } else { ((how & 15) - 4) * period / 8 }
+    t.period = period >> 8
+    t.phase = phase >> 8
+    t.threshold = threshold >> 8
+}
+
+/// `fpgm` and `prep`. False when one of them fails: the glyphs then stay as designed.
+priv fn Tt.start(mut t: Tt, d: [u8], fpgm: Tab, prep: Tab) -> bool {
+    t.run(d, .Font, fpgm)
+    if !t.bad { t.run(d, .Prep, prep) }
+    !t.bad && t.kept.control & 1 == 0
+}
+
+/// Run the program of a glyph whose points are in zone 1. What it changes of the font is undone after it.
+priv fn Tt.run_glyph(mut t: Tt, d: [u8], code: Tab) {
+    let cvt = t.cvt.clone()
+    let store = t.store.clone()
+    let kept = t.kept
+    let made = t.zones[0].copy_points()
+    t.run(d, .Glyph, code)
+    t.cvt = move cvt
+    t.store = move store
+    t.kept = kept
+    t.zones[0] = move made
+}
+
+priv fn TtZone.copy_points(z: TtZone) -> TtZone {
+    TtZone { ox: z.ox.clone(), oy: z.oy.clone(), x: z.x.clone(), y: z.y.clone(), moved: z.moved.clone(), on: z.on.clone() }
+}
+
+priv fn Tt.run(mut t: Tt, d: [u8], program: TtProgram, code: Tab) {
+    t.program = program
+    t.bad = false
+    t.pc = code.at
+    t.stop = code.at + code.len
+    t.stack.clear()
+    t.calls.clear()
+    t.jumps = 0
+    t.looped = 0
+    let points = t.zones[1].x.len()
+    t.limit = if program == .Glyph && points > 0 { std.num.max(points * 10, 50) + std.num.max(t.cvt.len() / 10, 50) } else { 300 + 22 * t.cvt.len() }
+    t.upright = program == .Font
+    if program == .Glyph {
+        if t.kept.control & 2 != 0 { t.kept = TtKept { control: t.kept.control } }
+        t.upright = t.kept.control & 4 == 0
+    }
+    t.done_x = false
+    t.done_y = false
+    t.px = 0x4000; t.py = 0; t.dx = 0x4000; t.dy = 0; t.fx = 0x4000; t.fy = 0
+    t.set_axes()
+    t.round = .Grid
+    t.period = 64; t.phase = 0; t.threshold = 0
+    t.rp0 = 0; t.rp1 = 0; t.rp2 = 0
+    t.zp0 = 1; t.zp1 = 1; t.zp2 = 1
+    t.loops = 1
+    let steps: u64 = 0
+    while t.pc < t.stop && !t.bad {
+        let op = rd8(d, t.pc)
+        t.pc += 1
+        t.obey(d, op)
+        steps += 1
+        if steps > TT_STEPS { t.bad = true }
+    }
+}
+
+/// How many bytes follow an instruction in the program.
+priv fn tt_inline(d: [u8], op: u32, at: u64) -> u64 {
+    if op == 0x40 { return 1 + rd8(d, at).to_u64() }
+    if op == 0x41 { return 1 + 2 * rd8(d, at).to_u64() }
+    if op >= 0xB0 && op < 0xB8 { return (op - 0xAF).to_u64() }
+    if op >= 0xB8 && op < 0xC0 { return (op - 0xB7).to_u64() * 2 }
+    0
+}
+
+/// The next instruction of a part that is skipped.
+priv fn Tt.skip(mut t: Tt, d: [u8]) -> u32 {
+    if t.pc >= t.stop { t.bad = true; return 0 }
+    let op = rd8(d, t.pc)
+    t.pc += 1 + tt_inline(d, op, t.pc + 1)
+    if t.pc > t.stop { t.bad = true }
+    op
+}
+
+priv fn Tt.push_inline(mut t: Tt, d: [u8], op: u32) {
+    let at = t.pc
+    let size = tt_inline(d, op, at)
+    t.pc += size
+    if t.pc > t.stop { t.bad = true; return }
+    if op == 0x40 || op == 0x41 { at += 1 }
+    if op == 0x40 || op >= 0xB0 && op < 0xB8 {
+        while at < t.pc { t.push(rd8(d, at).to_i64()); at += 1 }
+    } else {
+        while at < t.pc { t.push(rdi16(d, at).to_i64()); at += 2 }
+    }
+}
+
+priv fn Tt.jump(mut t: Tt, by: i64) {
+    let by = by - 1
+    if by < 0 {
+        t.jumps += 1
+        if by == -1 || t.jumps > t.limit { t.bad = true; return }
+    }
+    let to = t.pc.to_i64() + by
+    t.pc = if to < 0 { t.stop } else { to.to_u64() }
+}
+
+/// Everything up to ENDF becomes function or instruction `key`.
+priv fn Tt.define(mut t: Tt, d: [u8], function: bool) {
+    let key = t.pop()
+    if t.program == .Glyph { t.bad = true; return }
+    let .Some(slot) = def_slot(if function { t.functions } else { t.opcodes }, key) else { t.bad = true; return }
+    let from = t.pc
+    let stop = t.stop
+    while !t.bad {
+        let op = t.skip(d)
+        if op == 0x2C || op == 0x89 { t.bad = true; return }
+        if op == 0x2D { break }
+    }
+    if t.bad { return }
+    let def = TtDef { key, from, stop, live: true }
+    if function { t.functions[slot] = def } else { t.opcodes[slot] = def }
+}
+
+/// Where a definition goes: at its own number, else in the last free place.
+priv fn def_slot(list: Vec<TtDef>, key: i64) -> Option<u64> {
+    let n = list.len()
+    if key >= 0 && key.to_u64() < n && (!list[key.to_u64()].live || list[key.to_u64()].key == key) { return .Some(key.to_u64()) }
+    let slot: Option<u64> = .None
+    for i in 0..n {
+        let k = n - 1 - i
+        if list[k].live && list[k].key == key { return .Some(k) }
+        if !list[k].live && slot.is_none() { slot = .Some(k) }
+    }
+    slot
+}
+
+priv fn Tt.call(mut t: Tt, function: bool, key: i64, times: i64) {
+    if times <= 0 { return }
+    let list: view Vec<TtDef> = if function { t.functions } else { t.opcodes }
+    let def = TtDef {}
+    if key >= 0 && key.to_u64() < list.len() && list[key.to_u64()].live && list[key.to_u64()].key == key { def = list[key.to_u64()] } else {
+        for x in list { if x.live && x.key == key { def = x } }
+    }
+    if !def.live || t.calls.len() >= 32 { t.bad = true; return }
+    t.calls.push(TtCall { back: t.pc, stop: t.stop, from: def.from, left: times })
+    t.pc = def.from
+    t.stop = def.stop
+}
+
+priv fn Tt.leave(mut t: Tt) {
+    let n = t.calls.len()
+    if n == 0 { t.bad = true; return }
+    if t.calls[n - 1].left > 1 {
+        t.calls[n - 1].left -= 1
+        t.pc = t.calls[n - 1].from
+        return
+    }
+    t.pc = t.calls[n - 1].back
+    t.stop = t.calls[n - 1].stop
+    t.calls.truncate(n - 1)
+}
+
+priv fn Tt.obey(mut t: Tt, d: [u8], op: u32) {
+    if op >= 0xE0 { t.mirp(op); return }
+    if op >= 0xC0 { t.mdrp(op); return }
+    if op >= 0xB0 { t.push_inline(d, op); return }
+    if op >= 0x50 { t.obey_values(d, op); return }
+    match op {
+        0x00 | 0x01 | 0x02 | 0x03 | 0x04 | 0x05 => {
+            let x: i64 = if op & 1 != 0 { 0x4000 } else { 0 }
+            if op < 4 { t.px = x; t.py = 0x4000 - x; t.dx = t.px; t.dy = t.py }
+            if op & 2 == 0 { t.fx = x; t.fy = 0x4000 - x }
+            t.set_axes()
+        }
+        0x06 | 0x07 | 0x08 | 0x09 => {
+            let b = t.pop_ix()
+            let a = t.pop_ix()
+            if !t.need(t.zp1, a) || !t.need(t.zp2, b) { return }
+            let v = tt_line(t.zones[t.zp1].x[a] - t.zones[t.zp2].x[b], t.zones[t.zp1].y[a] - t.zones[t.zp2].y[b], op & 1 == 0)
+            if op < 8 { t.px = v.0; t.py = v.1; t.dx = v.0; t.dy = v.1 } else { t.fx = v.0; t.fy = v.1 }
+            t.set_axes()
+        }
+        0x0A | 0x0B => {
+            let y = t.pop().to_i16().to_i64()
+            let x = t.pop().to_i16().to_i64()
+            if x != 0 || y != 0 {
+                let v = unit14(x, y)
+                if op == 0x0A { t.px = v.0; t.py = v.1 } else { t.fx = v.0; t.fy = v.1 }
+            }
+            if op == 0x0A { t.dx = t.px; t.dy = t.py }
+            t.set_axes()
+        }
+        0x0C => { t.push(t.px); t.push(t.py) }
+        0x0D => { t.push(t.fx); t.push(t.fy) }
+        0x0E => { t.fx = t.px; t.fy = t.py; t.set_axes() }
+        0x0F => t.isect()
+        0x10 => { t.rp0 = t.pop_ix() }
+        0x11 => { t.rp1 = t.pop_ix() }
+        0x12 => { t.rp2 = t.pop_ix() }
+        0x13 | 0x14 | 0x15 | 0x16 => {
+            let z = t.pop_ix()
+            if z > 1 { t.bad = true; return }
+            if op == 0x13 || op == 0x16 { t.zp0 = z }
+            if op == 0x14 || op == 0x16 { t.zp1 = z }
+            if op == 0x15 || op == 0x16 { t.zp2 = z }
+        }
+        0x17 => {
+            let n = t.pop()
+            if n < 0 { t.bad = true } else { t.loops = i_min(n, 0xFFFF) }
+        }
+        0x18 => { t.round = .Grid }
+        0x19 => { t.round = .Half }
+        0x1A => { t.kept.least = t.pop() }
+        0x1B => {
+            let depth: u32 = 1
+            while depth > 0 && !t.bad { match t.skip(d) { 0x58 => { depth += 1 } 0x59 => { depth -= 1 } _ => {} } }
+        }
+        0x1C => { let by = t.pop(); t.jump(by) }
+        0x1D => { t.kept.cut_in = t.pop() }
+        0x1E => { t.kept.single_cut = t.pop() }
+        0x1F => { let v = t.pop(); t.kept.single = w32(fixed_mul(v, t.scale)) }
+        0x20 => { let v = t.pop(); t.push(v); t.push(v) }
+        0x21 | 0x4F => { let _ = t.pop() }
+        0x22 => t.stack.clear()
+        0x23 => { let a = t.pop(); let b = t.pop(); t.push(a); t.push(b) }
+        0x24 => t.push(t.stack.len().to_i64())
+        0x25 | 0x26 => {
+            let n = t.stack.len()
+            if n == 0 { t.bad = true; return }
+            let by = t.stack[n - 1]
+            if by < 0 || by.to_u64() > n - 1 || op == 0x26 && n < 2 { t.bad = true; return }
+            let at = n - 1 - by.to_u64()
+            let v = t.stack[at]
+            if op == 0x25 { t.stack[n - 1] = v; return }
+            for i in at..n - 1 { t.stack[i] = t.stack[i + 1] }
+            t.stack[n - 2] = v
+            t.stack.truncate(n - 1)
+        }
+        0x27 => {
+            let b = t.pop_ix()
+            let a = t.pop_ix()
+            if !t.need(t.zp0, b) || !t.need(t.zp1, a) { return }
+            let half = t.gap(t.zp0, b, t.zp1, a) / 2
+            t.shift(t.zp1, a, half)
+            t.shift(t.zp0, b, 0 - half)
+        }
+        0x29 => {
+            let p = t.pop_ix()
+            if !t.need(t.zp0, p) { return }
+            if t.fx != 0 { t.zones[t.zp0].moved[p] &= ~MOVED_X }
+            if t.fy != 0 { t.zones[t.zp0].moved[p] &= ~MOVED_Y }
+        }
+        0x2A => {
+            let key = t.pop()
+            let times = t.pop()
+            if times <= 0 { return }
+            t.looped += times.to_u64()
+            if t.looped > t.limit { t.bad = true } else { t.call(true, key, times) }
+        }
+        0x2B => { let key = t.pop(); t.call(true, key, 1) }
+        0x2C => t.define(d, true)
+        0x2D => t.leave()
+        0x2E | 0x2F => {
+            let p = t.pop_ix()
+            if t.holds(t.zp0, p) {
+                let by: i64 = 0
+                if op & 1 != 0 {
+                    let at = t.project(t.zones[t.zp0].x[p], t.zones[t.zp0].y[p])
+                    by = t.rounded(at) - at
+                }
+                t.shift(t.zp0, p, by)
+            }
+            t.rp0 = p
+            t.rp1 = p
+        }
+        0x30 | 0x31 => {
+            let across = op & 1 != 0
+            let run = !t.settled()
+            if t.upright { if across { t.done_x = true } else { t.done_y = true } }
+            if run {
+                let new = if across { std.mem.take(mut t.zones[1].x) } else { std.mem.take(mut t.zones[1].y) }
+                let z: view TtZone = t.zones[1]
+                if across { tt_iup(z.ux, z.ox, z.moved, z.ends, MOVED_X, mut new) } else { tt_iup(z.uy, z.oy, z.moved, z.ends, MOVED_Y, mut new) }
+                if across { t.zones[1].x = move new } else { t.zones[1].y = move new }
+            }
+        }
+        0x32 | 0x33 => {
+            let by = t.displacement(op)
+            let n = t.loops
+            t.loops = 1
+            for _ in 0..n { if t.bad { return }; let p = t.pop_ix(); t.step(p, by.0, by.1, true) }
+        }
+        0x34 | 0x35 => {
+            let c = t.pop_ix()
+            let ends = t.zones[t.zp2].ends.len()
+            if t.zp2 == 1 && c >= ends || t.zp2 == 0 && c > 0 { return }
+            let by = t.displacement(op)
+            let from = if c == 0 { 0 } else { t.zones[1].ends[c - 1].to_u64() + 1 }
+            let to = if t.zp2 == 0 { t.zones[0].x.len() } else { t.zones[1].ends[c].to_u64() + 1 }
+            for i in from..to { if !(by.2 == t.zp2 && by.3 == i) { t.step(i, by.0, by.1, true) } }
+        }
+        0x36 | 0x37 => {
+            let e = t.pop_ix()
+            if e > 1 { t.bad = true; return }
+            let by = t.displacement(op)
+            let ends = t.zones[1].ends.len()
+            let to = if t.zp2 == 0 { t.zones[0].x.len() } else if ends > 0 { t.zones[1].ends[ends - 1].to_u64() + 1 } else { 0 }
+            for i in 0..to { if !(by.2 == t.zp2 && by.3 == i) { t.step(i, by.0, by.1, false) } }
+        }
+        0x38 => {
+            let amount = t.pop()
+            let dx = mul14(amount, t.fx)
+            let dy = mul14(amount, t.fy)
+            let n = t.loops
+            t.loops = 1
+            let made = t.zp0 == 0 || t.zp1 == 0 || t.zp2 == 0
+            for _ in 0..n {
+                let p = t.pop_ix()
+                if !t.need(t.zp2, p) { return }
+                if t.upright && !made && (t.done_x && t.done_y || !(t.composite && t.fy != 0 || t.zones[t.zp2].moved[p] & MOVED_Y != 0)) { continue }
+                t.step(p, dx, dy, true)
+            }
+        }
+        0x39 => t.interpolate()
+        0x3A | 0x3B => {
+            let far = t.pop()
+            let p = t.pop_ix()
+            if !t.holds(t.zp1, p) || !t.holds(t.zp0, t.rp0) { return }
+            if t.zp1 == 0 {
+                // Skia's library adds to where the point was, unlike FreeType, which starts at `rp0`.
+                let x = t.zones[0].ox[p] + (if t.fx != 0 { tt_ratio(far, t.fx, t.dot) } else { 0 })
+                let y = t.zones[0].oy[p] + (if t.fy != 0 { tt_ratio(far, t.fy, t.dot) } else { 0 })
+                put_made(mut t.zones[0], p, x, y)
+            }
+            let now = t.gap(t.zp1, p, t.zp0, t.rp0)
+            t.shift(t.zp1, p, w32(far - now))
+            t.rp1 = t.rp0
+            t.rp2 = p
+            if op & 1 != 0 { t.rp0 = p }
+        }
+        0x3C => {
+            let n = t.loops
+            t.loops = 1
+            for _ in 0..n {
+                let p = t.pop_ix()
+                if !t.need(t.zp1, p) || !t.need(t.zp0, t.rp0) { return }
+                let now = t.gap(t.zp1, p, t.zp0, t.rp0)
+                t.shift(t.zp1, p, 0 - now)
+            }
+        }
+        0x3D => { t.round = .Double }
+        0x3E | 0x3F => {
+            let e = t.pop_ix()
+            let p = t.pop_ix()
+            if e >= t.cvt.len() || !t.need(t.zp0, p) { t.bad = true; return }
+            let to = t.cvt[e]
+            if t.zp0 == 0 { put_made(mut t.zones[0], p, mul14(to, t.fx), mul14(to, t.fy)) }
+            let now = t.project(t.zones[t.zp0].x[p], t.zones[t.zp0].y[p])
+            if op & 1 != 0 {
+                if i_abs(to - now) > t.kept.cut_in { to = now }
+                to = t.rounded(to)
+            }
+            t.shift(t.zp0, p, w32(to - now))
+            t.rp0 = p
+            t.rp1 = p
+        }
+        0x40 | 0x41 => t.push_inline(d, op)
+        0x42 => { let v = t.pop(); let at = t.pop_ix(); if at < t.store.len() { t.store[at] = v } }
+        0x43 => { let at = t.pop_ix(); t.push(if at < t.store.len() { t.store[at] } else { 0 }) }
+        0x44 => { let v = t.pop(); let at = t.pop_ix(); if at < t.cvt.len() { t.cvt[at] = v } }
+        0x45 => { let at = t.pop_ix(); t.push(if at < t.cvt.len() { t.cvt[at] } else { 0 }) }
+        0x46 | 0x47 => {
+            let p = t.pop_ix()
+            if !t.holds(t.zp2, p) { t.push(0); return }
+            let z: view TtZone = t.zones[t.zp2]
+            let v = if op & 1 != 0 { t.project_dual(z.ox[p], z.oy[p]) } else { t.project(z.x[p], z.y[p]) }
+            t.push(v)
+        }
+        0x48 => {
+            let to = t.pop()
+            let p = t.pop_ix()
+            if !t.need(t.zp2, p) { return }
+            let now = t.project(t.zones[t.zp2].x[p], t.zones[t.zp2].y[p])
+            t.shift(t.zp2, p, w32(to - now))
+            if t.zp2 == 0 { let x = t.zones[0].x[p]; let y = t.zones[0].y[p]; put_made(mut t.zones[0], p, x, y) }
+        }
+        0x49 | 0x4A => {
+            let a = t.pop_ix()
+            let b = t.pop_ix()
+            if !t.holds(t.zp0, b) || !t.holds(t.zp1, a) { t.push(0); return }
+            let v = if op & 1 != 0 { t.gap(t.zp0, b, t.zp1, a) } else if t.zp0 == 0 || t.zp1 == 0 { t.gap_before(t.zp0, b, t.zp1, a) }
+                else { fixed_mul(t.gap_units(t.zp0, b, t.zp1, a), t.unit_scale()) }
+            t.push(v)
+        }
+        0x4B => t.push(t.ppem)
+        0x4C => t.push(t.ppem * 64)
+        0x4D => { t.kept.flip = true }
+        0x4E => { t.kept.flip = false }
+        _ => t.call(false, op.to_i64(), 1)
+    }
+}
+
+/// Instructions 0x50 to 0xAF: arithmetic, comparisons and settings.
+priv fn Tt.obey_values(mut t: Tt, d: [u8], op: u32) {
+    match op {
+        0x50 | 0x51 | 0x52 | 0x53 | 0x54 | 0x55 | 0x5A | 0x5B | 0x60 | 0x61 | 0x62 | 0x63 | 0x8B | 0x8C => {
+            let b = t.pop()
+            let a = t.pop()
+            if op == 0x62 && b == 0 { t.bad = true; return }
+            t.push(match op {
+                0x50 => flag(a < b), 0x51 => flag(a <= b), 0x52 => flag(a > b), 0x53 => flag(a >= b), 0x54 => flag(a == b), 0x55 => flag(a != b)
+                0x5A => flag(a != 0 && b != 0), 0x5B => flag(a != 0 || b != 0), 0x60 => a + b, 0x61 => a - b
+                0x62 => a * 64 / b, 0x63 => tt_ratio(a, b, 64), 0x8B => i_max(a, b), _ => i_min(a, b)
+            })
+        }
+        0x56 | 0x57 | 0x5C | 0x64 | 0x65 | 0x66 | 0x67 | 0x68 | 0x69 | 0x6A | 0x6B => {
+            let a = t.pop()
+            t.push(match op {
+                0x56 => flag(t.rounded(a) & 64 != 0), 0x57 => flag(t.rounded(a) & 64 == 0), 0x5C => flag(a == 0), 0x64 => i_abs(a), 0x65 => 0 - a
+                0x66 => px_floor(a), 0x67 => px_floor(a + 63), _ => t.rounded(a)
+            })
+        }
+        0x58 => {
+            if t.pop() != 0 { return }
+            let depth: u32 = 1
+            while depth > 0 && !t.bad {
+                match t.skip(d) { 0x58 => { depth += 1 } 0x59 => { depth -= 1 } 0x1B => { if depth == 1 { return } } _ => {} }
+            }
+        }
+        0x59 | 0x6C | 0x6D | 0x6E | 0x6F | 0x7F => {}
+        0x5D => t.deltas(true, 0)
+        0x71 => t.deltas(true, 16)
+        0x72 => t.deltas(true, 32)
+        0x73 => t.deltas(false, 0)
+        0x74 => t.deltas(false, 16)
+        0x75 => t.deltas(false, 32)
+        0x5E => { t.kept.delta_base = t.pop() & 0xFFFF }
+        0x5F => {
+            let n = t.pop()
+            if n < 0 || n > 6 { t.bad = true } else { t.kept.delta_shift = n.to_u32() }
+        }
+        0x70 => { let v = t.pop(); let at = t.pop_ix(); if at < t.cvt.len() { t.cvt[at] = w32(fixed_mul(v, t.scale)) } }
+        0x76 => { let n = t.pop(); t.super_round(0x4000, n); t.round = .Super }
+        0x77 => { let n = t.pop(); t.super_round(0x2D41, n); t.round = .Super45 }
+        0x78 | 0x79 => {
+            let e = t.pop()
+            let by = t.pop()
+            if (e != 0) == (op == 0x78) { t.jump(by) }
+        }
+        0x7A => { t.round = .Off }
+        0x7C => { t.round = .Up }
+        0x7D => { t.round = .Down }
+        // Settings of rasterizers without shades of gray.
+        0x7E | 0x85 | 0x8D => { let _ = t.pop() }
+        0x80 => {
+            let n = t.loops
+            t.loops = 1
+            let settled = t.settled()
+            for _ in 0..n {
+                let p = t.pop_ix()
+                if settled { continue }
+                if p >= t.zones[1].on.len() { t.bad = true; return }
+                t.zones[1].on[p] = !t.zones[1].on[p]
+            }
+        }
+        0x81 | 0x82 => {
+            let high = t.pop_ix()
+            let low = t.pop_ix()
+            if t.settled() { return }
+            if high >= t.zones[1].on.len() || low > high { t.bad = true; return }
+            for i in low..high + 1 { t.zones[1].on[i] = op == 0x81 }
+        }
+        0x86 | 0x87 => {
+            let b = t.pop_ix()
+            let a = t.pop_ix()
+            if !t.need(t.zp1, a) || !t.need(t.zp2, b) { return }
+            let p: view TtZone = t.zones[t.zp1]
+            let q: view TtZone = t.zones[t.zp2]
+            let before = tt_line(p.ox[a] - q.ox[b], p.oy[a] - q.oy[b], op & 1 == 0)
+            let now = tt_line(p.x[a] - q.x[b], p.y[a] - q.y[b], op & 1 == 0)
+            t.dx = before.0; t.dy = before.1; t.px = now.0; t.py = now.1
+            t.set_axes()
+        }
+        0x88 => {
+            let ask = t.pop()
+            let v: i64 = if ask & 1 != 0 { 40 } else { 0 }
+            if ask & 8 != 0 && !t.coords.is_empty() { v |= 1 << 10 }
+            // Smooth, positioned on pixels, in shades of gray both ways.
+            if ask & 1 << 6 != 0 { v |= 1 << 13 }
+            if ask & 1 << 10 != 0 { v |= 1 << 17 }
+            if ask & 1 << 11 != 0 { v |= 1 << 18 }
+            if ask & 1 << 12 != 0 { v |= 1 << 19 }
+            t.push(v)
+        }
+        0x89 => t.define(d, false)
+        0x8A => { let a = t.pop(); let b = t.pop(); let c = t.pop(); t.push(b); t.push(a); t.push(c) }
+        0x8E => {
+            let which = t.pop()
+            let v = t.pop()
+            if which < 1 || which > 3 { return }
+            let bit: i64 = 1 << (which - 1).to_u32()
+            if v != 0 && v != bit { return }
+            if t.program == .Prep { t.kept.control = (t.kept.control & ~bit.to_u32()) | v.to_u32() }
+            else if t.program == .Glyph && which == 3 { t.upright = v != 4 }
+        }
+        0x91 if !t.coords.is_empty() => { for i in 0..t.coords.len() { t.push(t.coords[i]) } }
+        0x92 if !t.coords.is_empty() => t.push(17)
+        _ => t.call(false, op.to_i64(), 1)
+    }
+}
+
+priv fn flag(b: bool) -> i64 { if b { 1 } else { 0 } }
+
+priv fn tt_line(x: i64, y: i64, along: bool) -> (i64, i64) {
+    if x == 0 && y == 0 { return unit14(0x4000, 0) }
+    if along { unit14(w32(x), w32(y)) } else { unit14(w32(0 - y), w32(x)) }
+}
+
+/// How far a reference point has moved, and which it is.
+priv fn Tt.displacement(mut t: Tt, op: u32) -> (i64, i64, u64, u64) {
+    let zone = if op & 1 != 0 { t.zp0 } else { t.zp1 }
+    let p = if op & 1 != 0 { t.rp1 } else { t.rp2 }
+    if !t.need(zone, p) { return (0, 0, zone, p) }
+    let z: view TtZone = t.zones[zone]
+    let far = t.project(z.x[p] - z.ox[p], z.y[p] - z.oy[p])
+    (tt_ratio(far, t.fx, t.dot), tt_ratio(far, t.fy, t.dot), zone, p)
+}
+
+priv fn Tt.isect(mut t: Tt) {
+    let b1 = t.pop_ix()
+    let b0 = t.pop_ix()
+    let a1 = t.pop_ix()
+    let a0 = t.pop_ix()
+    let p = t.pop_ix()
+    if !t.need(t.zp1, a0) || !t.need(t.zp1, a1) || !t.need(t.zp0, b0) || !t.need(t.zp0, b1) || !t.need(t.zp2, p) { return }
+    let a: view TtZone = t.zones[t.zp1]
+    let b: view TtZone = t.zones[t.zp0]
+    let dbx = w32(b.x[b1] - b.x[b0])
+    let dby = w32(b.y[b1] - b.y[b0])
+    let dax = w32(a.x[a1] - a.x[a0])
+    let day = w32(a.y[a1] - a.y[a0])
+    let dx = w32(b.x[b0] - a.x[a0])
+    let dy = w32(b.y[b0] - a.y[a0])
+    let across = w32(tt_ratio(dax, 0 - dby, 64) + tt_ratio(day, dbx, 64))
+    let same = w32(tt_ratio(dax, dbx, 64) + tt_ratio(day, dby, 64))
+    let x = w32((a.x[a0] + a.x[a1] + b.x[b0] + b.x[b1]) / 4)
+    let y = w32((a.y[a0] + a.y[a1] + b.y[b0] + b.y[b1]) / 4)
+    // Lines that are nearly parallel meet in the middle of their ends.
+    if 19 * i_abs(across) > i_abs(same) {
+        let v = w32(tt_ratio(dx, 0 - dby, 64) + tt_ratio(dy, dbx, 64))
+        x = w32(a.x[a0] + tt_ratio(v, dax, across))
+        y = w32(a.y[a0] + tt_ratio(v, day, across))
+    }
+    let was: view TtZone = t.zones[t.zp2]
+    let mx = x - was.x[p]
+    let my = y - was.y[p]
+    nudge(mut t.zones[t.zp2], p, mx, my, MOVED_X | MOVED_Y)
+}
+
+priv fn Tt.interpolate(mut t: Tt) {
+    let n = t.loops
+    t.loops = 1
+    if !t.holds(t.zp0, t.rp1) || !t.holds(t.zp1, t.rp2) { return }
+    let made = t.zp0 == 0 || t.zp1 == 0 || t.zp2 == 0
+    let old = if made { t.gap_before(t.zp1, t.rp2, t.zp0, t.rp1) } else { t.gap_units(t.zp1, t.rp2, t.zp0, t.rp1) }
+    let new = t.gap(t.zp1, t.rp2, t.zp0, t.rp1)
+    for _ in 0..n {
+        let p = t.pop_ix()
+        if !t.holds(t.zp2, p) { continue }
+        let was = if made { t.gap_before(t.zp2, p, t.zp0, t.rp1) } else { t.gap_units(t.zp2, p, t.zp0, t.rp1) }
+        let now = t.gap(t.zp2, p, t.zp0, t.rp1)
+        let to = if was != 0 && old != 0 { tt_ratio(was, new, old) } else { was }
+        t.shift(t.zp2, p, w32(to - now))
+    }
+}
+
+/// Values near the usual width of a stem become that width.
+priv fn Tt.single(t: Tt, v: i64) -> i64 { if v >= 0 { t.kept.single } else { 0 - t.kept.single } }
+
+priv fn Tt.at_least(t: Tt, to: i64, was: i64) -> i64 {
+    if was >= 0 { i_max(to, t.kept.least) } else { i_min(to, 0 - t.kept.least) }
+}
+
+priv fn Tt.mdrp(mut t: Tt, op: u32) {
+    let p = t.pop_ix()
+    if t.holds(t.zp1, p) && t.holds(t.zp0, t.rp0) {
+        let was = if t.zp0 == 0 || t.zp1 == 0 { t.gap_before(t.zp1, p, t.zp0, t.rp0) }
+            else { w32(fixed_mul(t.gap_units(t.zp1, p, t.zp0, t.rp0), t.unit_scale())) }
+        let cut = t.kept.single_cut
+        if cut > 0 && was < t.kept.single + cut && was > t.kept.single - cut { was = t.single(was) }
+        let to = if op & 4 != 0 { t.rounded(was) } else { was }
+        if op & 8 != 0 { to = t.at_least(to, was) }
+        let now = t.gap(t.zp1, p, t.zp0, t.rp0)
+        t.shift(t.zp1, p, w32(to - now))
+    }
+    t.rp1 = t.rp0
+    t.rp2 = p
+    if op & 16 != 0 { t.rp0 = p }
+}
+
+priv fn Tt.mirp(mut t: Tt, op: u32) {
+    let e = t.pop() + 1
+    let p = t.pop_ix()
+    if t.holds(t.zp1, p) && t.holds(t.zp0, t.rp0) && e >= 0 && e.to_u64() <= t.cvt.len() {
+        let to = if e == 0 { 0 } else { t.cvt[e.to_u64() - 1] }
+        if i_abs(to - t.kept.single) < t.kept.single_cut { to = t.single(to) }
+        if t.zp1 == 0 {
+            let x = w32(t.zones[t.zp0].ox[t.rp0] + fixed_mul(to, t.fx))
+            let y = w32(t.zones[t.zp0].oy[t.rp0] + fixed_mul(to, t.fy))
+            put_made(mut t.zones[0], p, x, y)
+        }
+        let was = t.gap_before(t.zp1, p, t.zp0, t.rp0)
+        let now = t.gap(t.zp1, p, t.zp0, t.rp0)
+        if t.kept.flip && (was ^ to) < 0 { to = w32(0 - to) }
+        if op & 4 != 0 {
+            if t.zp0 == t.zp1 && i_abs(to - was) > t.kept.cut_in { to = was }
+            to = t.rounded(to)
+        }
+        if op & 8 != 0 { to = t.at_least(to, was) }
+        t.shift(t.zp1, p, w32(to - now))
+    }
+    t.rp1 = t.rp0
+    if op & 16 != 0 { t.rp0 = p }
+    t.rp2 = p
+}
+
+/// Exceptions for one size: points or control values that move by a part of a pixel.
+priv fn Tt.deltas(mut t: Tt, points: bool, more: i64) {
+    let n = i_min(i_max(t.pop(), 0), (t.stack.len() / 2).to_i64())
+    let from = t.kept.delta_base + more
+    let settled = t.done_x && t.done_y
+    for _ in 0..n {
+        let at = t.pop_ix()
+        let how = t.pop()
+        if points && !t.holds(t.zp0, at) { continue }
+        if t.ppem != ((how & 0xF0) >> 4) + from { continue }
+        let steps = (how & 15) - 8
+        if steps >= 0 { steps += 1 }
+        let by = steps * (1 << (6 - t.kept.delta_shift))
+        if !points {
+            if at >= t.cvt.len() { t.bad = true; return }
+            t.cvt[at] = w32(t.cvt[at] + by)
+        } else if !t.upright || !settled && (t.composite && t.fy != 0 || t.zones[t.zp0].moved[at] & MOVED_Y != 0) { t.shift(t.zp0, at, by) }
+    }
+}
+
+/// Points that didn't move follow those of their contour that did.
+priv fn tt_iup(units: Vec<i64>, old: Vec<i64>, moved: Vec<u8>, ends: Vec<u32>, mark: u8, mut new: Vec<i64>) {
+    let n = new.len()
+    let at: u64 = 0
+    for e in ends {
+        let last = std.num.min(e.to_u64(), n - 1)
+        let first = at
+        while at <= last && moved[at] & mark == 0 { at += 1 }
+        if at > last { continue }
+        let start = at
+        let prev = at
+        at += 1
+        while at <= last {
+            if moved[at] & mark != 0 {
+                iup_between(units, old, mut new, prev + 1, at, prev, at)
+                prev = at
+            }
+            at += 1
+        }
+        if prev == start {
+            let by = new[start] - old[start]
+            if by != 0 { for i in first..last + 1 { if i != start { new[i] = w32(new[i] + by) } } }
+        } else {
+            iup_between(units, old, mut new, prev + 1, last + 1, prev, start)
+            iup_between(units, old, mut new, first, start, prev, start)
+        }
+    }
+}
+
+/// Points `from..to` between two that moved.
+priv fn iup_between(units: Vec<i64>, old: Vec<i64>, mut new: Vec<i64>, from: u64, to: u64, a: u64, b: u64) {
+    if from >= to { return }
+    let lo = if units[a] > units[b] { b } else { a }
+    let hi = if units[a] > units[b] { a } else { b }
+    let ua = units[lo]
+    let ub = units[hi]
+    let oa = old[lo]
+    let ob = old[hi]
+    let na = new[lo]
+    let nb = new[hi]
+    let flat = na == nb || ua == ub
+    let k = if flat { 0 } else { fixed_div(w32(nb - na), w32(ub - ua)) }
+    for i in from..to {
+        let v = old[i]
+        new[i] = w32(if v <= oa { v + na - oa } else if v >= ob { v + nb - ob } else if flat { na } else { na + fixed_mul(w32(units[i] - ua), w32(k)) })
+    }
+}

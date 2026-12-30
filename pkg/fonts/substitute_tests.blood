@@ -1,0 +1,57 @@
+namespace fonts
+
+priv fn stand_in_rule(family: str, place: base.FontPlace, binding: base.FontBinding, names: [str]) -> base.FontRule {
+    let e = base.FontEdit { property: "family", place, binding }
+    for n in names { e.terms.push(base.FontTerm { text: base.own(n) }) }
+    base.FontRule {
+        tests: [base.FontTest { property: "family", ignore_blanks: true, terms: [base.FontTerm { text: base.own(family) }] }]
+        edits: [move e]
+    }
+}
+
+priv fn installed(names: [str]) -> FontDb {
+    let db = FontDb.new()
+    db.files.push(FontFile { path: "test" })
+    for n in names { db_add_entry(mut db, FaceInfo { families: [base.own(n)], coverage: [32, 126] }, 0, 0) }
+    db
+}
+
+test "rules insert next to the family they name, with its strength when it says so" {
+    let rules = [
+        stand_in_rule("arial", .Append, .Same, ["arimo", "liberation sans"]), stand_in_rule("arial", .AppendLast, .Same, ["sans-serif"])
+        stand_in_rule("sans-serif", .Prepend, .Weak, ["dejavu sans"]), stand_in_rule("arimo", .Assign, .Strong, ["tinos"])
+    ]
+    let w = substitutes(rules, "arial", "en")
+    let names = w.map({ x => "${x.text}:${x.strong}" })
+    assert names == ["arial:true", "tinos:true", "liberation sans:true", "dejavu sans:false", "sans-serif:false"]
+}
+
+test "a stand-in counts only with the same widths, or in the first place" {
+    if std.os.target() is .MacOs { return }
+    let db = installed(["Liberation Sans", "Liberation Serif", "Code"])
+    db.set_rules([
+        stand_in_rule("arial", .Append, .Same, ["liberation sans"]), stand_in_rule("times new roman", .Append, .Same, ["liberation serif"])
+        stand_in_rule("verdana", .Append, .Weak, ["liberation sans"]), stand_in_rule("monospace", .Assign, .Strong, ["code"])
+        stand_in_rule("my ui", .Prepend, .Weak, ["code"])
+    ])
+    assert db.stand_in("sans-serif") == "liberation sans" && db.stand_in("helvetica") == "liberation sans"
+    assert db.stand_in("verdana") == "" && db.stand_in("monospace") == "code" && db.stand_in("my ui") == "code"
+    let f = db.select(Query { families: ["Verdana"] }, 'A')
+    assert db.info(f).families[0] == "Liberation Serif"
+}
+
+test "a missing character goes to the strong families, the language's font, the weak ones and then the newest" {
+    if std.os.target() is .MacOs { return }
+    let db = FontDb.new()
+    db.files.push(FontFile { path: "test" })
+    for f in [("Old", 1u32, 0x2713u32), ("New", 2, 0x2713), ("Weak", 1, 0x2713), ("Thai", 1, 0xE01), ("Base", 1, 'a')] {
+        db_add_entry(mut db, FaceInfo { families: [base.own(f.0)], revision: f.1, coverage: [f.2, f.2] }, 0, 0)
+    }
+    let always = |binding: base.FontBinding, name: str| -> base.FontRule {
+        base.FontRule { edits: [base.FontEdit { property: "family", place: .Append, binding, terms: [base.FontTerm { text: base.own(name) }] }] }
+    }
+    db.set_rules([always(.Strong, "base"), always(.Weak, "weak")])
+    let named = |o: u64| -> Vec<str> { db.orders[o].faces.map({ e => db.entries[e.to_u64()].info.families[0].clone() }) }
+    assert named(db.order_for("en")) == ["Base", "Weak", "New", "Old", "Thai"]
+    assert named(db.order_for("th")) == ["Base", "Thai", "Weak", "New", "Old"]
+}
