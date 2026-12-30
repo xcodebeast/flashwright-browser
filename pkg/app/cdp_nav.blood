@@ -236,7 +236,9 @@ priv fn nav_head(mut c: Cdp, mut p: web.Page, head: net.Head) {
     let backlog = std.mem.take(mut p.host.backlog)
     let get = c.net.reqs.get_view(nav.req) is .Some(r) && r.req.method == "GET"
     let from = committed_referrer(c, nav.req, head)
+    let rules = p.host.local_rules(nav.url)
     replace_document(mut c, mut p, nav.url, nav.loader)
+    p.host.obey(move rules)
     c.parkable = get && head.status == 200 && (nav.url.starts_with("https://") || nav.url.starts_with("http://"))
     p.host.view.phase = .Requested
     p.host.view.referrer = move from
@@ -465,7 +467,8 @@ priv fn page_wishes(mut c: Cdp, mut p: web.Page) {
     while i < p.host.tools.popups.len() {
         if p.host.tools.popups[i].window != c.window { i += 1; continue }
         let u = p.host.tools.popups.remove(i) catch { NotFound {} => break }
-        c.tell_front("{\"op\":\"popup\",\"url\":${q(u.url)},\"referrer\":${q(u.referrer)},\"alone\":${u.alone}}")
+        let object = if u.parcel is .Some(b) { ",\"object\":${parcel_json(b)}" } else { "" }
+        c.tell_front("{\"op\":\"popup\",\"url\":${q(u.url)},\"referrer\":${q(u.referrer)},\"alone\":${u.alone}$object}")
     }
     if p.host.tools.closing == .Some(c.window) {
         p.host.tools.closing = .None
@@ -500,6 +503,21 @@ priv fn page_wishes(mut c: Cdp, mut p: web.Page) {
             let _ = try navigate(mut c, mut p, i.to_u32(), url, source.url, 0, 0, repeat, source.policy)
         }
     }
+}
+
+/// Flashwright: the object behind a `blob:` address, for a window in another process.
+priv fn parcel_json(b: web.BlobParcel) -> str {
+    let rules: Vec<str> = []
+    for r in b.policies() { rules.push("[${r.0},${q(r.1)}]") }
+    "{\"type\":${q(b.mime)},\"data\":\"${std.enc.base64_str(b.data, .Standard)}\",\"policies\":[${std.text.join(rules, ",")}],\"referer\":${q(b.referer())}}"
+}
+priv fn accept_parcel(mut p: web.Page, url: str, v: std.json.Value) {
+    let rules: Vec<(bool, str)> = []
+    let list = j_at(v, "policies")
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(r) && r.at_view(0) is .Some(report) && r.at_view(1) is .Some(text) { rules.push((report.as_bool() ?? false, text.as_str() ?? "")) }
+    }
+    p.host.accept_parcel(url, j_str(v, "type"), std.enc.base64_decode_vec(j_str(v, "data"), .Standard) ?? [], rules, j_str(v, "referer"))
 }
 
 /// Go to step `n` of the window's history. A page that has to be loaded again is on its way after this.
