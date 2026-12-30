@@ -37,7 +37,7 @@ linktext 0000eeff 9e9effff mark ffff00ff ffff00ff marktext 000000ff 000000ff men
 scrollbar ffffffff 000000ff selecteditem 1e90ffcc 1e90ffcc selecteditemtext 000000ff ffffffff threeddarkshadow 000000ff ffffffff
 threedface efefefff 6b6b6bff threedhighlight 000000ff ffffffff threedlightshadow 000000ff ffffffff threedshadow 000000ff ffffffff
 visitedtext 551a8bff d0adf0ff window ffffffff 000000ff windowframe 000000ff ffffffff windowtext 000000ff ffffffff
--webkit-link 0000eeff 9e9effff -webkit-activelink ff0000ff ff9e9eff -webkit-focus-ring-color 101010ff 101010ff""".split()
+-webkit-link 0000eeff 9e9effff -webkit-activelink ff0000ff ff9e9eff -webkit-focus-ring-color 101010ff eeeeeeff""".split()
 # Names the code itself needs, beyond those in grammars.
 EXTRA = """-webkit-calc color-stop inherit initial unset revert revert-layer var env attr calc min max clamp round mod rem abs sign sin cos tan asin acos atan atan2
 pow sqrt hypot log exp nearest up down to-zero progress calc-size anchor anchor-size sibling-index sibling-count pi e infinity -infinity nan
