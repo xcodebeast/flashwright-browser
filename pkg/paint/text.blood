@@ -7,7 +7,8 @@ priv struct GlyphKey {
     glyph: u32
     /// Bits of the size in device pixels.
     size: u32
-    /// Quarter-pixel offset, then the contrast level, then synthetic bold and italic.
+    /// Quarter-pixel offset, then the contrast level, then synthetic bold and italic. Subpixel glyphs have a level for
+    /// each color, from bit 9.
     how: u32
 }
 
@@ -30,19 +31,19 @@ priv const GLYPH_BYTES: u64 = 48_000_000
 priv fn new_glyphs() -> Glyphs { Glyphs { index: Map.new(), masks: [], bytes: 0, curves: [[] for _ in 0..8] } }
 
 /// Skia darkens light text a little less than dark text. This is its table for one of eight
-/// luminance levels, with the gamma (1.2) and contrast (0.2) Chrome uses on Linux.
+/// luminance levels, with the gamma (1.2, kept in 64ths) and contrast (0.2) Chrome uses on Linux.
 priv fn contrast_curve(level: u32) -> Vec<u8> {
     let bits = (level << 5) | (level << 2) | (level >> 1)
     let src = bits.to_f32() / 255.0
     let dst = 1.0 - src
-    let lin_src = std.f32.pow(src, 1.2)
-    let lin_dst = std.f32.pow(dst, 1.2)
+    let lin_src = std.f32.pow(src, 1.1875)
+    let lin_dst = std.f32.pow(dst, 1.1875)
     let contrast = 0.2 * lin_dst
     let out: Vec<u8> = std.Vec.with_capacity(256)
     for i in 0u32..256 {
         let raw = i.to_f32() / 255.0
         let a = raw + (1.0 - raw) * contrast * raw
-        let v = if abs1(dst - src) < 0.004 { a } else { (std.f32.pow(max2(lin_src * a + lin_dst * (1.0 - a), 0.0), 1.0 / 1.2) - dst) / (src - dst) }
+        let v = if abs1(dst - src) < 0.004 { a } else { (std.f32.pow(max2(lin_src * a + lin_dst * (1.0 - a), 0.0), 1.0 / 1.1875) - dst) / (src - dst) }
         out.push((clamp3(v, 0.0, 1.0) * 255.0 + 0.5).to_u8())
     }
     out
@@ -50,8 +51,7 @@ priv fn contrast_curve(level: u32) -> Vec<u8> {
 
 /// The contrast level of a text colour.
 priv fn contrast_level(c: base.Color) -> u32 {
-    let l = 0.2126 * std.f32.pow(c.r.to_f32() / 255.0, 1.2) + 0.7152 * std.f32.pow(c.g.to_f32() / 255.0, 1.2) + 0.0722 * std.f32.pow(c.b.to_f32() / 255.0, 1.2)
-    (std.f32.pow(l, 1.0 / 1.2) * 255.0 + 0.5).to_u32() >> 5
+    (c.r.to_u32() * 54 + c.g.to_u32() * 183 + c.b.to_u32() * 19) >> 13
 }
 
 /// Slant of a made-up italic, as Skia's.
@@ -188,9 +188,9 @@ priv fn draw_run(mut p: Painter, mut db: fonts.FontDb, run: fonts.Run, x: f32, y
     if hinting is .None { style |= 256 }
     // Large glyphs are drawn as shapes: caching them would only cost memory.
     let cached = !p.c.record && upright && size <= 256.0
-    let rgb = cached && lcd_size(size) && p.lcd && !p.text_mask && color.a == 255
+    let rgb = cached && lcd_size(size) && p.lcd && !p.text_mask
     let lcd: Option<base.Rect> = if rgb { p.c.canvas.direct_clip() } else { .None }
-    if rgb { style |= 128 }
+    let stripes = 128 | (color.r.to_u32() >> 5 << 9) | (color.g.to_u32() >> 5 << 12) | (color.b.to_u32() >> 5 << 15)
     let lo = p.cull.x - run.size * 2.0
     let hi = p.cull.right() + run.size * 2.0
     for i in 0..run.glyphs.len() {
@@ -211,7 +211,7 @@ priv fn draw_run(mut p: Painter, mut db: fonts.FontDb, run: fonts.Run, x: f32, y
         let ax = at.x + (if whole { 0.5 } else { 0.125 })
         let ix = std.f32.floor(ax)
         let sub = if whole { 0 } else { ((ax - ix) * 4.0).to_u32() & 3 }
-        let key = GlyphKey { face: run.face.ix, glyph: g.id, size: std.f32.to_bits(size), how: sub | style }
+        let key = GlyphKey { face: run.face.ix, glyph: g.id, size: std.f32.to_bits(size), how: sub | (if rgb { (style & ~28u32) | stripes } else { style }) }
         let slot: u32 = NONE
         if p.cache.glyphs.index.get_view(key) is .Some(s) { slot = s.to_owned() }
         if slot == NONE && draw_color(mut p,mut db,run,g.id,gx,y-g.dy,size,color) { continue }
@@ -228,7 +228,7 @@ priv fn draw_run(mut p: Painter, mut db: fonts.FontDb, run: fonts.Run, x: f32, y
             }
             // Only the glyphs touching a soft edge need grayscale. Never
             // bypass a mask or use a direct editor on a layer.
-            key.how &= ~128u32
+            key.how = sub | style
             slot = p.cache.glyphs.index.lookup(key) ?? NONE
             if slot == NONE { slot = add_glyph(mut p.cache.glyphs,mut db,key,run,size,sub,level) }
         }
@@ -268,13 +268,19 @@ priv fn add_glyph(mut gs: Glyphs, mut db: fonts.FontDb, key: GlyphKey, run: font
         gs.bytes = 0
     }
     let q = sized_outline(mut gs, mut db, run, key.glyph, size)
-    if size > 0.0 && key.how & 128 == 0 { sample_outline(mut q,size) }
-    let m = base.Affine { a: size, b: 0.0, c: if run.synth_italic { size * SLANT } else { 0.0 }, d: 0.0 - size, e: sub.to_f32() / 4.0, f: 0.0 }
+    let k = size
+    if key.how & 256 == 0 { whole_64ths(mut q,size); k = 1.0 }
+    let m = base.Affine { a: k, b: 0.0, c: if run.synth_italic { k * SLANT } else { 0.0 }, d: 0.0 - k, e: sub.to_f32() / 4.0, f: 0.0 }
     let mask = if key.how & 128 != 0 { lcd_mask(q,m) } else { raster.mask(q, m) }
-    if gs.curves[level].is_empty() { gs.curves[level] = contrast_curve(level) }
     if key.how & 128 != 0 {
-        for a in mut mask.a { a = lcd_coverage(gs.curves[level][a]) }
+        for c in 0u64..3 {
+            let k = (key.how >> (9 + 3 * c.to_u32())) & 7
+            if gs.curves[k].is_empty() { gs.curves[k] = contrast_curve(k) }
+            let i = c
+            while i < mask.a.len() { mask.a[i] = lcd_coverage(gs.curves[k][mask.a[i]]); i += 3 }
+        }
     } else {
+        if gs.curves[level].is_empty() { gs.curves[level] = contrast_curve(level) }
         for a in mut mask.a { a = gs.curves[level][a] }
     }
     gs.bytes += mask.a.len() + 64
@@ -776,8 +782,8 @@ test "contrast curves" {
     let dark = contrast_curve(0)
     let light = contrast_curve(7)
     assert dark[0] == 0 && dark[255] == 255
-    // Measured from Chrome's text: black keeps its coverage, white gains.
-    assert dark[67] == 66
+    // Skia's table for black: it keeps its coverage, and white gains.
+    assert dark[64] == 64 && dark[128] == 125 && dark[248] == 245
     assert light[121] > 135 && light[121] < 145
     assert contrast_level(base.BLACK) == 0 && contrast_level(base.WHITE) == 7
 }
