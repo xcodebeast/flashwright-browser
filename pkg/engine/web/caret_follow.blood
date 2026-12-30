@@ -1,0 +1,87 @@
+/// Which part of a field's text shows: typing keeps the caret in sight.
+namespace web
+
+/// The selection the last picture showed.
+@derive(Copy, Eq)
+priv struct Followed { doc: u32 = 0, node: base.NodeId = base.NO_NODE, from: u32 = 0, to: u32 = 0 }
+
+/// Before a picture: scroll the focused field to a caret that moved, and tell the painter what is selected in it.
+priv fn follow_caret(mut h: Host) {
+    h.paint_cache.field_range = .None
+    if h.o.print { return }
+    let n = input_focused(h)
+    let was = h.events.input.followed
+    if was.doc == h.at && was.node.is_some() && was.node != n {
+        // One line that loses the focus shows its start again.
+        if h.doc.is_element(was.node, base.atom.INPUT) { move_text(mut h, was.node, 0.0, 0.0) }
+        h.events.input.followed = Followed {}
+    }
+    let area = h.doc.is_element(n, base.atom.TEXTAREA)
+    if n.is_none() || !area && !input_scrolls(h.doc, n) && input_type(h.doc, n) != "number" { return }
+    let ix = h.html_api.fields.get(html_key(h, n)) ?? NO_SLOT
+    if ix >= h.html_api.data.len() { return }
+    let from = h.html_api.data[ix].start
+    let to = h.html_api.data[ix].end
+    let now = Followed { doc: h.at, node: n, from, to }
+    if from == to && now == was { return }
+    h.events.input.followed = now
+    let value = if h.html_api.data[ix].dirty { h.html_api.data[ix].value.clone() }
+        else if area { html_lf(child_text(h.doc, n)) } else { base.own(ha(h.doc, n, "value")) }
+    if from != to {
+        let first = chars_in(units_slice(value, 0, from))
+        h.paint_cache.field_range = .Some(paint.FieldRange { node: n, from: first, to: first + chars_in(units_slice(value, from, to)) })
+        let seen: Set<u32> = Set.new()
+        ask_selection(mut h, mut seen, n)
+        return
+    }
+    if !area && input_type(h.doc, n) == "password" {
+        from = chars_in(units_slice(value, 0, from))
+        let dots = ""
+        for _ in value.chars() { dots.push("•") }
+        value = move dots
+    }
+    reveal_text(mut h, n, area, value, unit_to_byte(value, from))
+}
+
+priv fn chars_in(s: str) -> u32 {
+    let k: u32 = 0
+    for _ in s.chars() { k += 1 }
+    k
+}
+
+priv fn move_text(mut h: Host, n: base.NodeId, x: f32, y: f32) {
+    if n.ix >= h.view.tree.of_node.len() || h.view.tree.of_node[n.ix] == layout.NONE { return }
+    let b = h.view.tree.of_node[n.ix]
+    if h.view.tree.boxes[b].scroll_x == x && h.view.tree.boxes[b].scroll_y == y { return }
+    h.view.tree.boxes[b].scroll_x = x
+    h.view.tree.boxes[b].scroll_y = y
+    h.cssom.scrolls.insert((h.at, n.ix), base.Point { x, y })
+}
+
+/// The least that `at` has to move for a view of `size` to show everything from `from` to `to`.
+priv fn least(at: f32, size: f32, from: f32, to: f32) -> f32 {
+    std.f32.max(0.0, std.f32.max(std.f32.min(at, from), to - size))
+}
+
+priv fn reveal_text(mut h: Host, n: base.NodeId, area: bool, text: str, byte: u64) {
+    if n.ix >= h.view.tree.of_node.len() || h.view.tree.of_node[n.ix] == layout.NONE { return }
+    let box = h.view.tree.boxes[h.view.tree.of_node[n.ix]]
+    if box.style >= h.view.styles.pool.len() { return }
+    let ix = h.view.styles.pool[box.style].text
+    if ix >= h.view.styles.texts.len() { return }
+    let ts = h.view.styles.texts[ix].clone()
+    let w = box.client_width() - box.padding.l - box.padding.r
+    if area {
+        let wrap = lower(ha(h.doc, n, "wrap")) != "off"
+        let (top, high) = paint.editor_reach(mut h.db, ts, text, w, wrap, byte)
+        let port = box.h - box.border.t - box.border.b
+        // The first row brings the padding above it along.
+        let from = if top < high { 0.0 } else { box.padding.t + top }
+        move_text(mut h, n, box.scroll_x, least(box.scroll_y, port, from, box.padding.t + top + high))
+        return
+    }
+    let (x, all) = paint.field_reach(mut h.db, ts, text, byte)
+    // Text that got shorter leaves no gap at its end. The caret takes a pixel there.
+    let end = std.f32.max(0.0, (all + 1.0 - w).ceil())
+    move_text(mut h, n, std.f32.min(least(box.scroll_x, w, x, x + 1.0).round(), end), 0.0)
+}
