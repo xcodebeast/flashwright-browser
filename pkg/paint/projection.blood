@@ -24,6 +24,13 @@ priv fn plane_map(st:css.Styles,s:css.ComputedStyle,r:base.Rect,src:base.Rect) -
     ] }
 }
 
+/// Flashwright: whether a plane is turned or mirrored in its own plane. Chromium draws what has a layer of its own upright,
+/// letters too, and turns the finished pixels.
+priv fn turns(q: Projection) -> bool {
+    let slight = 0.00001
+    q.m[1].abs() > slight || q.m[3].abs() > slight || q.m[0] < 0.0 || q.m[4] < 0.0
+}
+
 priv fn plane_bounds(q:Projection) -> base.Rect {
     let m = q.m
     let l = FAR
@@ -61,7 +68,8 @@ priv fn plane_inverse(m:[f32;9]) -> Option<[f32;9]> {
     .Some(a)
 }
 
-priv fn warp(src:raster.Bitmap,s:base.Rect,d:base.Rect,k:f32,m:[f32;9],w:u32,h:u32) -> raster.Bitmap {
+/// `fine`: the pixels of `src` to those of the result.
+priv fn warp(src:raster.Bitmap,s:base.Rect,d:base.Rect,k:f32,fine:f32,m:[f32;9],w:u32,h:u32) -> raster.Bitmap {
     let out = raster.Bitmap.new(w,h)
     let stride = src.w.to_u64()*4
     for y in 0..out.h {
@@ -70,8 +78,8 @@ priv fn warp(src:raster.Bitmap,s:base.Rect,d:base.Rect,k:f32,m:[f32;9],w:u32,h:u
             let px = d.x+(x.to_f32()+0.5)/k
             let z = m[6]*px+m[7]*py+m[8]
             if !(z > 0.0) { continue }
-            let u = ((m[0]*px+m[1]*py+m[2])/z-s.x)*k-0.5
-            let v = ((m[3]*px+m[4]*py+m[5])/z-s.y)*k-0.5
+            let u = ((m[0]*px+m[1]*py+m[2])/z-s.x)*k*fine-0.5
+            let v = ((m[3]*px+m[4]*py+m[5])/z-s.y)*k*fine-0.5
             // Source has a transparent gutter; don't clamp outside it.
             if !(u >= 0.0 && u < src.w.to_f32()-1.0 && v >= 0.0 && v < src.h.to_f32()-1.0) { continue }
             let i = v.floor().to_u64()*stride+u.floor().to_u64()*4
@@ -91,11 +99,15 @@ priv fn warp(src:raster.Bitmap,s:base.Rect,d:base.Rect,k:f32,m:[f32;9],w:u32,h:u
 priv fn paint_projection(mut p:Painter,mut db:fonts.FontDb,v:View,ix:u32,r:base.Rect,q:Projection) {
     let .Some(inv) = plane_inverse(q.m) else { return }
     let k = clamp3(scale_of(p.m),0.125,8.0)
-    let src = snap(grow(q.src,2.0/k),k)
+    // Flashwright: a plane that's enlarged gets the pixels for it.
+    let flat = q.m[6] == 0.0 && q.m[7] == 0.0
+    let fine = if flat { clamp3(scale_of(base.Affine { a:q.m[0],b:q.m[3],c:q.m[1],d:q.m[4],e:0.0,f:0.0 })/q.m[8],0.125/k,8.0/k) } else { 1.0 }
+    let ks = k*fine
+    let src = snap(grow(q.src,2.0/ks),ks)
     let dst = snap(grow(v.scene.items[ix].reach,1.0/k).intersect(p.cull),k)
     if src.is_empty() || dst.is_empty() { return }
-    let sw = (src.w*k).round().to_u32()
-    let sh = (src.h*k).round().to_u32()
+    let sw = (src.w*ks).round().to_u32()
+    let sh = (src.h*ks).round().to_u32()
     let w = (dst.w*k).round().to_u32()
     let h = (dst.h*k).round().to_u32()
     let cost = sw.to_u64()*sh.to_u64()+w.to_u64()*h.to_u64()
@@ -106,7 +118,7 @@ priv fn paint_projection(mut p:Painter,mut db:fonts.FontDb,v:View,ix:u32,r:base.
     let lcd = p.lcd
     p.lcd = false
     p.c.economy = old.economy
-    p.m = scaling(k,k).mul(translate(-src.x,-src.y))
+    p.m = scaling(ks,ks).mul(translate(-src.x,-src.y))
     p.c.concat(p.m)
     p.cull = src
     paint_plane(mut p,mut db,v,ix,r)
@@ -114,7 +126,7 @@ priv fn paint_projection(mut p:Painter,mut db:fonts.FontDb,v:View,ix:u32,r:base.
     p.m = before.m
     p.cull = before.cull
     p.lcd = lcd
-    let bm = warp(layer.canvas.finish(),src,dst,k,inv,w,h)
+    let bm = warp(layer.canvas.finish(),src,dst,k,fine,inv,w,h)
     if p.c.record { p.c.ops.push(.Bitmap(move bm,dst,1.0)) }
     else { draw_bitmap(mut p.c.canvas,bm,dst,rect(0.0,0.0,1.0,1.0),.Smooth,1.0) }
 }
