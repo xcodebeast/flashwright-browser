@@ -1,0 +1,110 @@
+/// Flashwright: the parts of form controls that a page can draw itself, such as `::-webkit-slider-thumb`. They have styles like
+/// other pseudo-elements, but no boxes: layout only counts them in the control's size and painting places them.
+namespace css
+
+pub const PARTS: [Pseudo; 9] = [Pseudo.SliderTrack, Pseudo.SliderThumb, Pseudo.ProgressBar, Pseudo.ProgressValue, Pseudo.MeterBar, Pseudo.MeterGood, Pseudo.MeterFair, Pseudo.MeterPoor, Pseudo.PickerIndicator]
+priv const NAMES: [str; 9] = ["slider-runnable-track", "slider-thumb", "progress-bar", "progress-value", "meter-bar", "meter-optimum-value", "meter-suboptimum-value", "meter-even-less-good-value", "calendar-picker-indicator"]
+
+priv fn part_named(name: view str) -> Option<Pseudo> {
+    let low = to_lower(name)
+    if !low.starts_with("-webkit-") { return .None }
+    for i in 0..NAMES.len() { if low[8..] == NAMES[i] { return .Some(PARTS[i]) } }
+    .None
+}
+
+fn is_part(p: Pseudo) -> bool {
+    for x in PARTS { if x == p { return true } }
+    false
+}
+
+/// The selector text of a part, `.None` for other pseudo-elements.
+pub fn part_name(p: Pseudo) -> Option<str> {
+    for i in 0..PARTS.len() { if PARTS[i] == p { return .Some("::-webkit-${NAMES[i]}") } }
+    .None
+}
+
+/// The style the page gave a part of a control.
+pub fn Styles.part(s: Styles, n: base.NodeId, p: Pseudo) -> Option<u32> {
+    if !s.parts { return .None }
+    s.pseudos.lookup((n.ix, p))
+}
+
+/// Whether the page itself said what `key` of this style is.
+pub fn Styles.says(s: Styles, id: u32, key: u16) -> bool {
+    id < s.resolved.len() && s.resolved[id].props.get_view(key).is_some()
+}
+
+/// Padding and border of a part on one side: 0 top, 1 right, 2 bottom, 3 left.
+pub fn Styles.part_edge(s: Styles, id: u32, side: u64, whole: f32) -> f32 {
+    let b = s.pool[id].border[side]
+    std.f32.max(s.resolve(s.pool[id].padding[side], whole), 0.0) + (if b.style is .None | .Hidden { 0.0 } else { b.width })
+}
+
+pub fn Styles.part_margin(s: Styles, id: u32, side: u64, whole: f32) -> f32 {
+    match s.pool[id].margin[side] { .Len(l) => s.resolve(l, whole), .Auto => 0.0 }
+}
+
+/// The border box of a part along one axis. `whole` is what shares are of, NaN when that isn't known yet. The browser's own
+/// style of the parts has `box-sizing: border-box`.
+pub fn Styles.part_size(s: Styles, id: u32, tall: bool, whole: f32, auto: f32) -> f32 {
+    let c = s.pool[id]
+    let wide = if tall { 0.0 } else { whole }
+    let edges = if tall { s.part_edge(id, 0, wide) + s.part_edge(id, 2, wide) } else { s.part_edge(id, 1, wide) + s.part_edge(id, 3, wide) }
+    let extra = if s.says(id, prop.BOX_SIZING) && c.box_sizing is .ContentBox { edges } else { 0.0 }
+    let got = if part_length(s, if tall { c.height } else { c.width }, whole) is .Some(v) { v + extra } else { auto }
+    if part_length(s, if tall { c.max_height } else { c.max_width }, whole) is .Some(v) { got = std.f32.min(got, v + extra) }
+    if part_length(s, if tall { c.min_height } else { c.min_width }, whole) is .Some(v) { got = std.f32.max(got, v + extra) }
+    std.f32.max(got, edges)
+}
+
+priv fn part_length(s: Styles, d: Dim, whole: f32) -> Option<f32> {
+    match d {
+        .Len(l) => { let v = s.resolve(l, whole); if v.is_nan() { .None } else { .Some(std.f32.max(v, 0.0)) } }
+        _ => .None
+    }
+}
+
+/// The style of a slider's thumb, `.None` for the system's. That's the one it has while the slider or the thumb has its native look.
+pub fn Styles.thumb_part(s: Styles, slider: base.NodeId) -> Option<u32> {
+    let own = s.of_node[slider.ix]
+    if own >= s.pool.len() || !s.pool[own].appearance_none { return .None }
+    let id = s.part(slider, .SliderThumb)?
+    if s.says(id, prop.APPEARANCE) && s.pool[id].appearance_none { .Some(id) } else { .None }
+}
+
+/// The border box height of a slider's track; the slider is as high as that and its margins.
+pub fn Styles.slider_track(s: Styles, slider: base.NodeId, whole: f32) -> f32 {
+    let thumb: f32 = match s.thumb_part(slider) {
+        .Some(id) => s.part_size(id, true, std.f32.NAN, s.part_edge(id, 0, 0.0) + s.part_edge(id, 2, 0.0)) + s.part_margin(id, 0, 0.0) + s.part_margin(id, 2, 0.0)
+        .None => 16.0
+    }
+    match s.part(slider, .SliderTrack) {
+        .Some(id) => s.part_size(id, true, whole, thumb + s.part_edge(id, 0, 0.0) + s.part_edge(id, 2, 0.0))
+        .None => thumb
+    }
+}
+
+/// The icon at the end of a date or time field: its border box, the padding around the picture and the space before it.
+@derive(Copy)
+pub struct Picker { pub w: f32, pub h: f32, pub pad: [f32; 4], pub before: f32, pub shown: bool = true }
+
+/// What the browser's own style makes of it, and the page's changes to that.
+pub fn Styles.picker(s: Styles, field: base.NodeId, time: bool, em: f32) -> Picker {
+    let side = ((if time { em * 1.05 } else { em }) * 64.0).floor() / 64.0
+    let own: f32 = if time { 3.0 } else { 2.0 }
+    let p = Picker { w: side + own * 2.0, h: side + own * 2.0, pad: [own; 4], before: if time { 8.0 } else { 0.0 } }
+    let .Some(id) = s.part(field, .PickerIndicator) else { return p }
+    if s.pool[id].display is .None { return Picker { w: 0.0, h: 0.0, pad: [0.0; 4], before: 0.0, shown: false } }
+    for i in 0u64..4 { if s.says(id, prop.PADDING_TOP + i.to_u16()) { p.pad[i] = s.part_edge(id, i, 0.0) } }
+    let all = s.says(id, prop.BOX_SIZING) && s.pool[id].box_sizing is .BorderBox
+    let across = p.pad[1] + p.pad[3]
+    let down = p.pad[0] + p.pad[2]
+    p.w = part_length(s, s.pool[id].width, std.f32.NAN) ?? side
+    p.h = part_length(s, s.pool[id].height, std.f32.NAN) ?? side
+    p.w = if all { std.f32.max(p.w, across) } else { p.w + across }
+    p.h = if all { std.f32.max(p.h, down) } else { p.h + down }
+    if s.says(id, prop.MARGIN_LEFT) { p.before = s.part_margin(id, 3, 0.0) }
+    // Laid over the whole field, usually unseen, it takes no room.
+    if s.pool[id].position is .Absolute | .Fixed { p.before = 0.0 - p.w }
+    p
+}

@@ -40,11 +40,7 @@ priv fn track(mut p: Painter, v: View, b: u32, name: base.Atom, r: base.Rect, ts
         return
     }
     if name == base.atom.INPUT {
-        let lo = number_attr(d,n,"min",0.0)
-        let hi = number_attr(d,n,"max",100.0)
-        let val = number_attr(d,n,"value",(hi+lo)/2.0)
-        if v.images.editors.get_view(n.ix) is .Some(text) { val = (std.num.parse_f64(text) ?? val.to_f64()).to_f32() }
-        slider(mut p,look_of(v,n,ts),r,content_box(v,b),if hi > lo { clamp3((val-lo)/(hi-lo),0.0,1.0) } else { 0.0 },v.scale,rtl)
+        slider(mut p,look_of(v,n,ts),r,content_box(v,b),slid(v,n),v.scale,rtl)
         return
     }
     let got = measure(d,n,true)
@@ -62,6 +58,24 @@ priv fn track(mut p: Painter, v: View, b: u32, name: base.Atom, r: base.Rect, ts
     fill_box(mut p,shape,color)
     restore(mut p)
     fill_ring(mut p,shape,shrink(shape,even_edges(1.0)),if ts.dark { grey(133,255) } else { grey(203,255) },true)
+}
+
+/// How far along a slider is, 0 to 1.
+priv fn slid(v: View, n: base.NodeId) -> f32 {
+    let d = v.doc
+    let lo = number_attr(d,n,"min",0.0)
+    let hi = number_attr(d,n,"max",100.0)
+    let val = number_attr(d,n,"value",(hi+lo)/2.0)
+    if v.images.editors.get_view(n.ix) is .Some(text) { val = (std.num.parse_f64(text) ?? val.to_f64()).to_f32() }
+    // Only whole steps from the start; without a `min`, they count from the value the page gave.
+    else if d.attr(n,base.atom.MIN).is_some() && !is_word(attr(d,n,"step"),"any") {
+        let step = number_attr(d,n,"step",1.0)
+        if !(step > 0.0) { step = 1.0 }
+        let steps = std.f32.floor((val-lo)/step+0.5)
+        if lo+steps*step > hi { steps -= 1.0 }
+        val = lo+steps*step
+    }
+    if hi > lo { clamp3((val-lo)/(hi-lo),0.0,1.0) } else { 0.0 }
 }
 
 /// Where a value lies between two others, from 0 to 1, and for a meter how good that is: 0 best, 2 worst.
@@ -88,21 +102,22 @@ priv fn plain_track(mut p: Painter, v: View, n: base.NodeId, name: base.Atom, r:
         if v.doc.has_attr(n,base.atom.VALUE) { p.c.fill_rect(done,rgb(0,128,0)) }
         return
     }
-    // The bar is the middle half. Its colours run down from the edge to a light line and a dark middle.
-    let bar: [base.Color; 3] = [rgb(221,221,221),rgb(238,238,238),rgb(204,204,204)]
-    let level: [base.Color; 3] = match got.1 {
+    // The bar is the middle half.
+    let y = r.y+r.h/4.0
+    shading(mut p,v,rect(r.x,y,r.w,r.h/2.0),3)
+    shading(mut p,v,rect(done.x,y,done.w,r.h/2.0),got.1)
+}
+
+/// The colours of a meter's bar (3) or value (0 best, 2 worst) run down from the edge to a light line and a dark middle.
+priv fn shading(mut p: Painter, v: View, r: base.Rect, which: u64) {
+    let c: [base.Color; 3] = match which {
         0 => [rgb(170,221,119),rgb(204,238,170),rgb(119,170,51)]
         1 => [rgb(255,238,119),rgb(255,255,204),rgb(221,187,51)]
-        _ => [rgb(255,119,119),rgb(255,204,204),rgb(221,68,68)]
+        2 => [rgb(255,119,119),rgb(255,204,204),rgb(221,68,68)]
+        _ => [rgb(221,221,221),rgb(238,238,238),rgb(204,204,204)]
     }
-    let y = r.y+r.h/4.0
-    let rows = std.f32.round(r.h/2.0*v.scale)
-    for i in 0..rows.to_u32() {
-        let t = (i.to_f32()+0.5)/rows
-        let line = rect(r.x,y+i.to_f32()/v.scale,r.w,1.0/v.scale)
-        p.c.fill_rect(line,shine(bar,t))
-        p.c.fill_rect(rect(done.x,line.y,done.w,line.h),shine(level,t))
-    }
+    let rows = std.f32.round(r.h*v.scale)
+    for i in 0..rows.to_u32() { p.c.fill_rect(rect(r.x,r.y+i.to_f32()/v.scale,r.w,1.0/v.scale),shine(c,(i.to_f32()+0.5)/rows)) }
 }
 
 priv fn shine(c: [base.Color; 3], t: f32) -> base.Color {
@@ -157,7 +172,8 @@ priv fn paint_control(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32, nam
         return
     }
     if name == base.atom.PROGRESS || name == base.atom.METER || input && is_word(kind,"range") {
-        if !input && (s.appearance_none || framed_by_page(v,b,false)) { plain_track(mut p,v,n,name,snap(content_box(v,b),v.scale),ts.direction is .Rtl) }
+        if styled_parts(mut p,mut db,v,b,name,ts) {}
+        else if !input && (s.appearance_none || framed_by_page(v,b,false)) { plain_track(mut p,v,n,name,snap(content_box(v,b),v.scale),ts.direction is .Rtl) }
         else if !s.appearance_none { track(mut p,v,b,name,r,ts) }
         return
     }
@@ -193,8 +209,9 @@ priv fn paint_control(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32, nam
         // The literal "Week" prefix isn't an editable segment.
         area.x += 1.0; area.w -= 1.0
         if is_word(kind,"week") { area.x -= 1.0; area.w += 1.0 }
-        if !disabled { picker_icon(mut p,area,ts.size,is_word(kind,"time"),ts.dark) }
-        area.w -= ts.size+4.0
+        let icon = v.css.picker(n,is_word(kind,"time"),ts.size)
+        if !disabled && icon.shown { paint_picker(mut p,mut db,v,n,icon,area,is_word(kind,"time"),ts.dark) }
+        area.w -= icon.w
     }
     if (textarea && !v.images.editors.contains(n.ix)) || name == base.atom.BUTTON { label = d.text_content(n) }
     if select && (d.has_attr(n,base.atom.MULTIPLE) || number_attr(d,n,"size",1.0) > 1.0) {
@@ -260,12 +277,12 @@ priv fn paint_control(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32, nam
             draw_editor(mut p,mut db,ts,label,area,color,!is_word(attr(d,n,"wrap"),"off"))
         } else {
             let m = primary_metrics(mut db,ts)
-            let y = area.y+(area.h+db.snap(m.ascent)-db.snap(m.descent))/2.0
-            if !(native && button) && !select {
+            let y = area.y+half_64ths(area.h-db.snap(m.ascent)-db.snap(m.descent))+db.snap(m.ascent)
+            if !(native && button) && !(select && !s.appearance_none) {
                 // The line is centred in the field, the letters in the line by whole pixels.
                 let high = editor_line_height(db,ts,m)
                 let spare = high-db.snap(m.ascent)-db.snap(m.descent)
-                y = area.y+(area.h-high)/2.0+(spare*0.5*db.dots()).floor()/db.dots()+db.snap(m.ascent)
+                y = area.y+half_64ths(area.h-high)+(spare*0.5*db.dots()).floor()/db.dots()+db.snap(m.ascent)
             }
             let dent = v.css.resolve(ts.indent,area.w)
             if !(ts.direction is .Rtl) { area.x += dent }
@@ -374,6 +391,9 @@ priv fn frameless(d: dom.Document, n: base.NodeId) -> bool {
     let kind = attr(d,n,"type")
     is_word(kind,"radio") || is_word(kind,"checkbox") || is_word(kind,"range")
 }
+
+/// Half of a length in whole 64ths of a pixel, as layout counts. Sums of floats can be a little too small.
+priv fn half_64ths(v: f32) -> f32 { std.f32.floor(v*32.0+0.01)/64.0 }
 
 /// Keep the control's baseline when its label needs more than one face.
 priv fn paint_label(mut p: Painter, mut db: fonts.FontDb, ts: css.TextStyle, line: str,
