@@ -65,7 +65,7 @@ priv fn frame_origin(h: Host, doc: u32) -> str {
 pub fn Host.is_boxed(h: Host, doc: u32) -> bool { doc < h.documents() && frame_view(h, doc).opaque_origin }
 
 priv fn frame_access(h: Host, a: u32, b: u32) -> bool {
-    if a == b || frame_principal(h, a) == frame_principal(h, b) { return true }
+    if a == b || h.platform.switches.any_origin || frame_principal(h, a) == frame_principal(h, b) { return true }
     let origin = frame_origin(h, a)
     let other = frame_origin(h, b)
     if origin == "null" || other == "null" { return false }
@@ -144,10 +144,28 @@ priv fn retire_frame(mut h: Host, n: base.NodeId) {
     let held = !h.parked[child].view.scripts.loaded && !(h.parked[child].view.phase is .Failed)
     if held && h.view.pending > 0 { h.view.pending -= 1 }
     h.parked[child].view.retired = true
+    drop_frame_request(mut h, child)
     stop_workers_of(mut h, child)
     h.scheduler.alarms.retain { a => a.doc != child }
     let _ = h.scheduler.ticks.remove(child)
     let _ = h.view.frame_pictures.remove(n.ix)
+}
+
+/// Flashwright: a frame that shows something keeps showing it until the answer for its new address is here.
+/// Clients start such a navigation. While the page around it loads, that waits for the new document instead.
+priv fn keeps_until_commit(h: Host, old: u32, url: str) -> bool {
+    let v: view View = h.parked[old].view
+    h.tools.on && url.starts_with("http") && h.view.load_over && v.load_over && !v.blank && !v.asleep && !v.retired
+}
+
+/// Flashwright: the answer for a document that was replaced before it came is of no use.
+priv fn drop_frame_request(mut h: Host, doc: u32) {
+    let gone: Vec<u64> = []
+    h.loads.for_each { id, l => if l.doc == doc && l.what is .Document { gone.push(id) } }
+    for id in gone {
+        h.io.cancel(net.ReqId { raw: id })
+        let _ = finish_load(mut h, id)
+    }
 }
 
 priv fn replace_child_frame(mut h: Host, n: base.NodeId) {
@@ -161,6 +179,11 @@ priv fn replace_child_frame(mut h: Host, n: base.NodeId) {
             let .Some(url) = h.resolve(v) else { return }
             if is_script_url(url) { send_script_url(mut h, old, url); return }
             if frame_loop(h, url) { return }
+            if keeps_until_commit(h, old, url) {
+                let source = NavigationSource { doc: h.at, url: h.doc.url.clone(), policy: navigation_referrer_policy(h.doc, n, h.view.referer_policy.clone()) }
+                h.view_at(old) { v => { v.script_urls.clear(); v.initiator = source.doc; v.refresh = .Some((0.0, url.clone(), source.clone())); v.arrival = .Auto } }
+                return
+            }
         }
     }
     let from = h.parked[old].doc.url.clone()

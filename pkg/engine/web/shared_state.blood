@@ -1,0 +1,187 @@
+/// What the pages of a browser context share though each has a process of its own: service workers, the
+/// contents of `caches` and the origin's private files. A page keeps a full copy and sends every change to
+/// the front process, which passes it on to the others and gives new pages all of it. The front process
+/// doesn't look inside: a change is a key with its text, and an empty text takes away the key and
+/// everything below it ("key\n...").
+namespace web
+
+pub struct SharedState {
+    /// Changes on their way to the front process.
+    pub out: Vec<(str, str)> = []
+    /// Makes the names of cache entries.
+    priv serial: u64 = 0
+}
+
+/// Nothing leaves a page that has nobody to share with.
+priv fn Host.share_out(mut h: Host, move key: str, move body: str) {
+    if h.tools.on { h.shared.out.push((move key, move body)) }
+}
+
+pub fn Host.receive_shared(mut h: Host, key: str, body: str) {
+    let at = key.find("\n") ?? return
+    let rest = key[at + 1..]
+    match key[..at] {
+        "worker" => receive_registration(mut h, rest, body)
+        "cache" => receive_cache(mut h, rest, body)
+        "file" => receive_file(mut h, rest, body)
+        _ => {}
+    }
+}
+
+@derive(std.Json)
+priv struct WorkerImage {
+    stamp: str
+    url: str
+    scope: str
+    origin: str
+    module: bool
+    source: str
+    claimed: bool
+    preload: bool = false
+    preload_value: str = "true"
+    csp: Vec<str> = []
+    csp_report: Vec<str> = []
+}
+
+priv fn worker_key(scope: str) -> str { "worker\n$scope" }
+
+/// A registration that became active, or changed since.
+priv fn share_worker(mut h: Host, reg: u32) {
+    if !h.tools.on { return }
+    let r: view Registration = h.services.registrations[reg]
+    if r.phase != "activated" || r.removed { return }
+    let image = WorkerImage { stamp: r.stamp.clone(), url: r.url.clone(), scope: r.scope.clone(), origin: r.origin.clone(), module: r.module,
+        source: r.source.clone(), claimed: r.claimed, preload: r.preload, preload_value: r.preload_value.clone() }
+    for p in r.csp {
+        let parts: Vec<str> = []
+        for rule in p.rules { parts.push(csp_text(rule)) }
+        if p.report { image.csp_report.push(std.text.join(parts, "; ")) } else { image.csp.push(std.text.join(parts, "; ")) }
+    }
+    let key = worker_key(image.scope)
+    h.share_out(move key, std.json.encode<WorkerImage>(image))
+}
+
+priv fn share_worker_gone(mut h: Host, reg: u32) {
+    let key = worker_key(h.services.registrations[reg].scope)
+    h.share_out(move key, "")
+}
+
+priv fn receive_registration(mut h: Host, scope: str, body: str) {
+    let known = NO_SLOT
+    for i in 0..h.services.registrations.len() {
+        let r: view Registration = h.services.registrations[i]
+        if !r.removed && r.phase != "redundant" && r.scope == scope { known = i.to_u32() }
+    }
+    if body.is_empty() {
+        if known == NO_SLOT || h.services.registrations[known].phase != "activated" { return }
+        h.services.registrations[known].removed = true
+        for controlled in h.services.control.values_view() { if controlled == known { return } }
+        let ix = h.services.registrations[known].worker
+        retire_worker(mut h, ix)
+        return
+    }
+    let image = std.json.decode<WorkerImage>(body) ?? return
+    if known != NO_SLOT && h.services.registrations[known].stamp == image.stamp {
+        h.services.registrations[known].claimed = image.claimed
+        h.services.registrations[known].preload = image.preload
+        h.services.registrations[known].preload_value = image.preload_value.clone()
+        if image.claimed { service_clients(mut h, known) }
+        return
+    }
+    if h.services.registrations.len() >= 128 { return }
+    let policies: Vec<CspPolicy> = []
+    csp_parse(image.csp, false, mut policies)
+    csp_parse(image.csp_report, true, mut policies)
+    let reg = h.services.registrations.len().to_u32()
+    let WorkerImage { stamp, url, scope, origin, module, source, claimed, preload, preload_value, .. } = move image
+    h.services.registrations.push(Registration { stamp: move stamp, url: move url, scope: move scope, origin: move origin, owner: NO_SLOT, module, csp: move policies,
+        phase: "activated", source: move source, claimed, preload, preload_value: move preload_value })
+    if known != NO_SLOT && h.services.registrations[known].phase == "activated" { service_replaced(mut h, known, reg) }
+    service_clients(mut h, reg)
+}
+
+/// Another page activated a newer worker for the scope: it takes over the pages here.
+priv fn service_replaced(mut h: Host, old: u32, reg: u32) {
+    let ix = h.services.registrations[old].worker
+    h.services.registrations[old].phase = "redundant"
+    h.services.registrations[old].source = ""
+    let moved = false
+    for doc in h.services.control.keys() {
+        if h.services.control.lookup(doc) == Option.Some(old) { let _ = h.services.control.remove(doc); moved = true }
+    }
+    // `claimed` makes them its own, with a `controllerchange`.
+    if moved { h.services.registrations[reg].claimed = true }
+    retire_worker(mut h, ix)
+}
+
+@derive(std.Json)
+priv struct EntryImage {
+    url: str
+    request: Vec<net.Header>
+    vary: Vec<str>
+    status: u16
+    text: str
+    address: str
+    redirected: bool
+    kind: str
+    fields: Vec<net.Header>
+    present: bool
+    body: str
+}
+
+priv fn cache_key_text(origin: str, name: Vec<u16>) -> str {
+    let units: Vec<str> = []
+    for u in name { units.push("$u") }
+    "cache\n$origin ${std.text.join(units, ",")}"
+}
+
+priv fn share_cache(mut h: Host, id: u32) {
+    let key = cache_key_text(h.services.caches[id].origin, h.services.caches[id].name)
+    h.share_out(move key, "1")
+}
+
+priv fn share_cache_gone(mut h: Host, id: u32) {
+    let key = cache_key_text(h.services.caches[id].origin, h.services.caches[id].name)
+    h.share_out(move key, "")
+}
+
+priv fn share_entry(mut h: Host, id: u32, mut item: CacheItem) {
+    if !h.tools.on { return }
+    h.shared.serial += 1
+    item.stamp = "${std.perf.now_ns()}.${h.shared.serial}"
+    let r: view SavedResponse = item.response
+    let image = EntryImage { url: item.url.clone(), request: item.request.clone(), vary: item.vary.clone(), status: r.status, text: r.text.clone(), address: r.url.clone(),
+        redirected: r.redirected, kind: base.own(r.kind.text()), fields: r.fields.clone(), present: r.present, body: std.enc.base64_str(r.bytes, .Standard) }
+    let key = "${cache_key_text(h.services.caches[id].origin, h.services.caches[id].name)}\n${item.stamp}"
+    h.share_out(move key, std.json.encode<EntryImage>(image))
+}
+
+priv fn share_entry_gone(mut h: Host, id: u32, stamp: str) {
+    if stamp.is_empty() { return }
+    let key = "${cache_key_text(h.services.caches[id].origin, h.services.caches[id].name)}\n$stamp"
+    h.share_out(move key, "")
+}
+
+priv fn receive_cache(mut h: Host, rest: str, body: str) {
+    let line = rest.find("\n") ?? rest.len()
+    let head = rest[..line]
+    let space = head.find(" ") ?? return
+    let origin = base.own(head[..space])
+    let name: Vec<u16> = []
+    for part in head[space + 1..].split(",") { if std.num.parse_u64(part) is .Some(n) { name.push(n.to_u16()) } }
+    let id = h.services.caches.find_index({ c => c.live && c.origin == origin && c.name == name })
+    if line == rest.len() {
+        if id is .Some(i) { if body.is_empty() { h.services.caches[i].live = false } }
+        else if !body.is_empty() { h.services.caches.push(ObjectCache { origin: move origin, name: move name }) }
+        return
+    }
+    let i = id ?? return
+    let stamp = base.own(rest[line + 1..])
+    h.services.caches[i].entries.retain { e => e.stamp != stamp }
+    if body.is_empty() { return }
+    let image = std.json.decode<EntryImage>(body) ?? return
+    let EntryImage { url, request, vary, status, text, address, redirected, kind, fields, present, body } = move image
+    let bytes = std.enc.base64_decode_vec(body, .Standard) catch { std.Malformed { .. } => return }
+    h.services.caches[i].entries.push(CacheItem { url: move url, request: move request, vary: move vary, stamp: move stamp
+        response: SavedResponse { status, text: move text, url: move address, redirected, kind: ResponseType.parse(kind) ?? .Default, fields: move fields, present, bytes: move bytes } })
+}

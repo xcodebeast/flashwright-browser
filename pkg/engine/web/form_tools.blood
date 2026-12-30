@@ -1,0 +1,111 @@
+/// Flashwright: tools that a page declares on its forms (`toolname`). A call fills the form in as a person
+/// would, and the answer comes when it's submitted.
+namespace web
+
+priv struct FormCall { form: base.NodeId, answer: js.Root }
+
+/// The fields of `form` that a tool can fill, one for each radio button.
+priv fn tool_fields(d: dom.Document, form: base.NodeId) -> Vec<base.NodeId> {
+    let out: Vec<base.NodeId> = []
+    let n = d.next_in(form, form)
+    while n.is_some() && out.len() < 256 {
+        if html_tag(d, n) is "input" | "textarea" | "select" && ha(d, n, "name") != "" && !control_disabled(d, n) {
+            let kind = if html_tag(d, n) == "input" { input_type(d, n) } else { "" }
+            if !(kind is "submit" | "image" | "button" | "reset" | "file" | "hidden") { out.push(n) }
+        }
+        n = d.next_in(n, form)
+    }
+    out
+}
+
+priv fn tool_text(v: std.json.Value) -> str { v.as_str() ?? v.encode() }
+
+/// Starts a call; the promise is for what the page answers.
+priv fn form_invoke(mut rt: js.Runtime, id: str, input: str) -> js.Value fails { js.Throw } {
+    let form = base.NodeId { ix: std.num.parse_u32(id["form-".len()..]) ?? fail rt.type_error("Unknown tool") }
+    if form.ix.to_u64() >= rt.host.doc.nodes.len() || !connected(rt.host.doc, form) || model_attr(rt.host.doc, form, "toolname") == "" { fail rt.type_error("Unknown tool") }
+    let v = std.json.Value.parse(input) catch { std.json.Bad { .. } => fail tool_input_error(mut rt) }
+    let fields = tool_fields(rt.host.doc, form)
+    let known: Set<str> = Set.new()
+    for n in fields { if v.get_view(ha(rt.host.doc, n, "name")).is_some() { let _ = known.insert(base.own(ha(rt.host.doc, n, "name"))) } }
+    if !v.is_object() || known.len() != v.len() { fail tool_input_error(mut rt) }
+    for n in fields {
+        let .Some(x) = v.get_view(ha(rt.host.doc, n, "name")) else { continue }
+        let text = tool_text(x)
+        let kind = if html_tag(rt.host.doc, n) == "input" { input_type(rt.host.doc, n) } else { base.own(html_tag(rt.host.doc, n)) }
+        match kind {
+            "select" => HTMLSelectElement_set_value(mut rt.host.doc, n, text)
+            "textarea" => HTMLTextAreaElement_set_value(mut rt, n, text)
+            "checkbox" => HTMLInputElement_set_checked(mut rt.host.doc, n, text == "true")
+            "radio" => { if HTMLInputElement_value(rt, n) != text { continue }; HTMLInputElement_set_checked(mut rt.host.doc, n, true) }
+            _ => HTMLInputElement_set_value(mut rt, n, text)?
+        }
+        input_changed(mut rt, n)
+    }
+    let p = rt.new_promise()
+    let answer = rt.root(p)
+    rt.host.platform.realm.form_calls.push(FormCall { form, answer })
+    let auto = rt.host.doc.atoms.find("toolautosubmit") is .Some(a) && rt.host.doc.has_attr(form, a)
+    if auto { HTMLFormElement_request_submit(mut rt, form, base.NO_NODE)?; return p }
+    // The person takes over from here.
+    let at = rt.host.doc.next_in(form, form)
+    while at.is_some() && !submits(rt.host.doc, at) { at = rt.host.doc.next_in(at, form) }
+    if at.is_some() { input_focus(mut rt, at) }
+    p
+}
+
+priv fn tool_input_error(mut rt: js.Runtime) -> js.Throw { dom_error(mut rt, "DataError", "Failed to parse tool input arguments.") }
+
+/// The `submit` event of a page with tools says whether a tool started it, and takes the answer.
+priv fn tool_submit(mut rt: js.Runtime, form: base.NodeId, h: Handle) {
+    if !rt.host.platform.model_context { return }
+    let invoked = rt.host.platform.realm.form_calls.any({ c => c.form == form })
+    let e = wrap_event(mut rt, h)
+    win_put(mut rt, e, "agentInvoked", if invoked { js.TRUE } else { js.FALSE })
+    let m = model_natives(mut rt)
+    let respond = rt.new_native_with(m, MODEL_RESPOND, "respondWith", 1, [js.Value.int(form.ix.to_i32())])
+    win_put(mut rt, e, "respondWith", respond)
+}
+
+priv fn take_call(mut rt: js.Runtime, form: base.NodeId) -> Option<js.Value> {
+    let i = rt.host.platform.realm.form_calls.find_index({ c => c.form == form }) ?? return .None
+    let c = rt.host.platform.realm.form_calls.remove(i) ?? return .None
+    let p = rt.rooted(c.answer)
+    rt.unroot(c.answer)
+    .Some(p)
+}
+
+priv fn tool_respond(mut rt: js.Runtime, form: base.NodeId, v: js.Value) {
+    if take_call(mut rt, form) is .Some(p) { rt.resolve(p, v) }
+}
+
+/// The form goes to the server: there's no answer but the page that comes.
+priv fn tool_left(mut rt: js.Runtime, form: base.NodeId) { tool_respond(mut rt, form, js.NULL) }
+
+/// The rest of a field's schema, after its type.
+priv fn field_schema(d: dom.Document, n: base.NodeId, kind: str) -> str {
+    let more = ""
+    let about = model_attr(d, n, "toolparamdescription")
+    if about != "" { more.push(",\"description\":${std.json.encode<str>(about)}") }
+    if kind == "number" {
+        let step = ha(d, n, "step")
+        if step == "" { more.push(",\"multipleOf\":1") } else if (std.num.parse_f64(step) ?? 0.0) > 0.0 { more.push(",\"multipleOf\":$step") }
+    }
+    let values: Vec<str> = []
+    let named: Vec<str> = []
+    if html_tag(d, n) == "select" {
+        for o in select_items(d, n) {
+            let value = std.json.encode<str>(HTMLOptionElement_value(d, o))
+            named.push("{\"type\":\"string\",\"const\":$value,\"title\":${std.json.encode<str>(base.own(d.text_content(o).trim()))}}")
+            values.push(move value)
+        }
+    } else if kind == "radio" {
+        for o in radio_group(d, n) {
+            let value = std.json.encode<str>(if has_html(d, o, "value") { base.own(ha(d, o, "value")) } else { "on" })
+            named.push("{\"type\":\"string\",\"const\":$value}")
+            values.push(move value)
+        }
+    }
+    if !values.is_empty() { more.push(",\"anyOf\":[${std.text.join(named, ",")}],\"enum\":[${std.text.join(values, ",")}]") }
+    more
+}

@@ -11,7 +11,8 @@ pub enum ToolEvent {
     /// `console.log` and its family. The arguments stay rooted in the heap of document `doc`.
     Console { doc: u32, world: str, kind: str, args: Vec<js.Root>, stack: str, at: f64 }
     /// Nobody caught `value`. `promise` is set when it was a rejection.
-    Exception { doc: u32, world: str, value: js.Root, text: str, promise: bool, at: f64 }
+    /// `muted`: thrown by a script of another origin, whose errors only the client sees, and without the object.
+    Exception { doc: u32, world: str, value: js.Root, text: str, promise: bool, at: f64, muted: bool }
     /// A function made by `Tools.bindings` was called.
     Binding { doc: u32, world: str, name: str, payload: str }
     /// A click opened the file chooser of an input.
@@ -38,7 +39,10 @@ pub struct Dialog {
 }
 
 /// A client session as far as code inside a script must know: who hears of dialogs.
-pub struct ToolSession { pub window: u32 = 0, pub ix: u32, pub sid: str, pub page: bool = false }
+pub struct ToolSession { pub window: u32 = 0, pub ix: u32, pub sid: str, pub page: bool = false, pub runtime: bool = false }
+
+/// Flashwright: the number clients know world `key` of document `doc` by.
+pub struct ToolContext { pub window: u32, pub doc: u32, pub key: str, pub id: u32 }
 
 /// Empty origin denotes a context-wide rule. Empty name sets the fallback
 /// for an origin's allow-list. These are policy values, not OS permissions.
@@ -49,6 +53,9 @@ pub struct PermissionOverride { pub origin: str, pub name: str, pub state: str }
 pub struct ToolDrag { pub doc: u32, pub items: Vec<(str, str)>, pub mask: u32 }
 
 pub linear struct Tools {
+    pub contexts: Vec<ToolContext> = []
+    /// The last context number each window has put in `contexts`.
+    pub contexts_at: Map<u32, u32> = Map.new()
     pub bypass_service: bool = false
     /// Documents from now on have no Content Security Policy.
     pub no_policies: bool = false
@@ -100,8 +107,12 @@ pub linear struct Tools {
     /// What `navigator` says instead of the truth, "" for that.
     pub agent: str = ""
     pub language: str = ""
+    /// Flashwright: `navigator.languages`; empty follows `language`.
+    pub languages: Vec<str> = []
     pub platform: str = ""
     pub client_hints: std.json.Value = .Null
+    /// Flashwright: `navigator.platform` follows the hints, which a WebDriver client expects.
+    pub hints_platform: bool = false
     pub offline: bool = false
     pub zone: Option<js.date.Zone> = .None
     pub zone_name: str = ""
@@ -362,8 +373,18 @@ pub fn Page.set_zone(mut p: Page, name: str) -> bool {
     }
     p.host.tools.zone_name = label
     p.host.tools.zone = .Some(zone.clone())
-    for i in 0..p.runtimes.len_linear() { p.runtimes[i].date_zone = zone.clone() }
+    p.name_zone()
     true
+}
+
+/// Flashwright: give the time zone's names the page's language, after either changed.
+pub fn Page.name_zone(mut p: Page) {
+    let .Some(zone) = p.host.tools.zone.clone() else { return }
+    let names = js.zone_long_names(if p.host.tools.language == "" { "en-US" } else { p.host.tools.language.clone() }, zone.name)
+    zone.standard = names.0
+    zone.daylight = names.1
+    for i in 0..p.runtimes.len_linear() { p.runtimes[i].date_zone = zone.clone() }
+    p.host.tools.zone = .Some(move zone)
 }
 
 /// A local file or folder for an `<input>`. Waits for it.
@@ -472,14 +493,14 @@ priv fn tools_jobs(mut rt: js.Runtime) {
 }
 
 /// Tell clients of an exception that nobody caught and no script prevented.
-pub fn tools_exception(mut rt: js.Runtime, v: js.Value, promise: bool) {
+pub fn tools_exception(mut rt: js.Runtime, v: js.Value, promise: bool, muted: bool = false) {
     if !rt.host.tools.on { return }
     let text = rt.format_uncaught(v)
     let value = rt.root(v)
     let at = rt.host.io.now_ms()
     let doc = rt.host.at
     let world = world_key(rt)
-    rt.host.tools.events.push(.Exception { doc, world, value, text: move text, promise, at })
+    rt.host.tools.events.push(.Exception { doc, world, value, text: move text, promise, at, muted })
 }
 
 /// The calls that led here, as an error made now would have them.
@@ -496,6 +517,7 @@ const TOOL_DIALOGS: u32 = 100
 const TOOL_BINDING: u32 = 200
 const TOOL_AVAILABILITY: u32 = 201
 const TOOL_REQUEST_DEVICE: u32 = 202
+const TOOL_GC: u32 = 203
 
 /// A heap was just set up: the console, dialogs, bindings, then the preload scripts.
 priv fn tools_fresh(mut rt: js.Runtime) {
@@ -563,6 +585,7 @@ priv fn tools_world(mut rt: js.Runtime) {
     }
     rt.set_tag(c, "console")
     rt.define_global("console", c)
+    if rt.host.platform.switches.expose_gc { rt.install(g, m, [js.Def { name: "gc", id: TOOL_GC }]) }
     if window && (rt.host.tools.local_identity || !rt.host.tools.test_devices.is_empty()) { expose_test_credentials(mut rt) }
     if window && rt.host.tools.radios.contains(rt.host.window_of(rt.host.at)) { expose_adapter(mut rt) }
     if window { rt.install(g, m, [
@@ -616,6 +639,7 @@ priv fn tool_native(mut rt: js.Runtime, id: u32, a: js.Args) -> js.Value fails {
         let options = rt.arg(a, 0)
         return request_device(mut rt, options) catch { js.Throw { v } => { let p = rt.new_promise(); rt.reject(p, v); p } }
     }
+    if id == TOOL_GC { rt.want_gc(); return js.UNDEFINED }
     if id == TOOL_BINDING {
         let v = rt.hidden(rt.callee(a), 2)
         let name = rt.to_utf8(v)
@@ -706,6 +730,25 @@ priv fn tell_all(t: Tools, window: u32, method: str, params: str) {
     }
 }
 
+/// Flashwright: calls the page made to its client before it opened a dialog arrive before the dialog does.
+priv fn tell_calls(mut h: Host, window: u32) {
+    let all = std.mem.take(mut h.tools.events)
+    for e in move all {
+        let text = ""
+        if e is .Binding { doc, world, name, payload } {
+            for c in h.tools.contexts {
+                if c.window == window && c.doc == doc && c.key == world { text = "{\"name\":${quoted(name)},\"payload\":${quoted(payload)},\"executionContextId\":${c.id}}"; break }
+            }
+        }
+        if text == "" { h.tools.events.push(move e); continue }
+        for s in h.tools.sessions {
+            if !s.runtime || s.window != window { continue }
+            let sid = if s.sid == "" { "" } else { ",\"sessionId\":\"${s.sid}\"" }
+            h.tools.tell(s.ix, "{\"method\":\"Runtime.bindingCalled\",\"params\":$text$sid}")
+        }
+    }
+}
+
 priv fn quoted(s: str) -> str {
     let b = std.bytes.Bytes.new()
     std.json.push_str(mut b, s)
@@ -731,7 +774,10 @@ pub fn ask_dialog(mut h: Host, kind: str, message: str, fallback: str) -> Dialog
     // The script that opened a popup can call it before any client has heard of the window.
     let early = !h.tools.sessions.any({ s => s.page && s.window == window })
     if early && !announce_window(mut h, window) { return d }
-    if !early { tell_all(h.tools, window, "Page.javascriptDialogOpening", opening) }
+    if !early {
+        tell_calls(mut h, window)
+        tell_all(h.tools, window, "Page.javascriptDialogOpening", opening)
+    }
     let answered = false
     let preloads: u64 = 0
     while !answered {

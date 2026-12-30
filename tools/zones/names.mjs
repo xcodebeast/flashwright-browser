@@ -23,6 +23,13 @@ const ZONE_NAMES: [str; ${lines.length}] = [
 ${lines.map(l => '    ' + JSON.stringify(l)).join('\n')}
 ]
 
+/// Flashwright: where \`zone\` is in ZONE_NAMES, for tables in the same order.
+fn name_index(zone: str) -> Option<u64> {
+    let key = " $zone "
+    for i in 0..ZONE_NAMES.len() { if ZONE_NAMES[i].contains(key) { return .Some(i) } }
+    if zone is "UTC" | "Etc/UTC" | "" { .Some(ZONE_NAMES.len()) } else { .None }
+}
+
 /// The name of \`zone\`, or "" when it goes by its offset only.
 fn long_name(zone: str, daylight: bool) -> str {
     let key = " $zone "

@@ -1022,13 +1022,16 @@ class Gen:
                 self.members[iface.area].append((name, ('', K_ARRAY_ITER, 0, 0, 0, NONE)))
             return
         if m.kind == 'async_iterable':
-            f = self.find(iface, m, 'values')
-            if not f:
-                return self.miss(iface, 'async iteration')
-            op = type(m)(kind='op', name='values', type=Type('prim', 'any'), static=False, special=[], stringifier=False, args=m.args, ext={}, area=area)
-            self.operation(iface, 'values', [op])
-            i, r = self.members[iface.area][-1]
-            self.members[iface.area][-1] = (i, r[:3] + (r[3] | F_ASYNC_ITER,) + r[4:])
+            # Of pairs, the entries are what a loop goes over.
+            first = 'entries' if len(m.types) == 2 else 'values'
+            for n in ('entries', 'keys', 'values') if first == 'entries' else ('values',):
+                if not self.find(iface, m, n):
+                    return self.miss(iface, 'async iteration')
+                op = type(m)(kind='op', name=n, type=Type('prim', 'any'), static=False, special=[], stringifier=False, args=m.args, ext={}, area=area)
+                self.operation(iface, n, [op])
+                if n == first:
+                    i, r = self.members[iface.area][-1]
+                    self.members[iface.area][-1] = (i, r[:3] + (r[3] | F_ASYNC_ITER,) + r[4:])
             return
         # pair iterators, maplike and setlike read through NAME_pair_at(rt, this, i) -> Option<(K, V)>
         f = self.find(iface, m, 'pair_at')

@@ -192,8 +192,35 @@ Rules that keep it whole: a command's function answers `Some(json)`, or `None` w
   avoids freezing unrelated windows without an independent clock.
 - **Screenshots** in WebP are lossless; a `quality` below 100 only coarsens colours.
 - **Refused with an error**: vision deficiencies, automatic dark mode, sensors, idle state, page scales other than 1, pausing in the debugger.
-- **Missing**: targets for cross-site frames (they stay in the page's target), prerendering, DevTools windows, installed web apps, WebMCP, WebRTC, WebTransport.
-- `Browser.getVersion` says `Chrome/151` because both libraries read a version there. The `User-Agent` stays the engine's own.
+- **Missing**: targets for cross-site frames (they stay in the page's target), prerendering, DevTools windows, installed web apps, WebRTC, WebTransport.
+- `Browser.getVersion` says `Chrome/159` because both libraries read a version there. The `User-Agent` stays the engine's own.
+
+## Sharing the HTTP cache between contexts
+
+Each browser context has its own HTTP cache, as in Chrome. `Storage.setHttpCacheSharing`
+with `{"browserContextId": "…", "enabled": true}` lets a context read and fill one cache
+that all contexts with sharing on use, for as long as the browser runs. Cookies and storage
+stay apart, and a response that varies by cookie is kept for the same cookies only.
+The command is ours; Chrome doesn't have it.
+
+## Launch arguments that change pages
+
+These switches of Chrome do here what they do there:
+
+| Switch | Effect |
+|---|---|
+| `--disable-web-security` | Pages read other origins: fetch, frames, canvases, style sheets |
+| `--disable-blink-features=AutomationControlled` | `navigator.webdriver` is `false` |
+| `--blink-settings=imagesEnabled=false` | Images aren't asked for |
+| `--js-flags=--expose-gc` | `gc()` |
+| `--disable-3d-apis`, `--disable-webgl`, `--disable-software-rasterizer` | No WebGL |
+| `--disable-notifications` | No `Notification` |
+| `--disable-http2` | HTTP/1.1 only |
+| `--accept-lang=de,en` | `Accept-Language` and `navigator.languages` |
+| `--force-device-scale-factor=2` | Device pixel ratio, unless a client sets one |
+| `--autoplay-policy`, `--use-fake-device-for-media-stream`, `--use-fake-ui-for-media-stream` | As in Chrome |
+
+Other switches are accepted and do nothing.
 
 ## Restrict network origins
 
