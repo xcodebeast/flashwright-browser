@@ -3,11 +3,18 @@ namespace app
 /// A page whose workers have threads. `body` gets it with one worker that runs `source`, as `w`.
 priv fn with_worker(source: str, body: (mut web.Page) -> bool) -> bool needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
     let poller = std.sys.Poll.open()?
-    let bell = net.Bell.new(poller.waker(std.sys.Token { raw: 1 })?)
+    let waker = match move (try poller.waker(std.sys.Token { raw: 1 })) {
+        .Ok(w) => move w
+        .Err(e) => { let _ = try std.sys.Poll.close(mut poller); fail e }
+    }
+    let io = match move (try net.Handle.offline()) {
+        .Ok(h) => move h
+        .Err(e) => { waker.release(); let _ = try std.sys.Poll.close(mut poller); fail e }
+    }
     let out: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
     let seats: std.sync.Channel<web.Seat> = std.sync.Channel.unbounded()
-    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
-    p.offices.push_linear(web.ThreadOffice { seats: seats.sink(), call: out.sink(), bell: move bell })
+    let p = web.Page.open(move io, web.PageOptions { scripts: true, visuals: false })
+    p.offices.push_linear(web.ThreadOffice { seats: seats.sink(), call: out.sink(), bell: net.Bell.new(move waker) })
     let ok = false
     scope {
         let threads = fork { start_workers(out, seats) }
