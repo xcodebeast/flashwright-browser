@@ -1,0 +1,183 @@
+name: Patched
+# Temporary: what a compiler with less memory for types needs.
+on:
+  push:
+    branches: [ci-fast]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: patched-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compiler:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Memory for the compiler
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift
+          packaging/ci/provision-compiler-memory.sh
+          sudo fallocate -l 12G /more.swap
+          sudo chmod 600 /more.swap
+          sudo mkswap /more.swap
+          sudo swapon /more.swap
+      - name: Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld fonts-liberation binutils zip nasm cmake ninja-build pkg-config >/dev/null
+          echo "BLOOD_SYSROOT=$(packaging/glibc/sysroot.sh x64 "$RUNNER_TEMP/sysroot")" >>"$GITHUB_ENV"
+          echo "BLOOD_CC=$PWD/packaging/glibc/clang" >>"$GITHUB_ENV"
+          echo "$HOME/.blood/bin" >>"$GITHUB_PATH"
+      # Saved by steps of their own: a run that fails keeps them too.
+      - uses: actions/cache/restore@v5
+        id: compiler
+        with:
+          path: compiler-cache
+          key: compiler-linux-x64-${{ hashFiles('packaging/flashwright/compiler.*', 'packaging/flashwright/std/**', 'workspace.blood') }}
+      - run: packaging/flashwright/compiler.sh "$PWD/compiler-cache"
+      - uses: actions/cache/save@v5
+        if: steps.compiler.outputs.cache-hit != 'true'
+        with:
+          path: compiler-cache
+          key: ${{ steps.compiler.outputs.cache-primary-key }}
+      # The C libraries behind sound, video and calls.
+      - uses: actions/cache/restore@v5
+        id: media
+        with:
+          path: |
+            pkg/media/vendor
+            .media/prefix
+            .media/stamps
+          key: media-linux-x64-${{ hashFiles('packaging/flashwright/media.sh') }}
+      - name: Sound, video and calls
+        timeout-minutes: 30
+        run: test -f pkg/media/vendor/lib/libfwmedia.a || MEDIA_WORK="$PWD/.media" MEDIA_JOBS=4 packaging/flashwright/media.sh
+      - uses: actions/cache/save@v5
+        if: steps.media.outputs.cache-hit != 'true'
+        with:
+          path: |
+            pkg/media/vendor
+            .media/prefix
+            .media/stamps
+          key: ${{ steps.media.outputs.cache-primary-key }}
+      - name: Tests of the patch
+        run: |
+          commit=$(sed -n 's/^commit=\([0-9a-f]*\).*/\1/p' packaging/flashwright/compiler.sh)
+          mkdir src; cd src
+          git init -q; git fetch -q --depth 1 https://github.com/anomalyco/blood "$commit"; git checkout -q FETCH_HEAD
+          git apply ../packaging/flashwright/compiler*.patch
+          sh tools/stage-bootstrap-ws.sh "$RUNNER_TEMP/ws"
+          cd "$RUNNER_TEMP/ws"
+          /usr/bin/time -v env BLOOD_STD_STORE=0 blood test compiler/query/session/release_tests.blood compiler/query/close/delta_tests.blood compiler/query/close/cohort_link_tests.blood compiler/query/close_finish_tests.blood
+  measure:
+    needs: compiler
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: web-patched, mode: plain, run: 'test pkg/engine/web/html_tests.blood' }
+          - { name: program-patched, mode: plain, run: 'build app.main -o /tmp/program --all-errors' }
+          - { name: web-patched-zswap, mode: zswap, run: 'test pkg/engine/web/html_tests.blood' }
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Memory for the compiler
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift
+          packaging/ci/provision-compiler-memory.sh
+          sudo fallocate -l 12G /more.swap
+          sudo chmod 600 /more.swap
+          sudo mkswap /more.swap
+          sudo swapon /more.swap
+      - name: Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld fonts-liberation binutils zip nasm cmake ninja-build pkg-config >/dev/null
+          echo "BLOOD_SYSROOT=$(packaging/glibc/sysroot.sh x64 "$RUNNER_TEMP/sysroot")" >>"$GITHUB_ENV"
+          echo "BLOOD_CC=$PWD/packaging/glibc/clang" >>"$GITHUB_ENV"
+          echo "$HOME/.blood/bin" >>"$GITHUB_PATH"
+      # Saved by steps of their own: a run that fails keeps them too.
+      - uses: actions/cache/restore@v5
+        id: compiler
+        with:
+          path: compiler-cache
+          key: compiler-linux-x64-${{ hashFiles('packaging/flashwright/compiler.*', 'packaging/flashwright/std/**', 'workspace.blood') }}
+      - run: packaging/flashwright/compiler.sh "$PWD/compiler-cache"
+      - uses: actions/cache/save@v5
+        if: steps.compiler.outputs.cache-hit != 'true'
+        with:
+          path: compiler-cache
+          key: ${{ steps.compiler.outputs.cache-primary-key }}
+      # The C libraries behind sound, video and calls.
+      - uses: actions/cache/restore@v5
+        id: media
+        with:
+          path: |
+            pkg/media/vendor
+            .media/prefix
+            .media/stamps
+          key: media-linux-x64-${{ hashFiles('packaging/flashwright/media.sh') }}
+      - name: Sound, video and calls
+        timeout-minutes: 30
+        run: test -f pkg/media/vendor/lib/libfwmedia.a || MEDIA_WORK="$PWD/.media" MEDIA_JOBS=4 packaging/flashwright/media.sh
+      - uses: actions/cache/save@v5
+        if: steps.media.outputs.cache-hit != 'true'
+        with:
+          path: |
+            pkg/media/vendor
+            .media/prefix
+            .media/stamps
+          key: ${{ steps.media.outputs.cache-primary-key }}
+      - name: Measure
+        timeout-minutes: 75
+        env:
+          MODE: ${{ matrix.mode }}
+          BLOOD_TEST_PROFILE: 1
+        run: |
+          uname -r; swapon --show; grep . /sys/module/zswap/parameters/* || true
+          limit=13G
+          if test $MODE = zswap; then
+            for c in zstd lz4; do sudo modprobe $c || true; done
+            echo 0 | sudo tee /proc/sys/vm/page-cluster
+            echo zsmalloc | sudo tee /sys/module/zswap/parameters/zpool || true
+            echo zstd | sudo tee /sys/module/zswap/parameters/compressor || true
+            echo 60 | sudo tee /sys/module/zswap/parameters/max_pool_percent
+            echo 1 | sudo tee /sys/module/zswap/parameters/enabled
+            grep . /sys/module/zswap/parameters/*
+          elif test $MODE = zram; then
+            limit=10G
+            sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)" >/dev/null || true
+            sudo modprobe zram
+            echo zstd | sudo tee /sys/block/zram0/comp_algorithm
+            echo 40G | sudo tee /sys/block/zram0/disksize
+            echo 5G | sudo tee /sys/block/zram0/mem_limit
+            sudo mkswap /dev/zram0; sudo swapon -p 100 /dev/zram0
+            echo 0 | sudo tee /proc/sys/vm/page-cluster
+          fi
+          sudo mkdir /sys/fs/cgroup/compile
+          echo $limit | sudo tee /sys/fs/cgroup/compile/memory.max
+          (while sleep 20; do
+            read -r free swap z zs < <(awk '/^MemAvailable/{a=$2}/^SwapTotal/{t=$2}/^SwapFree/{f=$2}/^Zswap:/{z=$2}/^Zswapped:/{s=$2}END{print int(a/1024), int((t-f)/1024), int(z/1024), int(s/1024)}' /proc/meminfo)
+            echo "@ $SECONDS s free=$free swap=$swap zswap=$zs in $z $(test -d /sys/block/zram0 && awk '{printf "zram=%d in %d", $1/1048576, $3/1048576}' /sys/block/zram0/mm_stat) $(ps -eo rss,pcpu,comm --sort=-rss --no-headers | head -1 | awk '{printf "%s:%d MB %s%%",$3,$1/1024,$2}')"
+          done) &
+          echo $$ | sudo tee /sys/fs/cgroup/compile/cgroup.procs
+          /usr/bin/time -v blood ${{ matrix.run }} --self-profile

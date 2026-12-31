@@ -6,13 +6,15 @@
 #
 # It also keeps function pointers on the thread they are on. They are addresses of code, and a script's heap is full of them,
 # so with the patch they may go to another thread, as a worker's heap does (pkg/engine/web/worker_desk.blood). Closures may not.
+#
+# compiler.memory.patch saves memory: with every function of a program the compiler kept all types that the function's types reach.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 version=$(sed -n 's/.*toolchain: "\([0-9.]*\)".*/\1/p' "$root/workspace.blood")
 commit=37743b769c9addf5c6ed0357caede6d6e8979992 # The tag v0.0.21. Change it together with the toolchain.
 cache=${1:-$HOME/.blood/patched}
 sum() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi | cut -c1-16; }
-name=$cache/blood-$version-$(uname -s)-$(uname -m)-$(cat "$root/packaging/flashwright/compiler.patch" "$0" | sum)
+name=$cache/blood-$version-$(uname -s)-$(uname -m)-$(cat "$root"/packaging/flashwright/compiler*.patch "$0" | sum)
 (cd "$root" && ./install.sh toolchain)
 installed=$HOME/.blood/toolchains/v$version
 if ! test -x "$name/blood"; then
@@ -20,7 +22,7 @@ if ! test -x "$name/blood"; then
     git -C "$work" init -q src
     git -C "$work/src" fetch -q --depth 1 https://github.com/anomalyco/blood "$commit"
     git -C "$work/src" checkout -q FETCH_HEAD
-    git -C "$work/src" apply "$root/packaging/flashwright/compiler.patch"
+    git -C "$work/src" apply "$root"/packaging/flashwright/compiler*.patch
     (cd "$work/src" && sh tools/stage-bootstrap-ws.sh "$work/ws")
     (cd "$work/ws" && "$installed/blood" build blood.drive.main -o "$work/blood")
     strip "$work/blood" 2>/dev/null || true
