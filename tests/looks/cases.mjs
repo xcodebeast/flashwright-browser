@@ -7,7 +7,7 @@ for (const n of ['text-latin', 'text-article', 'text-styles', 'text-colors', 'te
 for (const n of ['borders', 'rounded', 'shadows', 'gradients', 'images', 'svg', 'transforms', 'effects', 'canvas', 'chart']) page('shapes', n, { full: true });
 // Frames inside a scale, as the trace viewer shows the page it recorded.
 for (const [s, o] of [['', {}], ['@2', { dsf: 2, device: true }]]) add('shapes', 'frames' + s, '/frames.html', { full: true, do: p => p.waitForSelector('body[data-done]'), ...o });
-for (const [s, o] of [['', {}], ['-dark', { dark: true }], ['-small', { size: [900, 600] }]]) add('shapes', 'trace' + s, '/trace/index.html?trace=/trace.zip', { do: async p => { await p.getByText('Click').first().click(); await p.frameLocator('iframe[name=snapshot]').getByText('Orders').first().waitFor(); await p.waitForTimeout(300); }, ...o });
+for (const [s, o] of [['', {}], ['-dark', { dark: true }], ['-small', { size: [900, 600] }]]) add('shapes', 'trace' + s, '/trace/index.html?trace=/trace.zip', { do: async p => { await p.getByText('Click').first().click(); await p.frameLocator('iframe[name=snapshot]:visible').getByText('Orders').first().waitFor(); await p.waitForTimeout(300); }, ...o });
 for (const n of ['forms', 'forms-styled', 'table', 'layout', 'scroll', 'buttons']) page('native', n, { full: true });
 // The controls of loaded players show the time, so they need their files.
 const loaded = p => p.waitForFunction(() => [...document.querySelectorAll('audio[src], video[src]')].every(m => m.readyState === 4 && m.networkState === 1));
