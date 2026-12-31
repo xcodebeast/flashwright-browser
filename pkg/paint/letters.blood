@@ -23,17 +23,52 @@ pub fn draw_known(mut canvas: raster.Canvas, mut cache: Cache, db: fonts.FontDb,
     cache.glyphs.marks = move marks
     all
 }
-/// `draw_known` for a canvas that another thread draws on.
-pub fn list_known(mut b: raster.Batch, canvas: raster.Canvas, mut cache: Cache, db: fonts.FontDb, runs: [(fonts.Run, f32)], x: f32, y: f32, color: base.Color) -> bool {
+/// Which letters of the cache another thread has since it draws on a canvas.
+pub struct Sent {
+    /// Tells the letters of this cache from others, and from those before it was emptied.
+    priv round: u64 = 0
+    /// For each mask of the cache how many were sent up to it, 0 for one that wasn't.
+    priv at: Vec<u32> = []
+    priv count: u32 = 0
+}
+pub fn Sent.new() -> Sent { Sent {} }
+pub fn Sent.clear(mut s: Sent) { s.round = 0; s.at.clear(); s.count = 0 }
+
+/// Lists letters for a canvas that another thread draws on, after making those that weren't drawn before. False when
+/// `draw_letters` has to draw them.
+pub fn list_letters(mut b: raster.Batch, mut sent: Sent, canvas: raster.Canvas, mut cache: Cache, mut db: fonts.FontDb, runs: [(fonts.Run, f32)], x: f32, y: f32, color: base.Color) -> bool {
     let m = canvas.transform()
     if color.a == 0 || m.b != 0.0 || m.c != 0.0 || m.a != m.d || !(m.a > 0.0) || !(x.abs() < FAR) { return false }
     let marks = std.mem.take(mut cache.glyphs.marks)
     marks.clear()
     let all = true
-    for r in runs { if !find_letters(cache.glyphs,db,r.0,x + r.1,y,m,contrast_level(color),mut marks) { all = false; break } }
+    let level = contrast_level(color)
+    let had = cache.glyphs.masks.len()
+    for r in runs {
+        let from = marks.len()
+        if find_letters(cache.glyphs,db,r.0,x + r.1,y,m,level,mut marks) { continue }
+        marks.truncate(from)
+        make_letters(mut cache.glyphs,mut db,r.0,x + r.1,y,m,level)
+        if !find_letters(cache.glyphs,db,r.0,x + r.1,y,m,level,mut marks) { all = false; break }
+    }
+    // The cache was full and emptied meanwhile.
+    if cache.glyphs.masks.len() < had { all = false }
+    if all && sent.round == 0 {
+        sent.round = std.perf.now_ns()
+        cache.glyphs.round = sent.round
+    }
+    all = all && sent.round == cache.glyphs.round
     if all {
         b.begin_letters(canvas,color)
-        for k in marks { b.letter(cache.glyphs.masks[k.slot],k.x,k.y) }
+        while sent.at.len() < cache.glyphs.masks.len() { sent.at.push(0) }
+        for k in marks {
+            if sent.at[k.slot] == 0 {
+                b.mask(cache.glyphs.masks[k.slot])
+                sent.count += 1
+                sent.at[k.slot] = sent.count
+            }
+            b.letter(sent.at[k.slot] - 1,k.x,k.y)
+        }
     }
     cache.glyphs.marks = move marks
     all
@@ -44,7 +79,7 @@ priv fn find_letters(gs: Glyphs, db: fonts.FontDb, run: fonts.Run, x: f32, y: f3
     if !(size > 0.05 && size <= 256.0) { return false }
     let hinting = db.hinting(run.face)
     let whole = hinting is .Full
-    let style: u32 = (level << 2) | (if run.synth_bold { 32 } else { 0 }) | (if run.synth_italic { 64 } else { 0 }) | (if hinting is .None { 256 } else { 0 })
+    let style = letter_style(run,hinting,level)
     let pen = x
     for g in run.glyphs {
         let at = m.apply(pen + g.dx,y - g.dy)
@@ -57,6 +92,30 @@ priv fn find_letters(gs: Glyphs, db: fonts.FontDb, run: fonts.Run, x: f32, y: f3
         marks.push(Mark { slot, x: ix.to_i32(), y: (at.y + 0.5).floor().to_i32() })
     }
     true
+}
+
+priv fn letter_style(run: fonts.Run, hinting: fonts.Hinting, level: u32) -> u32 {
+    (level << 2) | (if run.synth_bold { 32 } else { 0 }) | (if run.synth_italic { 64 } else { 0 }) | (if hinting is .None { 256 } else { 0 })
+}
+/// Makes the letters of a run that `find_letters` missed, as `draw_run` does. Not those of a face with pictures.
+@cold
+priv fn make_letters(mut gs: Glyphs, mut db: fonts.FontDb, run: fonts.Run, x: f32, y: f32, m: base.Affine, level: u32) {
+    let size = run.size * m.a
+    if !(size > 0.05 && size <= 256.0) || run.face == fonts.NO_FACE || db.info(run.face).color { return }
+    let hinting = db.hinting(run.face)
+    let whole = hinting is .Full
+    let style = letter_style(run,hinting,level)
+    let pen = x
+    for g in run.glyphs {
+        let at = m.apply(pen + g.dx,y - g.dy)
+        pen += g.advance
+        let ax = at.x + (if whole { 0.5 } else { 0.125 })
+        let ix = ax.floor()
+        if !(ix.abs() < FAR) { return }
+        let sub = if whole { 0 } else { ((ax - ix) * 4.0).to_u32() & 3 }
+        let key = GlyphKey { face: run.face.ix, glyph: g.id, size: std.f32.to_bits(size), how: sub | style }
+        if !gs.index.contains(key) { let _ = add_glyph(mut gs,mut db,key,run,size,sub,level) }
+    }
 }
 
 /// Draws shaped text, each run so far right of `x`, on the baseline `y`, and gives the desk back.

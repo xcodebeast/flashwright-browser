@@ -239,7 +239,7 @@ priv fn cv_runs(mut db: fonts.FontDb, q: fonts.Query, text: str, rtl: bool) -> V
 priv enum TextUse { Measure, Letters, Outlines }
 
 priv struct TextShape {
-    /// Each run with where it starts, for `.Letters`.
+    /// Each run with where it starts, but not for `.Outlines`.
     runs: Vec<(fonts.Run,f32)> = []
     strikes: CvStrikes = CvStrikes {}
     metrics: TextMetrics = TextMetrics {}
@@ -280,8 +280,8 @@ priv fn cv_shape(mut db: fonts.FontDb, mut glyphs: paint.Cache, text: str, setti
     for r in runs {
         options.rtl = r.rtl
         let run = db.shape(text[r.start..r.end],r.face,options)
+        let from = width
         if use is .Letters {
-            let from = width
             for g in run.glyphs { width += g.advance }
             out.push((move run,from))
             continue
@@ -313,6 +313,7 @@ priv fn cv_shape(mut db: fonts.FontDb, mut glyphs: paint.Cache, text: str, setti
             }
             width += g.advance
         }
+        if use is .Measure { out.push((move run,from)) }
     }
     let x = match settings.align {
         .Left => 0.0
@@ -340,9 +341,18 @@ priv fn cv_shape(mut db: fonts.FontDb, mut glyphs: paint.Cache, text: str, setti
     TextShape { runs:move out,path:move path,metrics:move metrics,x,strikes:move strikes }
 }
 
+/// Every kind of white space is a space.
+priv fn cv_spaced(value: str) -> str {
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c < 32 && (c == 9 || c == 10 || c == 12 || c == 13) { return value.replace("\t"," ").replace("\n"," ").replace("\r"," ").replace("\x0c"," ") }
+    }
+    base.own(value)
+}
+
 priv fn cv_typeset(mut rt: js.Runtime, r: Ref, value: str, bitmaps: bool, use: TextUse) -> TextShape {
     if value.len() > 262144 { return TextShape {} }
-    let text = value.replace("\t"," ").replace("\n"," ").replace("\r"," ").replace("\x0c"," ")
+    let text = cv_spaced(value)
     let t = cv(rt,r).state.text.clone()
     let env = cv_env(mut rt,r)
     let media = media_of(rt.host.o,rt.host.view.size)
@@ -358,13 +368,13 @@ priv fn cv_typeset(mut rt: js.Runtime, r: Ref, value: str, bitmaps: bool, use: T
     out
 }
 
-/// Flashwright: a text shaped before, and the fonts of that time. Empty while it's being drawn.
-priv struct KnownText { held: bool = false, version: u64 = 0, doc: u32 = 0, runs: Vec<(fonts.Run,f32)> = [], metrics: TextMetrics = TextMetrics {}, x: f32 = 0.0 }
+/// Flashwright: a text shaped before, and the fonts of that time. Empty while it's being drawn. Most are measured and then drawn, so
+/// measuring keeps the letters too; `measured` tells whether the bounds are there.
+priv struct KnownText { held: bool = false, measured: bool = false, version: u64 = 0, doc: u32 = 0, runs: Vec<(fonts.Run,f32)> = [], metrics: TextMetrics = TextMetrics {}, x: f32 = 0.0 }
 
 /// Flashwright: everything that decides what a text looks like, but the fonts, and the texts drawn or measured with it, by their
 /// place in `shaped`.
 priv struct TextLook {
-    use: TextUse
     rtl: bool
     root: f32
     view: base.Size
@@ -381,29 +391,29 @@ priv struct TextLook {
     word: str
     texts: Map<str, u32> = Map.new()
 }
-priv fn TextLook.is(l: TextLook, t: CanvasType, env: TypeEnv, view_: base.Size, use: TextUse) -> bool {
-    l.use == use && l.rtl == env.rtl && l.align == t.align && l.baseline == t.baseline && l.direction == t.direction && l.kern == t.kern && l.caps == t.caps
+priv fn TextLook.is(l: TextLook, t: CanvasType, env: TypeEnv, view_: base.Size) -> bool {
+    l.rtl == env.rtl && l.align == t.align && l.baseline == t.baseline && l.direction == t.direction && l.kern == t.kern && l.caps == t.caps
         && l.stretch == t.stretch && l.rendering == t.rendering && l.font == t.font && l.lang == t.lang && l.letter == t.letter && l.word == t.word
         && (l.letter == "0px" && l.word == "0px" || l.root == env.root && l.view == view_)
 }
 /// Flashwright: the look of the context now, which most calls have in common with the one before.
-priv fn cv_look(mut rt: js.Runtime, r: Ref, env: TypeEnv, use: TextUse) -> u64 {
+priv fn cv_look(mut rt: js.Runtime, r: Ref, env: TypeEnv) -> u64 {
     let size = rt.host.view.size
-    let last = rt.host.canvases.look[if use is .Measure { 1u64 } else { 0u64 }]
+    let last = rt.host.canvases.look
     let n = rt.host.canvases.looks.len()
     let at = n
-    if last < n && rt.host.canvases.looks[last].is(cv(rt,r).state.text,env,size,use) { return last }
-    for i in 0..n { if rt.host.canvases.looks[i].is(cv(rt,r).state.text,env,size,use) { at = i; break } }
+    if last < n && rt.host.canvases.looks[last].is(cv(rt,r).state.text,env,size) { return last }
+    for i in 0..n { if rt.host.canvases.looks[i].is(cv(rt,r).state.text,env,size) { at = i; break } }
     if at == n {
         if n >= 64 { cv_forget_texts(mut rt.host); at = 0 }
         let t: view CanvasType = cv(rt,r).state.text
         let look = TextLook {
-            use, rtl: env.rtl, root: env.root, view: size, align: t.align, baseline: t.baseline, direction: t.direction, kern: t.kern, caps: t.caps, stretch: t.stretch, rendering: t.rendering
+            rtl: env.rtl, root: env.root, view: size, align: t.align, baseline: t.baseline, direction: t.direction, kern: t.kern, caps: t.caps, stretch: t.stretch, rendering: t.rendering
             lang: t.lang.clone(), font: t.font.clone(), letter: t.letter.clone(), word: t.word.clone()
         }
         rt.host.canvases.looks.push(move look)
     }
-    rt.host.canvases.look[if use is .Measure { 1u64 } else { 0u64 }] = at
+    rt.host.canvases.look = at
     at
 }
 priv fn cv_forget_texts(mut h: Host) { h.canvases.looks.clear(); h.canvases.shaped.clear() }
@@ -414,22 +424,22 @@ priv fn cv_known(mut rt: js.Runtime, r: Ref, value: str, use: TextUse) -> (u32, 
     rt.host.fonts_ready()
     register_faces(mut rt.host)
     let kept = value.len() <= 256
-    let look = if kept { cv_look(mut rt,r,env,use) } else { 0 }
+    let look = if kept { cv_look(mut rt,r,env) } else { 0 }
     let doc = rt.host.at
     let slot = NO_TEXT
     if kept && rt.host.canvases.looks[look].texts.get_view(value) is .Some(i) {
         slot = i.to_owned()
         let k = std.mem.replace(mut rt.host.canvases.shaped[slot],KnownText {})
-        if k.version == rt.host.db.version && k.doc == doc && k.held { return (slot,move k) }
+        if k.version == rt.host.db.version && k.doc == doc && k.held && (k.measured || !(use is .Measure)) { return (slot,move k) }
     }
     let s = cv_typeset(mut rt,r,value,use is .Measure,use)
     if slot == NO_TEXT && kept {
-        if rt.host.canvases.shaped.len() >= 4096 { cv_forget_texts(mut rt.host); look = cv_look(mut rt,r,env,use) }
+        if rt.host.canvases.shaped.len() >= 4096 { cv_forget_texts(mut rt.host); look = cv_look(mut rt,r,env) }
         slot = rt.host.canvases.shaped.len().to_u32()
         rt.host.canvases.shaped.push(KnownText {})
         rt.host.canvases.looks[look].texts.insert(base.own(value),slot)
     }
-    (slot,KnownText { held: true, version: rt.host.db.version, doc, runs: move s.runs, metrics: s.metrics, x: s.x })
+    (slot,KnownText { held: true, measured: use is .Measure, version: rt.host.db.version, doc, runs: move s.runs, metrics: s.metrics, x: s.x })
 }
 
 priv const NO_TEXT: u32 = 0xffff_ffff
