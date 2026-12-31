@@ -89,6 +89,9 @@ for (const n of ['tabler', 'patternfly', 'beer']) add('third', `${n}-dark`, `/${
 views('third', '/third.html', ['d3', 'mermaid', 'quill', 'leaflet', 'swiper', 'nivo', 'daypicker', 'grommet', 'bootstrap', 'tiptap', 'cytoscape', 'gantt', 'reveal'], { wait: 700 });
 for (const n of ['tabler.html', 'govuk.html', 'classless.html?css=simple']) add('third', n.split(/\W/)[0] + '-phone', '/' + n, { ...phone, device: true, wait: 300 });
 for (const n of ['patternfly.html', 'adminlte.html', 'third.html?view=d3']) add('third', n.split(/\W/)[0] + '@2', '/' + n, { dsf: 2, device: true, wait: 700 });
+// Pixel ratios that aren't whole: phones and laptops as Playwright's device list and Windows have them.
+for (const [ratio, o] of [['1.25', { size: [1536, 730] }], ['1.5', { size: [600, 900] }], ['2.625', { size: [412, 839], mobile: true }], ['2.75', { size: [393, 727], mobile: true }]])
+  for (const [n, url] of [['bootstrap', '/bootstrap.html'], ['forms-styled', '/forms-styled.html'], ['antd', '/antd.html?view=dashboard']]) add('ratios', `${n}@${ratio}`, url, { ...o, dsf: +ratio, device: true, wait: 400 });
 // The fourth and the fifth set were written at the same time and parted by lot, before anything was fixed for either. The fourth was
 // for finding causes, the fifth was drawn once at the end, to see how pages fare that nobody has looked at.
 const x2 = { dsf: 2, device: true }, at = (w, h, full = false) => ({ size: [w, h], full });
