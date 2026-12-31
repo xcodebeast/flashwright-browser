@@ -1,0 +1,255 @@
+/// A browser context that is kept in a folder, `--user-data-dir`: docs/PROFILES.md. The front process writes every
+/// change to the end of a file (site_journal.blood) before it tells anybody, and pages read what they need
+/// themselves (site_open.blood). Nothing here runs for other contexts.
+namespace app
+
+/// A page can't read a longer file.
+priv const KEPT_BYTES: u64 = 260_000_000
+
+/// What a file may have besides twice its content before it's written anew.
+priv const KEPT_SLACK: u64 = 4_194_304
+
+priv struct Kept {
+    /// "" while the context isn't kept.
+    dir: str = ""
+    number: u64 = 0
+    files: Map<str, KeptFile> = Map.new()
+    /// The cookies in the file, and whether those of the context are others by now.
+    cookies: Map<str, str> = Map.new()
+    unsaved: bool = false
+    saved_at: u64 = 0
+    /// Somebody has been told that something couldn't be written.
+    told: bool = false
+}
+
+/// `base`: what of it counted when that was last known.
+@derive(Copy)
+priv struct KeptFile { size: u64 = 0, base: u64 = 0 }
+
+priv fn cdp_serve(move cfg: CdpConfig) -> u8 needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { std.sys.IoError } {
+    let kept = if cfg.incognito || cfg.private_clients || !cfg.page.files || cfg.token != "" { "" } else { cfg.user_data_dir.clone() }
+    serve_kept(move cfg, kept)?
+}
+
+/// Keep the context in `folder` from now on, and have the cookies that are there. False if it can't be written.
+priv fn keep_context(mut context: Context, folder: str) -> bool needs { std.sys.Host, std.os.Libc } {
+    let dir = std.path.join(folder, "Flashwright")
+    std.sys.Fs.make_dir_all(folder) catch { _ => return false }
+    // Logins are for nobody else to read.
+    let _ = try std.sys.Fs.create_dir_mode(dir, 448)
+    let _ = try std.sys.Fs.create_dir("$dir/Sites")
+    let lock = std.os.lock_file_blocking("$dir/Lock") catch { _ => return false }
+    std.os.close_quiet(move lock)
+    context.keep.dir = move dir
+    let (data, j) = kept_load(mut context.keep, "Cookies")
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let cookies: Vec<net.Cookie> = []
+    for key in j.items.keys() {
+        let at = j.items.lookup(key) ?? continue
+        let text = std.text.from_utf8_lossy(data.view_range(at.at, at.at + at.size))
+        let ck = cookie_of(std.json.Value.parse(text) ?? continue) ?? continue
+        if ck.expires is .Some(end) && end > now { cookies.push(move ck) }
+        context.keep.cookies.insert(key.clone(), move text)
+    }
+    context.cookies = cookies_json(cookies)
+    context.http.dir = kept_cache(context.keep.dir)
+    true
+}
+
+/// The file `name`, and what of it counts.
+priv fn kept_load(mut k: Kept, name: str) -> (std.bytes.Bytes, web.SiteJournal) needs { std.sys.Host, std.os.Libc } {
+    let lock = std.os.lock_file_blocking("${k.dir}/Lock") catch { _ => return (std.bytes.Bytes.new(), web.read_journal([])) }
+    defer std.os.close_quiet(move lock)
+    load_locked(mut k, name)
+}
+
+/// The same for who has the lock. What a killed browser left at the end of the file goes.
+priv fn load_locked(mut k: Kept, name: str) -> (std.bytes.Bytes, web.SiteJournal) needs { std.sys.Host, std.os.Libc } {
+    let path = "${k.dir}/$name"
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, 2 * KEPT_BYTES) ?? std.bytes.Bytes.new()
+    let j = web.read_journal(data)
+    if j.good < data.len() { let _ = try cut_file(path, j.good) }
+    k.files.insert(base.own(name), KeptFile { size: j.good, base: j.live() })
+    k.number = std.num.max(k.number, j.number)
+    (move data, move j)
+}
+
+/// What is known of the file, for who has the lock and goes on writing. Another browser may have added to it or
+/// written it anew, or have been killed halfway, and nobody finds what comes after half a change.
+priv fn kept_file(mut k: Kept, name: str) -> KeptFile needs { std.sys.Host, std.os.Libc } {
+    let path = "${k.dir}/$name"
+    let info = std.sys.Fs.stat(path) catch { _ => return KeptFile {} }
+    let known = k.files.lookup(name) ?? KeptFile {}
+    if info.len == known.size { return known }
+    if known.size != 0 && info.len > known.size && number_after(path, known.size, info.len) is .Some(number) {
+        k.number = std.num.max(k.number, number)
+        return KeptFile { size: info.len, base: known.base }
+    }
+    let _ = load_locked(mut k, name)
+    k.files.lookup(name) ?? KeptFile {}
+}
+
+/// The number of the last change if the file has only whole ones from `at` to `end`.
+priv fn number_after(path: str, at: u64, end: u64) -> Option<u64> needs { std.sys.Fs } {
+    let data = std.bytes.Bytes.new()
+    read_part(path, at, end - at, mut data) catch { _ => return .None }
+    let j = web.read_journal(data)
+    if data.len() == end - at && j.good == data.len() { .Some(j.number) } else { .None }
+}
+
+priv fn read_part(path: str, at: u64, size: u64, mut data: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = std.sys.Fs.read_at(fd, at, size, mut data)?
+}
+
+priv fn cut_file(path: str, size: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, size)?
+}
+
+/// All of `data` or nothing. How long the file is then.
+priv fn append_file(path: str, data: [u8]) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    std.sys.Fs.write_all(fd, data) catch { e => { let _ = try std.sys.Fs.truncate(fd, size); fail e } }
+    size + data.len()
+}
+
+/// The file with nothing in it but what counts.
+priv fn tidy_file(path: str) -> KeptFile needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, 2 * KEPT_BYTES)?
+    let next = web.read_journal(data).rewrite(data)
+    std.sys.Fs.write_atomic(path, next)?
+    KeptFile { size: next.len(), base: next.len() }
+}
+
+/// Write a change. Its number is higher than that of any before, also by another browser with this folder.
+priv fn kept_write(mut k: Kept, name: str, changes: Vec<(str, str)>) -> u64 needs { std.sys.Host, std.os.Libc } {
+    let lock = std.os.lock_file_blocking("${k.dir}/Lock") catch { _ => { k.number += 1; kept_lost(mut k, name); return k.number } }
+    defer std.os.close_quiet(move lock)
+    let file = kept_file(mut k, name)
+    k.number = std.num.max(k.number + 1, std.sys.Clock.wall().ns.to_u64())
+    let path = "${k.dir}/$name"
+    let data = std.bytes.Bytes.new()
+    web.journal_push(mut data, k.number, changes)
+    if file.size + data.len() > KEPT_BYTES {
+        file = tidy_file(path) ?? file
+        k.files.insert(base.own(name), file)
+        if file.size + data.len() > KEPT_BYTES { kept_lost(mut k, name); return k.number }
+    }
+    file.size = append_file(path, data) catch { _ => { kept_lost(mut k, name); return k.number } }
+    if file.size > 2 * file.base + KEPT_SLACK { file = tidy_file(path) ?? file }
+    k.files.insert(base.own(name), file)
+    k.number
+}
+
+priv fn kept_lost(mut k: Kept, name: str) needs { std.sys.Stdio } {
+    if k.told { return }
+    k.told = true
+    std.sys.Stdio.eprintln("blood-browser: ${k.dir}/$name can't be written or would be larger than 260 MB, so the profile doesn't keep all there is")
+}
+
+/// A page read the file of a site: go on from what it found.
+priv fn kept_site_read(mut k: Kept, v: std.json.Value) needs { std.sys.Host, std.os.Libc } {
+    let name = "Sites/${web.site_file(j_str(v, "origin"))}"
+    let size = j_num(v, "size", 0.0).to_u64()
+    // It may also have read while somebody wrote.
+    if j_num(v, "good", 0.0).to_u64() < size { let _ = kept_load(mut k, name) }
+    else if !k.files.contains(name) { k.files.insert(move name, KeptFile { size, base: j_num(v, "live", 0.0).to_u64() }) }
+}
+
+priv fn kept_local_storage(mut k: Kept, origin: str) -> Map<str, str> needs { std.sys.Host, std.os.Libc } {
+    let (data, j) = kept_load(mut k, "Sites/${web.site_file(origin)}.local")
+    let out: Map<str, str> = Map.new()
+    for key in j.items.keys() {
+        let at = j.items.lookup(key) ?? continue
+        if web.local_name(key) is .Some(name) { out.insert(name.clone(), std.text.from_utf8_lossy(data.view_range(at.at + 1, at.at + at.size))) }
+    }
+    out
+}
+
+priv fn cookie_key(c: net.Cookie) -> str {
+    "cookie\n${std.json.encode<Vec<str>>([c.name.clone(), if c.host_only { c.domain.clone() } else { ".${c.domain}" }, c.path.clone(), c.partition.clone(), "${c.cross_site_ancestor}"])}"
+}
+
+/// Write which cookies are others now. Those without an end are for this run only.
+priv fn save_cookies(mut context: Context) needs { std.sys.Host, std.os.Libc } {
+    context.keep.unsaved = false
+    context.keep.saved_at = std.perf.now_ns()
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let next: Map<str, str> = Map.new()
+    for c in cookies_of(std.json.Value.parse(context.cookies) ?? .Null) {
+        if c.expires is .Some(end) && end > now { next.insert(cookie_key(c), cookie_json(c)) }
+    }
+    let changes: Vec<(str, str)> = []
+    for key in context.keep.cookies.keys() { if !next.contains(key) { changes.push((key.clone(), "")) } }
+    next.for_each { key, text =>
+        let same = if context.keep.cookies.get_view(key) is .Some(old) { old == text } else { false }
+        if !same { changes.push((key.clone(), text.clone())) }
+    }
+    if !changes.is_empty() { let _ = kept_write(mut context.keep, "Cookies", changes) }
+    context.keep.cookies = move next
+}
+
+/// Cookies change with every answer of a server, so they are written once a second at most. How long to wait
+/// before the next time, if anything is left.
+priv fn save_due_cookies(mut f: Front) -> Option<u64> needs { std.sys.Host, std.os.Libc } {
+    let wait: Option<u64> = .None
+    for i in 0..f.contexts.len() {
+        if !f.contexts[i].keep.unsaved { continue }
+        let due = f.contexts[i].keep.saved_at + 1_000_000_000
+        let now = std.perf.now_ns()
+        if now >= due { save_cookies(mut f.contexts[i]) } else { let left = due - now; wait = .Some(std.num.min(wait ?? left, left)) }
+    }
+    wait
+}
+
+/// Take the folder of a WebDriver session, as ChromeDriver does: one session at a time. The descriptor holds the
+/// lock until the session ends.
+priv fn driver_profile(mut f: Front, mut d: Driver) needs { std.sys.Host, std.os.Libc } fails { DriverError } {
+    if d.profile == "" { return }
+    if !f.cfg.page.files || f.cfg.token != "" { fail wd_error("session not created", "Profiles need a browser that may use local files") }
+    let busy = wd_error("session not created", "Failed to create a ProcessSingleton for your profile directory. The profile is busy or not writable.")
+    std.sys.Fs.make_dir_all(d.profile) catch { _ => fail busy }
+    let lock = std.os.lock_file(std.path.join(d.profile, ".blood-lock")) catch { _ => fail busy }
+    d.profile_lock = std.os.into_raw(move lock)
+    let at = find_context(f, d.contexts[0]) ?? return
+    if !keep_context(mut f.contexts[at], d.profile) { fail busy }
+}
+
+priv fn leave_profile(mut f: Front, d: Driver) needs { std.sys.Host, std.os.Libc } {
+    if d.profile_lock < 0 { return }
+    if find_context(f, d.contexts[0]) is .Some(at) && f.contexts[at].keep.unsaved { save_cookies(mut f.contexts[at]) }
+    std.os.close_quiet(std.os.from_raw(d.profile_lock))
+}
+
+/// How long an HTTP cache is used, and how many addresses it may have at the start of the browser, before a new one
+/// begins. Nothing counts its bytes.
+priv const CACHE_AGE_NS: u64 = 1_209_600_000_000_000
+priv const CACHE_FILES: u64 = 4000
+
+priv fn cache_root(dir: str) -> str { "$dir/HTTP Cache" }
+
+/// The folder of the HTTP cache of a context that is kept. The others there go.
+priv fn kept_cache(dir: str) -> str needs { std.sys.Host } {
+    let last: u64 = 0
+    let names: Vec<str> = []
+    let entries = std.sys.Fs.list(cache_root(dir)) ?? []
+    for e in entries {
+        names.push(e.name.clone())
+        last = std.num.max(last, std.num.parse_u64(e.name) ?? 0)
+    }
+    let now = std.sys.Clock.wall().ns.to_u64()
+    let addresses = std.sys.Fs.list("${cache_root(dir)}/$last") ?? []
+    let old = last == 0 || now > last.saturating_add(CACHE_AGE_NS) || addresses.len() > CACHE_FILES
+    for name in names { if old || name != "$last" { let _ = try std.sys.Fs.remove_tree("${cache_root(dir)}/$name") } }
+    if old { new_kept_cache(dir) } else { "${cache_root(dir)}/$last" }
+}
+
+priv fn new_kept_cache(dir: str) -> str needs { std.sys.Host } {
+    let path = "${cache_root(dir)}/${std.sys.Clock.wall().ns}"
+    if (try std.sys.Fs.make_dir_all(path)).is_ok() { path } else { "" }
+}

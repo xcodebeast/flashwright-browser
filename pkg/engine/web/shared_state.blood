@@ -1,20 +1,34 @@
 /// What the pages of a browser context share though each has a process of its own: service workers, the
-/// contents of `caches` and the origin's private files. A page keeps a full copy and sends every change to
-/// the front process, which passes it on to the others and gives new pages all of it. The front process
-/// doesn't look inside: a change is a key with its text, and an empty text takes away the key and
-/// everything below it ("key\n...").
+/// contents of `caches`, the origin's private files and its databases. A page keeps a full copy and sends every
+/// change to the front process, which passes it on to the others and gives new pages all of it. The front process
+/// doesn't look inside: a change is one or more keys with their texts, and an empty text takes away the key and
+/// everything below it ("key\n..."). A context that is kept in a folder has it there instead: site_open.blood.
 namespace web
 
 pub struct SharedState {
     /// Changes on their way to the front process.
-    pub out: Vec<(str, str)> = []
+    pub out: Vec<Vec<(str, str)>> = []
+    /// Where the context is kept, what this page has read of it, with the number of the last change in it, and
+    /// what of that the front process doesn't know yet.
+    priv folder: str = ""
+    priv sites: Map<str, u64> = Map.new()
+    pub read: Vec<SiteRead> = []
+    /// By origin and name: idb_shared.blood.
+    priv databases: Map<str, SharedDb> = Map.new()
     /// Makes the names of cache entries.
     priv serial: u64 = 0
 }
 
 /// Nothing leaves a page that has nobody to share with.
 pub fn Host.share_out(mut h: Host, move key: str, move body: str) {
-    if h.tools.on { h.shared.out.push((move key, move body)) }
+    if h.tools.on { h.shared.out.push([(move key, move body)]) }
+}
+
+/// A change by another page.
+pub fn Host.receive_changes(mut h: Host, number: u64, changes: Vec<(str, str)>) {
+    if changes.is_empty() || !h.site_news(shared_origin(changes[0].0), number) { return }
+    h.tools.database_revision += 1
+    for c in changes { h.receive_shared(c.0, c.1) }
 }
 
 pub fn Host.receive_shared(mut h: Host, key: str, body: str) {
@@ -24,12 +38,14 @@ pub fn Host.receive_shared(mut h: Host, key: str, body: str) {
         "worker" => receive_registration(mut h, rest, body)
         "cache" => receive_cache(mut h, rest, body)
         "file" => receive_file(mut h, rest, body)
+        "db" => receive_database(mut h, rest, body)
         _ => {}
     }
 }
 
 /// Unregister every service worker of an origin, as `unregister()` does.
 pub fn Page.clear_workers(mut p: Page, origin: str) {
+    p.host.open_site(origin)
     for i in 0..p.host.services.registrations.len() {
         let r: view Registration = p.host.services.registrations[i]
         if !r.removed && r.phase != "redundant" && r.origin == origin { service_remove(mut p.host, i.to_u32()) }
@@ -38,6 +54,7 @@ pub fn Page.clear_workers(mut p: Page, origin: str) {
 
 /// Take away all private files of an origin, here and in the other pages.
 pub fn Page.clear_files(mut p: Page, origin: str) {
+    p.host.open_site(origin)
     receive_file(mut p.host, origin, "")
     p.host.share_out("file\n$origin", "")
 }
