@@ -27,8 +27,8 @@ class UnitTests(unittest.TestCase):
         self.groups = unit_tests.plan(TESTS)
         self.reports = {name: report(rows) for name, rows in self.groups.items()}
 
-    def problems(self, listed=None):
-        return "\n".join(unit_tests.count(TESTS, self.reports, listed)[0])
+    def problems(self):
+        return "\n".join(unit_tests.count(TESTS, self.reports)[0])
 
     def test_groups_hold_every_test_once_in_whole_files(self):
         self.assertEqual(list(self.groups), ["web-1", "web-2", "app", "rest"])
@@ -48,7 +48,7 @@ class UnitTests(unittest.TestCase):
             unit_tests.plan(TESTS + TESTS[:1])
 
     def test_count_accepts_a_complete_run(self):
-        self.assertEqual(self.problems(report(TESTS, listing=True)), "")
+        self.assertEqual(self.problems(), "")
 
     def test_count_finds_what_is_missing(self):
         lost = self.groups["app"][0]["name"]
@@ -68,8 +68,8 @@ class UnitTests(unittest.TestCase):
         self.reports["app"] = report(rows[1:], exclusions=[{"name": rows[0]["name"]}])
         self.assertEqual(self.problems(), "")
 
-    def test_count_compares_the_plan_with_the_list(self):
-        self.assertIn("compared with a run of all tests: missing 1", self.problems(report(TESTS + tests("pkg/new_tests.blood", 1), listing=True)))
+    def test_sources_are_counted(self):
+        self.assertGreater(unit_tests.written().total(), 3000)
 
 
 if __name__ == "__main__":
