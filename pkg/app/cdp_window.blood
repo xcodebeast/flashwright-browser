@@ -1,0 +1,381 @@
+/// A page's window on the desktop, for headed runs. It belongs to the page's process. The network thread hands messages
+/// and pictures to `pkg/window`, so the page never waits for the desktop. A person's input takes the way of `Input.dispatch*`.
+/// Nothing here exists in a headless run.
+namespace app
+
+/// What the arguments ask of windows.
+@derive(std.Json)
+priv struct WindowSettings {
+    on: bool = false
+    x: i32 = ANYWHERE
+    y: i32 = ANYWHERE
+    state: str = "normal"
+}
+
+priv struct Shown {
+    id: u32
+    /// The desktop has given it a place.
+    placed: bool = false
+    /// Some of it shows.
+    seen: bool = true
+    state: u8 = 0
+    title: str = ""
+    cursor: str = "default"
+    /// The viewport that a client set and the window was made to fit.
+    fitted: Option<(i32, i32)> = .None
+    // Pictures: what the last one showed, when it was done, how long it took, and how many before it were the same.
+    marks: u64 = 0
+    hash: u64 = 0
+    at: u64 = 0
+    took: u64 = 0
+    same: u64 = 0
+    /// Something has run since.
+    stirred: bool = true
+    look: u64 = 0
+    /// When the last command of a client came.
+    asked: u64 = 0
+    /// The mouse buttons as the page knows them.
+    buttons: u32 = 0
+    /// What came while the desktop's clipboard is on its way to be pasted.
+    pasting: bool = false
+    later: Vec<Vec<u8>> = []
+    grip: Option<Grip> = .None
+    list: Option<OpenList> = .None
+}
+
+/// A scrollbar in a person's hand, and where the pointer took it.
+@derive(Copy)
+priv struct Grip { bar: web.Bar, x: f32, y: f32 }
+
+priv const PICTURE_NS: u64 = 16_000_000
+/// Drawing on a canvas leaves no trace in the document, so while something runs, look again this often.
+priv const STIR_NS: u64 = 33_000_000
+/// A client that sends one command after the other isn't made to wait for a picture, but for one now and then.
+priv const BUSY_NS: u64 = 4_000_000
+priv const LONGEST_NS: u64 = 100_000_000
+/// How far a step of a mouse wheel scrolls, as in Chromium.
+priv const WHEEL_STEP: f64 = 120.0
+
+/// Pixels of the window for one of the page.
+priv fn window_scale(c: Cdp) -> f32 { c.config.switches.scale.to_f32() }
+
+priv fn to_window(p: web.Page, move b: std.bytes.Bytes) { p.host.io.send(.Window { bytes: std.bytes.Bytes.into_vec(move b) }) }
+
+/// Shows what is new in the page's window, which the first time opens it. Returns when to look again, `std.u64.MAX` without a window.
+priv fn window_tick(mut c: Cdp, mut p: web.Page) -> u64 needs { std.tasks.Tasks } {
+    if !c.config.window.on || c.extension_worker { return std.u64.MAX }
+    if c.shown.is_none() { open_window(mut c, mut p) }
+    let .Some(s) = move std.mem.replace(mut c.shown, .None) else { return std.u64.MAX }
+    if std.perf.now_ns() < s.look { s.stirred = true }
+    s.look = window_turn(mut c, mut p, mut s)
+    let look = s.look
+    c.shown = .Some(move s)
+    look
+}
+
+priv fn open_window(mut c: Cdp, mut p: web.Page) {
+    let k = window_scale(c)
+    let size = p.host.view.size
+    let id = c.win + 1
+    let b = window_message(TO_OPEN, id)
+    // A window the page opened goes where the desktop puts it.
+    put_number(mut b, if c.lead { c.config.window.x } else { ANYWHERE })
+    put_number(mut b, if c.lead { c.config.window.y } else { ANYWHERE })
+    put_number(mut b, (size.w * k).to_i32())
+    put_number(mut b, (size.h * k).to_i32())
+    b.push_byte(if c.lead { state_number(c.config.window.state) } else { 0 })
+    put_line(mut b, "about:blank")
+    to_window(p, move b)
+    p.host.tools.window.on = true
+    c.shown = .Some(Shown { id })
+}
+
+priv fn window_turn(mut c: Cdp, mut p: web.Page, mut s: Shown) -> u64 needs { std.tasks.Tasks } {
+    if !s.placed { return std.u64.MAX }
+    name_window(c, p, mut s)
+    fit_window(c, p, mut s)
+    if std.mem.replace(mut p.host.tools.window.copied, .None) is .Some(text) {
+        let b = window_message(TO_COPY, s.id)
+        put_line(mut b, text)
+        to_window(p, move b)
+    }
+    if std.mem.replace(mut p.host.tools.window.list, .None) is .Some(at) { open_list(mut p, mut s, at.0, at.1) }
+    if !s.seen { return std.u64.MAX }
+    let now = std.perf.now_ns()
+    if now < s.asked + BUSY_NS && now < s.at + LONGEST_NS { return s.asked + BUSY_NS }
+    let doc = key_doc(mut p)
+    let blink = p.blinks(doc)
+    let marks = page_marks(mut p) ^ (if blink is .Some(b) { b.0 & 1 } else { 0 })
+    let next = if blink is .Some(b) { b.1 } else { std.u64.MAX }
+    // At most a part of the page's time is for pictures, and less while they don't change.
+    let due = if marks != s.marks { s.at + std.num.max(PICTURE_NS, 2 * s.took) }
+        else if s.stirred { s.at + std.num.max(STIR_NS << std.num.min(s.same, 3), 6 * s.took) } else { return next }
+    if now < due { return std.num.min(due, next) }
+    s.marks = marks
+    s.stirred = false
+    show_page(mut c, mut p, mut s)
+    s.at = std.perf.now_ns()
+    s.took = s.at - now
+    next
+}
+
+priv fn name_window(c: Cdp, p: web.Page, mut s: Shown) {
+    let name: view str = if c.told_title != "" { c.told_title } else { c.told_url }
+    if name == s.title || name == "" { return }
+    s.title = base.own(name)
+    let b = window_message(TO_TITLE, s.id)
+    put_line(mut b, s.title)
+    to_window(p, move b)
+}
+
+/// A viewport that a client sets is what the window shows. A person may make the window larger or smaller after that.
+priv fn fit_window(c: Cdp, p: web.Page, mut s: Shown) {
+    if !c.override_size { s.fitted = .None; return }
+    let k = window_scale(c)
+    let (size, zoom) = p.host.shown_size()
+    let want = ((size.w * zoom * k).round().to_i32(), (size.h * zoom * k).round().to_i32())
+    if s.state != 0 || s.fitted == .Some(want) { return }
+    s.fitted = .Some(want)
+    let b = window_message(TO_SIZE, s.id)
+    put_number(mut b, want.0)
+    put_number(mut b, want.1)
+    to_window(p, move b)
+}
+
+priv fn show_page(mut c: Cdp, mut p: web.Page, mut s: Shown) needs { std.tasks.Tasks } {
+    p.host.enter(p.top)
+    p.host.ensure_layout()
+    let (size, zoom) = p.host.shown_size()
+    let k = zoom * window_scale(c)
+    let bars = p.bars()
+    let was = p.host.o.scale
+    p.host.o.scale = k
+    let clip = base.Rect { x: p.host.view.scroll.x, y: p.host.view.scroll.y, w: size.w, h: size.h }
+    let shot = try screenshot(mut p, clip, false)
+    p.host.o.scale = was
+    let .Ok(plain) = move shot else { return }
+    if bars.is_empty() && s.list.is_none() { send_picture(p, mut s, move plain); return }
+    let full = draw_over(mut p.host.db, move plain, k, bars, s.list)
+    send_picture(p, mut s, move full)
+}
+
+priv fn send_picture(p: web.Page, mut s: Shown, move m: raster.Bitmap) {
+    let raster.Bitmap { w, h, px } = move m
+    let hash = std.bytes.load_u64_le(std.hash.blake3(px), 0) ^ w.to_u64()
+    if hash == s.hash { s.same += 1; return }
+    s.hash = hash
+    s.same = 0
+    p.host.io.send(.Picture { window: s.id, w, h, pixels: move px })
+}
+
+priv fn client_asked(mut c: Cdp) {
+    let .Some(s) = move std.mem.replace(mut c.shown, .None) else { return }
+    s.asked = std.perf.now_ns()
+    c.shown = .Some(move s)
+}
+
+/// The window has gone, or its page has.
+priv fn close_shown(mut c: Cdp, p: web.Page) {
+    if c.shown is .Some(s) { to_window(p, window_message(TO_CLOSE, s.id)) }
+    c.shown = .None
+}
+
+/// What a client or the front process asks of the window.
+priv fn window_says(c: Cdp, p: web.Page, v: std.json.Value) {
+    let .Some(s) = c.shown else { return }
+    let kind = match j_str(v, "op") { "raise" => TO_RAISE, "contents" => TO_SIZE, _ => TO_PLACE }
+    let b = window_message(kind, s.id)
+    if kind == TO_PLACE { put_given(mut b, v, "left"); put_given(mut b, v, "top") }
+    if kind != TO_RAISE { put_given(mut b, v, "width"); put_given(mut b, v, "height") }
+    if kind == TO_PLACE { b.push_byte(state_number(j_str(v, "windowState"))) }
+    to_window(p, move b)
+}
+
+priv fn put_given(mut b: std.bytes.Bytes, v: std.json.Value, key: str) { put_number(mut b, if j_has(v, key) { j_num(v, key, 0.0).to_i32() } else { ANYWHERE }) }
+
+// ---- In the front process, which answers clients about windows
+
+/// A client moves or resizes a window. The desktop decides, and says so with `placed`.
+priv fn place_window(mut f: Front, t: u32, bounds: std.json.Value, win: ClientWindow, contents: bool) needs { std.sys.Poll, Sys } {
+    let parts: Vec<str> = []
+    for key in ["left", "top", "width", "height"] { if j_has(bounds, key) { parts.push(",\"$key\":${j_num(bounds, key, 0.0).to_i64()}") } }
+    if !contents { f.targets[t].desktop_window = win.clone() }
+    control(mut f, t.to_u64(), "{\"op\":\"${if contents { "contents" } else { "place" }}\",\"windowState\":${q(win.state)}${std.text.join(parts, "")}}")
+}
+
+priv fn window_told(mut f: Front, t: u64, v: std.json.Value) {
+    if f.targets[t].desktop_window.t == 0 { f.tab_serial = f.tab_serial.wrapping_add(1); f.targets[t].desktop_window.t = f.tab_serial }
+    f.targets[t].desktop_window = ClientWindow {
+        t: f.targets[t].desktop_window.t, real: true, state: j_str(v, "windowState"), x: j_num(v, "left", 0.0).to_i32(), y: j_num(v, "top", 0.0).to_i32()
+        width: j_num(v, "width", 1.0).to_u32(), height: j_num(v, "height", 1.0).to_u32()
+    }
+    f.screen = .Some((j_num(v, "screenWidth", 0.0).to_u32(), j_num(v, "screenHeight", 0.0).to_u32()))
+}
+
+// ---- What the desktop says
+
+/// Everything the desktop has said since the last turn.
+priv fn window_events(mut tabs: Vec<Cdp>, mut p: web.Page) {
+    let all = std.mem.take(mut p.host.tools.from_window)
+    for bytes in move all {
+        let r = Reading { bytes: move bytes }
+        let kind = r.small()
+        let id = r.large()
+        let .Some(t) = tabs.find_index({ c => c.shown is .Some(s) && s.id == id }) else { continue }
+        use_tab(mut tabs[t], mut p)
+        let .Some(s) = move std.mem.replace(mut tabs[t].shown, .None) else { continue }
+        s.stirred = true
+        window_event(mut tabs[t], mut p, mut s, kind, move r)
+        tabs[t].shown = .Some(move s)
+    }
+}
+
+priv fn window_event(mut c: Cdp, mut p: web.Page, mut s: Shown, kind: u8, move r: Reading) {
+    if s.pasting && kind is FROM_POINTER | FROM_KEY { s.later.push(r.bytes.clone()); return }
+    match kind {
+        FROM_OPENED | FROM_PLACED => window_placed(mut c, mut p, mut s, mut r)
+        FROM_FAILED => c.tell_front("{\"op\":\"close\"}")
+        FROM_CLOSE => c.closing = true
+        FROM_SEEN => { s.seen = r.small() != 0; s.marks = 0 }
+        FROM_POINTER => person_pointer(mut c, mut p, mut s, mut r)
+        FROM_KEY => person_key(mut c, mut p, mut s, mut r)
+        FROM_PASTED => {
+            let text = r.line()
+            let doc = c.key_target(mut p)
+            if text != "" { p.lend_clipboard(doc, text) }
+            s.pasting = false
+            // The first of them is the key that pastes.
+            let waited = std.mem.take(mut s.later)
+            for i in 0..waited.len() {
+                if s.pasting { s.later.push(waited[i].clone()); continue }
+                let q = Reading { bytes: waited[i].clone() }
+                let what = q.small()
+                let _ = q.large()
+                if what == FROM_POINTER { person_pointer(mut c, mut p, mut s, mut q) }
+                else if i == 0 { press_key(mut c, mut p, mut s, mut q) } else { person_key(mut c, mut p, mut s, mut q) }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The desktop put the window somewhere, or a person did.
+priv fn window_placed(mut c: Cdp, mut p: web.Page, mut s: Shown, mut r: Reading) {
+    let v: [i32; 9] = [0; 9]
+    for i in 0..9 { v[i] = r.number() }
+    let k = window_scale(c)
+    s.placed = true
+    s.state = v[6].to_u8()
+    s.hash = 0
+    p.host.tools.window_x = v[0]
+    p.host.tools.window_y = v[1]
+    p.host.tools.outer_size = .Some(base.Size { w: v[2].to_f32() / k, h: v[3].to_f32() / k })
+    c.actual_screen = .Some(base.Size { w: v[7].to_f32() / k, h: v[8].to_f32() / k })
+    if !c.override_screen { let screen = c.actual_screen.clone(); set_desktop(mut c, mut p, screen) }
+    // A minimized window keeps its size.
+    if s.state != 3 {
+        c.config.width = (v[4].to_f32() / k).round().to_u32()
+        c.config.height = (v[5].to_f32() / k).round().to_u32()
+        if !c.override_size {
+            let scale = p.host.o.scale
+            resize(mut c, mut p, c.config.width.to_f32(), c.config.height.to_f32(), scale)
+        }
+    }
+    let forced = p.host.tools.force_focus
+    set_visibility(mut p, s.state == 3, forced)
+    c.tell_front("{\"op\":\"placed\",\"left\":${v[0]},\"top\":${v[1]},\"width\":${v[2]},\"height\":${v[3]},\"windowState\":\"${WINDOW_STATES[std.num.min(s.state, 3).to_u64()]}\",\"screenWidth\":${v[7]},\"screenHeight\":${v[8]}}")
+}
+
+/// What runs from now on is a person's doing, which may open lists and copy to the desktop.
+priv fn person_acts(mut p: web.Page) {
+    p.host.tools.window.acting = true
+    p.host.tools.window.acted_at = std.perf.now_ns()
+}
+
+priv fn person_pointer(mut c: Cdp, mut p: web.Page, mut s: Shown, mut r: Reading) {
+    let kind = r.small()
+    let v: [i32; 7] = [0; 7]
+    for i in 0..7 { v[i] = r.number() }
+    let (size, zoom) = p.host.shown_size()
+    let k = zoom * window_scale(c)
+    let (x, y) = (v[0].to_f32() / k, v[1].to_f32() / k)
+    let state = v[4].to_u32()
+    if hold_bar(mut p, mut s, kind, v[2], x, y) || hold_list(mut p, mut s, kind, x, y, v[6]) { return }
+    if c.input.ignore { return }
+    let inside = x >= 0.0 && y >= 0.0 && x < size.w && y < size.h
+    let button = match v[2] { 1 => 0i16, 2 => 1, 3 => 2, 8 => 3, 9 => 4, _ => -1 }
+    let mods = held_keys(state)
+    let name: str = match kind { POINTER_DOWN => "mousePressed", POINTER_UP => "mouseReleased", POINTER_WHEEL => "mouseWheel", _ => "mouseMoved" }
+    // What was pressed on the page is let go there, too.
+    if kind == POINTER_DOWN && (!inside || button < 0) || kind == POINTER_UP && (button < 0 || s.buttons & button_mask(button).to_u32() == 0) || kind == POINTER_WHEEL && !inside { return }
+    let held = held_buttons(state) & s.buttons
+    if kind == POINTER_DOWN { held = s.buttons | button_mask(button).to_u32() }
+    if kind == POINTER_UP { held = s.buttons & (button_mask(button).to_u32() ^ 0xffff) }
+    s.buttons = held
+    let extra = if kind == POINTER_WHEEL {
+        let (dx, dy) = (v[5].to_f64() * WHEEL_STEP, v[6].to_f64() * WHEEL_STEP)
+        if mods & MOD_SHIFT != 0 && dx == 0.0 { dx = dy; dy = 0.0 }
+        ",\"deltaX\":${num(dx)},\"deltaY\":${num(dy)}"
+    } else if kind is POINTER_DOWN | POINTER_UP { ",\"button\":\"${match button { 0 => "left", 1 => "middle", 2 => "right", 3 => "back", _ => "forward" }}\",\"clickCount\":${v[3]}" } else { "" }
+    let (px, py) = if kind == POINTER_LEAVE { (-1.0f32, -1.0f32) } else { (x, y) }
+    let event = std.json.Value.parse("{\"type\":\"$name\",\"x\":${num(px.to_f64())},\"y\":${num(py.to_f64())},\"buttons\":$held,\"modifiers\":$mods$extra}") ?? return
+    person_acts(mut p)
+    let _ = try mouse_command(mut c, mut p, event)
+    p.host.tools.window.acting = false
+    if kind == POINTER_MOVE && held == 0 && inside { point_at(mut p, mut s, x, y) }
+}
+
+/// Gives the pointer the shape that what lies under it asks for.
+priv fn point_at(mut p: web.Page, mut s: Shown, x: f32, y: f32) {
+    let (a, at) = hit_at(mut p, x, y)
+    let name = p.cursor_over(a.doc, a.node, at)
+    if name == s.cursor { return }
+    let b = window_message(TO_CURSOR, s.id)
+    put_line(mut b, name)
+    s.cursor = move name
+    to_window(p, move b)
+}
+
+/// Whether the pointer is busy with a scrollbar.
+priv fn hold_bar(mut p: web.Page, mut s: Shown, kind: u8, button: i32, x: f32, y: f32) -> bool {
+    let held = s.grip
+    if held is .Some(g) {
+        let by = if g.bar.upright { y - g.y } else { x - g.x }
+        if kind == POINTER_MOVE { p.drag_bar(g.bar, by) }
+        if kind == POINTER_UP && button == 1 { s.grip = .None }
+        return true
+    }
+    if kind != POINTER_DOWN || button != 1 || s.list.is_some() { return false }
+    for b in p.bars() {
+        // Thin bars are easier to take a little beside them.
+        let t = b.thumb
+        let reach = if b.upright { base.Rect { x: t.x - 1.0, y: t.y, w: t.w + 3.0, h: t.h } } else { base.Rect { x: t.x, y: t.y - 1.0, w: t.w, h: t.h + 3.0 } }
+        if reach.contains(x, y) { s.grip = .Some(Grip { bar: b, x, y }); return true }
+    }
+    false
+}
+
+priv fn person_key(mut c: Cdp, mut p: web.Page, mut s: Shown, mut r: Reading) {
+    let start = r.at
+    let k = PersonKey { kind: r.small(), place: r.large(), sym: r.large(), state: r.large(), text: r.line() }
+    let (key, mods, _) = key_event(k)
+    if k.kind != 1 && mods & (MOD_CTRL | MOD_ALT) == MOD_CTRL && key.ascii_lower_str() == "v" {
+        // What the desktop has copied comes first.
+        s.pasting = true
+        s.later.push(r.bytes.clone())
+        to_window(p, window_message(TO_PASTE, s.id))
+        return
+    }
+    r.at = start
+    press_key(mut c, mut p, mut s, mut r)
+}
+
+priv fn press_key(mut c: Cdp, mut p: web.Page, mut s: Shown, mut r: Reading) {
+    let k = PersonKey { kind: r.small(), place: r.large(), sym: r.large(), state: r.large(), text: r.line() }
+    let (key, _, json) = key_event(k)
+    if k.kind != 1 && list_key(mut p, mut s, key) || c.input.ignore { return }
+    let event = std.json.Value.parse(json) ?? return
+    person_acts(mut p)
+    key_command(mut c, mut p, event)
+    p.host.tools.window.acting = false
+}

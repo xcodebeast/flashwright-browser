@@ -19,10 +19,10 @@ You don't install it yourself: `npx flashwright install` downloads the right bui
 
 | System | Needs |
 |---|---|
-| Linux x64 | AVX2, glibc 2.28 or later |
+| Linux x64 | glibc 2.28 or later |
 | Linux arm64 | Armv8.2 with dot-product instructions, glibc 2.28 or later |
 | macOS 15 or later | Apple silicon, or an Intel processor with AVX2 |
-| Windows x64 | AVX2, tested on Windows Server 2025 |
+| Windows x64 | Windows 10 or later, tested on Windows Server 2025 |
 
 On other systems, Flashwright uses Chromium.
 

@@ -39,6 +39,8 @@ priv struct NetLog {
     /// Longer bodies of requests aren't part of the event that tells of the request.
     post_limit: u64 = std.u64.MAX
     sockets: Map<u64, str> = Map.new()
+    /// Flashwright: preflights that no client hears of, and what each is for.
+    probes: Map<u64, u64> = Map.new()
     /// Bytes of bodies kept for `Network.getResponseBody`, oldest dropped first.
     kept: u64 = 0
     reads: Vec<BodyRead> = []
@@ -236,6 +238,9 @@ priv fn take_notes(c: Cdp, mut p: web.Page) -> Vec<net.TapNote> {
     mine
 }
 
+/// Flashwright: a shared worker's sockets are no page's.
+priv fn of_shared(c: Cdp, p: web.Page, raw: u64) -> bool { c.driver.session == 0 && p.host.shared_home(raw) is .Some(_) }
+
 priv fn net_notes(mut c: Cdp, mut p: web.Page) {
     let notes = take_notes(c, mut p)
     for note in move notes {
@@ -251,7 +256,9 @@ priv fn net_notes(mut c: Cdp, mut p: web.Page) {
             .Head { id, head, at } => {
                 if head.status >= 400 { c.damaged = true }
                 if head.cookies || web.header(head, "set-cookie") != "" { p.host.tools.cookies_dirty = true }
-                if c.net.reqs.get_view(id.raw) is .Some(r) && r.req.probe is .Some(parent) {
+                if c.net.probes.remove(id.raw) is .Some(parent) {
+                    p.host.io.send(.PreflightAnswer { parent: net.ReqId { raw: parent }, status: head.status, headers: head.headers.clone() })
+                } else if c.net.reqs.get_view(id.raw) is .Some(r) && r.req.probe is .Some(parent) {
                     p.host.io.send(.PreflightAnswer { parent, status: head.status, headers: head.headers.clone() })
                 }
                 download_head(mut c, id.raw, head)
@@ -271,7 +278,7 @@ priv fn net_notes(mut c: Cdp, mut p: web.Page) {
                 request_done(mut c, id.raw)
             }
             .EncodedSize { id, bytes } => encoded_size(mut c,id.raw,bytes)
-            .WsOpen { id, url } => if c.wanted(.Network) {
+            .WsOpen { id, url } => if c.wanted(.Network) && !of_shared(c, p, id.raw) {
                 let name = "${c.id[..6]}.${id.raw}"
                 c.net.sockets.insert(id.raw, "")
                 c.emit(.Network, "Network.webSocketCreated", "{\"requestId\":\"$name\",\"url\":${q(url)},\"initiator\":{\"type\":\"script\"}}")
@@ -289,12 +296,12 @@ priv fn net_notes(mut c: Cdp, mut p: web.Page) {
                     c.emit(.Network, "Network.webSocketHandshakeResponseReceived", "{\"requestId\":\"$name\",\"timestamp\":${num(mono())},\"response\":$response}")
                 }
             }
-            .WsFrame { id, sent, text, bytes } => if c.wanted(.Network) {
+            .WsFrame { id, sent, text, bytes } => if c.wanted(.Network) && !of_shared(c, p, id.raw) {
                 let data = if text { q(std.text.from_utf8_lossy(bytes)) } else { "\"${std.enc.base64_str(bytes, .Standard)}\"" }
                 c.emit(.Network, if sent { "Network.webSocketFrameSent" } else { "Network.webSocketFrameReceived" }, "{\"requestId\":\"${c.id[..6]}.${id.raw}\",\"timestamp\":${num(mono())},\"response\":{\"opcode\":${if text { "1" } else { "2" }},\"mask\":$sent,\"payloadData\":$data}}")
             }
             .WsClosed(id) => {
-                let _ = c.net.sockets.remove(id.raw)
+                if c.net.sockets.remove(id.raw) is .None && of_shared(c, p, id.raw) { continue }
                 c.emit(.Network, "Network.webSocketClosed", "{\"requestId\":\"${c.id[..6]}.${id.raw}\",\"timestamp\":${num(mono())}}")
             }
             .Failed { id, kind, message, sent, cookies, .. } => {
@@ -306,7 +313,9 @@ priv fn net_notes(mut c: Cdp, mut p: web.Page) {
                     continue
                 }
                 let _ = download_data(mut c, mut p, id.raw, [], true, true)
-                if c.net.reqs.get_view(id.raw) is .Some(r) && r.req.probe is .Some(parent) {
+                if c.net.probes.remove(id.raw) is .Some(parent) {
+                    p.host.io.send(.PreflightAnswer { parent: net.ReqId { raw: parent }, status: 0, headers: [] })
+                } else if c.net.reqs.get_view(id.raw) is .Some(r) && r.req.probe is .Some(parent) {
                     p.host.io.send(.PreflightAnswer { parent, status: 0, headers: [] })
                 }
                 finish_pause(mut c, id.raw)
@@ -386,12 +395,19 @@ priv fn request_started(mut c: Cdp, mut p: web.Page, id: net.ReqId, req: net.Req
             url: req.url.clone(), kind: kind_of(req.dest), req: req.clone(), body: std.bytes.Bytes.new() })
         return
     }
-    // A service worker's traffic is for the sessions of the worker, or nobody's.
+    // A service worker's traffic is for the sessions of the worker, or nobody's. Flashwright: so is a shared worker's,
+    // which belongs to no page, and what the network asks first on behalf of either.
     let service: u32 = 0
-    if p.host.service_home(raw) is .Some(doc) {
+    let asked = if req.probe is .Some(parent) { parent.raw } else { raw }
+    let own = p.host.service_home(asked)
+    // The script itself is the request of the page that started it.
+    if own is .None && c.driver.session == 0 && !(req.dest is .Worker) { own = p.host.shared_home(asked) }
+    if own is .Some(doc) {
         let at = c.frames.find_index({ f => f.live && f.worker != 0 && f.doc == doc }) ?? 0
         service = at.to_u32()
         if at == 0 || !c.sess.any({ s => s.worker == service && (s.network || s.fetch) }) {
+            // The request itself waits for what comes of this one.
+            if req.probe is .Some(parent) { c.net.probes.insert(raw, parent.raw) }
             if held { let _ = p.host.io.release(id,.None) }
             return
         }
@@ -449,7 +465,7 @@ priv fn request_started(mut c: Cdp, mut p: web.Page, id: net.ReqId, req: net.Req
     let fid = c.frames[owner].id.clone()
     // A worker can issue its first request before the debugger has
     // enabled Network there. Keep that entire exchange on the parent.
-    if frame != owner && !c.sess.any({ s => s.worker == frame && s.network }) { frame = owner }
+    if service == 0 && frame != owner && !c.sess.any({ s => s.worker == frame && s.network }) { frame = owner }
     let address = if frame == owner { ",\"frameId\":\"$fid\"" } else { "" }
     let notify = network_audience(c)
     let rj = if notify { shown_request(c, mut p, req, held, false) } else { "" }

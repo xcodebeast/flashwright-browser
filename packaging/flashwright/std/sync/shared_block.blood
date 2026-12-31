@@ -1,0 +1,227 @@
+/// Flashwright: a block of bytes that several threads read and write at once, for the memory that scripts share.
+/// `block_new` makes one, and whoever keeps it lends it with `block_lend`: a `Vec<u8>` whose header points into the block.
+/// A lent one is read and written like any other. It must not grow or be replaced, and it ends with `block_return`, never
+/// by itself. The bytes in front of what is lent hold the length in use, which only grows, and who waits for a change.
+namespace std.sync;
+
+priv const BLOCK_LEN: u64 = 0u64
+priv const BLOCK_LOCK: u64 = 8u64
+priv const BLOCK_SEQ: u64 = 12u64
+/// Threads that can wait in one block at a time.
+priv const BLOCK_SLOTS: u64 = 63u64
+priv const BLOCK_SLOT: u64 = 16u64
+/// A slot of 16 bytes: the place waited for plus one, or 0 when it's free; its state; its turn.
+priv const SLOT_STATE: u64 = 8u64
+priv const SLOT_TURN: u64 = 12u64
+/// Before the slots there is room for one, which holds the length, the lock and the last turn.
+priv const BLOCK_HEAD: u64 = 1024u64
+
+priv const WAITS: u32 = 1u32
+priv const WAITS_ASYNC: u32 = 2u32
+priv const WOKEN: u32 = 3u32
+priv const ROUSED: u32 = 4u32
+
+priv fn block_header(v: std.Vec<u8>) -> u64 = @intrinsic("atomic_addr")
+priv fn block_place(s: [u8]) -> u64 = @intrinsic("rt_slice_ptr")
+
+/// A block with room for `cap` bytes, all zero, of which `len` are in use.
+pub fn block_new(len: u64, cap: u64) -> std.Vec<u8> {
+    let v: std.Vec<u8> = std.Vec.filled(BLOCK_HEAD + cap, 0u8)
+    std.rt.atomic_store_at<u64>(block_place(v.view_of()) + BLOCK_LEN, len, Ordering.SeqCst)
+    v
+}
+
+@inline(never)
+priv fn block_set_header(mut v: std.Vec<u8>, at: u64, len: u64) {
+    let h = block_header(v)
+    std.rt.cell_store_at<u64>(h, at)
+    std.rt.cell_store_at<u64>(h + 8u64, len)
+    std.rt.cell_store_at<u64>(h + 16u64, len)
+}
+
+/// The bytes of `owner`, as many as there is room for, while it lives.
+pub fn block_lend(owner: std.Vec<u8>) -> std.Vec<u8> {
+    let v: std.Vec<u8> = []
+    block_set_header(mut v, block_place(owner.view_of()) + BLOCK_HEAD, owner.len() - BLOCK_HEAD)
+    v
+}
+
+/// Give back what `block_lend` gave. `v` is empty then.
+pub fn block_return(mut v: std.Vec<u8>) { block_set_header(mut v, 0u64, 0u64) }
+
+priv fn block_head(lent: std.Vec<u8>) -> u64 { block_place(lent.view_of()) - BLOCK_HEAD }
+
+/// How many bytes are in use.
+pub fn block_len(lent: std.Vec<u8>) -> u64 { std.rt.atomic_load_at<u64>(block_head(lent) + BLOCK_LEN, Ordering.SeqCst) }
+
+/// Use `to` bytes instead of `from`. False when another thread was faster.
+pub fn block_grow(lent: std.Vec<u8>, from: u64, to: u64) -> bool {
+    if to < from || to > lent.len() { return false }
+    let r = std.rt.atomic_cas_at<u64>(block_head(lent) + BLOCK_LEN, from, to, Ordering.SeqCst, Ordering.SeqCst)
+    r.1
+}
+
+priv fn block_at(b: [u8], at: u64, width: u64) -> u64 {
+    assert width <= b.len() && at <= b.len() - width
+    block_place(b) + at
+}
+
+/// The `width` bytes at `at`, which is a multiple of that, in one go. For any bytes, lent or not.
+pub fn atomic_bytes(b: [u8], at: u64, width: u64) -> u64 {
+    let a = block_at(b, at, width)
+    match width {
+        1u64 => std.rt.atomic_load_at<u8>(a, Ordering.SeqCst).to_u64()
+        2u64 => std.rt.atomic_load_at<u16>(a, Ordering.SeqCst).to_u64()
+        4u64 => std.rt.atomic_load_at<u32>(a, Ordering.SeqCst).to_u64()
+        _ => std.rt.atomic_load_at<u64>(a, Ordering.SeqCst)
+    }
+}
+
+/// What `atomic_update` does with the bytes there and `x`.
+pub enum AtomicOp {
+    Set
+    Add
+    Sub
+    And
+    Or
+    Xor
+    /// Set them if they are `y`.
+    Swap
+}
+
+/// Change the `width` bytes at `at` in one go. Gives what was there.
+pub fn atomic_update(mut b: [u8], at: u64, width: u64, op: AtomicOp, x: u64, y: u64) -> u64 {
+    let a = block_at(b, at, width)
+    let mask = std.u64.MAX >> (64u64 - width * 8u64)
+    loop {
+        let old = atomic_bytes(b, at, width)
+        let new = match op {
+            .Set => x
+            .Add => old.wrapping_add(x)
+            .Sub => old.wrapping_sub(x)
+            .And => old & x
+            .Or => old | x
+            .Xor => old ^ x
+            .Swap => if old == y & mask { x } else { return old }
+        } & mask
+        let done = match width {
+            1u64 => std.rt.atomic_cas_at<u8>(a, old.to_u8(), new.to_u8(), Ordering.SeqCst, Ordering.SeqCst).1
+            2u64 => std.rt.atomic_cas_at<u16>(a, old.to_u16(), new.to_u16(), Ordering.SeqCst, Ordering.SeqCst).1
+            4u64 => std.rt.atomic_cas_at<u32>(a, old.to_u32(), new.to_u32(), Ordering.SeqCst, Ordering.SeqCst).1
+            _ => std.rt.atomic_cas_at<u64>(a, old, new, Ordering.SeqCst, Ordering.SeqCst).1
+        }
+        if done { return old }
+    }
+}
+
+priv fn block_lock(head: u64) {
+    let tries = 0u32
+    while !std.rt.atomic_cas_at<u32>(head + BLOCK_LOCK, 0u32, 1u32, Ordering.SeqCst, Ordering.SeqCst).1 {
+        tries += 1
+        // Held for a few loads only, unless its thread has no processor.
+        if tries > 200u32 { std.rt.park_u32_timeout(head + BLOCK_LOCK, 1u32, 50_000u64) }
+    }
+}
+priv fn block_unlock(head: u64) { std.rt.atomic_store_at<u32>(head + BLOCK_LOCK, 0u32, Ordering.SeqCst) }
+
+priv fn slot_of(head: u64, i: u64) -> u64 { head + BLOCK_SLOT * (i + 1u64) }
+
+/// Take a slot for a change at `at`, if its bytes are still `expected`. `BLOCK_SLOTS`: they aren't. One more: none is free.
+priv fn block_enlist(lent: std.Vec<u8>, at: u64, width: u64, expected: u64, state: u32) -> u64 {
+    let head = block_head(lent)
+    block_lock(head)
+    let found = BLOCK_SLOTS + 1u64
+    if atomic_bytes(lent.view_of(), at, width) != expected { found = BLOCK_SLOTS } else {
+        for i in 0u64..BLOCK_SLOTS {
+            let s = slot_of(head, i)
+            if std.rt.atomic_load_at<u64>(s, Ordering.SeqCst) != 0u64 { continue }
+            let turn = std.rt.atomic_fetch_add_at<u32>(head + BLOCK_SEQ, 1u32, Ordering.SeqCst)
+            std.rt.atomic_store_at<u32>(s + SLOT_TURN, turn, Ordering.SeqCst)
+            std.rt.atomic_store_at<u32>(s + SLOT_STATE, state, Ordering.SeqCst)
+            std.rt.atomic_store_at<u64>(s, at + 1u64, Ordering.SeqCst)
+            found = i
+            break
+        }
+    }
+    block_unlock(head)
+    found
+}
+
+/// Give up slot `i`. True when it was woken by then.
+pub fn block_leave(lent: std.Vec<u8>, i: u64) -> bool {
+    let head = block_head(lent)
+    let s = slot_of(head, i)
+    block_lock(head)
+    let woken = std.rt.atomic_load_at<u32>(s + SLOT_STATE, Ordering.SeqCst) == WOKEN
+    std.rt.atomic_store_at<u64>(s, 0u64, Ordering.SeqCst)
+    block_unlock(head)
+    woken
+}
+
+/// How a wait ended. `Stopped` is not in the language: whoever waited has to go.
+pub enum BlockWait { Woken, Changed, Late, Stopped, Full }
+
+/// Wait until `block_notify` names `at`, for `ns` at most, if its `width` bytes are `expected`. `stop` can end it before,
+/// with `block_rouse`.
+pub fn block_wait(lent: std.Vec<u8>, at: u64, width: u64, expected: u64, ns: u64, stop: std.sync.Shared<std.sync.Atomic<u32>>) -> BlockWait {
+    let i = block_enlist(lent, at, width, expected, WAITS)
+    if i == BLOCK_SLOTS { return .Changed }
+    if i > BLOCK_SLOTS { return .Full }
+    let state = slot_of(block_head(lent), i) + SLOT_STATE
+    let until = std.perf.now_ns().saturating_add(ns)
+    loop {
+        if stop.with({ a => a.load(Ordering.SeqCst) }) != 0u32 { let _ = block_leave(lent, i); return .Stopped }
+        let now = std.perf.now_ns()
+        let is = std.rt.atomic_load_at<u32>(state, Ordering.SeqCst)
+        if is == WOKEN || now >= until { return if block_leave(lent, i) { .Woken } else { .Late } }
+        if is == ROUSED { let _ = std.rt.atomic_cas_at<u32>(state, ROUSED, WAITS, Ordering.SeqCst, Ordering.SeqCst); continue }
+        std.rt.park_u32_timeout(state, WAITS, std.num.min(until - now, 3_600_000_000_000u64))
+    }
+}
+
+/// Wait without stopping: the slot to ask with `block_woken` and to give up with `block_leave`, or how it ended at once.
+pub fn block_wait_async(lent: std.Vec<u8>, at: u64, width: u64, expected: u64) -> std.Result<u64, BlockWait> {
+    let i = block_enlist(lent, at, width, expected, WAITS_ASYNC)
+    if i < BLOCK_SLOTS { .Ok(i) } else { .Err(if i == BLOCK_SLOTS { .Changed } else { .Full }) }
+}
+pub fn block_woken(lent: std.Vec<u8>, i: u64) -> bool {
+    std.rt.atomic_load_at<u32>(slot_of(block_head(lent), i) + SLOT_STATE, Ordering.SeqCst) == WOKEN
+}
+
+/// Wake `n` of those that wait for `at`, first come first served. Gives how many, and whether one of them doesn't sleep and
+/// has to be told.
+pub fn block_notify(lent: std.Vec<u8>, at: u64, n: u64) -> (u64, bool) {
+    let head = block_head(lent)
+    let count = 0u64
+    let tell = false
+    block_lock(head)
+    while count < n {
+        let best = BLOCK_SLOTS
+        let turn = 0u32
+        for i in 0u64..BLOCK_SLOTS {
+            let s = slot_of(head, i)
+            if std.rt.atomic_load_at<u64>(s, Ordering.SeqCst) != at + 1u64 { continue }
+            if std.rt.atomic_load_at<u32>(s + SLOT_STATE, Ordering.SeqCst) == WOKEN { continue }
+            let t = std.rt.atomic_load_at<u32>(s + SLOT_TURN, Ordering.SeqCst)
+            if best == BLOCK_SLOTS || t.wrapping_sub(turn) > 0x7fffffffu32 { best = i; turn = t }
+        }
+        if best == BLOCK_SLOTS { break }
+        let state = slot_of(head, best) + SLOT_STATE
+        if std.rt.atomic_swap_at<u32>(state, WOKEN, Ordering.SeqCst) == WAITS_ASYNC { tell = true } else { std.rt.wake_all_u32(state) }
+        count += 1u64
+    }
+    block_unlock(head)
+    (count, tell)
+}
+
+/// Have every thread that waits in the block look at its `stop`.
+pub fn block_rouse(lent: std.Vec<u8>) {
+    let head = block_head(lent)
+    block_lock(head)
+    for i in 0u64..BLOCK_SLOTS {
+        let s = slot_of(head, i)
+        if std.rt.atomic_load_at<u64>(s, Ordering.SeqCst) == 0u64 { continue }
+        if std.rt.atomic_cas_at<u32>(s + SLOT_STATE, WAITS, ROUSED, Ordering.SeqCst, Ordering.SeqCst).1 { std.rt.wake_all_u32(s + SLOT_STATE) }
+    }
+    block_unlock(head)
+}

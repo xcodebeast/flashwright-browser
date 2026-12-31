@@ -28,6 +28,7 @@ pub fn Page.checkpoint_blocker(p: Page) -> str {
     if !h.scheduler.micro.is_empty() { return "pending microtasks" }
     if !h.platform.workers.is_empty() || !h.services.registrations.is_empty() { return "workers" }
     if !h.network.persistent.is_empty() { return "open connections" }
+    if !h.platform.blocks.is_empty() { return "shared memory" }
     if h.doc.nodes.len() > 100_000 { return "document too large" }
     if p.runtimes.len_linear() != 1 { return "no single heap" }
     let rt: view js.Runtime = p.runtimes[0]
@@ -37,9 +38,9 @@ pub fn Page.checkpoint_blocker(p: Page) -> str {
     ""
 }
 
-priv fn copy_document(move source: Host, move heap: js.Runtime, since: u64, move host: Host, move dummy: Host, mut p: Page, restore: bool) {
-    let original_heaps = Vec.new_linear<js.Runtime>()
-    let copies = Vec.new_linear<js.Runtime>()
+priv fn copy_document(move source: std.Kept<Host>, move heap: js.Runtime, since: u64, move host: std.Kept<Host>, move dummy: Host, mut p: Page, restore: bool) {
+    let original_heaps = Vec.new_linear<std.Kept<js.Runtime>>()
+    let copies = Vec.new_linear<std.Kept<js.Runtime>>()
     js.copy_checkpoint(move heap, move dummy, mut original_heaps, mut copies)
     host.tools.database_revision = source.tools.database_revision
     host.o = source.o.clone()
@@ -95,9 +96,9 @@ priv fn copy_document(move source: Host, move heap: js.Runtime, since: u64, move
         discard_frozen(Frozen { loader: "", since, host: move host, heaps: move copies })
     } else {
         frame_exchange(mut source, mut p.host)
-        source.close()
+        std.Kept.open(move source).close()
         frame_exchange(mut p.runtimes, mut original_heaps)
-        original_heaps.drain_with { move item => item.close() }
+        original_heaps.drain_with { move item => std.Kept.open(move item).close() }
         p.saved.push_linear(Frozen { loader: "", since, host: move host, heaps: move copies })
     }
 }
@@ -112,16 +113,17 @@ pub fn Page.save_checkpoint(mut p: Page) -> bool {
     let a = Host.offline() ?? return false
     let b = Host.offline() catch { _ => { a.close(); return false } }
     let dummy = Host.offline() catch { _ => { a.close(); b.close(); return false } }
-    let heaps = Vec.new_linear<js.Runtime>()
+    let heaps = Vec.new_linear<std.Kept<js.Runtime>>()
     frame_exchange(mut heaps, mut p.runtimes)
     let .Ok(rt) = move (try heaps.pop_linear()) else {
         dummy.close(); a.close(); b.close()
-        heaps.drain_with { move item => item.close() }
+        heaps.drain_with { move item => std.Kept.open(move item).close() }
         return false
     }
-    heaps.drain_with { move item => item.close() }
-    frame_exchange(mut dummy, mut p.host)
-    copy_document(move dummy, move rt, now(), move a, move b, mut p, false)
+    heaps.drain_with { move item => std.Kept.open(move item).close() }
+    let source = std.Kept.new(move dummy)
+    frame_exchange(mut source, mut p.host)
+    copy_document(move source, std.Kept.open(move rt), now(), std.Kept.new(move a), move b, mut p, false)
     true
 }
 
@@ -156,7 +158,7 @@ pub fn Page.restore_checkpoint(mut p: Page) -> bool {
     images.drain_with { move item => discard_frozen(move item) }
     let .Ok(rt) = move (try saved.heaps.pop_linear()) else { a.close(); b.close(); discard_frozen(move saved); return false }
     let Frozen { host: source, heaps: original, since: started, .. } = move saved
-    original.drain_with { move item => item.close() }
-    copy_document(move source, move rt, started, move a, move b, mut p, true)
+    original.drain_with { move item => std.Kept.open(move item).close() }
+    copy_document(move source, std.Kept.open(move rt), started, std.Kept.new(move a), move b, mut p, true)
     true
 }

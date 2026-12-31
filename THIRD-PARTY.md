@@ -11,8 +11,8 @@ The [MIT licence](LICENSE) covers our own code. What comes from others keeps its
 | Hyphenation dictionaries for English, German, Spanish, French, Italian, Portuguese and Danish, from the TeX patterns, as Chromium has them | `pkg/layout/hyphen_data.blood` | Permissive, each its own ([texts](packaging/hyphen-notices.md)) |
 | Public Suffix List | `pkg/net/suffixes.blood` | [Mozilla Public License 2.0](https://mozilla.org/MPL/2.0/); that file stays under it |
 | Blood's standard library and packages, and cryptography adapted from its TLS package | the compiled program, `pkg/webcrypto` | MIT, copyright 2026 Anomaly ([text](pkg/webcrypto/LICENSE)); [Blood's own third-party notices](packaging/blood-notices.md) |
-| FFmpeg 9.0.3 (decoders, demuxers and the WebM muxer; neither GPL nor non-free parts) | the compiled program | GNU LGPL 2.1 or later ([text](packaging/media-notices.md)) |
-| dav1d, Opus, libvpx, libsrtp, usrsctp | the compiled program | BSD ([texts](packaging/media-notices.md)) |
+| FFmpeg 9.0.3 (decoders, demuxers and the WebM and Matroska muxers; neither GPL nor non-free parts) | the compiled program | GNU LGPL 2.1 or later ([text](packaging/media-notices.md)) |
+| dav1d, Opus, libvpx, OpenH264, libsrtp, usrsctp | the compiled program | BSD ([texts](packaging/media-notices.md)) |
 | Mbed TLS | the compiled program | Apache License 2.0 ([text](packaging/media-notices.md)) |
 | libjuice, with the changes in `packaging/flashwright/media.sh` | the compiled program | Mozilla Public License 2.0 ([text](packaging/media-notices.md)) |
 | MinGW-w64 runtime | Windows executable | Public domain and ZPL-2.1 (notice below) |
