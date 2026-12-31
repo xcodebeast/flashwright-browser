@@ -61,6 +61,8 @@ pub struct VideoDecoder {
     priv told: bool = false
     /// Counts what makes earlier plans void.
     priv life: u32 = 0
+    /// It has failed, and the callback is about to hear so.
+    priv failing: bool = false
 }
 pub fn VideoDecoder.trace(d: VideoDecoder, mut m: Trace) { m.value(d.output); m.value(d.error) }
 
@@ -124,7 +126,7 @@ priv fn coder_wire(mut rt: js.Runtime, c: Handle) -> u32 {
 priv fn coder_stop(mut rt: js.Runtime, c: Handle, name: str, why: str) {
     coder_quiet(mut rt.host, c.ix)
     let queued = rt.host.slots.video_decoder.at[c.ix].queue
-    edit_coder(mut rt.host, c) { mut d => d.life += 1; d.work = 0; d.fresh = true; d.coming = []; d.queue = 0 }
+    edit_coder(mut rt.host, c) { mut d => d.life += 1; d.work = 0; d.fresh = true; d.coming = []; d.queue = 0; d.failing = false }
     let root = std.mem.take(mut rt.host.slots.video_decoder.at[c.ix].root)
     let flushes = std.mem.take(mut rt.host.slots.video_decoder.at[c.ix].flushes)
     for f in flushes {
@@ -170,10 +172,12 @@ priv fn coder_flush(mut rt: js.Runtime, c: Handle) -> js.Value fails { js.Throw 
     need_state(mut rt, c, "flush", true)?
     let p = rt.new_promise()
     let root = rt.root(p)
-    let wire = coder_wire(mut rt, c)
     let token = wire_token(mut rt.host)
     rt.host.slots.video_decoder.at[c.ix].flushes.push((token, root))
     rt.host.slots.video_decoder.at[c.ix].fresh = true
+    // The failure rejects it, and the C side could be faster.
+    if rt.host.slots.video_decoder.at[c.ix].failing { return p }
+    let wire = coder_wire(mut rt, c)
     let b = wire_begin(TO_CODER_FLUSH, wire)
     b.push_u32_le(token)
     coder_send(mut rt, c, move b)
@@ -199,6 +203,7 @@ priv fn coder_failed(mut rt: js.Runtime, c: Handle, name: str, why: str) {
 priv fn fail_later(mut rt: js.Runtime, c: Handle, name: str, why: str) {
     let me = slot_wrap(mut rt, IFACES[coder_class(rt, c)].store, c)
     let coder = rt.root(me)
+    rt.host.slots.video_decoder.at[c.ix].failing = true
     do_later(mut rt.host, .CoderFails { coder, life: rt.host.slots.video_decoder.at[c.ix].life, name: base.own(name), why: base.own(why) })
 }
 priv fn dequeue_later(mut rt: js.Runtime, c: Handle) {
