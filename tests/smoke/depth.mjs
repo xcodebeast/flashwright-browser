@@ -108,14 +108,15 @@ export async function depth(bin, check, { stack = 6144 } = {}) {
     const bad = got.filter(([, have, need]) => have !== need).map(([what, have]) => `${what}: ${String(have).slice(0, 300)}`);
     check(`depth: ${name}`, alive && got.length > 0 && !bad.length, bad.join('; ') + (alive ? '' : ` the process ended ${JSON.stringify(end)}`) + (bad.length || !alive ? ' ' + log.slice(-300) : ''));
   };
-  await Promise.all([
-    (async () => { const r = await once('eval', `${base}/deep`, '--script', EXPRESSION); let got = r.out.trim(); try { got = JSON.parse(got); } catch {} check('depth: command line', got === want, `${got.slice(0, 400)} exit ${r.code} ${r.sig ?? ''} ${r.err.slice(-300)}`); })(),
-    (async () => { const file = path.join(os.tmpdir(), `depth-${process.pid}.png`), r = await once('screenshot', `${base}/deep`, '-o', file); const size = fs.existsSync(file) ? fs.statSync(file).size : 0; fs.rmSync(file, { force: true }); check('depth: a picture', r.code === 0 && size > 0, `exit ${r.code} ${r.sig ?? ''} ${r.err.slice(-300)}`); })(),
-    mode('serve', ['serve', '--host', '127.0.0.1', '--allow-private-networks'], async (at) => {
+  // One after the other: a page has 5 s for a script, and side by side they take longer than that on a slow machine.
+  for (const work of [
+    async () => { const r = await once('eval', `${base}/deep`, '--script', EXPRESSION); let got = r.out.trim(); try { got = JSON.parse(got); } catch {} check('depth: command line', got === want, `${got.slice(0, 400)} exit ${r.code} ${r.sig ?? ''} ${r.err.slice(-300)}`); },
+    async () => { const file = path.join(os.tmpdir(), `depth-${process.pid}.png`), r = await once('screenshot', `${base}/deep`, '-o', file); const size = fs.existsSync(file) ? fs.statSync(file).size : 0; fs.rmSync(file, { force: true }); check('depth: a picture', r.code === 0 && size > 0, `exit ${r.code} ${r.sig ?? ''} ${r.err.slice(-300)}`); },
+    () => mode('serve', ['serve', '--host', '127.0.0.1', '--allow-private-networks'], async (at) => {
       const ask = async (url, script) => { const r = await json(`${at}/v1/evaluate`, { url, script, json: true }); return r.data ?? JSON.stringify(r); };
       return [['deep page', await ask(`${base}/deep`, EXPRESSION), want], ["a caller's script", await ask(`${base}/next`, OWN), 'RangeErrortrue'], ['the next page', await ask(`${base}/next`, 'document.title'), 'next']];
     }),
-    mode('serve --cdp', ['serve', '--cdp', '--host', '127.0.0.1'], async (at) => {
+    () => mode('serve --cdp', ['serve', '--cdp', '--host', '127.0.0.1'], async (at) => {
       const { webSocketDebuggerUrl } = await json(`${at}/json/version`), ws = new WebSocket(webSocketDebuggerUrl); await new Promise((ok, no) => { ws.onopen = ok; ws.onerror = () => no(Error('no connection')); });
       let id = 0; const wait = new Map(); ws.onmessage = (m) => {
         let d; try { d = JSON.parse(m.data); } catch { return; }
@@ -132,12 +133,12 @@ export async function depth(bin, check, { stack = 6144 } = {}) {
       const blank = await ask(await open('about:blank'), OWN), a = await open(`${base}/deep`); await ready(a, 'deep done'); const first = await ask(a, EXPRESSION), own = await ask(a, OWN), b = await open(`${base}/next`), next = await ready(b, 'next'); ws.close();
       return [['an empty page', blank, 'RangeErrortrue'], ['deep page', first, want], ["a client's script", own, 'RangeErrortrue'], ['the next page', next, 'next']];
     }),
-    mode('serve --webdriver', ['serve', '--webdriver', '--host', '127.0.0.1'], async (at) => {
+    () => mode('serve --webdriver', ['serve', '--webdriver', '--host', '127.0.0.1'], async (at) => {
       const s = `${at}/session/${(await json(`${at}/session`, { capabilities: {} })).value.sessionId}`, ask = async (script) => { const r = await json(`${s}/execute/sync`, { script: `return ${script}`, args: [] }); return typeof r.value === 'string' ? r.value : JSON.stringify(r); };
       await json(`${s}/url`, { url: `${base}/deep` }); const first = await ask(EXPRESSION), own = await ask(OWN); await json(`${s}/url`, { url: `${base}/next` });
       return [['deep page', first, want], ["a client's script", own, 'RangeErrortrue'], ['the next page', await ask('document.title'), 'next']];
     }),
-  ]);
+  ]) await work();
   server.close(); server.closeAllConnections?.();
 }
 
