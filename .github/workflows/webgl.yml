@@ -1,8 +1,8 @@
 name: WebGL renderer
-# The C side of WebGL makes machine code of its own: check it on each kind of processor the program is built for.
+# The C side of WebGL and of loops in scripts makes machine code of its own: check it on each kind of processor the program is built for.
 on:
   push:
-    paths: [pkg/webgl/c/**, tests/webgl/native/**, .github/workflows/webgl.yml]
+    paths: [pkg/webgl/c/**, packaging/windows/build-x64.sh, tests/webgl/native/**, pkg/loops/c/**, tests/loops/native/**, .github/workflows/webgl.yml]
 
 permissions:
   contents: read
@@ -16,11 +16,50 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - run: tests/loops/native/run.sh
       - run: tests/webgl/native/run.sh
+  # Compiled as build-x64.sh does it for the program.
+  windows-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld mingw-w64 >/dev/null
+          sudo update-alternatives --set x86_64-w64-mingw32-gcc /usr/bin/x86_64-w64-mingw32-gcc-posix
+          mkdir out
+          build() { clang --target=x86_64-w64-windows-gnu -fuse-ld=lld -static -std=gnu11 -O2 -D_GNU_SOURCE -Wall -Wno-unused -DMOST_TURNS=65536u -o out/$1.exe "${@:2}" -L"$(dirname "$(x86_64-w64-mingw32-gcc -print-libgcc-file-name)")" -lwinpthread; }
+          L=pkg/loops/c W=pkg/webgl/c T=tests/webgl/native
+          build loops tests/loops/native/loops.c $L/*.c -I$L
+          build jit $T/jit.c $W/{jit,math,sample}.c $L/code.c -I$W
+          build draw $T/draw.c $W/*.c $L/code.c -I$W
+          build sample $T/sample.c $W/sample.c -I$W
+      - uses: actions/upload-artifact@v7
+        with:
+          name: native-tests-windows
+          path: out/
+          retention-days: 1
+  windows:
+    needs: windows-build
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: native-tests-windows
+      - shell: bash
+        run: |
+          ./loops.exe 300000 0 | tail -20
+          ./jit.exe 20000 0 | tail -20
+          ./draw.exe 200 1 | tail -20
+          ./sample.exe 3000 | tail -20

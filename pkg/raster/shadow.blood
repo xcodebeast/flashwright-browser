@@ -50,62 +50,12 @@ priv fn corners(p: Path) -> Option<(base.Rect, Radii)> {
     .Some((r, rs))
 }
 
-/// Integrate only the part of one corner that can reach this scanline.
-/// Each thin horizontal slice removes an interval from the square corner.
-/// Split at source pixel boundaries for small sigmas.
-priv fn wedge(k: Kernel, mut row: [f32], origin: i32, y: i32, x0: f32, y0: f32, sx: f32, sy: f32, rad: base.Size, stride: i32) {
-    let w = rad.w * sx
-    let h = rad.h * sy
-    if w == 0.0 || h == 0.0 { return }
-    let reach = k.r.to_f32()
-    let fy = y.to_f32()
-    let lo = max32(fy - reach, min32(y0, y0 + h))
-    let hi = min32(fy + reach + 1.0, max32(y0, y0 + h))
-    if hi <= lo { return }
-    let end = origin + row.len().to_i32()
-    let a = imax(origin, to_px(min32(x0, x0 + w).floor()) - k.r)
-    let b = imin(end, to_px(max32(x0, x0 + w).ceil()) + k.r)
-    if a >= b { return }
-    let step = max32(0.25, (hi - lo) / 32.0)
-    let sparse: Vec<f32> = if stride > 1 { Vec.filled(((b - a - 1) / stride + 2).to_u64(), 0.0) } else { [] }
-    let from = lo
-    for _ in 0..34 {
-        if from >= hi { break }
-        let to = min32(hi, from + step)
-        let weight = 255.0 * (k.cdf(to - fy) - k.cdf(from - fy))
-        let v = 1.0 - ((from + to) * 0.5 - y0) / h
-        let edge = x0 + w * (1.0 - max32(0.0, 1.0 - v * v).sqrt())
-        let l = min32(edge, x0)
-        let r = max32(edge, x0)
-        if stride > 1 {
-            for i in 0..sparse.len() {
-                let x = (a + i.to_i32() * stride).to_f32()
-                sparse[i] += weight * (k.cdf(r - x) - k.cdf(l - x))
-            }
-        } else {
-            for i in 0..(b - a).to_u32() {
-                let x = a + i.to_i32()
-                row[(x - origin).to_u64()] -= weight * (k.cdf(r - x.to_f32()) - k.cdf(l - x.to_f32()))
-            }
-        }
-        from = to
-    }
-    if stride > 1 {
-        for i in 0..(b - a).to_u64() {
-            let at = i / stride.to_u64()
-            let part = (i % stride.to_u64()).to_f32() / stride.to_f32()
-            row[(a - origin).to_u64() + i] -= sparse[at] + (sparse[at + 1] - sparse[at]) * part
-        }
-    }
-}
-
-/// A wide kernel changes slowly along a row, so corners take every few columns and join them with lines.
+/// How many rows and columns apart corners are worked out, joined by lines: a wide kernel changes slowly.
 /// An eighth of a sigma (the kernel reaches three) stays within a quarter of a level. Narrow ones take each column.
 priv fn corner_stride(k: Kernel) -> i32 { imax(1, k.r / 24) }
 
-/// What a pixel that a rounded corner reaches counts for in `Canvas.work` when every column is taken:
-/// up to 34 slices, some 40 ns. Joining sparse columns still costs a quarter of that.
-priv const CORNER_WORK: u64 = 40
+/// What a pixel that a rounded corner reaches counts for in `Canvas.work`.
+priv const CORNER_WORK: u64 = 4
 
 /// The pixels of the window that the blur of one corner reaches.
 priv fn corner_area(k: Kernel, wx0: i32, wy0: i32, wx1: i32, wy1: i32, x0: f32, y0: f32, dx: f32, dy: f32) -> u64 {
@@ -115,45 +65,149 @@ priv fn corner_area(k: Kernel, wx0: i32, wy0: i32, wx1: i32, wy1: i32, x0: f32, 
     if x <= 0 || y <= 0 { 0 } else { x.to_u64() * y.to_u64() }
 }
 
-/// Flashwright: what a rounded corner takes from the blur of a square one, for every pixel around it. The top left corner is
-/// at the start of a pixel; the others are its mirror images, and boxes that look alike share it.
-struct CornerPatch { sigma: f32, w: f32, h: f32, r: i32, cols: i32, rows: i32, v: Vec<f32> }
+/// Flashwright: what a rounded corner takes from the blur of a square one, for every pixel around it. It's the top left corner, `fx` and
+/// `fy` into a pixel; the others are its mirror images, and boxes that look alike share it.
+struct CornerPatch { sigma: f32, w: f32, h: f32, fx: f32, fy: f32, r: i32, cols: i32, rows: i32, v: Vec<f32> }
 
-/// The one for this corner, made if need be. `NONE_MADE` where a corner has no curve, `NOT_WHOLE` when it can't be shared.
+/// Stands for the patch of a corner without a curve.
 priv const NONE_MADE: u32 = 0xFFFF_FFFF
-priv const NOT_WHOLE: u32 = 0xFFFF_FFFE
+priv const PATCHES: u64 = 64
+priv const PATCH_PIXELS: u64 = 4194304
 
-priv fn Canvas.corner_patch(mut c: Canvas, k: Kernel, sigma: f32, w: f32, h: f32) -> u32 {
-    if w == 0.0 || h == 0.0 { return NONE_MADE }
+/// The one for this corner, made if need be.
+priv fn Canvas.corner_patch(mut c: Canvas, k: Kernel, sigma: f32, w: f32, h: f32, fx: f32, fy: f32) -> u32 {
+    if !(w > 0.0 && h > 0.0) { return NONE_MADE }
     for i in 0..c.corners.len() {
         let p: view CornerPatch = c.corners[i]
-        if p.sigma == sigma && p.w == w && p.h == h { return i.to_u32() }
+        if p.sigma == sigma && p.w == w && p.h == h && p.fx == fx && p.fy == fy { return i.to_u32() }
     }
-    if c.corners.len() >= 32 || w > 4096.0 || h > 4096.0 { return NOT_WHOLE }
-    let cols = to_px(w.ceil()) + 2 * k.r
-    let rows = to_px(h.ceil()) + 2 * k.r
-    if cols.to_u64() * rows.to_u64() > 65536 { return NOT_WHOLE }
-    let p = CornerPatch { sigma, w, h, r: k.r, cols, rows, v: Vec.with_capacity(cols.to_u64() * rows.to_u64()) }
-    let row: Vec<f32> = Vec.filled(cols.to_u64(), 0.0)
-    for y in 0..rows {
-        for i in 0..row.len() { row[i] = 0.0 }
-        wedge(k, mut row, 0 - k.r, y - k.r, 0.0, 0.0, 1.0, 1.0, base.Size { w, h }, corner_stride(k))
-        for x in row { p.v.push(x) }
-    }
-    c.corners.push(move p)
+    c.corners.push(corner_of(k, sigma, w, h, fx, fy, corner_stride(k)))
     c.corners.len().to_u32() - 1
 }
 
-/// Takes row `y` of the corner at `x0`, `y0` off `row`, which starts at `origin`. `right`, `low`: it's on that side of the box.
-priv fn CornerPatch.take(p: CornerPatch, mut row: [f32], origin: i32, y: i32, x0: i32, y0: i32, right: bool, low: bool) {
-    let j = (if low { y0 - 1 - y } else { y - y0 }) + p.r
-    if j < 0 || j >= p.rows { return }
-    let at = (j * p.cols).to_i64()
-    let first = (if right { x0 + p.r - p.cols } else { x0 - p.r }) - origin
-    for i in imax(first, 0)..imin(first + p.cols, row.len().to_i32()) {
-        let k = if right { p.cols - 1 - (i - first) } else { i - first }
-        row[i.to_u64()] += p.v[(at + k.to_i64()).to_u64()]
+/// Cuts the corner in thin horizontal slices. What a slice takes is a product of how far a row and a column are from it, so each
+/// slice needs its columns only once. A wide kernel changes slowly: every few rows and columns are enough, joined by lines.
+priv fn corner_of(k: Kernel, sigma: f32, w: f32, h: f32, fx: f32, fy: f32, step: i32) -> CornerPatch {
+    let cols = to_px((w + fx).ceil()) + 2 * k.r
+    let rows = to_px((h + fy).ceil()) + 2 * k.r
+    let n = ((cols - 1) / step + 2).to_u64()
+    let m = ((rows - 1) / step + 2).to_u64()
+    let wide = (n + 7) / 8 * 8
+    let slices = std.num.max(1u64, std.num.min(32u64, (h * 4.0).ceil().to_u64()))
+    let across: Vec<f32> = Vec.filled(wide * slices, 0.0)
+    let before: Vec<f32> = []
+    for i in 0..n { before.push(k.cdf(fx - (i.to_i32() * step - k.r).to_f32())) }
+    for s in 0..slices {
+        let t = 1.0 - (s.to_f32() + 0.5) / slices.to_f32()
+        let edge = fx + w * (1.0 - max32(0.0, 1.0 - t * t).sqrt())
+        for i in 0..n {
+            let x = (i.to_i32() * step - k.r).to_f32()
+            across[s * wide + i] = k.cdf(edge - x) - before[i]
+        }
     }
+    let some: Vec<f32> = Vec.filled(wide * m, 0.0)
+    for j in 0..m {
+        let y = (j.to_i32() * step - k.r).to_f32()
+        let above = k.cdf(fy - y)
+        for s in 0..slices {
+            let below = k.cdf(fy + h * (s + 1).to_f32() / slices.to_f32() - y)
+            let weight = 255.0 * (below - above)
+            above = below
+            if weight != 0.0 { add_scaled(mut some[j * wide..j * wide + wide], across[s * wide..s * wide + wide], weight) }
+        }
+    }
+    let p = CornerPatch { sigma, w, h, fx, fy, r: k.r, cols, rows, v: Vec.filled(cols.to_u64() * rows.to_u64(), 0.0) }
+    let line: Vec<f32> = Vec.filled(wide, 0.0)
+    let parts: Vec<f32> = []
+    for i in 0..step { parts.push(i.to_f32() / step.to_f32()) }
+    for y in 0..rows {
+        let j = (y / step).to_u64() * wide
+        let part = parts[(y % step).to_u64()]
+        for i in 0..n { line[i] = some[j + i] + (some[j + wide + i] - some[j + i]) * part }
+        let at = y.to_u64() * cols.to_u64()
+        let x: u64 = 0
+        let end = cols.to_u64()
+        for i in 0..n - 1 {
+            let (a, d) = (line[i], line[i + 1] - line[i])
+            for part in parts { if x < end { p.v[at + x] = a + d * part; x += 1 } }
+        }
+    }
+    p
+}
+
+/// `to += from * k`. Both hold whole eights.
+@inline
+priv fn add_scaled(mut to: [f32], from: [f32], k: f32) {
+    let i: u64 = 0
+    let by = splat8(k)
+    while i + 8 <= to.len() {
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(to, i) + std.simd.f32x8.load_slice(from, i) * by, mut to, i)
+        i += 8
+    }
+}
+
+/// Takes row `y` of the corner off `row`, which starts at `origin`. The corner's own pixel starts at `x0`, `y0`, or ends there when
+/// it's on the `right` or `low` side. `sx` and `sy` move it further into that pixel.
+priv fn CornerPatch.take(p: CornerPatch, mut row: [f32], mut line: Vec<f32>, origin: i32, y: i32, x0: i32, y0: i32, sx: f32, sy: f32, right: bool, low: bool) {
+    let j = (if low { y0 - 1 - y } else { y - y0 }) + p.r
+    if j < 0 || j > p.rows || j == p.rows && sy == 0.0 { return }
+    let n = p.cols.to_u64()
+    line.clear()
+    for _ in 0..n / 8 + 2 { for _ in 0..8 { line.push(0.0) } }
+    // The first eight stay clear: they come before the corner's first pixel.
+    if j < p.rows { add_scaled(mut line[1..n / 8 * 8 + 1], p.v[(j.to_u64() * n)..(j.to_u64() * n + n / 8 * 8)], 1.0 - sy) }
+    if j < p.rows { for i in n / 8 * 8..n { line[i + 1] += p.v[j.to_u64() * n + i] * (1.0 - sy) } }
+    if j > 0 && sy > 0.0 {
+        let at = (j - 1).to_u64() * n
+        add_scaled(mut line[1..n / 8 * 8 + 1], p.v[at..at + n / 8 * 8], sy)
+        for i in n / 8 * 8..n { line[i + 1] += p.v[at + i] * sy }
+    }
+    // `line[i + 1]` is the corner's pixel `i`, and there's one more when it's moved.
+    let first = (if right { x0 + p.r - p.cols - 1 } else { x0 - p.r }) - origin
+    let from = imax(first, 0)
+    let to = imin(first + p.cols + 1, row.len().to_i32())
+    let i = from
+    let (near, far) = (splat8(1.0 - sx), splat8(sx))
+    while i + 8 <= to {
+        let at = i.to_u64()
+        let v = if right {
+            let k = (p.cols - (i - first) - 7).to_u64()
+            turned(std.simd.f32x8.load_slice(line, k + 1) * near + std.simd.f32x8.load_slice(line, k) * far)
+        } else {
+            let k = (i - first).to_u64()
+            std.simd.f32x8.load_slice(line, k + 1) * near + std.simd.f32x8.load_slice(line, k) * far
+        }
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(row, at) - v, mut row, at)
+        i += 8
+    }
+    while i < to {
+        let k = (if right { p.cols - (i - first) } else { i - first }).to_u64()
+        row[i.to_u64()] -= line[k + 1] * (1.0 - sx) + line[k] * sx
+        i += 1
+    }
+}
+
+@inline
+priv fn turned(v: simd<f32, 8>) -> simd<f32, 8> {
+    let a = std.simd.f32x8.to_array(v)
+    std.simd.f32x8.from_array([a[7], a[6], a[5], a[4], a[3], a[2], a[1], a[0]])
+}
+
+priv const FIRST_BYTES: [u8; 32] = [0, 4, 8, 12, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 4, 8, 12, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255]
+
+/// 0 to 255 in floats to bytes, for as many as there are in `to`. `from` has room to read whole eights.
+priv fn bytes_of(mut to: [u8], from: [f32]) {
+    let i: u64 = 0
+    let t: [u8; 32] = [0; 32]
+    while i + 8 <= to.len() {
+        let v = std.simd.f32x8.load_slice(from, i)
+        std.simd.u32x8.store(f32_byte(vmax(v, splat8(0.0))), mut t, 0)
+        std.simd.u8x32.store(std.simd.u8x32.swizzle(std.simd.u8x32.load(t, 0), std.simd.u8x32.from_array(FIRST_BYTES)), mut t, 0)
+        std.bytes.store_u32_le_slice(mut to, i, std.bytes.load_u32_le(t, 0))
+        std.bytes.store_u32_le_slice(mut to, i + 4, std.bytes.load_u32_le(t, 16))
+        i += 8
+    }
+    while i < to.len() { to[i] = (from[i] + 0.5).to_u8(); i += 1 }
 }
 
 priv fn box_shadow(mut c: Canvas, shape: Path, sigma: f32, color: base.Color) -> bool {
@@ -174,12 +228,11 @@ priv fn box_shadow(mut c: Canvas, shape: Path, sigma: f32, color: base.Color) ->
     if x0 >= x1 || y0 >= y1 || !c.afford((x1 - x0).to_u32(), (y1 - y0).to_u32(), 2) { return true }
     let a = m.apply(r.x, r.y)
     let z = m.apply(r.right(), r.bottom())
-    let stride = corner_stride(k)
     let area = corner_area(k, x0, y0, x1, y1, a.x, a.y, rs.tl.w * m.a, rs.tl.h * m.d)
         + corner_area(k, x0, y0, x1, y1, z.x, a.y, -rs.tr.w * m.a, rs.tr.h * m.d)
         + corner_area(k, x0, y0, x1, y1, a.x, z.y, rs.bl.w * m.a, -rs.bl.h * m.d)
         + corner_area(k, x0, y0, x1, y1, z.x, z.y, -rs.br.w * m.a, -rs.br.h * m.d)
-    c.work += area * std.num.max(CORNER_WORK / stride.to_u64(), CORNER_WORK / 4)
+    c.work += area * CORNER_WORK
     if c.work > c.most { return true }
     let n = (x1 - x0).to_u64()
     let cols: Vec<f32> = Vec.with_capacity(n)
@@ -187,12 +240,26 @@ priv fn box_shadow(mut c: Canvas, shape: Path, sigma: f32, color: base.Color) ->
         let x = (x0 + i.to_i32()).to_f32()
         cols.push(255.0 * (k.cdf(b.x1 - x) - k.cdf(b.x0 - x)))
     }
-    let row: Vec<f32> = Vec.filled(n, 0.0)
-    let shared = [NOT_WHOLE; 4]
-    let whole = is_whole(a.x) && is_whole(a.y) && is_whole(z.x) && is_whole(z.y) && m.a > 0.0 && m.d > 0.0
+    let row: Vec<f32> = Vec.filled(n + 8, 0.0)
+    for _ in 0..8 { cols.push(0.0) }
+    // Each corner, and the edge of the pixel it's in that is outside the box.
     let sizes = [rs.tl, rs.tr, rs.bl, rs.br]
-    if whole { for i in 0u64..4 { shared[i] = c.corner_patch(k, sigma, sizes[i].w * m.a, sizes[i].h * m.d) } }
-    let at = [to_px((a.x + 0.5).floor()), to_px((a.y + 0.5).floor()), to_px((z.x + 0.5).floor()), to_px((z.y + 0.5).floor())]
+    let at = [to_px(b.x0.floor()), to_px(b.y0.floor()), to_px(b.x1.ceil()), to_px(b.y1.ceil())]
+    let (fx0, fy0, fx1, fy1) = (b.x0 - b.x0.floor(), b.y0 - b.y0.floor(), b.x1.ceil() - b.x1, b.y1.ceil() - b.y1)
+    // A wide blur moves by a part of a pixel like anything smooth, so all four corners and every place can share one.
+    let smooth = sigma >= 8.0
+    let shared = [NONE_MADE; 4]
+    let kept: u64 = 0
+    for p in c.corners { kept += p.v.len() }
+    if c.corners.len() + 4 > PATCHES || kept > PATCH_PIXELS { c.corners.clear() }
+    for i in 0u64..4 {
+        // A negative scale turns the box over.
+        let right = (i % 2 == 1) != (m.a < 0.0)
+        let low = (i > 1) != (m.d < 0.0)
+        let j = (if low { 2u64 } else { 0u64 }) + (if right { 1u64 } else { 0u64 })
+        shared[j] = c.corner_patch(k, sigma, sizes[i].w * m.a.abs(), sizes[i].h * m.d.abs(), if smooth { 0.0 } else if right { fx1 } else { fx0 }, if smooth { 0.0 } else if low { fy1 } else { fy0 })
+    }
+    let line: Vec<f32> = []
     let ink = Ink { sh: Shader { kind: .Solid, solid: premul(color) }, tex: Texture {}, alpha: 255, blend: .SrcOver }
     let none = no_image()
     c.touch(x0, y0, x1, y1)
@@ -202,17 +269,14 @@ priv fn box_shadow(mut c: Canvas, shape: Path, sigma: f32, color: base.Color) ->
         let y = y0 + j.to_i32()
         let v = k.cdf(b.y1 - y.to_f32()) - k.cdf(b.y0 - y.to_f32())
         if v < 0.001 { continue }
-        for i in 0..n { row[i] = cols[i] * v }
+        let i: u64 = 0
+        while i < n { std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(cols, i) * splat8(v), mut row, i); i += 8 }
         for i in 0u64..4 {
             let (right, low) = (i % 2 == 1, i > 1)
             if shared[i] == NONE_MADE { continue }
-            if shared[i] != NOT_WHOLE {
-                c.corners[shared[i]].take(mut row, x0, y, if right { at[2] } else { at[0] }, if low { at[3] } else { at[1] }, right, low)
-                continue
-            }
-            wedge(k, mut row, x0, y, if right { z.x } else { a.x }, if low { z.y } else { a.y }, if right { -m.a } else { m.a }, if low { -m.d } else { m.d }, sizes[i], stride)
+            c.corners[shared[i]].take(mut row[0..n], mut line, x0, y, if right { at[2] } else { at[0] }, if low { at[3] } else { at[1] }, if !smooth { 0.0 } else if right { fx1 } else { fx0 }, if !smooth { 0.0 } else if low { fy1 } else { fy0 }, right, low)
         }
-        for i in 0..n { c.scan.cov[i] = (row[i] + 0.5).to_u8() }
+        bytes_of(mut c.scan.cov[0..n], row)
         c.scan.runs.clear()
         c.scan.runs.push(Run { x0: 0, x1: n.to_u32(), v: FROM_COV })
         clip_runs(mut c.scan, c.clip, c.masks, y)

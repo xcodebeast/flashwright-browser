@@ -1,0 +1,155 @@
+/// Flashwright: images that are only moved or scaled, whole rows at a time. Where in the image each column falls is worked out once for all
+/// rows, a row that falls where the last one did is used again, and pixels at their own size go straight to the target.
+namespace raster
+
+/// What the rows share.
+priv struct Upright {
+    /// For each column where its first pixel is, in bytes, and how many sixteenths of its neighbour to mix in.
+    spots: Vec<u32> = []
+    parts: Vec<u32> = []
+    /// Two rows of the image mixed: per pixel 16 bits each for red, blue, green and alpha.
+    mixed: Vec<u8> = []
+    /// Pixels to scale before they are drawn.
+    rest: Vec<u8> = []
+}
+
+priv const APART: [u8; 32] = [0, 255, 2, 255, 1, 255, 3, 255, 4, 255, 6, 255, 5, 255, 7, 255, 0, 255, 2, 255, 1, 255, 3, 255, 4, 255, 6, 255, 5, 255, 7, 255]
+priv const PAIR: u32 = 0x00ff_00ff
+
+@inline(always)
+priv fn spread(p: u32) -> u64 { (p & PAIR).to_u64() | (((p >> 8) & PAIR).to_u64() << 32) }
+
+/// Four pixels of `b` from `at` on.
+@inline(always)
+priv fn apart4(b: [u8], at: u64) -> simd<u16, 16> {
+    let (p, q) = (std.bytes.load_u64_le(b, at), std.bytes.load_u64_le(b, at + 8))
+    let (a, c, d, e) = (p.to_u32(), (p >> 32).to_u32(), q.to_u32(), (q >> 32).to_u32())
+    let t: [u8; 32] = [0; 32]
+    std.simd.u32x8.store(std.simd.u32x8.from_array([a, c, a, c, d, e, d, e]), mut t, 0)
+    u8_u16(std.simd.u8x32.swizzle(std.simd.u8x32.load(t, 0), std.simd.u8x32.from_array(APART)))
+}
+
+/// `n` pixels between two rows of the image, `w` sixteenths of the way to the second.
+@overflow(wrap)
+priv fn mix_two(b: [u8], top: u64, low: u64, n: u64, w: u32, mut out: [u8]) {
+    let (k, l) = (std.simd.u16x16.splat((16 - w).to_u16()), std.simd.u16x16.splat(w.to_u16()))
+    let i: u64 = 0
+    while i + 4 <= n {
+        let v = apart4(b, top + i * 4) * k
+        std.simd.u16x16.store(if w == 0 { v } else { v + apart4(b, low + i * 4) * l }, mut out, i * 8)
+        i += 4
+    }
+    while i < n {
+        let v = spread(std.bytes.load_u32_le(b, top + i * 4)) * (16 - w).to_u64() + spread(std.bytes.load_u32_le(b, low + i * 4)) * w.to_u64()
+        std.bytes.store_u64_le_slice(mut out, i * 8, v)
+        i += 1
+    }
+}
+
+@overflow(wrap)
+priv fn mix_across(mixed: [u8], spots: [u32], parts: [u32], n: u64, mut out: [u8]) {
+    for j in 0..n {
+        let at = spots[j].to_u64()
+        let k = parts[j].to_u64()
+        let v = std.bytes.load_u64_le(mixed, at) * (16 - k) + std.bytes.load_u64_le(mixed, at + 8) * k
+        std.bytes.store_u32_le_slice(mut out, j * 4, ((v >> 8).to_u32() & PAIR) | ((v >> 32).to_u32() & 0xff00_ff00))
+    }
+}
+
+/// Draws one row of an image, which `src` holds for the whole window, where the scan's runs are.
+priv fn lay_row(mut bm: Bitmap, ox: i32, oy: i32, s: Scan, y: i32, ink: Ink, src: [u8], mut rest: Vec<u8>) {
+    for r in s.runs {
+        let (from, to) = (r.x0.to_u64() * 4, r.x1.to_u64() * 4)
+        let d = row_of(mut bm, ox, oy, s.x + r.x0.to_i32(), s.x + r.x1.to_i32(), y)
+        let over = ink.blend is .SrcOver
+        if ink.alpha == 255 && (r.v == 255 || !over) {
+            if over { over_row(mut d, src[from..to]) } else { blend_row(mut d, src[from..to], src[0..0], r.v, ink.blend) }
+            continue
+        }
+        let n = to - from
+        if rest.len() < n { rest = Vec.filled(n, 0) }
+        let _ = std.slice.copy_from(mut rest[0..n], src[from..to])
+        scale_row(mut rest[0..n], ink.alpha)
+        if over {
+            scale_row(mut rest[0..n], r.v)
+            over_row(mut d, rest[0..n])
+        } else { blend_row(mut d, rest[0..n], src[0..0], r.v, ink.blend) }
+    }
+}
+
+/// Where `u` falls between pixels `lo` and `hi`: the first of the two, and sixteenths of the way to the second.
+@inline(always)
+priv fn linear_spot(u: f32, lo: i32, hi: i32) -> (i32, u32) {
+    let f = (u - 0.5).floor()
+    let i = to_px(f)
+    if i < lo { (lo, 0) } else if i >= hi - 1 { (hi - 1, 0) } else { (i, ((u - 0.5 - f) * 16.0).to_u32()) }
+}
+
+/// Paints the box `b`, which the scan's window is around. False when it isn't that simple.
+fn Canvas.lay_upright(mut c: Canvas, b: Box, ink: Ink, img: Bitmap) -> bool {
+    let (t, m) = (ink.tex, ink.sh.inv)
+    if !(ink.sh.kind is .Image) || !c.half.is_empty() || c.clip.mask != NO_MASK || c.clip.soft || ink.fraction != 0 || !t.clamp || t.q is .Cubic
+        || m.b != 0.0 || m.c != 0.0 || !(m.a > 0.0 && m.a < 8.0 && m.d > 0.0) || t.step_x > 0.0 || t.step_y > 0.0 { return false }
+    if t.x0 < 0 || t.y0 < 0 || t.x1 <= t.x0 || t.y1 <= t.y0 || t.x1 > img.w.to_i32() || t.y1 > img.h.to_i32() { return false }
+    let (w, h) = (c.scan.w.to_u64(), c.scan.h.to_u64())
+    let u0 = m.a * (c.scan.x.to_f32() + 0.5) + m.e
+    let v0 = m.d * (c.scan.y.to_f32() + 0.5) + m.f
+    let far: f32 = 1000000.0
+    if !(u0.abs() < far && v0.abs() < far && u0 + m.a * w.to_f32() < far && v0 + m.d * h.to_f32() < far) { return false }
+    let (px, py) = (to_px(u0 - 0.5), to_px(v0 - 0.5))
+    let same = m.a == 1.0 && m.d == 1.0 && px.to_f32() == u0 - 0.5 && py.to_f32() == v0 - 0.5
+        && px >= t.x0 && py >= t.y0 && px + w.to_i32() <= t.x1 && py + h.to_i32() <= t.y1
+    let near = t.q is .Nearest
+    if !same && !near && !(t.q is .Linear) { return false }
+    let stride = img.w.to_u64() * 4
+    let first: i32 = 0
+    let across: u64 = 0
+    if !same {
+        if c.up.spots.len() < w { c.up.spots = Vec.filled(w, 0); c.up.parts = Vec.filled(w, 0) }
+        for j in 0..w {
+            let u = u0 + j.to_f32() * m.a
+            if near {
+                c.up.spots[j] = imax(t.x0, imin(t.x1 - 1, nearest(u))).to_u32() * 4
+                continue
+            }
+            let (i, k) = linear_spot(u, t.x0, t.x1)
+            if j == 0 { first = i }
+            c.up.spots[j] = (i - first).to_u32() * 8
+            c.up.parts[j] = k
+            across = (i - first).to_u32().to_u64() + 2
+        }
+        if c.up.mixed.len() < across * 8 { c.up.mixed = Vec.filled(across * 8, 0) }
+        across = std.num.min(across, (t.x1 - first).to_u32().to_u64())
+    }
+    let last: (i32, u32) = (-1, 0)
+    let whole = false
+    for row in 0..h {
+        let y = c.scan.y + row.to_i32()
+        let inside = y.to_f32() >= b.y0 && y.to_f32() + 1.0 <= b.y1
+        if !whole || !inside {
+            c.scan.runs.clear()
+            rect_runs(mut c.scan.runs, b.x0, b.y0, b.x1, b.y1, c.scan.x, c.scan.w, y)
+        }
+        whole = inside
+        if same {
+            let at = (py.to_u32().to_u64() + row) * stride + px.to_u32().to_u64() * 4
+            lay_row(mut c.bm, c.ox, c.oy, c.scan, y, ink, img.px[at..at + w * 4], mut c.up.rest)
+            continue
+        }
+        let v = v0 + row.to_f32() * m.d
+        let spot = if near { (imax(t.y0, imin(t.y1 - 1, nearest(v))), 0u32) } else { linear_spot(v, t.y0, t.y1) }
+        if spot != last {
+            last = spot
+            let at = spot.0.to_u32().to_u64() * stride
+            if near {
+                for j in 0..w { std.bytes.store_u32_le_slice(mut c.line, j * 4, std.bytes.load_u32_le(img.px, at + c.up.spots[j].to_u64())) }
+            } else {
+                let from = at + first.to_u32().to_u64() * 4
+                mix_two(img.px, from, if spot.1 == 0 { from } else { from + stride }, across, spot.1, mut c.up.mixed)
+                mix_across(c.up.mixed, c.up.spots, c.up.parts, w, mut c.line)
+            }
+        }
+        lay_row(mut c.bm, c.ox, c.oy, c.scan, y, ink, c.line[0..w * 4], mut c.up.rest)
+    }
+    true
+}

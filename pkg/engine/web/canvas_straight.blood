@@ -1,0 +1,114 @@
+/// Flashwright: pictures as they were before their colours were multiplied by alpha, which WebGL and `premultiplyAlpha: "none"` ask for.
+namespace web
+
+/// The bytes of an `ImageData` as the page wrote them, if they are bytes in sRGB.
+priv fn cv_written(rt: js.Runtime, value: js.Value) -> Option<Vec<u8>> {
+    let r = unwrap(rt,value)
+    if r.cls != CLS_IMAGE_DATA { return .None }
+    let id = Handle { ix:r.ix }
+    if !(ImageData_color_space(rt,id) is .Srgb) { return .None }
+    let s = js.pixel_span(rt,ImageData_data(rt,id))?
+    if s.half { return .None }
+    .Some(rt.buffers[s.index].view_of()[s.off..s.off+s.bytes].to_vec())
+}
+
+/// Whether the source is an SVG image, which has the size that its element has, even none.
+priv fn gl_vector(rt: js.Runtime, r: Ref) -> bool {
+    r.cls == CLS_HTML_IMAGE_ELEMENT && rt.host.view.images.lookup(r.ix) is .Some(use) && rt.host.images[use.ix].svg && rt.host.images[use.ix].state is .Done
+}
+/// The picture of an image element, decoded once. `straight` has its pixels, unless all are opaque.
+/// `raw`: UNPACK_COLORSPACE_CONVERSION_WEBGL is off, which hardly any page asks for, so nothing remembers it.
+priv fn gl_picture(mut rt: js.Runtime, r: Ref, raw: bool) -> ImageBitmap fails { js.Throw } {
+    let .Some((ix,tainted)) = cv_file(mut rt,r)? else { return ImageBitmap {} }
+    if gl_vector(rt,r) {
+        let w = gl_extent(mut rt.host,r,true)
+        let h = gl_extent(mut rt.host,r,false)
+        return ImageBitmap { bm:paint.vector_bitmap(mut rt.host.db,rt.host.pictures,ix,w,h) ?? raster.Bitmap.new(0,0),tainted }
+    }
+    if raw && ix < rt.host.pictures.items.len() && rt.host.pictures.items[ix] is .Encoded(e) {
+        if e.decode(e.w.to_f32(),e.h.to_f32(),true,true) is .Some(b) { return gl_apart(move b,tainted) }
+    }
+    if cv_decoded(mut rt.host,ix) is .Some(i) && is_solid(rt.host.canvases.decoded[i].bm.px) { return ImageBitmap { bm:rt.host.canvases.decoded[i].bm.clone(),tainted } }
+    if cv_decoded(mut rt.host,ix,true) is .Some(i) { return gl_apart(rt.host.canvases.decoded[i].bm.clone(),tainted) }
+    let size: u64 = 0
+    let bm = raster.Bitmap.new(0,0)
+    if ix < rt.host.pictures.items.len() && rt.host.pictures.items[ix] is .Encoded(e) {
+        size = e.bytes.len()
+        if e.decode(e.w.to_f32(),e.h.to_f32(),true) is .Some(b) { bm = move b }
+    }
+    if bm.w == 0 { return ImageBitmap { bm:cv_picture(mut rt.host,ix) ?? raster.Bitmap.new(0,0),tainted } }
+    let solid = is_solid(bm.px)
+    if bm.px.len() <= DECODED_BYTES {
+        make_room(mut rt.host.canvases.decoded,bm.px.len(),DECODED_BYTES)
+        rt.host.canvases.decoded.push(DecodedPicture { ix,bytes:size,used:rt.host.canvases.draws,bm:bm.clone(),straight:!solid })
+    }
+    if solid { ImageBitmap { bm:move bm,tainted } } else { gl_apart(move bm,tainted) }
+}
+priv fn gl_apart(move bm: raster.Bitmap, tainted: bool) -> ImageBitmap {
+    let raster.Bitmap { w,h,px,.. } = move bm
+    ImageBitmap { bm:raster.Bitmap { w,h,px:[] },tainted,straight:move px }
+}
+/// The width or height of an SVG image: what its element has, or else what the file says.
+priv fn gl_extent(mut h: Host, r: Ref, wide: bool) -> f32 {
+    let n = r.as_node()
+    if connected(h.doc,n) || !ha(h.doc,n,if wide { "width" } else { "height" }).is_empty() { return html_dimension(mut h,n,wide).to_f32() }
+    let .Some(use) = h.view.images.lookup(r.ix) else { return 0.0 }
+    if wide { h.images[use.ix].w } else { h.images[use.ix].h }
+}
+priv fn is_solid(px: [u8]) -> bool {
+    for i in 0..px.len()/4 { if px[i*4+3] != 255 { return false } }
+    true
+}
+/// What `texImage2D` and the like get from a source, for the `unpackColorSpace` of the context.
+priv fn gl_source(mut rt: js.Runtime, value: js.Value, move b: ImageBitmap, to: PredefinedColorSpace) -> Vec<u8> {
+    let ImageBitmap { bm,straight,space,loose,.. } = move b
+    if unwrap(rt,value).cls == CLS_IMAGE_BITMAP {
+        if !straight.is_empty() { return straight }
+        let px = bm.px
+        if loose { paint.unpremultiply(mut px) }
+        return px
+    }
+    let multiplied = straight.is_empty()
+    let px = if multiplied { bm.px } else { straight }
+    if cv_written(rt,value) is .Some(p) && p.len() == px.len() { px = move p } else if multiplied { paint.unpremultiply(mut px) }
+    if space == to { return px }
+    // Neighbours often have the same colour.
+    let last: u32 = 0
+    let turned: u32 = 0
+    for i in 0..px.len()/4 {
+        let word = std.bytes.load_u32_le(px,i*4)
+        if i == 0 || word != last {
+            let c = css.convert(cv_wide(px[i*4],px[i*4+1],px[i*4+2],space),cv_space(to)).c
+            turned = cv_byte(c[0]).to_u32() | (cv_byte(c[1]).to_u32()<<8) | (cv_byte(c[2]).to_u32()<<16) | (word & 0xff000000)
+            last = word
+        }
+        std.bytes.store_u32_le_slice(mut px,i*4,turned)
+    }
+    px
+}
+
+/// A part of a source, flipped or not, for `ImageBitmap.straight`. Nothing if it's opaque.
+priv fn cv_straight_part(mut rt: js.Runtime, b: ImageBitmap, value: js.Value, rect: base.Rect, w: u32, h: u32, flip: bool) -> Vec<u8> {
+    let solid = true
+    for i in 0..b.bm.px.len()/4 { if b.bm.px[i*4+3] != 255 { solid = false; break } }
+    if solid { return [] }
+    let whole = rect.w == w.to_f32() && rect.h == h.to_f32() && rect.x == rect.x.floor() && rect.y == rect.y.floor()
+    let px = if !b.straight.is_empty() { b.straight.clone() } else if cv_written(rt,value) is .Some(p) { p } else {
+        let p = b.bm.px.clone()
+        paint.unpremultiply(mut p)
+        p
+    }
+    let out = Vec.zeroed_u8(w.to_u64()*h.to_u64()*4)
+    for y in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            // Sizes that change take the nearest pixel.
+            let u = if whole { rect.x.to_i64()+x.to_i64() } else { (rect.x+(x.to_f32()+0.5)*rect.w/w.to_f32()).floor().to_i64() }
+            let v = if whole { rect.y.to_i64()+y.to_i64() } else { (rect.y+(y.to_f32()+0.5)*rect.h/h.to_f32()).floor().to_i64() }
+            if u < 0 || v < 0 || u >= b.bm.w.to_i64() || v >= b.bm.h.to_i64() { continue }
+            let from = (v.to_u64()*b.bm.w.to_u64()+u.to_u64())*4
+            let to = ((if flip { h.to_u64()-1-y } else { y })*w.to_u64()+x)*4
+            std.bytes.store_u32_le_slice(mut out,to,std.bytes.load_u32_le(px,from))
+        }
+    }
+    out
+}

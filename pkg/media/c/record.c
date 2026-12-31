@@ -31,7 +31,15 @@ Vp8 *vp8_new(int w, int h, int kbps) {
     return v;
 }
 void vp8_rate(Vp8 *v, int kbps) { v->cfg.rc_target_bitrate = kbps; vpx_codec_enc_config_set(&v->ctx, &v->cfg); }
-static void vp8_run(Vp8 *v, double ms, bool key, Vp8Out out, void *to);
+static void vp8_run(Vp8 *v, double ms, bool key, Vp8Out out, void *to) {
+    int64_t pts = llround(ms);
+    if (pts <= v->last) pts = v->last + 1;
+    v->last = pts;
+    if (vpx_codec_encode(&v->ctx, &v->img, pts, 33, key ? VPX_EFLAG_FORCE_KF : 0, VPX_DL_REALTIME)) return;
+    const vpx_codec_cx_pkt_t *k;
+    for (vpx_codec_iter_t it = NULL; (k = vpx_codec_get_cx_data(&v->ctx, &it));)
+        if (k->kind == VPX_CODEC_CX_FRAME_PKT) out(to, k->data.frame.buf, k->data.frame.sz, k->data.frame.flags & VPX_FRAME_IS_KEY);
+}
 void vp8_encode(Vp8 *v, const uint8_t *rgba, double ms, bool key, Vp8Out out, void *to) {
     int w = v->w, h = v->h;
     for (int y = 0; y < h; y++) {
@@ -50,41 +58,6 @@ void vp8_encode(Vp8 *v, const uint8_t *rgba, double ms, bool key, Vp8Out out, vo
         }
     }
     vp8_run(v, ms, key, out, to);
-}
-void vp8_encode_yuv(Vp8 *v, const uint8_t *planes, double ms, bool key, Vp8Out out, void *to) {
-    for (int p = 0; p < 3; p++) {
-        int w = p ? (v->w + 1) / 2 : v->w, h = p ? (v->h + 1) / 2 : v->h;
-        for (int y = 0; y < h; y++, planes += w) memcpy(v->img.planes[p] + (ptrdiff_t)y * v->img.stride[p], planes, w);
-    }
-    vp8_run(v, ms, key, out, to);
-}
-void vp8_encode_full(Vp8 *v, const uint8_t *rgba, double ms, bool key, Vp8Out out, void *to) {
-    int w = v->w, h = v->h;
-    for (int y = 0; y < h; y++) {
-        const uint8_t *p = rgba + (size_t)y * w * 4;
-        uint8_t *o = v->img.planes[0] + (ptrdiff_t)y * v->img.stride[0];
-        for (int x = 0; x < w; x++) o[x] = (13933 * p[4 * x] + 46871 * p[4 * x + 1] + 4732 * p[4 * x + 2] + 32768) >> 16;
-    }
-    for (int y = 0; y < (h + 1) / 2; y++) {
-        const uint8_t *a = rgba + (size_t)(2 * y) * w * 4, *b = 2 * y + 1 < h ? a + (size_t)w * 4 : a;
-        uint8_t *u = v->img.planes[1] + (ptrdiff_t)y * v->img.stride[1], *c = v->img.planes[2] + (ptrdiff_t)y * v->img.stride[2];
-        for (int x = 0; x < (w + 1) / 2; x++) {
-            int i = 8 * x, j = 2 * x + 1 < w ? i + 4 : i;
-            int r = a[i] + a[j] + b[i] + b[j], g = a[i + 1] + a[j + 1] + b[i + 1] + b[j + 1], l = a[i + 2] + a[j + 2] + b[i + 2] + b[j + 2];
-            u[x] = (-7509 * r - 25259 * g + 32768 * l + 33685504 - 1) >> 18;
-            c[x] = (32768 * r - 29763 * g - 3005 * l + 33685504 - 1) >> 18;
-        }
-    }
-    vp8_run(v, ms, key, out, to);
-}
-static void vp8_run(Vp8 *v, double ms, bool key, Vp8Out out, void *to) {
-    int64_t pts = llround(ms);
-    if (pts <= v->last) pts = v->last + 1;
-    v->last = pts;
-    if (vpx_codec_encode(&v->ctx, &v->img, pts, 33, key ? VPX_EFLAG_FORCE_KF : 0, VPX_DL_REALTIME)) return;
-    const vpx_codec_cx_pkt_t *k;
-    for (vpx_codec_iter_t it = NULL; (k = vpx_codec_get_cx_data(&v->ctx, &it));)
-        if (k->kind == VPX_CODEC_CX_FRAME_PKT) out(to, k->data.frame.buf, k->data.frame.sz, k->data.frame.flags & VPX_FRAME_IS_KEY);
 }
 void vp8_free(Vp8 *v) { if (!v) return; vpx_img_free(&v->img); vpx_codec_destroy(&v->ctx); free(v); }
 

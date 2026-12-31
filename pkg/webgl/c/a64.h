@@ -25,8 +25,8 @@ static bool emit(J *j, Bytes *b, const uint8_t *input) {
         [L_SHL] = 0x6ea04400, [L_IEQ] = 0x6ea08c00, [L_IGT] = 0x4ea03400, [L_EQ] = 0x4e20e400, [L_SHUF] = 0x4e000000};
     static const uint32_t one[] = {[L_SQRT] = 0x6ea1f800, [L_FLOOR] = 0x4e219800, [L_CEIL] = 0x4ea18800, [L_TRUNC] = 0x4ea19800, [L_NEAR] = 0x4e218800, [L_TOF] = 0x4e21d800, [L_IABS] = 0x4ea0b800, [L_NOT] = 0x6e205800};
     size_t *at = zeroed((size_t)j->nl + 1, sizeof *at); struct { size_t at; int to; } *jumps_ = NULL; int nj = 0, cj = 0, next = 0, holds[REGS]; memset(holds, -1, sizeof holds);
-    static const uint32_t begin[] = {0xa9b77bfd, 0xa90153f3, 0xa9025bf5, 0x6d0327e8, 0x6d042fea, 0x6d0537ec, 0x6d063fee, 0xaa0003f3, 0xaa0103f4, 0xaa0203f5, 0x52a00036};
-    for (size_t k = 0; k < sizeof begin / 4; k++) word(b, begin[k]); /* Saves x29, x30, x19 to x22, d8 to d15; x19 = x0; x20 = x1; x21 = x2; w22 = 65536 */
+    static const uint32_t begin[] = {0xa9b77bfd, 0xa90153f3, 0xa9025bf5, 0x6d0327e8, 0x6d042fea, 0x6d0537ec, 0x6d063fee, 0xaa0003f3, 0xaa0103f4, 0xaa0203f5, 0x52a00016 | (MOST_TURNS >> 16) << 5};
+    for (size_t k = 0; k < sizeof begin / 4; k++) word(b, begin[k]); /* Saves x29, x30, x19 to x22, d8 to d15; x19 = x0; x20 = x1; x21 = x2; w22 = MOST_TURNS */
     if (!j->pre) for (uint32_t r = 2; r < j->s->nregs; r++) {
         int v = j->val[r]; if (v < 0 || j->kind[v] != TEMP || j->end[v] < 0 || j->start[v] >= 0) continue;
         Place to = place(j, v); int t = to.mem ? T0 : to.at; load(b, t, entry_of(j, r, input));

@@ -1,0 +1,77 @@
+/// Flashwright: the captions that a video shows, from its cues to what pkg/paint/captions.blood lays out.
+namespace web
+
+/// What a track wants to have shown now. Kept as text, because painting has no scripts to ask.
+priv struct Subtitles { cues: Vec<paint.Caption> = [], styles: Vec<str> = [] }
+
+priv fn caption_number(v: js.Value) -> f32 { if v.is_number() { v.as_num().to_f32() } else { std.f32.NAN } }
+priv fn caption_of(c: TextTrackCue, track: u32) -> paint.Caption {
+    paint.Caption {
+        html: vtt_markup(c.text), id: escape_attr(c.id), snap: c.snap, line: caption_number(c.line), position: caption_number(c.position), size: c.size.to_f32(), track
+        align: match c.align { .Start => .Start, .Center => .Center, .End => .End, .Left => .Left, .Right => .Right }
+        leftwards: c.vertical is .Rl, rightwards: c.vertical is .Lr
+    }
+}
+
+/// `::cue(b)` as a rule for the small document that a video's captions are: every cue in it is a `.cue`.
+priv fn caption_rule(h: Host, n: base.NodeId, rule: css.CueRule, own: bool) -> str {
+    if rule.block.is_empty() || !own && rule.tree != dom_root_of_sheet(h, n) { return "" }
+    let out = ""
+    for sel in css.selector_list(rule.selector) {
+        let at = sel.find("::cue") ?? continue
+        let before = base.own(sel[..at])
+        let inside: view str = sel[at + 5..]
+        if before.is_empty() || before.ends_with(" ") || before.ends_with(">") { before.push("*") }
+        if !own || before != "*" {
+            let list = css.parse_selector(before) catch { _ => continue }
+            if own || !css.matches(h.doc, n, list) { continue }
+        }
+        let to = ""
+        if inside.is_empty() { to.push(".cue") }
+        else if inside.starts_with("(") && inside.ends_with(")") {
+            for part in css.selector_list(inside[1..inside.len() - 1]) {
+                // Nothing is over or yet to come: the drawing doesn't follow the times inside a cue.
+                if part.is_empty() || part.contains(":past") || part.contains(":future") { continue }
+                if !to.is_empty() { to.push(",") }
+                to.push(if part.starts_with("#") { ".cue" } else { ".cue " })
+                to.push(part)
+            }
+        }
+        if !to.is_empty() { out.push("$to{${rule.block}}\n") }
+    }
+    out
+}
+/// The tree whose sheets reach `n`, as sheets name it.
+priv fn dom_root_of_sheet(h: Host, n: base.NodeId) -> base.NodeId {
+    let root = h.doc.root_of(n)
+    if root == h.doc.root { base.NO_NODE } else { root }
+}
+
+/// For a screenshot, with the controls.
+priv fn caption_pictures(mut h: Host) {
+    if !h.html_api.texts.on { return }
+    for i in 0u32..h.html_api.media.len().to_u32() {
+        let n = h.html_api.media[i].node
+        if h.html_api.media[i].says.cues.is_empty() || h.html_api.media[i].doc != h.at || !h.doc.is_element(n, base.atom.VIDEO) { continue }
+        let area = h.content_box(n) ?? continue
+        if area.is_empty() { continue }
+        let style = ""
+        for rule in h.view.css.cue_rules() { style.push(caption_rule(h, n, rule, false)) }
+        for text in h.html_api.media[i].says.styles {
+            for rule in css.parse_sheet(text, "").cue_rules() { style.push(caption_rule(h, n, rule, true)) }
+        }
+        let bar: f32 = if shows_controls(h, n) && player_of(h, n).shown > 0.0 { 72.0 } else { 0.0 }
+        let says = std.mem.take(mut h.html_api.media[i].says.cues)
+        h.fonts_ready()
+        let scale = h.o.scale
+        let page = paint.caption_html(says, area.w, area.h)
+        // Once more for every font that had to be read first.
+        for _ in 0..4 {
+            let doc = html.parse(std.bytes.of_str(page), html.Options { charset: "utf-8" })
+            let laid = paint.lay_captions(mut h.db, move doc, says, style, area.w, area.h, bar, scale)
+            h.pictures.captions.insert(n.ix, move laid)
+            if !h.load_missing_fonts() { break }
+        }
+        h.html_api.media[i].says.cues = move says
+    }
+}

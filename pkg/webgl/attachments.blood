@@ -1,0 +1,154 @@
+/// Flashwright: what is attached to framebuffers: where it goes, what it answers, and how long deleted objects stay for it.
+namespace webgl
+
+priv fn place(mut f: Frame, which: u32, b: Attachment, two: bool) {
+    if which == 36064 { f.color = b; return }
+    if which > 36064 && which < 36064+MOST_COLORS { f.more[which-36065] = b; return }
+    if two {
+        if which != 36128 { f.depth = b }
+        if which != 36096 { f.stencil = b }
+        return
+    }
+    // WebGL 1 keeps the three points apart: a framebuffer that uses two of them can't be drawn on.
+    f.points[match which { 36096 => 0u32, 36128 => 1u32, _ => 2u32 }] = b
+    apart(mut f)
+}
+/// What the three points of WebGL 1 come to.
+priv fn apart(mut f: Frame) {
+    let both = f.points[2]
+    f.depth = if both.id != 0 { both } else { f.points[0] }
+    f.stencil = if both.id != 0 { both } else { f.points[1] }
+}
+priv fn crowded(f: Frame) -> bool {
+    let n: u32 = 0
+    for p in f.points { if p.id != 0 { n += 1 } }
+    n > 1
+}
+priv fn holds(f: Frame, kind: u32, id: u32) -> bool {
+    for x in f.points { if x.id == id && x.kind == kind { return true } }
+    for x in attached(f) { if x.id == id && x.kind == kind { return true } }
+    false
+}
+priv fn gone(g: Context, a: Attachment) -> bool {
+    a.id != 0 && (if a.kind == TEXTURE { g.tex.textures[a.id].dead } else { g.frames.rb[a.id].dead })
+}
+/// Frees a deleted texture or renderbuffer when no framebuffer has it any more.
+priv fn let_go(mut g: Context, a: Attachment) {
+    if !gone(g,a) { return }
+    for f in g.frames.fb { if holds(f,a.kind,a.id) { return } }
+    if a.kind == TEXTURE {
+        g.bytes -= texture_bytes(g.tex.textures[a.id])
+        g.tex.textures[a.id] = Texture { dead:true }
+    } else {
+        g.bytes -= rb_size(g.frames.rb[a.id])
+        g.frames.rb[a.id] = Renderbuffer { dead:true }
+    }
+}
+/// A deleted object leaves the framebuffers that are bound. Others keep it.
+priv fn discard(mut g: Context, kind: u32, id: u32) {
+    for fb in [g.frames.draw,g.frames.read] {
+        if fb == 0 || !holds(g.frames.fb[fb],kind,id) { continue }
+        for i in 0..3 { if g.frames.fb[fb].points[i].id == id && g.frames.fb[fb].points[i].kind == kind { g.frames.fb[fb].points[i] = Attachment {} } }
+        let f = g.frames.fb[fb]
+        if !g.settings.two { apart(mut g.frames.fb[fb]) }
+        for which in [36064u32,36096,36128,36065,36066,36067,36068,36069] {
+            if !g.settings.two && which is 36096 | 36128 { continue }
+            let a = if which == 36096 { f.depth } else if which == 36128 { f.stencil } else { colour_of(f,which-36064) }
+            if a.id == id && a.kind == kind { place(mut g.frames.fb[fb],which,Attachment {},g.settings.two) }
+        }
+    }
+    if kind == TEXTURE { g.tex.textures[id].dead = true } else { g.frames.rb[id].dead = true }
+    let_go(mut g,Attachment { kind,id })
+}
+/// Whether the call lets go of a deleted object that waiting draws still use.
+priv fn lets_go(g: Context, fb: u32) -> bool {
+    if fb == 0 || fb >= g.frames.fb.len() { return false }
+    let f = g.frames.fb[fb]
+    for a in attached(f) { if gone(g,a) && (if a.kind == TEXTURE { g.tex.textures[a.id].used } else { g.frames.rb[a.id].used }) { return true } }
+    false
+}
+
+priv fn image_of(g: Context, a: Attachment) -> (Format,u32) {
+    if a.kind == TEXTURE {
+        let t: view Texture = g.tex.textures[a.id]
+        return if a.key < t.levels.len() { (t.levels[a.key].format,t.levels[a.key].internal) } else { (Format {},0) }
+    }
+    let r: view Renderbuffer = g.frames.rb[a.id]
+    let f = r.target.format
+    f.depth = if r.target.depth.is_empty() { 0 } else { r.target.depth_bits }
+    f.stencil = !r.target.stencil.is_empty()
+    (f,r.format)
+}
+/// Bits of red, green, blue, alpha, depth or stencil.
+priv fn channel_bits(f: Format, internal: u32, c: u32) -> u32 {
+    if c == 4 { return f.depth }
+    if c == 5 { return if f.stencil { 8 } else { 0 } }
+    if internal is 6406 { return if c == 3 { 8 } else { 0 } }
+    if f.store == 3 || c >= f.channels || f.depth != 0 || internal is 36168 | 33189 | 33190 | 36012 | 34041 | 35056 | 36013 { return 0 }
+    match internal {
+        36194 => if c == 1 { 6 } else { 5 }
+        32854 => 4
+        32855 => if c == 3 { 1 } else { 5 }
+        32857 | 36975 => if c == 3 { 2 } else { 10 }
+        35898 => if c == 2 { 10 } else { 11 }
+        33329 | 33330 | 33335 | 33336 | 36220 | 36221 | 36238 | 36239 => 8
+        33331 | 33332 | 33337 | 33338 | 36214 | 36215 | 36232 | 36233 => 16
+        _ => if f.store == 0 { 8 } else if f.store == 2 { 16 } else { 32 }
+    }
+}
+/// The same for what draws go to: `getParameter` asks for it.
+priv fn drawn_bits(g: Context, c: u32) -> i32 {
+    if g.frames.draw == 0 {
+        return if c == 3 && !g.settings.alpha || c == 4 && !g.settings.depth || c == 5 && !g.settings.stencil { 0 } else if c == 4 { 24 } else { 8 }
+    }
+    let f = g.frames.fb[g.frames.draw]
+    let a = if c < 4 { f.color } else if c == 4 { f.depth } else { f.stencil }
+    if a.id == 0 { return 0 }
+    let i = image_of(g,a)
+    channel_bits(i.0,i.1,c).to_i32()
+}
+priv fn attachment_parameter(mut g: Context, a: Args) -> Reply {
+    let two = g.settings.two
+    let point = a.u[1]
+    let what = a.u[2]
+    if a.u[0] != 36160 && !(two && a.u[0] is 36008 | 36009) { return error(mut g,1280) }
+    let id = if a.u[0] == 36008 { g.frames.read } else { g.frames.draw }
+    if id == 0 {
+        if !two { return error(mut g,1282) }
+        if !(point is 1029 | 6145 | 6146) { return error(mut g,1280) }
+        let there = point == 1029 || (if point == 6145 { g.settings.depth } else { g.settings.stencil })
+        return match what {
+            36048 => .Int(if there { 33304 } else { 0 })
+            36049 => .Null
+            33296 => if there { .Int(9729) } else { error(mut g,1282) }
+            33297 => if !there { error(mut g,1282) } else { .Int(if point == 6146 { 5125 } else { 35863 }) }
+            _ => if what < 33298 || what > 33303 { error(mut g,1280) } else if !there { error(mut g,1282) } else {
+                let c = what-33298
+                .Int(if (c < 4) != (point == 1029) || c == 4 && point != 6145 || c == 5 && point != 6146 { 0 } else { drawn_bits(g,c) })
+            }
+        }
+    }
+    if !(point is 36064 | 36096 | 36128 | 33306) && !(g.colours() && point > 36064 && point < 36080) { return error(mut g,1280) }
+    if point >= 36064+MOST_COLORS && point < 36080 { return error(mut g,1280) }
+    let f = g.frames.fb[id]
+    if two && point == 33306 && (f.depth.id != f.stencil.id || f.depth.kind != f.stencil.kind) { return error(mut g,1282) }
+    let b = if point >= 36064 && point < 36080 { colour_of(f,point-36064) }
+        else if two { if point == 36128 { f.stencil } else { f.depth } } else { f.points[match point { 36096 => 0u32, 36128 => 1u32, _ => 2u32 }] }
+    if what == 36048 { return .Int(if b.id == 0 { 0 } else if b.kind == TEXTURE { 5890 } else { 36161 }) }
+    if b.id == 0 { return if two && what == 36049 { .Null } else { error(mut g,if two { 1282 } else { 1280 }) } }
+    if what == 36049 { return .Bound(b.kind,b.id) }
+    if b.kind == TEXTURE {
+        if what == 36050 { return .Int(b.level.to_i32()) }
+        if what == 36051 { return .Int(if b.target >= 34069 && b.target <= 34074 { b.target.to_i32() } else { 0 }) }
+        if what == 36052 && two { return .Int(b.layer.to_i32()) }
+    }
+    let asks = two && what >= 33296 && what <= 33303 || what == 33296 && g.on(EXT_SRGB) || what == 33297 && (g.on(EXT_COLOR_FLOAT) || g.on(EXT_COLOR_HALF))
+    if !asks { return error(mut g,1280) }
+    let i = image_of(g,b)
+    if what == 33296 { return .Int(if i.0.srgb { 35904 } else { 9729 }) }
+    if what == 33297 {
+        if point == 33306 { return error(mut g,1282) }
+        return .Int(if point == 36128 { 5125 } else if i.0.store == 4 { i.0.kind.to_i32() } else if i.0.store is 1 | 2 || i.0.depth == 32 { 5126 } else { 35863 })
+    }
+    .Int(channel_bits(i.0,i.1,what-33298).to_i32())
+}
