@@ -89,16 +89,19 @@ pub fn Page.release_io(move p: Page) -> net.Handle {
 
 fn now() -> u64 { std.perf.now_ns() }
 
-pub fn deadline_in(timeout_ms: u64) -> u64 {
-    let t = now()
+pub fn deadline_in(timeout_ms: u64) -> u64 { deadline_from(now(), timeout_ms) }
+
+priv fn deadline_from(t: u64, timeout_ms: u64) -> u64 {
     if timeout_ms > (std.u64.MAX - t) / 1_000_000 { return std.u64.MAX }
     t + timeout_ms * 1_000_000
 }
 
 /// Handle events until one has been handled or `until` has passed. False when time is up.
 pub fn Page.pump(mut p: Page, until: u64) -> bool {
-    if now() >= until { return false }
+    let t = p.host.seen_now()
+    if t >= until { return false }
     if pending_navigation(mut p) { return true }
+    if p.host.tools.outside { p.host.scheduler.seen = t }
     let progress = pump_one(mut p, until)
     if pending_navigation(mut p) { return true }
     progress
@@ -131,7 +134,7 @@ pub fn Page.history_mark(p: Page) -> u64 {
 priv fn pump_one(mut p: Page, until: u64) -> bool {
     // Workers with a thread and everything else take turns.
     p.served = !p.hands.is_empty_linear() && !p.served && serve_hands(mut p)
-    if p.served { return true }
+    if p.served { p.host.scheduler.seen = 0; return true }
     if script_tasks(mut p) { return true }
     if p.host.o.replay_io && !p.host.scheduler.network_burst { collect_ready(mut p.host) }
     // A synchronous font or resource lookup may leave a whole stack of
@@ -154,7 +157,7 @@ priv fn pump_one(mut p: Page, until: u64) -> bool {
         return true
     }
     p.host.scheduler.network_burst = false
-    let started = now()
+    let started = if p.host.tools.on { 0u64 } else { now() }
     let wake = next_task(mut p, until)
     if wake == 0 {
         // A timer can keep scheduling itself at zero until the parser
@@ -180,7 +183,7 @@ priv fn pump_one(mut p: Page, until: u64) -> bool {
     p.host.io.tap.patient = true
     let incoming = p.host.io.next(if p.host.tools.outside { 0 } else { wake - t })
     p.host.io.tap.patient = false
-    p.host.scheduler.idle += now() - t
+    if !p.host.tools.outside { p.host.scheduler.idle += now() - t }
     if p.host.o.timings && !(p.host.view.phase is .Requested) {
         p.host.clock.add("event wait", (now() - t) / 1000)
     }
@@ -189,7 +192,7 @@ priv fn pump_one(mut p: Page, until: u64) -> bool {
         let _ = script_tasks(mut p)
         true
     } else {
-        if p.host.tools.outside { p.host.tools.wake = wake }
+        if p.host.tools.outside { p.host.tools.wake = wake; return true }
         now() < until
     }
 }

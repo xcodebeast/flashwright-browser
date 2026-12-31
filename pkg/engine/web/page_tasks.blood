@@ -63,6 +63,11 @@ pub struct Scheduler {
     /// CDP's page clock, in the same units as alarm deadlines. Zero follows real time.
     priv virtual_ns: u64 = 0
     priv virtual_base: u64 = 0
+    /// Flashwright: the clock as somebody read it who hands it on, 0 for nobody. Where it isn't the processor's own, a read takes
+    /// 1.6 µs, and a short task is over in 10. `seen` goes from a task of `Page.pump_ready` to the next, the other two are of one task.
+    pub seen: u64 = 0
+    task_start: u64 = 0
+    task_end: u64 = 0
     priv stepping: bool = false
     /// When the last frame of a document ended and what the engine's own part of it took, in ns.
     priv frames: Map<u32,(u64,u64)> = Map.new()
@@ -231,7 +236,8 @@ priv fn dispatch(mut p: Page, move task: Task) -> bool {
     }
     let doc = p.host.at
     let before: (u64, u64) = if p.host.o.timings { render_times(p.host.clock) } else { (0, 0) }
-    let start = now()
+    let start = std.mem.replace(mut p.host.scheduler.task_start, 0)
+    if start == 0 { start = now() }
     let version = p.host.doc.version
     let prior = p.host.scheduler.turn
     if p.host.o.replay_tasks && prior == 0 { p.host.scheduler.turn = if p.host.scheduler.virtual_ns == 0 { start } else { p.host.scheduler.virtual_ns } }
@@ -244,6 +250,8 @@ priv fn dispatch(mut p: Page, move task: Task) -> bool {
     if p.host.o.trace_turns { mark_task(mut p.host, task) }
     let frame = task is .Frame { .. }
     p.host.task = move task
+    p.host.scheduler.task_start = if fresh { 0 } else { start }
+    p.host.scheduler.task_end = 0
     let success = if hand != NO_SLOT { hand_task(mut p, hand, fresh) } else {
         enter_heap(mut p, ix)
         if p.runtimes[ix].host.tools.zone is .Some(zone) { p.runtimes[ix].date_zone = zone.clone() }
@@ -267,7 +275,11 @@ priv fn dispatch(mut p: Page, move task: Task) -> bool {
             if p.host.o.trace_turns { mark_turn(mut p.host, if fresh { "mutation" } else { "motion" }, p.host.doc.version) }
         } else { p.host.doc.places.clear() }
     }
-    let cost = (now() - start) / 1000
+    p.host.scheduler.task_start = 0
+    let end = std.mem.replace(mut p.host.scheduler.task_end, 0)
+    if end < start || end == 0 { end = now() }
+    if p.host.tools.outside { p.host.scheduler.seen = end }
+    let cost = (end - start) / 1000
     p.host.clock.add("script", cost)
     if cost >= 50_000 && p.host.platform.realm.timing.long_tasks.len() < 200 {
         let end = elapsed_ms(p.host)
@@ -340,8 +352,8 @@ priv fn ready_before(a: Alarm, previous: Alarm, t: u64) -> bool {
 priv fn next_task(mut p: Page, until: u64) -> u64 {
     if !p.host.o.scripts || p.host.unsettled { return until }
     checkpoint(mut p)
-    let t = p.host.page_now()
     let frozen = p.host.scheduler.virtual_ns != 0
+    let t = if frozen { p.host.scheduler.virtual_ns } else { p.host.seen_now() }
     let n = p.host.scheduler.alarms.len()
     let pick = n
     let idle = n
@@ -436,7 +448,9 @@ priv fn next_task(mut p: Page, until: u64) -> u64 {
         p.host.enter(back)
         return 0
     }
+    if !frozen && p.host.tools.outside { p.host.scheduler.task_start = t }
     let _ = dispatch(mut p, .Callback { kind, handle, stamp_ms })
+    p.host.scheduler.task_start = 0
     p.host.enter(back)
     0
 }
