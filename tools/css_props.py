@@ -214,7 +214,7 @@ stroke-width |i| 1px | <lpn0>
 stroke-linecap |i| butt | butt | round | square
 stroke-linejoin |i| miter | miter | bevel | round | miter-clip | arcs
 stroke-miterlimit |i| 4 | <num0>
-stroke-dasharray |i| none | none | <lpn0>+ | <lpn0>#
+stroke-dasharray |i| none | none | [ <lpn0>+ ]#
 stroke-dashoffset |i| 0px | <lpn>
 stop-color || rgb(0, 0, 0) | <color>
 stop-opacity || 1 | <np>

@@ -1,0 +1,90 @@
+namespace net
+
+priv fn text_at(data: std.bytes.Bytes, j: Journal, key: str) -> str {
+    let line = key.rfind("\n") ?? 0
+    if is_row(key) {
+        let name = std.enc.hex_decode_vec(base.own(key[line + 1..])) ?? []
+        if j.tables.get_view(key[..line]) is .Some(rows) && rows.find(name) is .Some(body) { return std.text.from_utf8_lossy(data.view_range(body.at, body.at + body.size)) }
+        return "?"
+    }
+    if j.items.get_view(key) is .Some(t) { "${t.head}|${std.text.from_utf8_lossy(data.view_range(t.body.at, t.body.at + t.body.size))}" } else { "?" }
+}
+
+priv fn sample_journal() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    journal_push(mut out, 5, [("cache\nhttps://a.test 1", "1"), ("cache\nhttps://a.test 1\nx", "one\nfirst body"), ("cache\nhttps://a.test 1\ny", "two")])
+    journal_push(mut out, 6, [("db\nhttps://a.test d", "head"), ("db\nhttps://a.test d\ns", "1"), ("db\nhttps://a.test d\ns\n01", "row"), ("db\nhttps://a.test d\nt\n01", "other\nrow"), ("db\nhttps://a.test d\nt\n02", "gone")])
+    journal_push(mut out, 7, [("cache\nhttps://a.test 1\nx", "three\nlast body"), ("db\nhttps://a.test d\ns", ""), ("file\nhttps://a.test\nf", "d"), ("file\nhttps://a.test\nf\ng", "f1 3\nYWJj")])
+    journal_push(mut out, 9, [("file\nhttps://a.test\nf", ""), ("local\na", "=1"), ("local\na\nb", "=2\n3"), ("local\na", ""), ("db\nhttps://a.test d\nt\n02", "")])
+    move out
+}
+
+test "a journal keeps the last text of each key, in the order they came, and forgets what is below a key" {
+    let out = sample_journal()
+    let j = read_journal(out.view_of())
+    assert j.number == 9 && j.good == out.len()
+    assert j.items.keys() == ["cache\nhttps://a.test 1", "cache\nhttps://a.test 1\nx", "cache\nhttps://a.test 1\ny", "db\nhttps://a.test d", "local\na\nb"]
+    assert text_at(out, j, "cache\nhttps://a.test 1\nx") == "three|last body" && text_at(out, j, "local\na\nb") == "=2\n3|"
+    assert j.tables.len() == 1 && text_at(out, j, "db\nhttps://a.test d\nt\n01") == "other\nrow" && text_at(out, j, "db\nhttps://a.test d\nt\n02") == "?"
+    let small = j.rewrite(out.view_of())
+    let again = read_journal(small.view_of())
+    assert small.len() < out.len() && again.good == small.len() && again.number == 9
+    assert again.items.keys() == j.items.keys()
+    for key in ["cache\nhttps://a.test 1\nx", "local\na\nb", "db\nhttps://a.test d\nt\n01"] { assert text_at(small, again, key) == text_at(out, j, key) }
+}
+
+test "a journal reads the same in parts of any size, and only its last change needs a checksum" {
+    let data = sample_journal()
+    let whole = read_journal(data.view_of())
+    for window in [1u64, 40, 90, 1000] {
+        let r = new_journal_reader()
+        let checks: u64 = 0
+        let size = window
+        loop {
+            let at = r.at
+            match read_journal_part(mut r, data.view_range(at, std.num.min(at + size, data.len())), data.len()) {
+                .More => { size = if r.at == at { size * 2 } else { window } }
+                .Check { from, to, sum } => { assert std.hash.crc32c(data.view_range(from, to)) == sum && to == data.len(); checks += 1; r.trusted = true }
+                .End => break
+            }
+        }
+        assert checks == 1 && r.has_bodies
+        let j = r.finish()
+        assert j.good == data.len() && j.number == 9
+        assert j.items.keys() == whole.items.keys() && j.live() == whole.live()
+        assert text_at(data, j, "db\nhttps://a.test d\nt\n01") == "other\nrow" && text_at(data, j, "cache\nhttps://a.test 1\nx") == "three|last body"
+    }
+}
+
+test "rows are in order whatever order they came in, and only the last of a key counts" {
+    let out = std.bytes.Bytes.new()
+    let store = "db\nhttps://a.test d\ns"
+    journal_push(mut out, 1, [("$store\n0a", "ten"), ("$store\n03", "three"), ("$store\nff00", "last"), ("${store}2\n01", "elsewhere"), ("$store\n0a01", "after ten")])
+    journal_push(mut out, 2, [("$store\n03", ""), ("$store\n0a", "new ten"), ("$store\n02", "two"), ("$store\nxy", "no key")])
+    let j = read_journal(out.view_of())
+    let seen: Vec<str> = []
+    if j.tables.get_view(store) is .Some(rows) {
+        for i in 0..rows.len() { seen.push("${std.enc.hex_str(rows.key(i))} ${text_at(out, j, "$store\n${std.enc.hex_str(rows.key(i))}")}") }
+    }
+    assert seen == ["02 two", "0a new ten", "0a01 after ten", "ff00 last"]
+    let again = read_journal(j.rewrite(out.view_of()).view_of())
+    assert again.live() == j.live() && again.tables.keys() == j.tables.keys()
+    // The store goes, and what comes for it later starts anew.
+    journal_push(mut out, 3, [(store.clone(), ""), ("$store\n05", "five")])
+    let after = read_journal(out.view_of())
+    assert text_at(out, after, "$store\n05") == "five" && text_at(out, after, "$store\n02") == "?" && text_at(out, after, "${store}2\n01") == "elsewhere"
+}
+
+test "a change that isn't whole ends a journal" {
+    let out = std.bytes.Bytes.new()
+    journal_push(mut out, 1, [("local\na", "=1")])
+    let good = out.len()
+    journal_push(mut out, 2, [("local\na", "=2"), ("cache\nhttps://a.test 1\nx", "head\nbody")])
+    for cut in good..out.len() {
+        let j = read_journal(out.view_range(0, cut))
+        assert j.good == good && j.number == 1 && j.items.len() == 1
+    }
+    let raw = std.bytes.Bytes.into_vec(move out)
+    raw[good + 20] = raw[good + 20] ^ 1
+    assert read_journal(raw).good == good
+}

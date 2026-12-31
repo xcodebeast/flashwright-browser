@@ -79,12 +79,12 @@ priv fn char_byte(text: str, chars: u32) -> u64 {
 /// A line of a field's text, shaped, and where it starts.
 priv struct Laid { spans: Vec<fonts.LabelSpan>, runs: Vec<fonts.Run>, x: f32, w: f32 }
 
-priv fn lay_label(mut db: fonts.FontDb, ts: css.TextStyle, line: str, area: base.Rect, button: bool) -> Laid {
+priv fn lay_label(mut db: fonts.FontDb, ts: css.TextStyle, line: str, area: base.Rect) -> Laid {
     let rtl = ts.direction is .Rtl
     let spans = db.label_spans(fonts.Query { families:ts.families.clone(),weight:ts.weight,
         stretch:ts.stretch,slant:ts.slant },ts.lang,line,rtl)
-    let opts = fonts.ShapeOptions { size:layout.face_size(ts.size),rtl,letter_spacing:ts.letter_spacing,
-        word_spacing:ts.word_spacing,lang:ts.lang.clone() }
+    for i in 0..spans.len() { spans[i].face = layout.css_face(mut db,ts,spans[i].face) }
+    let opts = layout.shape_options(ts,layout.face_size(ts.size),1.0,rtl)
     let w:f32 = 0.0
     let runs:Vec<fonts.Run> = Vec.with_capacity(spans.len())
     for span in spans {
@@ -93,8 +93,16 @@ priv fn lay_label(mut db: fonts.FontDb, ts: css.TextStyle, line: str, area: base
         w += run.width
         runs.push(move run)
     }
-    let x = if button || ts.align is .Center { area.x+(area.w-w)/2.0 }
-        else if rtl || ts.align is .Right { area.right()-w } else { area.x }
+    // Flashwright: letters that don't fit begin where the line does, whatever the alignment.
+    let spare = area.w-up64(w)
+    let x = area.x+(match ts.align {
+        _ if spare <= 0.0 => if rtl { spare } else { 0.0 }
+        .Center | .WebkitCenter => half_64ths(spare)
+        .Right | .WebkitRight => spare
+        .Left | .WebkitLeft => 0.0
+        .End => if rtl { 0.0 } else { spare }
+        _ => if rtl { spare } else { 0.0 }
+    })
     Laid { spans:move spans,runs:move runs,x,w }
 }
 
@@ -120,12 +128,12 @@ priv fn Laid.spot(l: Laid, byte: u64) -> f32 {
 /// text, `last` tells the line a break ends from a wrapped one, and `top` and `high` are the line's.
 priv fn field_line(mut p: Painter, mut db: fonts.FontDb, v: View, ts: css.TextStyle, line: str, at: u64, last: bool, area: base.Rect,
                    top: f32, high: f32, baseline: f32, color: base.Color, mark: Option<FieldMark>) {
-    if !line.is_empty() { paint_label(mut p, mut db, ts, line, area, baseline, color, false) }
+    if !line.is_empty() { paint_label(mut p, mut db, ts, line, area, whole_line(baseline), color) }
     let .Some(m) = mark else { return }
     let end = at + line.len()
     if m.from == m.to {
         if m.from < at || m.from > end || m.from == end && !last { return }
-        let laid = lay_label(mut db, ts, line, area, false)
+        let laid = lay_label(mut db, ts, line, area)
         let left = laid.x - area.x
         let x = caret_in_line(ts, laid.spot(m.from - at) - area.x, left, left + laid.w, area.w)
         let font = primary_metrics(mut db, ts)
@@ -134,20 +142,20 @@ priv fn field_line(mut p: Painter, mut db: fonts.FontDb, v: View, ts: css.TextSt
         return
     }
     if line.is_empty() || m.to <= at || m.from >= end { return }
-    let laid = lay_label(mut db, ts, line, area, false)
+    let laid = lay_label(mut db, ts, line, area)
     let a = laid.spot(std.num.max(m.from, at) - at)
     let z = laid.spot(std.num.min(m.to, end) - at)
     let part = rect(min2(a, z), top, (z - a).abs(), high)
     if m.paper.a != 0 { p.c.fill_rect(snap(part, v.scale), m.paper) }
     save(mut p)
     clip_rect(mut p, part)
-    paint_label(mut p, mut db, ts, line, area, baseline, m.ink, false)
+    paint_label(mut p, mut db, ts, line, area, whole_line(baseline), m.ink)
     restore(mut p)
 }
 
 /// How far along the text of a one-line field a caret is, and how wide the text is.
 pub fn field_reach(mut db: fonts.FontDb, ts: css.TextStyle, text: str, at: u64) -> (f32, f32) {
-    let laid = lay_label(mut db, ts, text, rect(0.0, 0.0, 0.0, 0.0), false)
+    let laid = lay_label(mut db, ts, text, rect(0.0, 0.0, 0.0, 0.0))
     (laid.spot(at) - laid.x, laid.w)
 }
 

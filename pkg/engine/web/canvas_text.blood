@@ -205,13 +205,15 @@ priv struct LetterRun { start: u64, end: u64, face: fonts.FaceId, rtl: bool }
 
 /// Bidi runs are already in visual order. Reverse only the face spans inside
 /// an RTL run; shaping handles the order within a face.
-priv fn cv_runs(mut db: fonts.FontDb, q: fonts.Query, text: str, rtl: bool) -> Vec<LetterRun> {
+/// Flashwright: `apart`: every word and every space is a run, so nothing is kerned across a space (PlainTextNode::SegmentWord).
+priv fn cv_runs(mut db: fonts.FontDb, q: fonts.Query, text: str, rtl: bool, apart: bool) -> Vec<LetterRun> {
     let levels = fonts.bidi_levels(text,.Some(rtl))
     let runs = fonts.bidi_line_runs(text,levels,0,text.len(),if rtl { 1 } else { 0 })
     let spans: Vec<LetterRun> = []
     for r in runs {
         let base_ix = spans.len()
         let at = r.start.to_u64()
+        let spaced = false
         while at < r.end {
             let d = std.text.decode_char(text,at)
             let face = db.select(q,d.c)
@@ -224,8 +226,10 @@ priv fn cv_runs(mut db: fonts.FontDb, q: fonts.Query, text: str, rtl: bool) -> V
                 }
             }
             let n = spans.len()
-            if n > base_ix && spans[n-1].face == face { spans[n-1].end = next }
+            let space = apart && (d.c == ' ' || d.c == 0x200B)
+            if n > base_ix && spans[n-1].face == face && !space && !spaced { spans[n-1].end = next }
             else { spans.push(LetterRun { start:at,end:next,face,rtl:r.is_rtl() }) }
+            spaced = space
             at = next
         }
         if r.is_rtl() {
@@ -249,7 +253,7 @@ priv struct TextShape {
 
 priv fn cv_shape(mut db: fonts.FontDb, mut glyphs: paint.Cache, text: str, settings: CanvasType, env: TypeEnv, media: css.Media, bitmaps: bool, use: TextUse) -> TextShape {
     let rtl = settings.direction is .Rtl || (settings.direction is .Inherit && env.rtl)
-    let size = settings.size
+    let size = layout.face_size(settings.size)
     let query = settings.query.clone()
     query.stretch = cv_stretch(settings.stretch)
     let primary = db.primary_face(query,"")
@@ -276,7 +280,7 @@ priv fn cv_shape(mut db: fonts.FontDb, mut glyphs: paint.Cache, text: str, setti
     let out: Vec<(fonts.Run,f32)> = []
     // The letters' bounds, in whole pixels around where each stands.
     let ink: Option<base.Rect> = .None
-    let runs = cv_runs(mut db,query,text,rtl)
+    let runs = cv_runs(mut db,query,text,rtl,!(settings.kern is .Normal) && (settings.rendering is .Auto | .OptimizeSpeed))
     for r in runs {
         options.rtl = r.rtl
         let run = db.shape(text[r.start..r.end],r.face,options)

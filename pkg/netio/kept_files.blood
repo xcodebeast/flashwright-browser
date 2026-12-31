@@ -1,0 +1,65 @@
+/// The files of a kept profile, for a page: docs/PROFILES.md. Opening one finds what counts in it. Bodies are read
+/// when the page asks for them, from the file as it was then: a tidied one is put in its place, not written over it.
+namespace net
+
+/// How much is read at once: little behind bodies that are skipped, more and more where one part follows another.
+priv const SCAN_LEAST: u64 = 16_384
+priv const SCAN_MOST: u64 = 1_048_576
+
+/// The number by which `read_kept` knows the file, or 0 if it has no bodies.
+priv fn open_kept(mut io: Io, path: str) -> (u32, net.Journal) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    let r = net.new_journal_reader()
+    match move (try scan_journal(fd, mut r)) {
+        .Ok(_) => {}
+        .Err(e) => { std.sys.Fs.close_quiet(move fd); fail e }
+    }
+    let has_bodies = r.has_bodies
+    let journal = r.finish()
+    if !has_bodies { std.sys.Fs.close_quiet(move fd); return (0, move journal) }
+    io.kept_files.push(move fd)
+    (io.kept_files.len_linear().to_u32(), move journal)
+}
+
+priv fn scan_journal(fd: std.os.Fd, mut r: net.JournalReader) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = std.sys.Fs.size(fd)?
+    let window = SCAN_LEAST
+    let data = std.bytes.Bytes.with_capacity(SCAN_LEAST)
+    loop {
+        let at = r.at
+        let want = std.num.min(window, size - at)
+        data.clear()
+        let _ = std.sys.Fs.read_at(fd, at, want, mut data)?
+        let step = net.read_journal_part(mut r, data.view_of(), size)
+        while step is .Check { from, to, sum } {
+            if sum_of(fd, from, to)? != sum { return }
+            r.trusted = true
+            let read = std.num.min(r.at - at, data.len())
+            step = net.read_journal_part(mut r, data.view_range(read, data.len()), size)
+        }
+        // A file that got shorter meanwhile has no more either.
+        if step is .End || data.len() < want || r.at == at && want == size - at { return }
+        window = if r.at > at + want { SCAN_LEAST } else if r.at == at { window * 2 } else { std.num.max(window, std.num.min(window * 2, SCAN_MOST)) }
+    }
+}
+
+priv fn sum_of(fd: std.os.Fd, from: u64, to: u64) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sum: u32 = 0
+    let data = std.bytes.Bytes.new()
+    let at = from
+    while at < to {
+        data.clear()
+        let _ = std.sys.Fs.read_at(fd, at, std.num.min(SCAN_MOST, to - at), mut data)?
+        if data.is_empty() { break }
+        sum = std.hash.crc32c_from(sum, data.view_of())
+        at += data.len()
+    }
+    sum
+}
+
+priv fn read_kept(io: Io, file: u32, span: net.JournalSpan) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    if file == 0 || file.to_u64() > io.kept_files.len_linear() { fail std.sys.io(.Invalid, "") }
+    let data = std.bytes.Bytes.with_capacity(span.size)
+    let _ = std.sys.Fs.read_at(io.kept_files[file.to_u64() - 1], span.at, span.size, mut data)?
+    move data
+}

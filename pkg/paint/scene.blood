@@ -113,7 +113,7 @@ priv fn makes_context(tree: layout.Tree, s: css.ComputedStyle, b: u32) -> bool {
 }
 
 priv fn changes_canvas(s: css.ComputedStyle) -> bool {
-    !s.backdrop_filters.is_empty() || s.isolate || s.opacity < 1.0 || s.transform.len() > 0 || s.filters.len() > 0 || s.blend != 0
+    !s.backdrop_filters.is_empty() || s.opacity < 1.0 || s.transform.len() > 0 || s.filters.len() > 0 || s.blend != 0
         || !s.clip_path.is_empty() || has_mask(s)
 }
 
@@ -130,11 +130,13 @@ priv fn clips_overflow(s: css.ComputedStyle) -> bool { !(s.overflow_x is .Visibl
 priv fn clips(v: View, b: u32) -> bool {
     if b == v.scene.viewport_overflow || b == 0 { return false }
     if v.tree.boxes[b].node.is_none() && v.tree.boxes[b].pseudo is .None { return false }
-    if v.tree.boxes[b].kind is .Inline | .Text | .Table | .TableRow | .TableGroup | .TableColumn { return false }
+    if v.tree.boxes[b].kind is .Inline | .Text | .TableRow | .TableGroup | .TableColumn { return false }
+    // Flashwright: a table only knows `hidden` and `clip`, and clips nothing with a caption beside it.
+    if v.tree.boxes[b].kind is .Table && (style(v, b).overflow_x is .Auto | .Scroll || v.tree.boxes[b].first != NONE && v.tree.boxes[v.tree.boxes[b].first].kind is .TableCaption) { return false }
     clips_overflow(style(v, b))
 }
 
-/// `scale` is the device pixels per CSS pixel, 0 when nothing is drawn on pixels.
+/// `scale` is that of the view that will be drawn, 0 when nothing is drawn on pixels.
 priv fn build(tree: layout.Tree, doc: dom.Document, st: css.Styles, scale: f32 = 0.0) -> Scene {
     let n = tree.boxes.len()
     let sc = Scene {
@@ -164,7 +166,7 @@ priv fn build(tree: layout.Tree, doc: dom.Document, st: css.Styles, scale: f32 =
     stack_items(tree, doc, st, mut sc)
     index_inline_items(tree, mut sc)
     plan_depth(mut sc,tree,st)
-    measure_ink(tree, st, mut sc)
+    measure_ink(tree, doc, st, mut sc)
     sc
 }
 
@@ -199,11 +201,13 @@ priv fn place_boxes(tree: layout.Tree, st: css.Styles, scale: f32, mut sc: Scene
 }
 
 /// Flashwright: Chrome draws a transformed box, or one that `will-change` says is about to be, from a whole pixel on, with all
-/// that's in it. A move by whole pixels isn't enough of a transform for that.
+/// that's in it. A move by whole pixels isn't enough of a transform for that. Paint containment does it too, and layout with
+/// style containment.
 priv fn on_whole_pixels(tree: layout.Tree, st: css.Styles, b: u32, scale: f32) -> bool {
     let box = tree.boxes[b]
     if box.kind is .Inline | .Text | .Marker || box.node.is_none() && box.pseudo is .None { return false }
     let s = st.pool[box.style]
+    if !(box.kind is .TableRow | .TableGroup | .TableColumn) && (s.contain & 4 != 0 || s.contain & 10 == 10) { return true }
     if !s.transform.is_empty() {
         let m = box_transform(st, s, base.Rect { x: 0.0, y: 0.0, w: box.w, h: box.h })
         if m.a != 1.0 || m.d != 1.0 || m.b != 0.0 || m.c != 0.0 { return true }
@@ -236,6 +240,7 @@ priv fn find_canvas(tree: layout.Tree, doc: dom.Document, st: css.Styles, mut sc
     }
     let hs: view css.ComputedStyle = used_style(sc,st,tree.boxes[hb].style)
     let dark = st.texts[hs.text].dark
+    if bb != NONE && (hs.kept_from_viewport() || used_style(sc,st,tree.boxes[bb].style).kept_from_viewport()) { bb = NONE }
     let clips = clips_overflow(hs)
     sc.canvas_bg = if has_background(hs) || bb == NONE { hb } else { bb }
     sc.dark_canvas = dark
@@ -367,7 +372,7 @@ priv fn text_ink(ts: css.TextStyle, r: base.Rect) -> base.Rect {
     out
 }
 
-priv fn measure_ink(tree: layout.Tree, st: css.Styles, mut sc: Scene) {
+priv fn measure_ink(tree: layout.Tree, doc: dom.Document, st: css.Styles, mut sc: Scene) {
     let i = sc.order.len()
     while i > 0 {
         i -= 1
@@ -399,7 +404,10 @@ priv fn measure_ink(tree: layout.Tree, st: css.Styles, mut sc: Scene) {
         if boxed && b != 0 && b != sc.viewport_overflow && clips_overflow(s) { inner = clip_axes(s, inner, r) }
         if tree.boxes[b].kind is .Marker | .Replaced { inner = inner.union(grow(r, st.texts[s.text].size)) }
         if st.parts && tree.boxes[b].node.is_some() && tree.boxes[b].kind is .Replaced { inner = inner.union(grow(r, thumb_reach(st, tree.boxes[b].node))) }
-        let own = if boxed { own_ink(s, r) } else { EMPTY }
+        if tree.boxes[b].kind is .Replaced && !clips_overflow(s) && svg_named(doc,tree.boxes[b].node,base.atom.SVG) {
+            inner = inner.union(svg_reach(doc, st, tree.boxes[b].node, inset(r, edges_add(tree.boxes[b].border, tree.boxes[b].padding))))
+        }
+        let own = if boxed { own_ink(s, r).union(image_ink(st, tree.boxes[b].style, s, r)) } else { EMPTY }
         sc.ink[b] = sc.ink[b].union(own).union(inner)
     }
     // A context's items come after it, so going backwards sees them first.
@@ -427,11 +435,15 @@ priv fn measure_ink(tree: layout.Tree, st: css.Styles, mut sc: Scene) {
             } else if s.transform.len() > 0 && !(tree.boxes[b].kind is .Inline) {
                 if css.spatial(s.transform) {
                     let q = plane_map(st,s,r,reach)
-                    if q.m[6] != 0.0 || q.m[7] != 0.0 {
+                    if q.m[6] != 0.0 || q.m[7] != 0.0 || turns(q) {
                         sc.projections.insert(k.to_u32(),q)
                         reach = plane_bounds(q)
                     } else { reach = map_rect(box_transform(st,s,r),reach) }
-                } else { reach = map_rect(box_transform(st,s,r),reach) }
+                } else {
+                    let q = plane_map(st,s,r,reach)
+                    reach = map_rect(box_transform(st,s,r),reach)
+                    if turns(q) && hints(st,tree.boxes[b].style,true) { sc.projections.insert(k.to_u32(),q) }
+                }
             }
         }
         if separate { for c in sc.items[k].kids { reach = reach.union(sc.items[c].reach) } }
@@ -466,12 +478,20 @@ priv fn filter_reach(s: css.ComputedStyle) -> f32 {
 
 /// The box's own transform about its origin, in page coordinates.
 priv fn box_transform(st: css.Styles, s: css.ComputedStyle, r: base.Rect) -> base.Affine {
-    let ox = r.x + st.resolve(s.transform_origin.0, r.w)
-    let oy = r.y + st.resolve(s.transform_origin.1, r.h)
-    let m = translate(ox, oy)
-    if css.spatial(s.transform) { m = m.mul(css.transform_matrix(st,s.transform,r.w,r.h)) }
-    else { for op in s.transform { m = m.mul(op_matrix(st, op, r.w, r.h)) } }
-    m.mul(translate(0.0 - ox, 0.0 - oy))
+    let o = transform_origin(st,s,r)
+    translate(o.x,o.y).mul(own_transform(st,s,r)).mul(translate(0.0 - o.x,0.0 - o.y))
+}
+
+priv fn transform_origin(st: css.Styles, s: css.ComputedStyle, r: base.Rect) -> base.Point {
+    base.Point { x: r.x + st.resolve(s.transform_origin.0, r.w), y: r.y + st.resolve(s.transform_origin.1, r.h) }
+}
+
+/// Its transform functions, not yet about the origin.
+priv fn own_transform(st: css.Styles, s: css.ComputedStyle, r: base.Rect) -> base.Affine {
+    if css.spatial(s.transform) { return css.transform_matrix(st,s.transform,r.w,r.h) }
+    let m = base.IDENTITY
+    for op in s.transform { m = m.mul(op_matrix(st, op, r.w, r.h)) }
+    m
 }
 
 priv fn op_matrix(st: css.Styles, op: css.TransformOp, w: f32, h: f32) -> base.Affine {

@@ -18,7 +18,7 @@ await Promise.all([0, 1].map(async part => {
     seen.add(c.url);
     try {
       const [, app, path] = /^(?:(\w+):)?(\/.*)$/.exec(c.url);
-      await page.goto(bases[app ?? ''] + path, { timeout: 8000 });
+      await page.goto(bases[app ?? ''] + path, { timeout: 30000 });
       if (c.do) await c.do(page);
       await page.waitForTimeout(150);
       const html = await page.evaluate(() => {
@@ -35,7 +35,7 @@ await Promise.all([0, 1].map(async part => {
         for (const e of document.querySelectorAll('script,style,link,iframe,video,canvas,img,noscript,template')) e.remove();
         for (const f of faces) document.head.insertAdjacentHTML('beforeend', `<meta name=webfont content="${[f.family, f.low, f.high, f.style, f.file].join('|')}">`);
         const style = document.createElement('style');
-        style.textContent = faces.map(f => `@font-face{font-family:"${f.family}";font-weight:${f.low} ${f.high};font-style:${f.style};src:url(http://fonts${f.file})}\n`).join('') + css.replaceAll('</', '<\\/').replace(/url\([^)]*\)/g, 'none');
+        style.textContent = faces.map(f => `@font-face{font-family:"${f.family}";font-weight:${f.low} ${f.high};font-style:${f.style};src:url(http://fonts${f.file})}\n`).join('') + css.replaceAll('</', '<\\/').replace(/url\(("(?:\\.|[^"\\])*"|[^)]*)\)/g, 'none');
         document.head.append(style);
         return (document.compatMode === 'CSS1Compat' ? '<!doctype html>' : '') + document.documentElement.outerHTML;
       });
