@@ -56,7 +56,8 @@ enum { KeyPress = 2, KeyRelease, ButtonPress, ButtonRelease, MotionNotify, Enter
     F(int, XDisplayWidth, (Display *, int)) \
     F(int, XDisplayHeight, (Display *, int)) \
     F(XID, XCreateSimpleWindow, (Display *, XID, int, int, unsigned, unsigned, unsigned, unsigned long, unsigned long)) \
-    F(int, XSetWindowBackgroundPixmap, (Display *, XID, XID)) \
+    F(int, XSetWindowBackground, (Display *, XID, unsigned long)) \
+    F(int, XClearArea, (Display *, XID, int, int, unsigned, unsigned, int)) \
     F(int, XDestroyWindow, (Display *, XID)) \
     F(int, XSelectInput, (Display *, XID, long)) \
     F(int, XMapRaised, (Display *, XID)) \

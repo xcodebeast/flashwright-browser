@@ -205,6 +205,10 @@ static void show(Port *p, Win *w) {
     if (any && (!w->image || w->image->width != pw || w->image->height != ph)) {
         x0 = y0 = 0; x1 = pw; y1 = ph;
         any = make_image(p, w, pw, ph) && w->image->bits_per_pixel == 32;
+        // A page that is smaller than its window ends where the grey begins.
+        XSetWindowBackground(p->d, w->x, 0xffe6e6e6);
+        if (pw < w->w) XClearArea(p->d, w->x, pw, 0, 0, 0, 0);
+        if (ph < w->h) XClearArea(p->d, w->x, 0, ph, 0, 0, 0);
     }
     if (any) {
         for (int y = y0; y < y1; y++) memcpy(w->image->data + (size_t)y * w->image->bytes_per_line + x0 * 4, w->px + (size_t)y * pw + x0, (x1 - x0) * 4);
