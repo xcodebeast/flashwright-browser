@@ -1,4 +1,4 @@
-/// Flashwright: `MediaRecorder` writes WebM with Opus and VP8. The C side encodes, so what comes out is a real file.
+/// Flashwright: `MediaRecorder` writes Opus with VP8 or H.264, as WebM, Matroska or MP4. The C side encodes, so what comes out is a real file.
 namespace web
 
 pub struct MediaRecorder {
@@ -28,23 +28,48 @@ pub struct MediaRecorder {
 }
 pub fn MediaRecorder.trace(r: MediaRecorder, mut m: Trace) { m.value(r.stream); for t in r.tracks { m.value(t) } }
 
-/// What the recorder can write: `None`, or whether it has room for pictures.
-priv fn recorder_type(mime: str) -> Option<bool> {
-    let text = std.text.lower(mime)
-    let end = text.find(";") ?? text.len()
-    let kind = base.own(text[..end].trim())
-    if !(kind is "audio/webm" | "video/webm") { return .None }
-    let video = kind == "video/webm"
-    if end < text.len() {
-        let rest = base.own(text[end + 1..].trim())
-        if !rest.starts_with("codecs=") { return .Some(video) }
-        let list = base.own(rest[7..]).replace("\"", "")
-        for c in list.split(",") {
-            let name = c.trim()
-            if name != "opus" && !(video && name is "vp8" | "vp8.0") { return .None }
+@derive(Copy)
+priv enum RecordFile { Webm, Matroska, Mp4 }
+priv struct RecordKind {
+    file: RecordFile = .Webm
+    /// It has room for pictures.
+    video: bool = false
+    /// H.264 by this name. Without one it's VP8.
+    avc: str = ""
+    /// What the name says of its profile, for the encoder and as text.
+    profile: u8 = 66
+    named: str = ""
+}
+/// What the recorder can write.
+priv fn recorder_type(mime: str) -> Option<RecordKind> {
+    let k = RecordKind {}
+    match std.text.lower(mime[..mime.find(";") ?? mime.len()].trim()) {
+        "audio/webm" => {}, "video/webm" => k.video = true
+        "video/x-matroska" => { k.file = .Matroska; k.video = true }
+        "audio/mp4" => k.file = .Mp4
+        // Chromium writes VP9 when it's left to it.
+        "video/mp4" => { k.file = .Mp4; k.video = true; k.avc = "avc1" }
+        _ => return .None
+    }
+    let mp4 = k.file is .Mp4
+    for part in mime.split(";") {
+        let p = part.trim()
+        if !std.text.lower(p).starts_with("codecs=") { continue }
+        let first = true
+        for c in base.own(p[7..]).replace("\"", "").split(",") {
+            // Only MP4 is strict with names.
+            let name = if mp4 { base.own(c.trim()) } else { std.text.lower(c.trim()) }
+            if name == "opus" || !mp4 && k.video && name is "vp8" | "vp8.0" { first = false; continue }
+            let known = if avc_codec(name) is .Some(a) && a.named is 0x42 | 0x4d | 0x58 | 0x64 { true } else { false }
+            let family = name[..name.find(".") ?? name.len()]
+            if !k.video || !(family is "avc1" | "avc3" || !mp4 && name == "h264") || mp4 && name.contains(".") && !known { return .None }
+            k.avc = if family == "avc3" { "avc3" } else { "avc1" }
+            // Chromium heeds the profile only in front.
+            if first && known && avc_codec(name) is .Some(a) { k.profile = a.profile ?? 66; k.named = std.text.lower(name[5..7]) }
+            first = false
         }
     }
-    .Some(video)
+    .Some(move k)
 }
 pub fn MediaRecorder_is_type_supported(mime: str) -> bool { mime.is_empty() || recorder_type(mime) is .Some(_) }
 
@@ -82,19 +107,26 @@ pub fn MediaRecorder_start(mut rt: js.Runtime, this: Handle, slice: Option<u32>)
     if !(rt.host.slots.media_recorder.at[this.ix].state is .Inactive) { fail recorder_wrong(mut rt, this, "start") }
     let stream = MediaRecorder_stream(rt, this)
     let mime = rt.host.slots.media_recorder.at[this.ix].mime.clone()
-    let pictures = if mime.is_empty() { true } else { recorder_type(mime) ?? false }
+    let kind = if mime.is_empty() { RecordKind { video: true } } else { recorder_type(mime) ?? RecordKind {} }
     let ear: Option<u32> = .None
     let eye: Option<u32> = .None
     for t in MediaStream_get_tracks(rt, stream) {
         if rt.host.slots.media_stream_track.at[t.ix].ended { continue }
-        if rt.host.slots.media_stream_track.at[t.ix].picture { if pictures && eye is .None { eye = .Some(t.ix) } } else if ear is .None { ear = .Some(t.ix) }
+        if rt.host.slots.media_stream_track.at[t.ix].picture { if eye is .None { eye = .Some(t.ix) } } else if ear is .None { ear = .Some(t.ix) }
     }
     if ear is .None && eye is .None { fail dom_error(mut rt, "NotSupportedError", "Failed to execute 'start' on 'MediaRecorder': The MediaRecorder cannot start because there are no audio or video tracks available.") }
-    let begins = mime.clone()
-    if !mime.contains("codecs=") {
-        let codecs = if eye is .None { "opus" } else if ear is .None { "vp8" } else { "vp8,opus" }
-        begins = "${if eye is .None && !mime.starts_with("video") { "audio" } else { "video" }}/webm;codecs=$codecs"
+    if eye is .Some(_) && !kind.video { fail dom_error(mut rt, "NotSupportedError", "Failed to execute 'start' on 'MediaRecorder': There was an error starting the MediaRecorder.") }
+    let (bits, avc) = (rt.host.slots.media_recorder.at[this.ix].bits_video, eye.is_some() && !kind.avc.is_empty())
+    if avc && kind.file is .Webm { kind.file = .Matroska }
+    // What it writes, whatever it was asked for.
+    let begins = if mime.is_empty() { if eye is .None { "audio/webm" } else { "video/webm" } } else if avc && kind.file is .Matroska { "video/x-matroska" } else { base.own(mime[..mime.find(";") ?? mime.len()].trim()) }
+    begins.push_str(";codecs=")
+    if eye is .Some(t) {
+        begins.push_str(if avc { kind.avc } else { "vp8" })
+        if avc && !kind.named.is_empty() { let (w, h) = track_size(rt.host, t); begins.push_str(".${kind.named}00${avc_digits(avc_level(w, h, bits))}") }
+        if ear is .Some(_) { begins.push_str(",") }
     }
+    if ear is .Some(_) { begins.push_str("opus") }
     let tracks: Vec<js.Value> = []
     if ear is .Some(t) { tracks.push(wrap_media_stream_track(mut rt, Handle { ix: t })) }
     if eye is .Some(t) { tracks.push(wrap_media_stream_track(mut rt, Handle { ix: t })) }
@@ -111,6 +143,9 @@ pub fn MediaRecorder_start(mut rt: js.Runtime, this: Handle, slice: Option<u32>)
     b.push_u32_le(2)
     b.push_u32_le(r.bits_audio)
     b.push_u32_le(r.bits_video)
+    b.push_byte(match kind.file { .Webm => 0, .Matroska => 1, .Mp4 => 2 })
+    b.push_byte(if avc { kind.profile } else { 0 })
+    b.push_byte(if kind.avc == "avc3" { 1 } else { 0 })
     wire_send(mut rt.host, move b)
     edit_recorder(mut rt.host, this) { mut r =>
         r.state = .Recording; r.begins = .Some(begins.clone()); r.wire = wire; r.ear = ear; r.eye = eye; r.tracks = tracks.clone(); r.at = at; r.seen = 0; r.gone = 0; r.since = clock
@@ -157,23 +192,25 @@ priv fn recorder_go(mut rt: js.Runtime, r: Handle, lag: u64) {
         }
     }
     let slice = rt.host.slots.media_recorder.at[r.ix].slice
-    if slice > 0 && clock - rt.host.slots.media_recorder.at[r.ix].cut >= slice { rt.host.slots.media_recorder.at[r.ix].cut = clock; recorder_flush(mut rt.host, r, false) }
+    if slice > 0 && clock - rt.host.slots.media_recorder.at[r.ix].cut >= slice { rt.host.slots.media_recorder.at[r.ix].cut = clock; recorder_flush(mut rt.host, r, REC_SLICE) }
     let live = false
     for t in [rt.host.slots.media_recorder.at[r.ix].ear, rt.host.slots.media_recorder.at[r.ix].eye] { if t is .Some(ix) && !rt.host.slots.media_stream_track.at[ix].ended { live = true } }
     if !live { recorder_end(mut rt, r) }
 }
-priv fn recorder_flush(mut h: Host, r: Handle, last: bool) {
-    let token = wire_token(mut h)
+/// Why a part of the file is asked for. A slice that has nothing yet isn't answered.
+priv const REC_SLICE: u8 = 0
+priv const REC_LAST: u8 = 1
+priv const REC_ASKED: u8 = 2
+priv fn recorder_flush(mut h: Host, r: Handle, why: u8) {
     let b = wire_begin(TO_REC_FLUSH, h.slots.media_recorder.at[r.ix].wire)
-    b.push_u32_le(token)
-    b.push_byte(if last { 1 } else { 0 })
+    b.push_byte(why)
     wire_send(mut h, move b)
 }
 priv fn recorder_end(mut rt: js.Runtime, r: Handle) {
     rt.host.slots.media_recorder.at[r.ix].state = .Inactive
     rt.host.slots.media_recorder.at[r.ix].ending = true
     rt.host.html_api.streams.recorders.retain { x => x.1 != r }
-    recorder_flush(mut rt.host, r, true)
+    recorder_flush(mut rt.host, r, REC_LAST)
 }
 
 pub fn MediaRecorder_stop(mut rt: js.Runtime, this: Handle) {
@@ -198,14 +235,25 @@ pub fn MediaRecorder_resume(mut rt: js.Runtime, this: Handle) fails { js.Throw }
 pub fn MediaRecorder_request_data(mut rt: js.Runtime, this: Handle) fails { js.Throw } {
     if rt.host.slots.media_recorder.at[this.ix].state is .Inactive { fail recorder_wrong(mut rt, this, "requestData") }
     recorder_go(mut rt, this, RECORD_LAG)
-    if !rt.host.slots.media_recorder.at[this.ix].ending { recorder_flush(mut rt.host, this, false) }
+    if !rt.host.slots.media_recorder.at[this.ix].ending { recorder_flush(mut rt.host, this, REC_ASKED) }
 }
 
+/// There's no encoder for pictures like these, such as tiny ones.
+priv fn recorder_failed(mut rt: js.Runtime, r: Handle) {
+    if rt.host.slots.media_recorder.at[r.ix].state is .Inactive { return }
+    let me = wrap_media_recorder(mut rt, r)
+    let e = dom_error(mut rt, "EncodingError", "The given encoder configuration is not supported by the encoder.")
+    let keep = rt.root(e.v)
+    let event = new_event(mut rt, CLS_ERROR_EVENT, "error", EventInit {})
+    event_field(mut rt, event, "error", e.v)
+    fire_later(mut rt, me, event)
+    rt.unroot(keep)
+    recorder_end(mut rt, r)
+}
 /// A part of the file is ready.
 priv fn recorder_data(mut rt: js.Runtime, r: Handle, mut w: WireIn) {
-    let _ = w.u32()
+    let last = w.u8() == REC_LAST
     let data = w.rest()
-    let ending = rt.host.slots.media_recorder.at[r.ix].ending
     let mime = rt.host.slots.media_recorder.at[r.ix].mime.clone()
     let me = wrap_media_recorder(mut rt, r)
     rt.charge(data.len())
@@ -216,7 +264,7 @@ priv fn recorder_data(mut rt: js.Runtime, r: Handle, mut w: WireIn) {
     let t = Performance_time_origin(rt) + Performance_now(rt)
     event_field(mut rt, e, "timecode", js.Value.num(t))
     fire_later(mut rt, me, e)
-    if !ending { return }
+    if !last { return }
     event_later(mut rt, me, "stop")
     let wire = rt.host.slots.media_recorder.at[r.ix].wire
     rt.host.html_api.wire.owners.remove(wire)

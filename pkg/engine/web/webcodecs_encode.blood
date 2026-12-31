@@ -1,4 +1,4 @@
-/// Flashwright: the encoders of WebCodecs: VP8 and VP9 for pictures, Opus for sound.
+/// Flashwright: the encoders of WebCodecs: VP8, VP9 and H.264 for pictures, Opus for sound.
 namespace web
 
 priv fn check_encoder(mut rt: js.Runtime, c: VideoEncoderConfig) -> str fails { js.Throw } {
@@ -9,11 +9,11 @@ priv fn check_encoder(mut rt: js.Runtime, c: VideoEncoderConfig) -> str fails { 
     if c.bitrate == .Some(0) { fail rt.type_error("Bitrate must be greater than zero.") }
     name
 }
-/// What we have an encoder for. Chromium has AV1, H.264 and VP9 with ten bits besides.
+/// What we have an encoder for. Chromium has AV1 and VP9 with ten bits besides.
 priv fn picture_coder(name: str) -> Option<CodecId> {
     if name == "vp8" { return .Some(.Vp8) }
     if name.starts_with("vp09.00.") && video_codec(name) is .Some(.Vp9) { return .Some(.Vp9) }
-    .None
+    if avc_codec(name) is .Some(_) { .Some(.H264) } else { .None }
 }
 /// How many layers of time a mode has. Nothing for the modes with layers of size.
 priv fn time_layers(mode: Option<str>) -> Option<u8> {
@@ -22,6 +22,7 @@ priv fn time_layers(mode: Option<str>) -> Option<u8> {
 }
 priv fn can_encode(name: str, c: VideoEncoderConfig) -> bool {
     let .Some(codec) = picture_coder(name) else { return false }
+    if codec is .H264 { return avc_refusal(name, c) is .None }
     let (side, area) = largest(codec)
     c.width <= side && c.height <= side && c.width.to_u64() * c.height.to_u64() <= area && c.alpha is .Discard && !(c.hardware_acceleration is .PreferHardware) &&
         !(c.bitrate_mode is .Quantizer && codec is .Vp8) && (c.framerate ?? 30.0) > 0.0 && time_layers(c.scalability_mode) is .Some(_)
@@ -30,14 +31,12 @@ priv fn can_encode(name: str, c: VideoEncoderConfig) -> bool {
 priv fn largest(c: CodecId) -> (u32, u64) { if c is .Vp8 { (16383, 90_000_000) } else { (32767, 45_000_000) } }
 pub fn VideoEncoder_is_config_supported(mut rt: js.Runtime, config: VideoEncoderConfig) -> js.Value fails { js.Throw } {
     let name = check_encoder(mut rt, config)?
+    let format = avc_format(mut rt, config.avc)?
     let o = rt.new_object()
     let keep = rt.root(o)
     defer rt.unroot(keep)
     win_text(mut rt, o, "alpha", config.alpha.text())
-    if config.avc.is_object() {
-        let format = rt.get_str(config.avc, "format")?
-        let word = if format.is_undefined() { "avc" } else { rt.to_text(format)? }
-        if !(word is "avc" | "annexb") { fail rt.type_error("Failed to read the 'format' property from 'AvcEncoderConfig': The provided value '$word' is not a valid enum value of type AvcBitstreamFormat.") }
+    if format is .Some(word) {
         let avc = rt.new_object()
         win_put(mut rt, o, "avc", avc)
         win_text(mut rt, avc, "format", word)
@@ -58,9 +57,12 @@ pub fn VideoEncoder_is_config_supported(mut rt: js.Runtime, config: VideoEncoder
 }
 pub fn VideoEncoder_configure(mut rt: js.Runtime, this: Handle, config: VideoEncoderConfig) fails { js.Throw } {
     let name = check_encoder(mut rt, config)?
+    let bare = avc_format(mut rt, config.avc)? is .Some("annexb")
     need_state(mut rt, this, "configure", false)?
     configured(mut rt, this)
     let (w, h) = (config.width, config.height)
+    let avc = avc_codec(name)
+    if avc is .Some(_) && avc_refusal(name, config) is .Some((kind, why)) { fail_later(mut rt, this, kind, why); return }
     if !can_encode(name, config) {
         let codec = picture_coder(name)
         let (most, _) = largest(codec ?? .Vp9)
@@ -73,14 +75,22 @@ pub fn VideoEncoder_configure(mut rt: js.Runtime, this: Handle, config: VideoEnc
     rt.host.slots.video_decoder.at[this.ix].w = w
     rt.host.slots.video_decoder.at[this.ix].h = h
     let show: Option<(u32, u32)> = if config.display_width is .Some(x) { .Some((x, config.display_height ?? 1)) } else { .None }
+    let setup = CoderSetup { codec: base.own(name), w, h, show, hardware: config.hardware_acceleration, layers: config.scalability_mode.is_some(), bare }
+    let layers = time_layers(config.scalability_mode) ?? 1
+    if avc is .Some(a) {
+        // Neither `bitrateMode` nor `latencyMode` changes what Chromium does here, and without a bitrate all pictures are equally fine.
+        let flags: u8 = (if bare { 64u8 } else { 0 }) | (if config.content_hint is "text" | "detail" { 128u8 } else { 0 })
+        coder_open(mut rt, this, CoderOpen { kind: 2, codec: .H264, a: w, b: h, flags, effort: layers, loss: a.profile ?? 66, bits: (config.bitrate ?? 0).to_u32(), size: (config.framerate ?? 30.0).to_f32().to_bits() }, move setup)
+        return
+    }
     let quantizer = config.bitrate_mode is .Quantizer
     // Two megabits for 1280 by 720 at 30 pictures a second when the script leaves it to us, and no constant rate then.
     let own = (w.to_f64() * h.to_f64() * std.f64.min(config.framerate ?? 30.0, 240.0) * 2.0e6 / (921_600.0 * 30.0)).to_u64()
     let bits = if quantizer { own } else { config.bitrate ?? own }
     let flags: u8 = (if config.latency_mode is .Realtime { 1u8 } else { 0 }) | (if quantizer { 32u8 } else if config.bitrate_mode is .Variable || config.bitrate is .None { 4 } else { 0 })
     let pace = std.f64.min(std.f64.max(1_000_000.0 / (config.framerate ?? 30.0), 1000.0), 1_000_000.0).to_u32()
-    let open = CoderOpen { kind: 2, codec: picture_coder(name) ?? .Vp8, a: w, b: h, flags, effort: time_layers(config.scalability_mode) ?? 1, bits: std.num.min(bits, 400_000_000).to_u32(), size: pace }
-    coder_open(mut rt, this, open, CoderSetup { codec: name, w, h, show, hardware: config.hardware_acceleration, layers: config.scalability_mode.is_some() })
+    let open = CoderOpen { kind: 2, codec: picture_coder(name) ?? .Vp8, a: w, b: h, flags, effort: layers, bits: std.num.min(bits, 400_000_000).to_u32(), size: pace }
+    coder_open(mut rt, this, open, move setup)
 }
 priv const NO_ENCODER: str = "Unsupported configuration. Check isConfigSupported() prior to calling configure()."
 
@@ -110,6 +120,7 @@ priv fn push_picture(mut b: std.bytes.Bytes, f: VideoFrame, key: bool, quantizer
     b.push_byte(if plain { 1 } else { 0 })
     let color = if plain { f.color } else { FrameColor { primaries: .Some(.Bt709), transfer: .Some(.Iec6196621), matrix: .Some(.Bt709), full: .Some(true) } }
     b.push_byte(quantizer)
+    b.push_bytes(color_numbers(color))
     if plain { b.push_bytes(f.data) } else { b.push_bytes(scaled_rgba(f, w, h)) }
     color
 }
@@ -148,7 +159,7 @@ priv fn coder_chunk(mut rt: js.Runtime, c: Handle, mut w: WireIn) {
     if first {
         let o = rt.new_object()
         win_put(mut rt, meta, "decoderConfig", o)
-        if picture { describe_picture(mut rt, c, o) } else { describe_sound(mut rt, c, o, move head) }
+        if picture { describe_picture(mut rt, c, o, move head) } else { describe_sound(mut rt, c, o, move head) }
     }
     if picture && rt.host.slots.video_decoder.at[c.ix].now.layers {
         let svc = rt.new_object()
@@ -160,15 +171,18 @@ priv fn coder_chunk(mut rt: js.Runtime, c: Handle, mut w: WireIn) {
     rt.unroot(keep_meta)
     rt.unroot(keep)
 }
-priv fn describe_picture(mut rt: js.Runtime, c: Handle, o: js.Value) {
+/// `head` is H.264's: what the numbers of the picture mean, and its parameter sets.
+priv fn describe_picture(mut rt: js.Runtime, c: Handle, o: js.Value, move head: Vec<u8>) {
     let s: view CoderSetup = rt.host.slots.video_decoder.at[c.ix].now
     let codec = s.codec.clone()
-    let (w, h, show, color, hardware) = (s.w, s.h, s.show, s.color ?? video_color(), s.hardware)
+    let (w, h, show, given, hardware, bare) = (s.w, s.h, s.show, s.color ?? video_color(), s.hardware, s.bare)
+    let color = if head.len() < 4 { given } else if head[0] == 0 { stream_color(6, 6, 6, false) } else { stream_color(head[0], head[1], head[2], head[3] != 0) }
     win_text(mut rt, o, "codec", codec)
     put_num(mut rt, o, "codedHeight", h.to_f64())
     put_num(mut rt, o, "codedWidth", w.to_f64())
     let space = space_object(mut rt, color)
     win_put(mut rt, o, "colorSpace", space)
+    if head.len() > 4 && !bare { let _ = try put_buffer(mut rt, o, "description", std.slice.to_vec(head[4..])) }
     if show is .Some(d) {
         put_num(mut rt, o, "displayAspectHeight", d.1.to_f64())
         put_num(mut rt, o, "displayAspectWidth", d.0.to_f64())
