@@ -1,0 +1,76 @@
+/// Flashwright: closing a page as Chromium does. The page answers the commands that came before, its
+/// documents hear that they go, and then it goes. It has `UNLOAD_NS` for that, however busy it is.
+/// A page that owes no answers and has nobody listening goes at once.
+namespace app
+
+/// As in Chromium.
+priv const UNLOAD_NS: u64 = 500_000_000
+/// For the requests of the last moment, such as `sendBeacon` in `pagehide`, which end with the process.
+priv const BEACON_NS: u64 = 200_000_000
+
+priv struct Leaving { t: u32, until: u64 }
+
+/// A client closes `t`.
+priv fn leave_target(mut f: Front, t: u32) needs { std.sys.Host, std.sys.ProcSys, Sys } {
+    if f.leaving.any({ l => l.t == t }) { return }
+    let owes = f.sessions.any({ s => s.live && s.target == t && s.kind is .Page | .Iframe && !s.asked.is_empty() })
+    if f.targets[t].crashed || !owes && !f.targets[t].hears { close_target(mut f, t); return }
+    f.leaving.push(Leaving { t, until: std.perf.now_ns() + UNLOAD_NS })
+    control(mut f, t.to_u64(), web.UNLOAD)
+}
+
+/// Close those that took too long.
+priv fn expire_leaving(mut f: Front) needs { std.sys.Host, std.sys.ProcSys, Sys } {
+    let now = std.perf.now_ns()
+    loop {
+        let i = f.leaving.find_index({ l => now >= l.until }) ?? return
+        let l = f.leaving.swap_remove(i) ?? return
+        close_target(mut f, l.t)
+    }
+}
+
+/// Where a window is that was told to go.
+@derive(Copy)
+priv enum Parting {
+    No
+    /// Its documents have yet to hear.
+    Asked
+    /// They have. It stays until no more than `sending` requests are left that outlive a page, but not longer than `until`.
+    Told { sending: u64, until: u64 }
+}
+
+/// After everything that came before is answered: tell the documents, then the front process.
+priv fn part(mut c: Cdp, mut p: web.Page) {
+    if c.parting is .Asked {
+        let sending = p.sending()
+        p.depart()
+        settle(mut c, mut p)
+        c.parting = .Told { sending, until: std.perf.now_ns() + BEACON_NS }
+    }
+    if c.parting is .Told { sending, until } && (p.sending() <= sending || std.perf.now_ns() >= until) {
+        c.parting = .No
+        c.tell_front("{\"op\":\"close\"}")
+    }
+}
+
+test "a closed page answers what came before, and its documents hear of it once" {
+    let c = runtime_test_cdp()
+    c.sess.push(PageSess { ix: 1, sid: "one" })
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    p.host.tools.on = true
+    let _ = p.set_content("<p>ok</p>", "about:blank")
+    let _ = p.evaluate("window.log = []; true")?
+    assert !p.hears_end()
+    let _ = p.evaluate("for (const n of ['pagehide', 'unload', 'beforeunload']) addEventListener(n, () => log.push(n)); true")?
+    assert p.hears_end()
+    let params = std.json.Value.parse(r#"{"expression":"Promise.resolve(7)","awaitPromise":true}"#)?
+    let _ = runtime_command(mut c, mut p, 1, 5, "Runtime.evaluate", params)?
+    front_says(mut c, mut p, 0, std.json.Value.parse(web.UNLOAD)?)
+    settle(mut c, mut p)
+    part(mut c, mut p)
+    part(mut c, mut p)
+    let text = std.text.from_utf8_lossy(c.tx)
+    assert text.find("\"id\":5")? < text.find("\"op\":\"close\"")? && c.parting is .No
+    assert p.evaluate("log.join()")? == "\"pagehide,unload\""
+}
