@@ -24,10 +24,10 @@ priv fn close_errand(move e: Errand) {
 }
 
 /// What a worker's new thread gets: `run_worker_thread`.
-pub linear struct Seat { priv tasks: std.sync.Channel<Errand>, priv back: std.sync.Sink<Errand> }
+pub linear struct Seat { priv tasks: std.sync.Channel<Errand>, priv back: std.sync.Sink<Errand>, priv patience: Patience = Patience {} }
 
 pub fn Seat.close(move s: Seat) {
-    let Seat { tasks, back } = move s
+    let Seat { tasks, back, .. } = move s
     std.sync.Channel.close_drain(move tasks, { move e => close_errand(move e) })
     back.release()
 }
@@ -65,18 +65,36 @@ priv fn close_desk(move desk: Vec<Desk>) {
     }
 }
 
-/// How often a thread looks for what it waits for before it sleeps: some 20 µs. To sleep and be woken takes longer, and a page and a
-/// worker that send each other short messages wait for just that long.
+/// How often a thread looks for what it waits for before it sleeps: some 20 µs, or 80. To sleep and be woken takes longer than a short
+/// message, and a page and a worker that send each other such messages wait for just that.
 priv const LOOKS: u32 = 1000
+priv const LONG_LOOKS: u32 = 4000
 
-priv fn next_errand(from: std.sync.Channel<Errand>) -> Option<Errand> {
-    for _ in 0..LOOKS { match move from.try_recv() { .Ok(e) => return .Some(move e), .Err(_) => {} } }
+/// Whether it pays to look for long. It does as long as something comes meanwhile; if not, only every 16th wait finds out whether it
+/// would now, so that a worker that seldom has something to do, or a machine without a free core, loses next to nothing.
+@derive(Copy)
+priv struct Patience { long: bool = false, misses: u32 = 0 }
+
+priv fn looks_of(p: Patience) -> u32 { if p.long || p.misses % 16 == 15 { LONG_LOOKS } else { LOOKS } }
+
+/// Something came after so many looks.
+priv fn met_after(mut p: Patience, looks: u32) { if looks >= LOOKS { p.long = true; p.misses = 0 } }
+
+/// Nothing came. After one interruption it soon tries again.
+priv fn missed_one(mut p: Patience) {
+    p.misses = if p.long { 14 } else { p.misses.wrapping_add(1) }
+    p.long = false
+}
+
+priv fn next_errand(mut patience: Patience, from: std.sync.Channel<Errand>) -> Option<Errand> {
+    for i in 0..looks_of(patience) { match move from.try_recv() { .Ok(e) => { met_after(mut patience, i); return .Some(move e) }, .Err(_) => {} } }
+    missed_one(mut patience)
     match move (try from.recv()) { .Ok(e) => .Some(move e), .Err(_) => .None }
 }
 
 /// The thread of one worker, until the page lets go of it.
 pub fn run_worker_thread(move seat: Seat) {
-    while move next_errand(seat.tasks) is .Some(e) {
+    while move next_errand(mut seat.patience, seat.tasks) is .Some(e) {
         e.ok = perform(mut e.heap[0], e.ok)
         send_errand(seat.back, move e)
     }
