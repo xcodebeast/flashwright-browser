@@ -752,7 +752,7 @@ void fwgl_samples(uint64_t session, uint32_t id, uint8_t *split, uint64_t n, uin
     if (nstencils == each * SAMPLES) s->stencils = stencils;
 }
 static uint64_t used(void) { struct timespec t; clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t); return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec; }
-static void batch_begin(Session *s, uint64_t limit) { Batch *b = &s->batch; s->from = used(); b->until = now() + limit; atomic_store(&b->late, false); atomic_store(&b->stuck, false); atomic_store(&b->failed, false); b->nchunks = b->npieces = 0; b->weight = 0; b->target = NULL; }
+static void batch_begin(Session *s, uint64_t limit) { Batch *b = &s->batch; s->from = used(); b->until = limit ? now() + limit : UINT64_MAX; atomic_store(&b->late, false); atomic_store(&b->stuck, false); atomic_store(&b->failed, false); b->nchunks = b->npieces = 0; b->weight = 0; b->target = NULL; }
 static uint32_t batch_end(Session *s) {
     Batch *b = &s->batch; s->spent += used() - s->from; arena_free(&s->arena, 16 << 20); for (int k = 0; k < s->nthreads; k++) arena_free(&s->threads[k].arena, 4 << 20);
     return (atomic_load(&b->stuck) ? 1u : 0) | (atomic_load(&b->late) ? 2u : 0) | (atomic_load(&b->failed) ? 4u : 0);

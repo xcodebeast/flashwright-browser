@@ -26,7 +26,10 @@ enum { K_LANES, K_DX1, K_DX0, K_DY1, K_DY0, K_DX1B, K_DX0B, K_DY1B, K_DY0B, K_FI
 typedef struct { bool given; uint32_t v; } Constant; /* The bits, or the register that has them. */
 typedef struct Thread Thread;
 typedef int (*Code)(vf *frame, vf *consts, Thread *t);
-enum { RAN, GONE, STUCK }; /* What it returns: GONE when all lanes are discarded, STUCK after too many turns of a loop. */
+enum { RAN, GONE, STUCK }; /* What it returns: GONE when all lanes are discarded, STUCK after `MOST_TURNS` turns of a loop, minutes for one place of the canvas: it would never end. */
+#ifndef MOST_TURNS
+#define MOST_TURNS 0x40000000u /* Whole times 65536. */
+#endif
 typedef struct Stage {
     uint64_t hash;
     uint32_t *key, key_len;

@@ -162,7 +162,6 @@ priv fn uniform_size(name: str) -> u32 {
     if name.len() > at+2 && name.byte(at+1) == 'x' { n*(name.byte(at+2)-'0').to_u32() } else { n*n }
 }
 
-priv const DRAW_ALLOWANCE: u64 = 2400000000
 /// Samples times instructions from which a triangle is worth handing out: 128 by 64 of the shortest shader that
 /// `execute_with_pool` queues.
 priv const PARALLEL_WORK: u64 = 786432
@@ -206,15 +205,12 @@ priv fn draw_using(mut g: Context, args: DrawArgs,
     if code != 0 { return error(mut g,code) }
     let src = Source { vao:g.vaos[g.vao],generic:g.generic,whole:g.whole,mode:u[0],index:size,first,count,instances }
     if !load_blocks(mut g.programs[g.program],g.bindings,g.buffers) { return error(mut g,1282) }
-    // Preparing a scene has a few long draws, as those that blur an environment map. An animation may not
-    // take that long for every frame: when the allowance is used up, a draw is cut off much earlier.
+    // As long as the script that draws may take, which is forever for a page's own. An instruction takes more than a nanosecond:
+    // a shader that never ends does so then.
     let began = std.perf.now_ns()
-    let generous = g.spent < DRAW_ALLOWANCE
-    let stop = began+(if generous { 1200000000u64 } else { 350000000u64 })
-    g.state.until = if g.deadline_ns == 0 { stop } else { std.num.min(stop,g.deadline_ns) }
-    g.fuel = if generous { 600000000 } else { 150000000 }
+    g.state.until = g.deadline_ns
+    let fuel = if g.deadline_ns == 0 { 1i64 << 60 } else { g.deadline_ns.saturating_sub(began).to_i64() }
     g.draw_cut_off = false
-    g.generous_draw_limit = generous
     let stream = g.streams[g.feedback]
     let output = Stream { on:stream.active && !stream.paused }
     if output.on {
@@ -224,12 +220,9 @@ priv fn draw_using(mut g: Context, args: DrawArgs,
     }
     if !suits(g,g.programs[g.program].fragment) { return error(mut g,1282) }
     let before = g.target.samples
-    let err = draw(mut g.target,writing(g,g.state),g.programs[g.program],src,g.buffers,g.tex,mut output,mut g.fuel,shade)
-    let ended = std.perf.now_ns()
-    g.spent += ended-began
+    let err = draw(mut g.target,writing(g,g.state),g.programs[g.program],src,g.buffers,g.tex,mut output,mut fuel,shade)
     // OUT_OF_MEMORY also reports genuine allocation and object-count limits.
-    // Warn only when the wall-clock cap, not the instruction budget, ended a draw.
-    if err == 1286 && g.state.until == stop { g.draw_cut_off = true }
+    if err == 1286 { g.draw_cut_off = true }
     if err != 0 { return error(mut g,if err == 1286 { 1285 } else { err }) }
     if output.on && !finish_feedback(mut g,output,count*instances) { return error(mut g,1282) }
     if g.counters.occlusion != 0 && g.target.samples != before {
