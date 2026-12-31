@@ -22,4 +22,11 @@ Then set the revision of `flashwright-browser` in Flashwright's `packages/playwr
 
 ## Compiler
 
-`compiler.sh` builds the pinned release of Blood with `compiler.patch` and installs it. The released compiler refuses the browser's code since the state of a page reaches more than 4,096 types ([anomalyco/blood#12246](https://github.com/anomalyco/blood/issues/12246)). Run it before `./install.sh build`. CI keeps the result in its cache.
+`compiler.sh` builds the pinned release of Blood with `compiler.patch` and installs it. The released compiler refuses the browser's code since the state of a page reaches more than 4,096 types ([anomalyco/blood#12246](https://github.com/anomalyco/blood/issues/12246)). `compiler.memory.patch` and `compiler.time.patch` halve the memory it needs for the browser and the time it takes to check it; the program that comes out is the same. Run it before `./install.sh build`. CI keeps the result in its cache.
+
+## Tests on GitHub
+
+`branch.yml` compiles every pushed branch and runs the unit tests in the files it changes; with `[all tests]` in the commit message it runs all, which `build.yml` always does. Both use `unit-tests.yml`: `packaging/ci/unit_tests.py` splits the tests into groups, each group has a job, and the job `Count` fails unless every test of the workspace ran once and passed.
+
+- A test of `pkg/engine/web` or `pkg/app` compiles the whole engine, however few run. That sets the number of groups: more of them make the longest job hardly shorter.
+- One test that doesn't compile makes the compiler link every other one by itself, which takes hours. A job that takes too long therefore stops, and checks its files to name the one.

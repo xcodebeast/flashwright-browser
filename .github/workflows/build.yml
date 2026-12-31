@@ -27,94 +27,27 @@ jobs:
           - system: macos-arm64
             runner: macos-15
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
-    env:
-      SYSTEM: ${{ matrix.system }}
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v7
+      - uses: ./.github/actions/program
         with:
-          node-version: 24
-      - name: Memory for the compiler
-        if: runner.os == 'Linux'
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift
-          packaging/ci/provision-compiler-memory.sh
-          # The script stops at 20 GB in total. A runner that gets close to that loses its connection and the job fails.
-          sudo fallocate -l 12G /more.swap
-          sudo chmod 600 /more.swap
-          sudo mkswap /more.swap
-          sudo swapon /more.swap
-      - name: Tools
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq clang lld fonts-liberation binutils zip nasm cmake ninja-build >/dev/null
-          echo "BLOOD_SYSROOT=$(packaging/glibc/sysroot.sh "${SYSTEM#linux-}" "$RUNNER_TEMP/sysroot")" >>"$GITHUB_ENV"
-          echo "BLOOD_CC=$PWD/packaging/glibc/clang" >>"$GITHUB_ENV"
-      - uses: actions/cache@v5
-        with:
-          path: compiler-cache
-          key: compiler-${{ matrix.system }}-${{ hashFiles('packaging/flashwright/compiler.*', 'workspace.blood') }}
-      - name: Compiler
-        timeout-minutes: 45
-        run: packaging/flashwright/compiler.sh "$PWD/compiler-cache"
-      - name: Tools (macOS)
-        if: runner.os == 'macOS'
-        run: command -v ninja >/dev/null || brew install ninja
-      # The C libraries behind sound, video and calls.
-      - uses: actions/cache@v5
-        with:
-          path: |
-            pkg/media/vendor
-            .media/prefix
-            .media/stamps
-          key: media-${{ matrix.system }}-${{ hashFiles('packaging/flashwright/media.sh') }}
-      - name: Sound, video and calls
-        timeout-minutes: 30
-        run: test -f pkg/media/vendor/lib/libfwmedia.a || MEDIA_WORK="$PWD/.media" MEDIA_JOBS=4 packaging/flashwright/media.sh
-      - name: Build
-        timeout-minutes: 60
-        run: |
-          export PATH="$HOME/.blood/bin:$PATH"
-          ./install.sh build --prefix "$RUNNER_TEMP/stage"
-          echo "PROGRAM=$RUNNER_TEMP/stage/bin/blood-browser" >>"$GITHUB_ENV"
-      - name: Ad-hoc signature (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          codesign --force --sign - --identifier dev.flashwright.browser "$PROGRAM"
-          codesign --verify --strict "$PROGRAM"
-      - name: Check the program
-        shell: bash
-        run: |
-          set -euo pipefail
-          "$PROGRAM" version
-          if [[ "$RUNNER_OS" == Linux ]]; then
-            newest=$(objdump -T "$PROGRAM" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
-            echo "Newest glibc symbol: $newest"
-            test "$(printf '%s\nGLIBC_2.28\n' "$newest" | sort -V | tail -1)" = GLIBC_2.28
-          fi
-          node tests/smoke/smoke.mjs "$PROGRAM" --js
-          node packaging/font-smoke.mjs "$PROGRAM"
-      - name: Unit tests
-        # The other systems build the same sources; their unit tests take up to half an hour.
+          system: ${{ matrix.system }}
+      # Also the programs that neither the browser nor a test uses.
+      - name: Check all sources
         if: matrix.system == 'linux-x64'
-        run: |
-          export PATH="$HOME/.blood/bin:$PATH"
-          blood check
-          blood test --all-reaching --slowest 30
-      - run: packaging/flashwright/package.sh "$PROGRAM" "$SYSTEM" out
-      - uses: actions/upload-artifact@v7
-        with:
-          name: flashwright-browser-${{ matrix.system }}
-          path: out/
-          retention-days: 7
+        run: packaging/ci/limited.sh 30 blood check
+  # On Linux x64 only: the other systems build the same sources.
+  tests:
+    uses: ./.github/workflows/unit-tests.yml
+    with:
+      all: true
 
   release:
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: build
+    needs: [build, tests]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
