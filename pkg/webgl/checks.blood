@@ -44,8 +44,10 @@ priv fn early(mut g: Context, name: str, a: Args) -> Option<Reply> {
         "drawBuffers" => draw_buffers(g,a)
         "readBuffer" => if !(u[0] is 0 | 1029 || u[0] >= 36064 && u[0] < 36080) { 1280 } else if (u[0] >= 36064) != (g.frames.read != 0) && u[0] != 0 || u[0] >= 36064+MOST_COLORS { 1282 } else { 0 }
         "invalidateFramebuffer" | "invalidateSubFramebuffer" => invalidates(g,name,a)
-        "readPixels" => if a.storage && u[6].to_i32() < 0 { 1281 } else if !legible(g) || torn(g,g.other[2]) { 1282 } else { 0 }
+        "readPixels" => if a.storage && u[6].to_i32() < 0 || !a.storage && u[7] > a.count { 1281 } else if !legible(g) || torn(g,g.other[2]) { 1282 } else { 0 }
         "blitFramebuffer" => blits(g,a)
+        "clear" => if (u[0] & 16384) != 0 && status(g,g.frames.draw) == 36053 && counts(g) { 1282 } else { 0 }
+        "getActiveUniformBlockName" | "getActiveUniformBlockParameter" => if a.id[0] != 0 && a.id[0] < g.programs.len() && !g.programs[a.id[0]].linked { 1282 } else { 0 }
         "deleteProgram" => { if a.id[0] == 0 { return .Some(.Void) }; 0 }
         "linkProgram" => {
             for s in g.streams { if s.active && s.program == a.id[0] { return .Some(error(mut g,1282)) } }
@@ -53,7 +55,7 @@ priv fn early(mut g: Context, name: str, a: Args) -> Option<Reply> {
         }
         "bufferData" | "bufferSubData" | "getBufferSubData" => {
             let i = bound_buffer(g,u[0])
-            if i >= g.buffers.len() { 0 } else if torn(g,i) || name == "getBufferSubData" && fed(g,i) { 1282 } else { 0 }
+            if i >= g.buffers.len() { 0 } else if torn(g,i) || name == "getBufferSubData" && fed(g,i) || name == "bufferData" && filling(g,i) { 1282 } else { 0 }
         }
         "copyBufferSubData" => {
             let from = bound_buffer(g,u[0])
@@ -199,6 +201,11 @@ priv fn color_kind(g: Context, k: u32) -> Option<u32> {
     let i = image_of(g,colour_of(f,k)).0
     .Some(if i.store == 4 { i.kind } else { FLOAT })
 }
+/// Whether a colour that draws go to keeps whole numbers, which `clear` has none of.
+priv fn counts(g: Context) -> bool {
+    for k in 0u32..MOST_COLORS { if color_kind(g,k) is .Some(kind) && kind != FLOAT { return true } }
+    false
+}
 /// Whether the shader gives every colour that is drawn on what it takes.
 priv fn suits(g: Context, s: Stage) -> bool {
     if g.state.discard || !(g.state.rgba[0] || g.state.rgba[1] || g.state.rgba[2] || g.state.rgba[3]) { return true }
@@ -231,6 +238,8 @@ priv fn uploads(g: Context, name: str, a: Args) -> u32 {
         }
     } else {
         if torn(g,g.other[3]) { return 1282 }
+        // Only what a page has at hand is flipped and multiplied, and nothing with depth.
+        if (g.tex.flip || g.tex.premul) && !a.source && (g.other[3] != 0 || three && !a.storage) { return 1282 }
         let f = if sub { at+2+on(three) } else { at+3+on(three) }
         let code = agrees(g,if sub { 0 } else { u[2] },u[f],u[f+1],a.source)
         if code != 0 { return code }
@@ -261,6 +270,14 @@ priv fn uploads(g: Context, name: str, a: Args) -> u32 {
     if !two || l.internal == u[f] && l.format.store != 3 { return if l.internal != u[f] || l.kind != u[f+1] && !(two && l.kind == 5121 && loads(l.internal,u[f],u[f+1])) { 1282 } else { 0 } }
     if loads(l.internal,u[f],u[f+1]) { 0 } else { 1282 }
 }
+/// Whether images can come in the type at all.
+pub fn known_type(g: Context, kind: u32) -> bool {
+    let two = g.settings.two
+    kind is 5121 | 33635 | 32819 | 32820 || kind == 5126 && (two || g.on(EXT_FLOAT)) || kind == 36193 && !two && g.on(EXT_HALF) ||
+        (two || g.on(EXT_DEPTH)) && kind is 5123 | 5125 | 34042 || two && kind is 5120 | 5122 | 5124 | 5131 | 33640 | 35899 | 35902 | 36269
+}
+/// Whether images come from a buffer.
+pub fn Context.unpacks(g: Context) -> bool { g.other[3] != 0 }
 /// Whether an internal format, a format and a type exist and belong together. `internal` 0 is for parts of an image.
 priv fn agrees(g: Context, internal: u32, format: u32, kind: u32, picture: bool) -> u32 {
     let two = g.settings.two
@@ -268,9 +285,7 @@ priv fn agrees(g: Context, internal: u32, format: u32, kind: u32, picture: bool)
     let light = !two && g.on(EXT_SRGB)
     if internal != 0 && !first_format(internal,depth,light) && !(two && internal >= 32849 && format_of(internal,0) is .Some(_)) { return 1281 }
     if !first_format(format,depth,light) && !(two && format is 6403 | 33319 | 36244 | 33320 | 36248 | 36249) { return 1280 }
-    let types = kind is 5121 | 33635 | 32819 | 32820 || kind == 5126 && (two || g.on(EXT_FLOAT)) || kind == 36193 && !two && g.on(EXT_HALF) ||
-        depth && kind is 5123 | 5125 | 34042 || two && kind is 5120 | 5122 | 5124 | 5131 | 33640 | 35899 | 35902 | 36269
-    if !types { return 1280 }
+    if !known_type(g,kind) { return 1280 }
     if internal == 0 { return 0 }
     if two && internal is 6406 | 6407 | 6408 | 6409 | 6410 && kind == 5126 { return 1282 }
     if picture && format is 6402 | 34041 { return 1282 }
