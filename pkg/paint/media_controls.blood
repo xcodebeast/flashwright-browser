@@ -27,6 +27,8 @@ pub struct Player {
     /// 1 for plain sight, 0 once a playing video has hidden them.
     pub shown: f32 = 1.0
     pub hover: PlayerPart = .Nothing
+    /// What the content box had for a size, where that isn't given, until the file told its own.
+    pub before: base.Size = base.Size { w: 0.0, h: 0.0 }
     /// The part that Tab went to.
     pub ring: PlayerPart = .Nothing
 }
@@ -73,37 +75,63 @@ priv fn player_run(mut db: fonts.FontDb, text: str) -> fonts.Run {
     db.shape(text,face,fonts.ShapeOptions { size: 14.0 })
 }
 
-/// Lay the parts out in a content box of `w` by `h`. What doesn't fit goes, the lengths first
-/// (MediaControlsImpl::UpdateOverflowMenuWanted).
+/// Which parts show: play, sound, full screen, the time, the length, the row of buttons, the timeline.
+priv struct PlayerFit { row: [bool; 5] = [false; 5], buttons: bool = true, line: bool = true }
+
+/// MediaControlsImpl::UpdateOverflowMenuWanted: what doesn't fit goes, the lengths first. A part that isn't there
+/// counts with a size it's guessed to have: a button with 48 px, the row and the timeline with nothing.
+priv fn player_fit(p: Player, had: PlayerFit, w: f32, h: f32, side: f32, real: [f32; 2], guess: [f32; 2]) -> PlayerFit {
+    let out = PlayerFit { row: [false; 5] }
+    let left = w.round() - (if p.video { 26.0 } else { 20.0 })
+    if p.video {
+        let high = h.round()
+        let row: f32 = if had.buttons { side } else { 0.0 }
+        out.buttons = high >= row
+        if out.buttons { high -= row }
+        out.line = high >= (if had.line { 24.0f32 } else { 0.0f32 })
+    }
+    let final: Option<u64> = .None
+    for i in 0u64..5 {
+        if i == 2 && !p.video || i == 4 && player_end(p).is_empty() { continue }
+        let wide = if i > 2 { if had.row[i] { real[i - 3] } else { guess[i - 3] } } else if had.row[i] { side } else { 48.0 }
+        if wide > left { break }
+        left -= wide
+        out.row[i] = true
+        final = .Some(i)
+    }
+    // The menu takes the place of the last one.
+    if left < side && final is .Some(i) { out.row[i] = false }
+    out
+}
+priv fn guessed_width(time: str) -> f32 {
+    let colons: u64 = if time.len() > 5 { 2 } else { 1 }
+    (3 * colons + 8 * (time.len() - colons)).to_f32()
+}
+
+/// Lay the parts out in a content box of `w` by `h`.
 pub fn player_places(mut db: fonts.FontDb, p: Player, w: f32, h: f32) -> PlayerPlaces {
     let out = PlayerPlaces {}
     let now = std.f32.ceil(player_run(mut db,player_time(p.now)).width * 64.0) / 64.0
     let last = player_end(p)
     let end = if last.is_empty() { 0.0 } else { std.f32.ceil(player_run(mut db,last).width * 64.0) / 64.0 }
     let button: f32 = if !p.video { 32.0 } else if large_player(w) { 64.0 } else { 48.0 }
-    let left = w.round() - (if p.video { 26.0 } else { 20.0 })
-    let fits: [bool; 5] = [false; 5]
-    let wants: [f32; 5] = [button,button,if p.video { button } else { 0.0 },now.round(),end.round()]
-    let final: Option<u64> = .None
-    for i in 0u64..5 {
-        if wants[i] == 0.0 { continue }
-        if wants[i] > left { break }
-        left -= wants[i]
-        fits[i] = true
-        final = .Some(i)
-    }
-    // The menu takes the place of the last one.
-    if left < button && final is .Some(i) { fits[i] = false }
-    if p.video { player_rows(mut out,p,w,h,button,fits,now) } else { player_pill(mut out,p,w,h,fits,now,end) }
+    // Chromium looks again whenever something changes, and what showed before decides what shows then: once with the box,
+    // once with the file, and once more when the box got its size from the file.
+    let real = [now.round(),end.round()]
+    let guess = [guessed_width(player_time(p.now)),9.0 + guessed_width(player_time(p.end))]
+    let (w0,h0) = (if p.before.w > 0.0 { p.before.w } else { w },if p.before.h > 0.0 { p.before.h } else { h })
+    let fits = player_fit(p,PlayerFit {},w0,h0,button,real,guess)
+    if p.source { fits = player_fit(p,fits,w0,h0,button,real,guess) }
+    if w0.round() != w.round() || h0.round() != h.round() { fits = player_fit(p,fits,w,h,button,real,guess) }
+    if p.video { player_rows(mut out,p,w,h,button,fits,now) } else { player_pill(mut out,p,w,h,fits.row,now,end) }
     out
 }
 
 /// A video's: buttons in a row, the timeline under them.
-priv fn player_rows(mut out: PlayerPlaces, p: Player, w: f32, h: f32, side: f32, fits: [bool; 5], now: f32) {
-    let row = h.round() >= side
-    let line = h.round() - (if row { side } else { 0.0 }) >= 24.0
-    let y = h - side - (if line { 24.0 } else { 0.0 })
-    if row {
+priv fn player_rows(mut out: PlayerPlaces, p: Player, w: f32, h: f32, side: f32, fit: PlayerFit, now: f32) {
+    let fits = fit.row
+    let y = h - side - (if fit.line { 24.0 } else { 0.0 })
+    if fit.buttons {
         let from: f32 = if side > 48.0 { 16.0 } else { 0.0 }
         out.parts.push((.Panel,rect(0.0,y,w,h - y)))
         if fits[0] { out.parts.push((.Play,rect(from,y,side,side))) }
@@ -119,7 +147,7 @@ priv fn player_rows(mut out: PlayerPlaces, p: Player, w: f32, h: f32, side: f32,
             if p.open { out.parts.push((.Volume,rect(x - 52.0,y,52.0,side))) }
         }
     }
-    if line { out.parts.push((.Timeline,rect(0.0,h - 24.0,w,24.0))) }
+    if fit.line { out.parts.push((.Timeline,rect(0.0,h - 24.0,w,24.0))) }
 }
 
 /// A sound's: everything in one row, which the timeline fills up.
@@ -244,6 +272,9 @@ priv fn player_text(mut p: Painter, mut db: fonts.FontDb, text: str, x: f32, y: 
 
 priv fn player_slider(mut p: Painter, m: Player, part: PlayerPart, r: base.Rect, ink: base.Color) {
     let rail = player_rail(part,r,m.video)
+    // One that has nothing to play may be shorter than a knob.
+    if !m.source && part is .Timeline { rail.w = min2(rail.w,r.w - 32.0) }
+    if rail.w <= 0.0 { return }
     fill_box(mut p,rounded(rail,2.0),with_alpha(ink,if m.video { 0.3 } else { 0.2 }))
     let long = m.end.is_finite() && m.end > 0.0
     if part is .Volume {
