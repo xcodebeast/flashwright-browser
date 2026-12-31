@@ -108,11 +108,20 @@ pub fn Ctx.control_baseline(c: Ctx, b: u32) -> f32 {
     let t = c.tx(b)
     let box = c.t.boxes[b]
     let top = box.padding.t + box.border.t
+    if c.w[b].nat.ratio < 0.0 { return top - c.w[b].nat.ratio }
     let room = box.h - top - box.padding.b - box.border.b
-    // Flashwright: Chromium centres the letters of a field with a height above its line's, whatever the line's is.
-    if t.line_height < room && c.w[b].sign == EDITS { return top + half(room - t.ascent - t.descent) + t.ascent }
+    // A menu's line is a pixel higher than its letters on both sides, and starts at the top when it doesn't fit.
+    if c.w[b].sign == MENU { return top + half(fmax(room - t.ascent - t.descent - 2.0,0.0)) + 1.0 + t.ascent }
+    // The system's buttons keep a normal line whatever the page asks for.
+    if c.w[b].sign == PUSH {
+        let line = if t.normal_lh { t.line_height } else { c.w[b].nat.h }
+        return top + half(fmax(room - line,0.0)) + ((line - t.ascent - t.descent) / 2.0).floor() + t.ascent
+    }
     // The line is centred in the control, the font in the line by whole pixels.
-    top + half(room - t.line_height) + ((t.line_height - t.ascent - t.descent) / 2.0).floor() + t.ascent
+    let line = if c.w[b].sign == EDITS { c.w[b].nat.h } else { t.line_height }
+    // Flashwright: a button and a drop-down in the page's look start at the top when their line is higher than them.
+    let above = if c.w[b].sign == PICKS { fmax(room - line,0.0) } else { room - line }
+    top + half(above) + ((line - t.ascent - t.descent) / 2.0).floor() + t.ascent
 }
 
 priv fn marker_width(c: Ctx, b: u32) -> f32 {
@@ -269,25 +278,32 @@ priv fn number_digits(doc: dom.Document, n: base.NodeId) -> f32 {
     before + after
 }
 
+/// Flashwright: the height of the line in a one-line field, whose `normal` one is `usual`. A line height above the font size
+/// counts, even one the letters stick out of, but not where the page gives the field a height above it. `size` is that height,
+/// NaN for a share of another.
+pub fn field_line(height: css.Dim, size: f32, line: f32, usual: f32, font: f32) -> f32 {
+    let given = height is .Len(_) && !(size <= line)
+    if line > font && !given { line } else { usual }
+}
+
 /// Resolve widget content sizes after font matching, before intrinsic layout.
 /// Rows use the used line-height; a menu uses its font height plus the bevel.
 priv fn measure_control(mut c: Ctx, mut p: Prep, doc: dom.Document, s: css.Styles, mut db: fonts.FontDb, b: u32) {
     let n = c.t.boxes[b].node
     let t = c.tx(b).to_owned()
     let normal = t.ascent + t.descent
-    // A field takes any line height above its font size, even one its letters
-    // stick out of. A smaller one counts as `normal`.
     let letters = normal + fonts.whole(fmax(sane(db.metrics(t.face,t.size).line_gap),0.0))
     let line = if t.normal_lh || t.line_height > t.size { t.line_height } else { letters }
+    let ix = c.t.boxes[b].style
+    let own = s.pool[ix].height
     // Unlike a textarea, the intrinsic single-line editor measures the
     // font, not the surrounding block strut. A specified line-height
     // (also via font:inherit) can increase its preferred height.
-    let ix = c.t.boxes[b].style
-    // A text field that asks for a share of a height measures its letters where there is none to share.
-    let h = if dim_pct(s.pool[ix].height) { letters } else { line }
+    let h = if t.normal_lh || doc.is_element(n,base.atom.TEXTAREA) { line }
+        else { field_line(own,if dim_pct(own) { std.f32.NAN } else { c.dim(own,std.f32.NAN) },t.line_height,letters,t.size) }
     let cols = positive(doc,n,base.atom.SIZE,20).to_f32()
     let fallback = t.size * 0.58
-    if doc.is_element(n,base.atom.INPUT) && !(s.pool[ix].height is .Auto) { c.w[b].sign = EDITS }
+    if doc.is_element(n,base.atom.INPUT) { c.w[b].sign = EDITS }
     let w = db.field_width(t.face,t.size,t.zero,cols) ?? (cols*fmax(fallback,fallback.round())+t.size*1.25).round()
     if doc.is_element(n,base.atom.TEXTAREA) {
         let (average,_) = db.field_metrics(t.face,t.size) ?? (fallback,0.0)
@@ -301,7 +317,7 @@ priv fn measure_control(mut c: Ctx, mut p: Prep, doc: dom.Document, s: css.Style
         let native = !s.pool[ix].appearance_none
         let list = rows > 1 || doc.has_attr(n,base.atom.MULTIPLE)
         let extra: f32 = if native { 2.0 } else { 0.0 }
-        if list { c.set(b,W_LISTBOX) }
+        if list { c.set(b,W_LISTBOX) } else { c.w[b].sign = if native { MENU } else { PICKS } }
         let (widest,row) = option_width(mut c,mut p,s,doc,n,mut db,c.st(b).text,if list { 18.0 } else { normal },list)
         // A single-line menu without native appearance uses the author
         // line box, even when it is shorter than the font metrics.
@@ -340,13 +356,30 @@ priv fn measure_control(mut c: Ctx, mut p: Prep, doc: dom.Document, s: css.Style
                 // The system's buttons are as high as a normal line of their font, one with a frame of its own as its line.
                 let native = !s.pool[ix].appearance_none && !(ix < s.resolved.len() && s.resolved[ix].styled_frame)
                 h = if t.normal_lh || native { fmax(letters,high) } else { t.line_height }
-                c.w[b].sign = YIELDS
+                c.w[b].sign = if native { PUSH } else { PICKS }
             }
             "file" => {
-                // As wide as 34 zeros. Its button has Arial in it at this size, whatever font the field has.
-                w = (t.zero * 34.0).ceil()
+                // As wide as 34 zeros, or the button and the text beside it.
+                let many = doc.has_attr(n,base.atom.MULTIPLE)
+                let id = css.style_id(s,n,.FileSelectorButton)
+                let tx = c.st(b).text
+                w = label_size(mut c,mut p,s,mut db,tx,if many { "No files chosen" } else { "No file chosen" }).0
+                let inner = (0.0f32,0.0f32,0.0f32)
+                if id < s.pool.len() && !(s.pool[id].display is .None) {
+                    let own = s.pool[id].text
+                    c.ready(s,mut db,own)
+                    let (wide,high) = label_size(mut c,mut p,s,mut db,own,label_case(text_at(c,s,own),if many { "Choose Files" } else { "Choose File" }))
+                    w += file_button_width(s,id,std.f32.NAN,up64(wide)) + 4.0
+                    let f: view TStyle = c.ts[own]
+                    inner = (f.ascent,f.descent,if f.normal_lh || file_button_native(s,id) { high } else { f.line_height })
+                }
+                w = fmax(t.zero * 34.0,w).ceil()
                 c.w[b].sign = YIELDS
-                h = fmax(line,(t.size * 0.905_273).round() + (t.size * 0.211_914).round() + (t.size * 0.032_715).round() + 6.0)
+                let row = file_line(s,id,(t.ascent,t.descent,t.line_height),inner)
+                h = row.h
+                // It has no ratio of its sides. Keep its baseline there, below 0.
+                c.w[b].nat = Replaced { w: up64(w), h, ratio: 0.0 - row.baseline }
+                return
             }
             "date" | "month" | "week" | "time" | "datetime-local" => {
                 // The insets are the padding of the editing segments, two device pixels each. Resolve the font size to
@@ -357,13 +390,14 @@ priv fn measure_control(mut c: Ctx, mut p: Prep, doc: dom.Document, s: css.Style
                 let picker = s.picker(n,k == "time",s.texts[tx].size * s.texts[tx].zoom)
                 let parts: f32 = match k { "month" | "week" => 2.0, "datetime-local" => 6.0, _ => 3.0 }
                 w = (text + parts*2.0*c.scale - 0.001).ceil() + picker.before + picker.w
-                h = fmax(line + 2.0,picker.h)
+                h = fmax(t.line_height + 2.0,picker.h)
+                c.w[b].sign = YIELDS
             }
             _ => {}
         }
     }
     // Text takes up whole 64ths.
-    c.w[b].nat = Replaced { w: (w * 64.0 - 0.01).ceil() / 64.0, h, ratio:0.0 }
+    c.w[b].nat = Replaced { w: up64(w), h, ratio:0.0 }
 }
 
 /// The text of a date or time field: each editing segment has room for its widest value, a year for six digits.
@@ -386,5 +420,5 @@ priv fn segments_width(mut c: Ctx, mut p: Prep, s: css.Styles, mut db: fonts.Fon
 priv fn widest(mut c: Ctx, mut p: Prep, s: css.Styles, mut db: fonts.FontDb, tx: u32, words: [str], fine: f32) -> f32 {
     let most: f32 = 0.0
     for w in words { most = fmax(most,label_width(mut c,mut p,s,mut db,tx,w)) }
-    (most * fine * 64.0 - 0.01).ceil() / 64.0
+    up64(most * fine)
 }

@@ -11,6 +11,10 @@ pub fn run_inside(doc: dom.Document, parent: base.NodeId, styles: css.Styles, mu
     solve_tree(doc,parent,styles,mut db,replaced,o,[],false)
 }
 
+priv fn seen_of(o: Options) -> base.Size {
+    base.Size { w:fmax(fmax(sane(o.seen.w),sane(o.viewport.w)),0.0),h:fmax(fmax(sane(o.seen.h),sane(o.viewport.h)),0.0) }
+}
+
 priv fn solve_tree(doc: dom.Document, parent: base.NodeId, styles: css.Styles, mut db: fonts.FontDb, replaced: Map<u32, Replaced>, o: Options, move previous: Vec<Tree>,local:bool,only:base.NodeId = base.NO_NODE) -> Tree {
     let v = base.Size { w: fmax(sane(o.viewport.w),0.0), h: fmax(sane(o.viewport.h),0.0) }
     let n = doc.nodes.len()
@@ -22,7 +26,7 @@ priv fn solve_tree(doc: dom.Document, parent: base.NodeId, styles: css.Styles, m
     let t = Tree {
         boxes: Vec.with_capacity(boxes), lines: Vec.with_capacity(hint / 4)
         frags: Vec.with_capacity(hint), runs: [], text: std.bytes.Bytes.with_capacity(hint * 8)
-        of_node: Vec.filled(n,NONE), viewport:v, page:v, version:doc.version, awake:o.awake.clone(), all_awake:o.all_awake
+        of_node: Vec.filled(n,NONE), viewport:v, seen:seen_of(o), page:v, version:doc.version, awake:o.awake.clone(), all_awake:o.all_awake
     }
     let c = Ctx {
         max_boxes: o.max_boxes
@@ -306,6 +310,10 @@ priv fn position(mut c: Ctx, b: u32) {
     let bd = c.t.boxes[cb].scroll_edges()
     let cw = fmax(0.0,r.w - bd.l - bd.r)
     let ch = fmax(0.0,r.h - bd.t - bd.b)
+    if cb == 0 && c.st(b).position is .Fixed {
+        cw += c.t.seen.w - c.t.viewport.w
+        ch += c.t.seen.h - c.t.viewport.h
+    }
     if c.grid_area.get_view(b) is .Some(area) {
         bd.l = area.x
         bd.t = area.y
@@ -379,6 +387,10 @@ priv fn stick(mut c:Ctx,b:u32) {
     let port = c.t.boxes[a]
     let w = port.client_width()
     let h = port.h - port.border.t - port.border.b
+    if a == 0 {
+        w += c.t.seen.w - c.t.viewport.w
+        h += c.t.seen.h - c.t.viewport.h
+    }
     let sides = base.Edges { t:inset(c,b,0,h),r:inset(c,b,1,w),b:inset(c,b,2,h),l:inset(c,b,3,w) }
     // Kept away from the padding of the region it scrolls in, too.
     if a != 0 && !c.has(a,W_VIEWPORT_OVERFLOW) { sides = base.Edges { t:sides.t + port.padding.t,r:sides.r + port.padding.r,b:sides.b + port.padding.b,l:sides.l + port.padding.l } }
@@ -438,6 +450,11 @@ priv fn padded_extent(mut c:Ctx,b:u32) -> base.Point {
     base.Point { x:fmax(0.0,bd.l + pad.l - low_x),y:fmax(0.0,bd.t + pad.t - low_y) }
 }
 
+/// Whether the box, or the page as box 0, is what its content scrolls in.
+priv fn rolls(c: Ctx, b: u32) -> bool {
+    b == 0 || !c.has(b,W_VIEWPORT_OVERFLOW) && (!(c.st(b).overflow_x is .Visible | .Clip) || !(c.st(b).overflow_y is .Visible | .Clip))
+}
+
 /// Postorder by coordinate origin, not insertion order (anonymous wrappers come last).
 priv fn overflow(mut c: Ctx, styles: css.Styles) {
     let n = c.t.boxes.len().to_u32()
@@ -453,8 +470,7 @@ priv fn overflow(mut c: Ctx, styles: css.Styles) {
         c.t.boxes[b].scroll_w = fmax(0.0,c.t.boxes[b].w - bd.l - bd.r)
         c.t.boxes[b].scroll_h = fmax(0.0,c.t.boxes[b].h - bd.t - bd.b)
         if !(c.t.boxes[b].kind is .Text | .Inline) { c.t.boxes[b].scroll_back = runs_back(c,b) }
-        if b != 0 && !c.has(b,W_VIEWPORT_OVERFLOW) &&
-            (!(c.st(b).overflow_x is .Visible | .Clip) || !(c.st(b).overflow_y is .Visible | .Clip)) {
+        if b != 0 && rolls(c,b) {
             let begins = padded_extent(mut c,b)
             left[b] = begins.x
             top[b] = begins.y
@@ -517,10 +533,18 @@ priv fn overflow(mut c: Ctx, styles: css.Styles) {
                         low_y = fmin(low_y,x.y - c.w[b].ry)
                     }
                 }
-                if back & 1 == 0 { c.t.boxes[p].scroll_w = fmax(c.t.boxes[p].scroll_w,right - bd.l) }
-                if back & 2 == 0 { c.t.boxes[p].scroll_h = fmax(c.t.boxes[p].scroll_h,bottom - bd.t) }
-                left[p] = fmax(left[p],bd.l - low_x)
-                top[p] = fmax(top[p],bd.t - low_y)
+                // Flashwright: nothing scrolls to what has no size, or lies wholly before the start of what scrolls.
+                let shown = right > low_x && bottom > low_y
+                if shown && rolls(c,p) {
+                    let z = c.t.boxes[p]
+                    shown = (if back & 1 == 0 { right > bd.l } else { low_x < z.w - bd.r }) && (if back & 2 == 0 { bottom > bd.t } else { low_y < z.h - bd.b })
+                }
+                if shown {
+                    if back & 1 == 0 { c.t.boxes[p].scroll_w = fmax(c.t.boxes[p].scroll_w,right - bd.l) }
+                    if back & 2 == 0 { c.t.boxes[p].scroll_h = fmax(c.t.boxes[p].scroll_h,bottom - bd.t) }
+                    left[p] = fmax(left[p],bd.l - low_x)
+                    top[p] = fmax(top[p],bd.t - low_y)
+                }
             }
             count[p] -= 1
             if count[p] != 0 { break }

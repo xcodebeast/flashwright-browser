@@ -1,0 +1,118 @@
+/// Flashwright: the frame of an upright rectangle, as Skia strokes one (SkScan::AntiFrameRect). Its edges count in 256ths of
+/// a pixel, where any other outline starts and ends on a quarter of a row.
+namespace raster
+
+@derive(Copy)
+priv struct Hull { l: i32, t: i32, r: i32, b: i32 }
+
+priv fn dot8(x: f32) -> i32 { (clamp32(x, -4000000.0, 4000000.0) * 256.0).trunc().to_i32() }
+
+priv fn up8(x: i32) -> i32 { (x + 255) >> 8 }
+
+/// Both edges of a line thinner than a pixel, moved so that the pixel's edge is one of them.
+priv fn aligned(a: i32, b: i32, first: bool) -> (i32, i32) {
+    if a >> 8 != b >> 8 { return (a, b) }
+    (a & ~255, b - (a & 255))
+}
+
+/// `b` is the middle of the line, `w` and `h` how wide it is across and down.
+fn Canvas.frame(mut c: Canvas, b: Box, w: f32, h: f32, ink: Ink) {
+    if ink.sh.kind is .Nothing || c.clip.is_empty() { return }
+    let rx = if b.y1 == b.y0 { 0.0f32 } else { w / 2.0 }
+    let ry = if b.x1 == b.x0 { 0.0f32 } else { h / 2.0 }
+    let out = Hull { l: dot8(b.x0 - rx), t: dot8(b.y0 - ry), r: dot8(b.x1 + rx), b: dot8(b.y1 + ry) }
+    let ix = w - rx
+    let iy = h - ry
+    let hole = Hull { l: dot8(b.x0 + ix), t: dot8(b.y0 + iy), r: dot8(b.x1 - ix), b: dot8(b.y1 - iy) }
+    if w < 1.0 || h < 1.0 {
+        let l = aligned(out.l, hole.l, true)
+        let t = aligned(out.t, hole.t, true)
+        let r = aligned(hole.r, out.r, false)
+        let d = aligned(hole.b, out.b, false)
+        out = Hull { l: l.0, t: t.0, r: r.1, b: d.1 }
+        hole = Hull { l: l.1, t: t.1, r: r.0, b: d.0 }
+    }
+    if out.l >= out.r || out.t >= out.b { return }
+    let x0 = imax(c.clip.x0, out.l >> 8)
+    let y0 = imax(c.clip.y0, out.t >> 8)
+    let x1 = imin(c.clip.x1, up8(out.r))
+    let y1 = imin(c.clip.y1, up8(out.b))
+    if x1 <= x0 || y1 <= y0 || !c.afford((x1 - x0).to_u32(), (y1 - y0).to_u32(), 1) { return }
+    c.touch(x0, y0, x1, y1)
+    c.scan.begin(x0, y0, (x1 - x0).to_u32(), (y1 - y0).to_u32())
+    c.scan.need_row()
+    c.need_line(c.scan.w)
+    let open = hole.l < hole.r && hole.t < hole.b
+    for y in y0..y1 {
+        c.scan.runs.clear()
+        let v = row_ink(out, y)
+        if open && v == 256 && y >= hole.t >> 8 && y < up8(hole.b) {
+            // Beside the hole and, where it starts and ends within a pixel, over and under it.
+            let from = hole.l >> 8
+            let to = up8(hole.r)
+            edge_runs(mut c.scan, Hull { l: out.l, t: 0, r: from << 8, b: 0 }, 256)
+            let single = hole.t >> 8 == (hole.b - 1) >> 8
+            let a = if single { 256 - (hole.b - hole.t) } else if y == hole.t >> 8 { hole.t & 255 } else if y == hole.b >> 8 { (255 - (hole.b & 255)) & 255 } else { 0 }
+            hole_runs(mut c.scan, hole, a)
+            edge_runs(mut c.scan, Hull { l: to << 8, t: 0, r: out.r, b: 0 }, 256)
+        } else { edge_runs(mut c.scan, out, v) }
+        clip_runs(mut c.scan, c.clip, c.masks, y)
+        paint_runs(mut c.bm, mut c.half, c.ox, c.oy, c.scan, y, ink, no_image(), mut c.line)
+    }
+}
+
+/// How much of row `y` the hull covers, of 256.
+priv fn row_ink(b: Hull, y: i32) -> i32 {
+    let top = b.t >> 8
+    if top == (b.b - 1) >> 8 { return b.b - b.t - 1 }
+    if y == top { return 256 - (b.t & 255) }
+    if y == b.b >> 8 { b.b & 255 } else { 256 }
+}
+
+/// A row from `l` to `r`, whose first and last pixel can be covered in part.
+priv fn edge_runs(mut s: Scan, b: Hull, a: i32) {
+    if b.l >= b.r || a <= 0 { return }
+    let left = b.l >> 8
+    if left == (b.r - 1) >> 8 { frame_run(mut s, left, left + 1, (a * (b.r - b.l)) >> 8); return }
+    if b.l & 255 != 0 { frame_run(mut s, left, left + 1, (a * (256 - (b.l & 255))) >> 8); left += 1 }
+    frame_run(mut s, left, b.r >> 8, a)
+    if b.r & 255 != 0 { frame_run(mut s, b.r >> 8, (b.r >> 8) + 1, (a * (b.r & 255)) >> 8) }
+}
+
+/// The row of the hole: its sides, and `a` of what is over or under it.
+priv fn hole_runs(mut s: Scan, b: Hull, a: i32) {
+    let left = b.l >> 8
+    if left == (b.r - 1) >> 8 { frame_run(mut s, left, left + 1, joined(a, 256 - (b.r - b.l))); return }
+    if b.l & 255 != 0 { frame_run(mut s, left, left + 1, joined(a, b.l & 255)); left += 1 }
+    frame_run(mut s, left, b.r >> 8, a)
+    if b.r & 255 != 0 { frame_run(mut s, b.r >> 8, (b.r >> 8) + 1, joined(a, 255 - (b.r & 255))) }
+}
+
+/// What two parts of a pixel cover together: 1-(1-a)(1-b).
+priv fn joined(a: i32, b: i32) -> i32 {
+    let p = a * b + 128
+    a + b - ((p + (p >> 8)) >> 8)
+}
+
+priv fn frame_run(mut s: Scan, x0: i32, x1: i32, a: i32) {
+    let l = imax(x0 - s.x, 0)
+    let r = imin(x1 - s.x, s.w.to_i32())
+    if l < r && a > 0 { s.runs.push(Run { x0: l.to_u32(), x1: r.to_u32(), v: imin(a, 255).to_u32() }) }
+}
+
+test "a rectangle's frame is as thick as it is on each side of a pixel's edge" {
+    let c = Canvas.new(24, 24)
+    c.fill_rect(base.Rect { x: 0.0, y: 0.0, w: 24.0, h: 24.0 }, base.WHITE)
+    let p = Path.new()
+    p.rect(base.Rect { x: 10.1, y: 10.1, w: 9.3, h: 9.3 })
+    c.stroke(p, Stroke { width: 2.0 }, .Solid(base.BLACK), .SrcOver)
+    let b = c.finish()
+    // Chromium's own, down the middle of the top and the bottom line and across the left one.
+    let want: [(u64, u8); 6] = [(9, 24), (10, 0), (11, 230), (18, 102), (19, 0), (20, 153)]
+    for q in want {
+        let down = b.px[(q.0 * 24 + 15) * 4]
+        let across = b.px[(15 * 24 + q.0) * 4]
+        assert down.to_i32() - q.1.to_i32() <= 2 && q.1.to_i32() - down.to_i32() <= 2
+        assert across.to_i32() - q.1.to_i32() <= 2 && q.1.to_i32() - across.to_i32() <= 2
+    }
+}

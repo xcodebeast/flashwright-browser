@@ -1,0 +1,274 @@
+/// Flashwright: how long a path is and where its dashes fall, by the rules of SkContourMeasure.cpp and SkDashPath.cpp. Skia adds
+/// up chords, a few for each curve, so a rounded corner is a little shorter than in geometry and its dashes shift.
+namespace raster
+
+@derive(Copy, Eq)
+enum Bend { Line, Quad, Conic, Cubic }
+
+/// One piece of a contour: two, three or four points, and the weight of a conic's corner.
+@derive(Copy)
+struct Piece { kind: Bend, p: [base.Point; 4], w: f32 = 1.0 }
+
+struct Contour { start: base.Point, pieces: Vec<Piece> = [], closed: bool = false, ended: bool = false }
+
+/// The distance reached at `t` of piece `at`.
+@derive(Copy)
+priv struct Mark { far: f32, at: u32, t: f32 }
+
+priv const WHOLE_T: u32 = 0x3FFF_FFFF
+
+fn pt(x: f32, y: f32) -> base.Point { base.Point { x, y } }
+fn minus(a: base.Point, b: base.Point) -> base.Point { pt(a.x - b.x, a.y - b.y) }
+fn distance(a: base.Point, b: base.Point) -> f32 { ((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y)).sqrt() }
+
+/// The contours of a path. A quarter of an ellipse is a conic, as Skia has it.
+fn contours(p: Path) -> Vec<Contour> {
+    let out: Vec<Contour> = []
+    let zero = pt(0.0, 0.0)
+    let i: u64 = 0
+    let now = Contour { start: zero }
+    let pen = zero
+    for v in p.verbs {
+        let n: u64 = match v { .Close => 0, .Quad => 2, .Cubic => 3, _ => 1 }
+        if i + n > p.pts.len() { break }
+        let q: [base.Point; 4] = [pen, pen, pen, pen]
+        for k in 0..n { q[k + 1] = p.pts[i + k] }
+        i += n
+        match v {
+            .Move => {
+                out.push(std.mem.replace(mut now, Contour { start: q[1] }))
+                pen = q[1]
+            }
+            .Close => {
+                if pen != now.start { now.pieces.push(Piece { kind: .Line, p: [pen, now.start, zero, zero] }) }
+                pen = now.start
+                now.closed = true
+                out.push(std.mem.replace(mut now, Contour { start: pen }))
+            }
+            .Line => { now.pieces.push(Piece { kind: .Line, p: q }); pen = q[1] }
+            .Quad => { now.pieces.push(Piece { kind: .Quad, p: q }); pen = q[2] }
+            .Cubic => {
+                now.pieces.push(match corner(q[0], q[1], q[2], q[3]) {
+                    .Some(c) => Piece { kind: .Conic, p: [q[0], c, q[3], zero], w: TURN }
+                    .None => Piece { kind: .Cubic, p: q }
+                })
+                pen = q[3]
+            }
+        }
+    }
+    out.push(move now)
+    out
+}
+
+fn Piece.end(c: Piece) -> base.Point { c.p[match c.kind { .Line => 1u64, .Cubic => 3, _ => 2 }] }
+
+fn Piece.at(c: Piece, t: f32) -> base.Point {
+    let p = c.p
+    match c.kind {
+        .Line => toward(p[0], p[1], t)
+        .Quad => toward(toward(p[0], p[1], t), toward(p[1], p[2], t), t)
+        .Conic => {
+            let s = 1.0 - t
+            let (a, b, d) = (s * s, 2.0 * s * t * c.w, t * t)
+            let k = 1.0 / (a + b + d)
+            pt((a * p[0].x + b * p[1].x + d * p[2].x) * k, (a * p[0].y + b * p[1].y + d * p[2].y) * k)
+        }
+        .Cubic => {
+            let k = pt(p[3].x + 3.0 * (p[1].x - p[2].x) - p[0].x, p[3].y + 3.0 * (p[1].y - p[2].y) - p[0].y)
+            let l = pt(3.0 * (p[2].x - 2.0 * p[1].x + p[0].x), 3.0 * (p[2].y - 2.0 * p[1].y + p[0].y))
+            let m = pt(3.0 * (p[1].x - p[0].x), 3.0 * (p[1].y - p[0].y))
+            pt(((k.x * t + l.x) * t + m.x) * t + p[0].x, ((k.y * t + l.y) * t + m.y) * t + p[0].y)
+        }
+    }
+}
+
+/// The part from `s` to `e`.
+fn Piece.part(c: Piece, s: f32, e: f32) -> Piece {
+    if s <= 0.0 && e >= 1.0 { return c }
+    let p = c.p
+    match c.kind {
+        .Line => Piece { kind: .Line, p: [if s <= 0.0 { p[0] } else { c.at(s) }, if e >= 1.0 { p[1] } else { c.at(e) }, p[2], p[3]] }
+        .Quad => {
+            let mid = toward(toward(p[0], p[1], s), toward(p[1], p[2], s), e)
+            Piece { kind: .Quad, p: [c.at(s), mid, c.at(e), p[3]] }
+        }
+        .Conic => {
+            // In space, where the corner is as far away as it weighs.
+            let (w0, w1, w2) = (blend(1.0, c.w, 1.0, s, s), blend(1.0, c.w, 1.0, s, e), blend(1.0, c.w, 1.0, e, e))
+            let mid = pt(blend(p[0].x, p[1].x * c.w, p[2].x, s, e) / w1, blend(p[0].y, p[1].y * c.w, p[2].y, s, e) / w1)
+            Piece { kind: .Conic, p: [c.at(s), mid, c.at(e), p[3]], w: w1 / (w0 * w2).sqrt() }
+        }
+        .Cubic => {
+            Piece { kind: .Cubic, p: [c.at(s), mixed(p, s, s, e), mixed(p, s, e, e), if e >= 1.0 { p[3] } else { c.at(e) }] }
+        }
+    }
+}
+
+priv fn blend(a: f32, b: f32, d: f32, t: f32, u: f32) -> f32 {
+    let l = a + (b - a) * t
+    let r = b + (d - b) * t
+    l + (r - l) * u
+}
+
+priv fn mixed(p: [base.Point; 4], t: f32, u: f32, v: f32) -> base.Point {
+    let (a, b, d) = (toward(p[0], p[1], t), toward(p[1], p[2], t), toward(p[2], p[3], t))
+    toward(toward(a, b, u), toward(b, d, u), v)
+}
+
+priv struct Ruler { marks: Vec<Mark> = [], far: f32 = 0.0, slack: f32 }
+
+priv fn Ruler.chord(mut r: Ruler, a: base.Point, b: base.Point, at: u32, t: u32) {
+    let far = r.far + distance(a, b)
+    if far > r.far { r.marks.push(Mark { far, at, t: t.to_f32() / WHOLE_T.to_f32() }) }
+    r.far = far
+}
+
+priv fn Ruler.flat(r: Ruler, a: base.Point, b: base.Point) -> bool { max32((a.x - b.x).abs(), (a.y - b.y).abs()) <= r.slack }
+
+priv fn Ruler.curve(mut r: Ruler, c: Piece, at: u32, from: u32, to: u32) {
+    let p = c.p
+    let half = (from + to) >> 1
+    if (to - from) >> 10 != 0 && r.marks.len() < 1000000 {
+        let flat = match c.kind {
+            .Quad => r.flat(pt(p[1].x * 0.5, p[1].y * 0.5), pt((p[0].x + p[2].x) * 0.25, (p[0].y + p[2].y) * 0.25))
+            .Cubic => r.flat(p[1], toward(p[0], p[3], 1.0 / 3.0)) && r.flat(p[2], toward(p[0], p[3], 2.0 / 3.0))
+            _ => true
+        }
+        if !flat {
+            r.curve(c.part(0.0, 0.5), at, from, half)
+            r.curve(c.part(0.5, 1.0), at, half, to)
+            return
+        }
+    }
+    r.chord(p[0], c.end(), at, to)
+}
+
+priv fn Ruler.conic(mut r: Ruler, c: Piece, at: u32, from: u32, a: base.Point, to: u32, b: base.Point) {
+    let half = (from + to) >> 1
+    let mid = c.at(half.to_f32() / WHOLE_T.to_f32())
+    if (to - from) >> 10 != 0 && !r.flat(mid, pt((a.x + b.x) * 0.5, (a.y + b.y) * 0.5)) {
+        r.conic(c, at, from, a, half, mid)
+        r.conic(c, at, half, mid, to, b)
+        return
+    }
+    r.chord(a, b, at, to)
+}
+
+/// Measures a contour that will be drawn `scale` times as large.
+priv fn measured(c: Contour, scale: f32) -> Ruler {
+    let r = Ruler { slack: 0.5 / scale }
+    for i in 0..c.pieces.len() {
+        let q = c.pieces[i]
+        match q.kind {
+            .Line => r.chord(q.p[0], q.p[1], i.to_u32(), WHOLE_T)
+            .Conic => r.conic(q, i.to_u32(), 0, q.p[0], WHOLE_T, q.p[2])
+            _ => r.curve(q, i.to_u32(), 0, WHOLE_T)
+        }
+    }
+    r
+}
+
+pub fn Path.length(p: Path) -> f32 {
+    let sum: f32 = 0.0
+    for c in contours(p) { sum += measured(c, 1.0).far }
+    sum
+}
+
+/// The mark that a distance comes before, and its place on that mark's piece.
+priv fn Ruler.find(r: Ruler, d: f32) -> (u64, f32) {
+    let lo: u64 = 0
+    let hi = r.marks.len() - 1
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if r.marks[mid].far < d { lo = mid + 1 } else { hi = mid }
+    }
+    let m = r.marks[lo]
+    let t: f32 = 0.0
+    let far: f32 = 0.0
+    if lo > 0 {
+        let b = r.marks[lo - 1]
+        far = b.far
+        if b.at == m.at { t = b.t }
+    }
+    (lo, t + (m.t - t) * (d - far) / (m.far - far))
+}
+
+/// Adds what's between two distances to `out`, which goes on from where it was unless it's new.
+priv fn Ruler.cut(r: Ruler, c: Contour, from: f32, to: f32, mut out: Contour, new: bool) {
+    let a = max32(from, 0.0)
+    let b = min32(to, r.far)
+    if !(a <= b) || r.marks.is_empty() { return }
+    let (i, s) = r.find(a)
+    let (j, e) = r.find(b)
+    let at = r.marks[i].at.to_u64()
+    let last = r.marks[j].at.to_u64()
+    if new { out.start = c.pieces[at].at(s) }
+    for k in at..=last {
+        let u = if k == at { s } else { 0.0 }
+        let v = if k == last { e } else { 1.0 }
+        let q = c.pieces[k]
+        if u == v {
+            let p = q.at(u)
+            out.pieces.push(Piece { kind: .Line, p: [p, p, p, p] })
+        } else { out.pieces.push(q.part(u, v)) }
+    }
+}
+
+/// The dashes of a contour, whose lengths alternate on and off from `offset` on.
+fn dashes(c: Contour, dash: [f32], offset: f32, scale: f32, mut out: Vec<Contour>) -> bool {
+    let total: f32 = 0.0
+    for d in dash { total += d }
+    let r = measured(c, scale)
+    if !(r.far.to_f64() * dash.len().to_f64() / 2.0 / total.to_f64() < MAX_DASHES) { return false }
+    if r.marks.is_empty() { return true }
+    let phase = if offset.is_finite() { offset.rem_euclid(total) } else { 0.0 }
+    if phase >= total { phase = 0.0 }
+    let k: u64 = 0
+    let left = dash[0]
+    let first: u64 = 0
+    while k < dash.len() {
+        if phase > dash[k] || phase == dash[k] && dash[k] != 0.0 { phase -= dash[k]; k += 1; continue }
+        left = dash[k] - phase
+        first = k
+        break
+    }
+    k = first
+    let (start, begin) = (first, left)
+    let skip = c.closed
+    let added = false
+    let far: f64 = 0.0
+    let step = left.to_f64()
+    while far < r.far.to_f64() {
+        added = false
+        if k % 2 == 0 && !skip {
+            let one = Contour { start: c.start }
+            r.cut(c, far.to_f32(), (far + step).to_f32(), mut one, true)
+            out.push(move one)
+            added = true
+        }
+        far += step
+        skip = false
+        k = (k + 1) % dash.len()
+        step = dash[k].to_f64()
+    }
+    // The end of a loop meets its start.
+    if c.closed && start % 2 == 0 {
+        if added && !out.is_empty() {
+            let n = out.len() - 1
+            r.cut(c, 0.0, begin, mut out[n], false)
+        } else {
+            let one = Contour { start: c.start }
+            r.cut(c, 0.0, begin, mut one, true)
+            out.push(move one)
+        }
+    }
+    true
+}
+
+test "a path is as long as Skia's chords" {
+    let p = Path.new()
+    p.round_rect(base.Rect { x: 0.0, y: 0.0, w: 80.0, h: 40.0 }, Radii { tl: base.Size { w: 10.0, h: 10.0 }, tr: base.Size { w: 10.0, h: 10.0 }, br: base.Size { w: 10.0, h: 10.0 }, bl: base.Size { w: 10.0, h: 10.0 } })
+    // Four chords for each corner, 60 + 20 straight.
+    let want: f32 = 160.0 + 16.0 * 2.0 * 10.0 * 0.19509032
+    assert (p.length() - want).abs() < 0.01
+}

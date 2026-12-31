@@ -3,8 +3,8 @@
 namespace paint
 
 /// One glyph of `run` with its origin at `x`, `y`. `how` and `lcd` are those of `draw_run`.
-priv fn draw_turned(mut p: Painter, mut db: fonts.FontDb, run: fonts.Run, glyph: u32, x: f32, y: f32, size: f32, color: base.Color, how: u32, level: u32, lcd: Option<base.Rect>) {
-    let t = p.m
+priv fn draw_turned(mut p: Painter, mut db: fonts.FontDb, run: fonts.Run, glyph: u32, x: f32, y: f32, size: f32, color: base.Color, how: u32, level: u32, lcd: Option<base.Rect>, nib: Option<view raster.Stroke> = .None) {
+    let t = relaxed(p.m)
     let flat = t.b == 0.0
     let steep = t.a == 0.0
     // Letters along the pixels, also those that stand on their side, are still fitted to them.
@@ -14,27 +14,84 @@ priv fn draw_turned(mut p: Painter, mut db: fonts.FontDb, run: fonts.Run, glyph:
     let q = if square { sized_outline(mut p.cache.glyphs,mut db,run,glyph,tall) } else { glyph_shape(mut db,run.face,glyph,run.synth_bold) }
     if q.verbs.is_empty() { return }
     if !square || how & 256 != 0 { whole_plain(mut q,tall) } else { whole_64ths(mut q,tall) }
+    if nib is .Some(st) {
+        // Skia draws the line at the size of the text and only then turns or stretches it.
+        let by = tall/run.size
+        let dash: Vec<f32> = []
+        for d in st.dash { dash.push(d*by) }
+        q = raster.outline(q,raster.Stroke { width:st.width*by,cap:st.cap,join:st.join,miter:st.miter,dash,dash_offset:st.dash_offset*by },1.0/by)
+    }
     // Whole pixels away from the line the letters stand on, quarters along it, and quarters both ways if it's at an angle.
-    let at = t.apply(x,y)
+    let (whole, at) = on_screen(p,x,y)
     let (ix,dx) = place(at.x,!steep)
     let (iy,dy) = place(at.y,!flat)
+    ix += whole.x.to_i32()
+    iy += whole.y.to_i32()
     let k = run.size/tall
     let slant = if run.synth_italic { SLANT } else { 0.0 }
     let m = base.Affine { a: t.a*k, b: t.b*k, c: (t.a*slant-t.c)*k, d: (t.b*slant-t.d)*k, e: dx, f: dy }
     let mask = toned(mut p.cache.glyphs,q,m,how,level)
     if how & 128 == 0 { p.c.canvas.draw_coverage(mask,ix,iy,color); return }
-    if lcd.is_some() || p.c.canvas.direct_inside(ix.to_i64()+mask.x.to_i64(),iy.to_i64()+mask.y.to_i64(),mask.w/3,mask.h) {
-        draw_lcd(mut p.c.canvas,lcd ?? p.c.canvas.clip_bounds(),mask,ix,iy,color)
+    if p.c.canvas.is_direct() {
+        let plain = lcd.is_some() || p.c.canvas.direct_inside(ix.to_i64()+mask.x.to_i64(),iy.to_i64()+mask.y.to_i64(),mask.w/3,mask.h)
+        draw_lcd(mut p.c.canvas,lcd ?? p.c.canvas.clip_bounds(),plain,mask,ix,iy,color)
         return
     }
     p.c.canvas.draw_coverage(toned(mut p.cache.glyphs,q,m,how & 127,level),ix,iy,color)
 }
+
+/// Where a transformed box's own corner gets to. Halfway between two pixels it matters which sums were rounded: Chromium
+/// counts from the corner and only makes the finished matrix single precision (GeometryMapper, SkMatrix::preTranslate).
+@derive(Copy)
+priv struct Corner { m: base.Affine, at: base.Point, to: base.Point }
+
+/// `r`: the border box. `q`: its transform, not yet about its origin `o`. `before` and `now`: the painter's matrix without and with it.
+priv fn corner_of(before: base.Affine, now: base.Affine, known: Option<Corner>, r: base.Rect, q: base.Affine, o: base.Point) -> Corner {
+    let at = base.Point { x: std.f32.round(r.x), y: std.f32.round(r.y) }
+    let (ox, oy) = ((o.x - at.x).to_f64(),(o.y - at.y).to_f64())
+    let x = at.x.to_f64() + ox + exact(q.e) - (exact(q.a) * ox + exact(q.c) * oy)
+    let y = at.y.to_f64() + oy + exact(q.f) - (exact(q.b) * ox + exact(q.d) * oy)
+    let (whole, rest) = from_corner(before,known,x.to_f32(),y.to_f32())
+    Corner { m: now, at, to: base.Point { x: whole.x + rest.x, y: whole.y + rest.y } }
+}
+
+/// A point in device pixels: whole ones, and what's to be added to them. A sum of both would round the latter.
+priv fn from_corner(m: base.Affine, known: Option<Corner>, x: f32, y: f32) -> (base.Point, base.Point) {
+    let .Some(k) = known else { return (base.Point { x: 0.0, y: 0.0 },m.apply(x,y)) }
+    if k.m != m { return (base.Point { x: 0.0, y: 0.0 },m.apply(x,y)) }
+    let (dx, dy) = (x - k.at.x,y - k.at.y)
+    let whole = base.Point { x: std.f32.floor(k.to.x), y: std.f32.floor(k.to.y) }
+    (whole,base.Point { x: k.to.x - whole.x + (m.a * dx + m.c * dy), y: k.to.y - whole.y + (m.b * dx + m.d * dy) })
+}
+
+@inline
+priv fn on_screen(p: Painter, x: f32, y: f32) -> (base.Point, base.Point) { from_corner(p.m,p.corner,x,y) }
+
+/// The number a page wrote, which single precision is only near to.
+priv fn exact(v: f32) -> f64 {
+    let d = std.f64.round(v.to_f64() * 1000000.0) / 1000000.0
+    if d.to_f32() == v { d } else { v.to_f64() }
+}
+
+/// Skia rounds what it stretches and turns letters by to 1024ths (sk_relax), but not where they go.
+priv fn relaxed(m: base.Affine) -> base.Affine {
+    base.Affine { a: relax(m.a), b: relax(m.b), c: relax(m.c), d: relax(m.d), e: m.e, f: m.f }
+}
+
+@inline
+priv fn relax(v: f32) -> f32 { std.f32.floor(v * 1024.0 + 0.5) / 1024.0 }
 
 /// The pixel a glyph's origin falls in, and how far into it.
 priv fn place(at: f32, quarters: bool) -> (i32, f32) {
     let v = at+(if quarters { 0.125 } else { 0.5 })
     let whole = std.f32.floor(v)
     (whole.to_i32(),if quarters { std.f32.floor((v-whole)*4.0)/4.0 } else { 0.0 })
+}
+
+test "letters are stretched by whole 1024ths" {
+    assert relax(1.0) == 1.0 && relax(0.0) == 0.0
+    // A page of 980 pixels on a phone of 390: text of 18 pixels gets 459 64ths, not 458.
+    assert fonts.unit_size(18.0*relax(390.0/980.0)) == 459.0/64.0
 }
 
 test "turned letters start on quarters of a pixel" {

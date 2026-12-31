@@ -10,6 +10,8 @@ struct Shader {
     inv: base.Affine = base.IDENTITY
     spread: Spread = .Pad
     straight: bool = false
+    /// Flashwright: works out each place on a line in one go, as Skia does, not by adding up steps.
+    exact: bool = false
     /// Interval `i` runs from `at[i]` to `at[i + 1]`; its colour at `t` is `f * t + b`.
     at: Vec<f32> = []
     f: Vec<Rgba> = []
@@ -47,15 +49,13 @@ fn Shader.nothing() -> Shader { Shader { kind: .Nothing } }
 fn shader(s: Source, m: base.Affine) -> Shader {
     match s {
         .Solid(c) => Shader { kind: .Solid, solid: premul(c) }
-        .Linear { from, to, stops, spread, straight } => {
-            let dx = to.x - from.x
-            let dy = to.y - from.y
-            let l = dx * dx + dy * dy
-            if !(l > 0.0) || stops.len() == 0 { return Shader.nothing() }
-            // The space where `from` is 0 and `to` is 1 along x.
-            let g = base.Affine { a: dx, b: dy, c: 0.0 - dy, d: dx, e: from.x, f: from.y }
-            let .Some(inv) = invert(m.mul(g)) else { return Shader.nothing() }
-            with_stops(Shader { kind: .Linear, inv, spread, straight }, stops)
+        .Linear { from, to, stops, spread, straight, origin } => {
+            if from == to || stops.len() == 0 { return Shader.nothing() }
+            let .Some(inv) = line_space(from, to, m.mul(base.Affine { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: origin.x, f: origin.y })) else { return Shader.nothing() }
+            // Where the colour jumps, the last bit of a position decides on which side a pixel is.
+            let jumps = false
+            for i in 1..stops.len() { if stops[i].at <= stops[i - 1].at { jumps = true } }
+            with_stops(Shader { kind: .Linear, inv, spread, straight, exact: jumps || spread is .Repeat }, stops)
         }
         .Radial { c0, r0, c1, r1, stops, spread, map, straight } => {
             if stops.len() == 0 || !(r0 >= 0.0) || !(r1 >= 0.0) { return Shader.nothing() }
@@ -86,6 +86,36 @@ fn shader(s: Source, m: base.Affine) -> Shader {
         }
     }
 }
+
+/// Flashwright: the space where `from` is 0 and `to` is 1 along x, by the steps of Skia's pts_to_unit_matrix and
+/// SkMatrix::setConcat. Only x is worked out.
+priv fn line_space(from: base.Point, to: base.Point, m: base.Affine) -> Option<base.Affine> {
+    let vx = to.x - from.x
+    let vy = to.y - from.y
+    let long = (vx * vx + vy * vy).sqrt()
+    if !(long > 0.0) || !long.is_finite() { return .None }
+    let k = 1.0 / long
+    let sin = 0.0 - vy * k
+    let cos = vx * k
+    let a = k * cos
+    let c = k * (0.0 - sin)
+    let e = k * ((sin * from.y + (1.0 - cos) * from.x) - from.x)
+    let inv = m
+    if m.b == 0.0 && m.c == 0.0 {
+        if m.a == 0.0 || m.d == 0.0 { return .None }
+        let sx = 1.0 / m.a
+        let sy = 1.0 / m.d
+        inv = base.Affine { a: sx, b: 0.0, c: 0.0, d: sy, e: (0.0 - m.e) * sx, f: (0.0 - m.f) * sy }
+    } else if invert(m) is .Some(i) { inv = i } else { return .None }
+    let out = base.Affine {
+        a: both(a, inv.a, c, inv.b), b: 0.0
+        c: both(a, inv.c, c, inv.d), d: 0.0
+        e: both(a, inv.e, c, inv.f) + e, f: 0.0
+    }
+    if (out.a + out.c + out.e).is_finite() { .Some(out) } else { .None }
+}
+
+priv fn both(a: f32, b: f32, c: f32, d: f32) -> f32 { (a.to_f64() * b.to_f64() + c.to_f64() * d.to_f64()).to_f32() }
 
 /// `None` when the transform squashes the plane or isn't finite.
 pub fn invert(m: base.Affine) -> Option<base.Affine> {
@@ -158,9 +188,17 @@ fn shade_row(s: Shader, x: i32, y: i32, n: u64, mut out: [u8]) {
     let dith = dither8(x.to_u32(), y.to_u32())
     let at: u64 = 0
     let near: u64 = 0
+    // Rounded once for each multiplication and addition together, as with one fused instruction.
+    let across = s.inv.a.to_f64()
+    let down = (py.to_f64() * s.inv.c.to_f64() + s.inv.e.to_f64()).to_f32().to_f64()
     while at < n {
         let o = at.to_f32()
         let vx = splat8(gx + o * s.inv.a) + sx
+        if s.exact {
+            let v: [f32; 8] = [0.0; 8]
+            for i in 0u64..8 { v[i] = ((px + o + i.to_f32()).to_f64() * across + down).to_f32() }
+            vx = std.simd.f32x8.from_array(v)
+        }
         let vy = splat8(gy + o * s.inv.b) + sy
         // Pixels outside a cone get NaN, which comes out transparent.
         let t = match s.kind {

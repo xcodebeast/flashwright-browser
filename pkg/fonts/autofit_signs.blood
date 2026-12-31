@@ -9,6 +9,71 @@ const SIGNS: u8 = 254
 /// Such fonts have it, and the usual width of a stem is measured on it.
 priv const HAN_SAMPLE: u32 = 0x56D7
 
+/// The script a glyph is fitted by. One that no script claims, such as an icon with a private character, is fitted like a
+/// sign, unless letters can turn into it (skrifa's GlyphStyleMap).
+priv fn fit_script_of(d: [u8], f: Font, mut fitter: Fitter, glyph: u32) -> u8 {
+    if fitter.scripts.lookup(glyph) is .Some(k) { return k }
+    if fitter.main == SIGNS { return SIGNS }
+    if !fitter.asked { fitter.asked = true; fitter.made = gsub_makes(d, f.tabs.gsub) }
+    let k = if fitter.made.contains(glyph) { fitter.main } else { SIGNS }
+    fitter.scripts.insert(glyph, k)
+    k
+}
+
+/// Every glyph that a `GSUB` table can put in place of others.
+priv fn gsub_makes(d: [u8], t: Tab) -> Map<u32, bool> {
+    let out: Map<u32, bool> = Map.new()
+    if !has(t) || off16(d, t.at + 8) == 0 { return out }
+    let steps: u32 = 1_000_000
+    let list = t.at + off16(d, t.at + 8)
+    for i in 0..off16(d, list) {
+        let look = list + off16(d, list + 2 + i * 2)
+        for j in 0..off16(d, look + 4) {
+            let at = look + off16(d, look + 6 + j * 2)
+            let kind = rd16(d, look)
+            if kind == 7 { kind = rd16(d, at + 2); at += off32(d, at + 4) }
+            let format = rd16(d, at)
+            if kind == 1 && format == 1 {
+                let cover = at + off16(d, at + 2)
+                let by = rd16(d, at + 4)
+                for k in 0..off16(d, cover + 2) {
+                    if steps == 0 { return out }
+                    steps -= 1
+                    if rd16(d, cover) == 1 { out.insert((rd16(d, cover + 4 + k * 2) + by) & 0xFFFF, true); continue }
+                    let r = cover + 4 + k * 6
+                    for g in rd16(d, r)..rd16(d, r + 2) + 1 { out.insert((g + by) & 0xFFFF, true) }
+                }
+            } else if kind == 1 && format == 2 { note_glyphs(d, at + 4, mut steps, mut out) }
+            else if kind == 8 {
+                let back = at + 4 + off16(d, at + 4) * 2 + 2
+                note_glyphs(d, back + off16(d, back) * 2 + 2, mut steps, mut out)
+            } else if kind >= 2 && kind <= 4 {
+                for k in 0..off16(d, at + 4) {
+                    if steps == 0 { return out }
+                    steps -= 1
+                    let set = at + off16(d, at + 6 + k * 2)
+                    if kind < 4 { note_glyphs(d, set, mut steps, mut out); continue }
+                    for l in 0..off16(d, set) {
+                        if steps == 0 { return out }
+                        steps -= 1
+                        out.insert(rd16(d, set + off16(d, set + 2 + l * 2)), true)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A list of glyphs with its length before it.
+priv fn note_glyphs(d: [u8], at: u64, mut steps: u32, mut out: Map<u32, bool>) {
+    for k in 0..off16(d, at) {
+        if steps == 0 { return }
+        steps -= 1
+        out.insert(rd16(d, at + 2 + k * 2), true)
+    }
+}
+
 priv fn fit_sign(d: [u8], f: Font, glyph: u32, scale: i64, size: f32, full: bool) -> Option<raster.Path> {
     if glyph_for(d, f, HAN_SAMPLE) != 0 || scale <= 0 { return .None }
     let c = Contours {}

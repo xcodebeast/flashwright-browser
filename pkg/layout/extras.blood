@@ -8,7 +8,7 @@ priv const W_FILL_AUTO:u32 = 33554432
 pub fn Ctx.layout_columns(mut c:Ctx,b:u32,w:f32,h:f32,ph:f32) -> f32 {
     // It may have been laid out before, and what it did then still shows.
     if c.resuming { c.unsure = true }
-    let gap = c.gap(c.st(b).column_gap,w,c.tx(b).size)
+    let gap = whole_gap(c,b,w)
     let width = c.dim(c.st(b).column_width,w)
     let n = fmin(1024.0,c.st(b).column_count.to_f32())
     if !width.is_nan() {
@@ -16,7 +16,7 @@ pub fn Ctx.layout_columns(mut c:Ctx,b:u32,w:f32,h:f32,ph:f32) -> f32 {
         n = if n > 0.0 { fmin(n,fit) } else { fit }
     }
     n = fmax(n,1.0)
-    let cw = (fmax((w + gap) / n - gap,0.0) * 64.0).floor() / 64.0
+    let (cw, step) = column_sizes(w,gap,n)
     let top = c.top_edge(b)
     let f = Bfc { y:top }
     let k = Cont { b,bx:0.0,x:c.left_edge(b),w:cw,ph,resolved:true,top:0.0 }
@@ -35,9 +35,10 @@ pub fn Ctx.layout_columns(mut c:Ctx,b:u32,w:f32,h:f32,ph:f32) -> f32 {
     c.settle(b,0.0,0.0)
     let target = or_else(h,(end - top) / n)
     let start = top
-    let dx:f32 = 0.0
-    let step = if c.tx(b).rtl { -cw - gap } else { cw + gap }
-    if c.tx(b).rtl { dx = w - cw }
+    if c.tx(b).rtl { step = -step }
+    let first_at = if c.tx(b).rtl { w - cw } else { 0.0 }
+    let dx = first_at
+    let column:f32 = 0.0
     let used:f32 = 0.0
     if c.has(b,W_INLINE) {
         let from = c.t.boxes[b].lines_from
@@ -53,7 +54,8 @@ pub fn Ctx.layout_columns(mut c:Ctx,b:u32,w:f32,h:f32,ph:f32) -> f32 {
             // `widows`: the last line takes the one above along if two others stay.
             let last = if held >= 2 && i + 2 == to { c.t.lines[i + 1] } else { l }
             if l.y > start && last.y + last.h - start > target + EPS { start = l.y
-                dx += step
+                column += 1.0
+                dx = first_at + column_at(step,column)
                 held = 0
             }
             held += 1
@@ -190,6 +192,27 @@ priv fn wrapper(c:Ctx,b:u32) -> u32 {
 
 priv fn spanner(c:Ctx,x:u32) -> bool { c.st(x).span_all && !c.has(x,W_OOF | W_FLOAT) }
 
+/// The gap of a box in columns `w` wide, not cut to 64ths yet.
+priv fn whole_gap(c:Ctx,b:u32,w:f32) -> f32 {
+    match c.st(b).column_gap {
+        .Len(l) => fmax(match l { .Px(p) => p, .Pct(p) => w * p / 100.0, _ => c.len(l,w) },0.0)
+        _ => c.tx(b).size
+    }
+}
+
+/// How wide `n` columns are and how far one is from the next. The gaps are cut off to 64ths together, not each
+/// (ColumnLayoutAlgorithm::LayoutInternal).
+pub fn column_sizes(w:f32,gap:f32,n:f32) -> (f32,f32) {
+    let all = fmax(w - (gap * (n - 1.0) * 64.0).floor() / 64.0,0.0)
+    ((all / n * 64.0).floor() / 64.0,(all + (gap * n * 64.0).floor() / 64.0) / n)
+}
+
+/// How far column `k` is from the first. Chromium spreads what's left of the widths in 64ths over the columns.
+pub fn column_at(step:f32,k:f32) -> f32 {
+    let at = ((step.abs() * k * 64.0 + 0.51).floor()) / 64.0
+    if step < 0.0 { -at } else { at }
+}
+
 /// A spanner ends one independent set of columns. Track the flow-thread
 /// origin separately from the height already consumed by previous sets.
 priv fn column_set(mut c:Ctx,first:u32,end:u32,origin:f32,y:f32,limit:f32,step:f32,initial:f32,tail:f32) -> f32 {
@@ -197,6 +220,7 @@ priv fn column_set(mut c:Ctx,first:u32,end:u32,origin:f32,y:f32,limit:f32,step:f
     let start = origin
     let used:f32 = 0.0
     let dx = initial
+    let column:f32 = 0.0
     while x != end && x != NONE {
         let old = c.t.boxes[x].y
         let height = c.t.boxes[x].h
@@ -204,6 +228,7 @@ priv fn column_set(mut c:Ctx,first:u32,end:u32,origin:f32,y:f32,limit:f32,step:f
             if old > start + EPS && old + height > start + limit + 0.001 {
                 let split = break_inside(c,x,start + limit - old)
                 if split != NONE {
+                    let step = column_at(step,column + 1.0) - column_at(step,column)
                     let before = c.t.lines[split].y
                     let part = old - start
                     let shift = if step < 0.0 { -step } else { 0.0 }
@@ -231,12 +256,14 @@ priv fn column_set(mut c:Ctx,first:u32,end:u32,origin:f32,y:f32,limit:f32,step:f
                     }
                     used = fmax(used,c.t.boxes[x].h)
                     start = old + before
+                    column += 1.0
                     dx += step
                     x = c.t.boxes[x].next
                     continue
                 }
                 start = old
-                dx += step
+                column += 1.0
+                dx = initial + column_at(step,column)
             }
             c.t.boxes[x].x += dx
             c.t.boxes[x].y = y + old - start
@@ -244,8 +271,9 @@ priv fn column_set(mut c:Ctx,first:u32,end:u32,origin:f32,y:f32,limit:f32,step:f
                 // A fixed-height leaf can fragment even after its final line.
                 let extra = fmin((height / limit).ceil() - 1.0,1023.0)
                 c.t.boxes[x].h = limit
-                c.t.boxes[x].w += extra * step.abs()
-                if step < 0.0 { c.t.boxes[x].x += extra * step }
+                let reach = column_at(step,column + extra) - column_at(step,column)
+                c.t.boxes[x].w += reach.abs()
+                if step < 0.0 { c.t.boxes[x].x += reach }
                 // What follows stands below the lines of the last part.
                 let part:f32 = 0.0
                 let breaks:f32 = 0.0
@@ -253,11 +281,12 @@ priv fn column_set(mut c:Ctx,first:u32,end:u32,origin:f32,y:f32,limit:f32,step:f
                     let l = c.t.lines[i]
                     if l.y > part + EPS && l.y + l.h > part + limit + EPS { part = l.y; breaks += 1.0 }
                 }
-                split_columns(mut c,x,limit,extra,step)
+                split_columns(mut c,x,limit,extra,reach / extra)
                 // The public box now represents a union of fragments and
                 // cannot serve as a cached, unfragmented measurement.
                 if c.w[x].measure != NONE { c.measures[c.w[x].measure].out = std.f32.NAN }
-                dx += step * extra
+                column += extra
+                dx += reach
                 start += if breaks == extra { part } else { limit * extra }
                 used = fmax(used,limit)
             }
@@ -479,8 +508,8 @@ priv fn break_inside(c:Ctx,b:u32,remaining:f32) -> u32 {
 priv fn split_columns(mut c:Ctx,x:u32,limit:f32,extra:f32,step:f32) {
     let count = fmax(1.0,fmin(c.st(x).column_count.to_f32(),1024.0))
     let width = fmax(0.0,c.t.boxes[x].w - extra * step.abs() - c.bp_x(x))
-    let gap = c.gap(c.st(x).column_gap,width,c.tx(x).size)
-    let pitch = (width + gap) / count
+    let gap = whole_gap(c,x,width)
+    let (_, pitch) = column_sizes(width,gap,count)
     let from = c.t.boxes[x].lines_from
     let to = c.t.boxes[x].lines_to
     let old_col:f32 = 0.0
@@ -490,7 +519,7 @@ priv fn split_columns(mut c:Ctx,x:u32,limit:f32,extra:f32,step:f32) {
     let top = c.top_edge(x)
     let current = top
     let capacity = limit
-    let rtl = c.tx(x).rtl
+    if c.tx(x).rtl { pitch = -pitch }
     for i in from..to {
         let line = c.t.lines[i]
         if line.y < old_end - EPS { old_col += 1.0 }
@@ -504,8 +533,8 @@ priv fn split_columns(mut c:Ctx,x:u32,limit:f32,extra:f32,step:f32) {
             let even = ((to - i).to_f32() / count).ceil() * line.h
             capacity = fmin(limit,top + even)
         }
-        let across = if step < 0.0 { (outer - extra) * step } else { outer * step }
-        let shift = across + (inner - old_col) * (if rtl { -pitch } else { pitch })
+        let across = if step < 0.0 { 0.0 - column_at(step,extra - outer) } else { column_at(step,outer) }
+        let shift = across + column_at(pitch,inner) - column_at(pitch,old_col)
         let down = current - line.y
         c.t.lines[i].x += shift
         c.t.lines[i].y = current

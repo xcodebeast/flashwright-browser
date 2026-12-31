@@ -1,118 +1,110 @@
-/// Strokes as fills: a path's outline at a width, with joins, caps and dashes.
+/// Flashwright: strokes as fills by the rules of SkStroke.cpp and SkStrokerPriv.cpp: a path's outline at a width, with joins, caps
+/// and dashes. The two sides of a curve become parabolas that may be a quarter of a pixel off, and it shows, so where they are
+/// split has to be the same.
 namespace raster
 
-/// A point on a flattened path with the unit directions the path arrives and leaves by. They
-/// differ at corners only: points inside a curve have its true tangent, so offsetting them lands
-/// on the true offset curve.
-@derive(Copy)
-struct Vert {
-    x: f32
-    y: f32
-    ix: f32
-    iy: f32
-    ox: f32
-    oy: f32
-    /// Joined round whatever the stroke says: a cusp inside one curve.
-    cusp: bool = false
-}
+priv const MAX_DASHES: f64 = 200000.0
+priv const NEARLY: f32 = 1.0 / 4096.0
 
 struct Pen {
-    h: f32
+    radius: f32
     cap: Cap
-    prune_empty: bool
     join: Join
-    miter: f32
-    /// Tolerance in the path's units.
-    tol: f32
-    /// The angle between points of an arc of radius `h`.
-    step: f32
-    out: Path
+    /// One over the miter limit.
+    inv_miter: f32
+    scale: f32
+    /// A quarter of a pixel.
+    near: f32
+    /// The left side of the path, which gets the right side `inner` backwards at the end.
+    outer: Path = Path.new()
+    inner: Path = Path.new()
+    cusps: Path = Path.new()
+    first: base.Point = pt(0.0, 0.0)
+    last: base.Point = pt(0.0, 0.0)
+    /// The normals where the contour starts and where it is now, `radius` long.
+    first_normal: base.Point = pt(0.0, 0.0)
+    last_normal: base.Point = pt(0.0, 0.0)
+    first_outer: base.Point = pt(0.0, 0.0)
+    pieces: u32 = 0
+    was_line: bool = false
+    joined: bool = false
+    /// Which side is being drawn: 1 outer, -1 inner.
+    side: f32 = 1.0
+    depth: u32 = 0
+    met: bool = false
 }
 
-priv const MAX_DASHES: f64 = 200000.0
+/// A parabola beside a part of a curve.
+@derive(Copy)
+priv struct Beside { a: base.Point, b: base.Point, c: base.Point, ta: base.Point, tc: base.Point, from: f32, to: f32, a_set: bool, c_set: bool, opposite: bool }
+
+@derive(Copy, Eq)
+priv enum Fit { Split, Straight, Good }
 
 /// The outline to fill (nonzero) for stroking `p`, in the path's own space. `scale` is how much
 /// it will be enlarged when drawn, so curves come out smooth.
 pub fn outline(p: Path, st: Stroke, scale: f32) -> Path {
-    let h = st.width * 0.5
-    let tol = FLAT / scale
-    if !(h > 0.0 && h < 1.0e15) || !(tol > 0.0 && tol < 1.0e15) { return Path.new() }
-    let c = 1.0 - tol / h
-    let pen = Pen {
-        h, cap: st.cap, prune_empty: st.prune_empty, join: st.join, miter: st.miter, tol, out: Path.new()
-        step: max32(2.0 * clamp32(c, 0.0, 1.0).acos(), 0.01)
-    }
+    let radius = st.width * 0.5
+    if !(radius > 0.0 && radius < 1.0e15) || !(scale > 1.0e-15 && scale < 1.0e15) { return Path.new() }
+    for q in p.pts { if !finite2(q.x, q.y) { return Path.new() } }
     let dash = usable_dash(st.dash)
-    let line: Vec<Vert> = []
-    let piece: Vec<Vert> = []
-    let at: u64 = 0
-    let n = p.pts.len()
-    let sx: f32 = 0.0
-    let sy: f32 = 0.0
-    let cx: f32 = 0.0
-    let cy: f32 = 0.0
-    // Whether the subpath has any segment, even one of no length.
-    let drawn = false
-    for q in p.pts {
-        if !finite2(q.x, q.y) { return Path.new() }
-    }
-    for v in p.verbs {
-        if line.len() > 500000 || pen.out.pts.len() > 1000000 { return Path.new() }
-        match v {
-            .Move => {
-                if at + 1 > n { break }
-                pen.finish(mut line, mut piece, dash, st.dash_offset, false, drawn, cx, cy)
-                sx = p.pts[at].x
-                sy = p.pts[at].y
-                at += 1
-                cx = sx
-                cy = sy
-                drawn = false
-            }
-            .Line => {
-                if at + 1 > n { break }
-                add_line(mut line, cx, cy, p.pts[at].x, p.pts[at].y)
-                cx = p.pts[at].x
-                cy = p.pts[at].y
-                at += 1
-                drawn = true
-            }
-            .Quad => {
-                if at + 2 > n { break }
-                let a = p.pts[at]
-                let b = p.pts[at + 1]
-                at += 2
-                let k: f32 = 2.0 / 3.0
-                add_cubic(mut line, pen.tol, pen.step, Curve {
-                    x0: cx, y0: cy, x1: cx + (a.x - cx) * k, y1: cy + (a.y - cy) * k
-                    x2: b.x + (a.x - b.x) * k, y2: b.y + (a.y - b.y) * k, x3: b.x, y3: b.y
-                })
-                cx = b.x
-                cy = b.y
-                drawn = true
-            }
-            .Cubic => {
-                if at + 3 > n { break }
-                let a = p.pts[at]
-                let b = p.pts[at + 1]
-                let e = p.pts[at + 2]
-                at += 3
-                add_cubic(mut line, pen.tol, pen.step, Curve { x0: cx, y0: cy, x1: a.x, y1: a.y, x2: b.x, y2: b.y, x3: e.x, y3: e.y })
-                cx = e.x
-                cy = e.y
-                drawn = true
-            }
-            .Close => {
-                add_line(mut line, cx, cy, sx, sy)
-                pen.finish(mut line, mut piece, dash, st.dash_offset, true, true, sx, sy)
-                cx = sx
-                cy = sy
-                drawn = false
+    if dash.is_empty() && p.verbs.len() == p.pts.len() + 1 && path_box(p) is .Some(r) { return box_outline(r, st, radius) }
+    let bevel = st.join is .Miter && !(st.miter > 1.0)
+    let pen = Pen { radius, cap: st.cap, join: if bevel { .Bevel } else { st.join }, inv_miter: if st.miter > 0.0 { 1.0 / st.miter } else { 1.0 }, scale, near: 0.25 / scale }
+    for c in contours(p) {
+        if c.pieces.is_empty() && !c.closed { continue }
+        let empty = c.is_point()
+        if empty && st.prune_empty { continue }
+        if pen.outer.pts.len() > 1000000 { return Path.new() }
+        if !dash.is_empty() && !empty {
+            let cut: Vec<Contour> = []
+            if dashes(c, dash, st.dash_offset, scale, mut cut) {
+                for d in cut { pen.contour(d); if pen.outer.pts.len() > 1000000 { return Path.new() } }
+                continue
             }
         }
+        pen.contour(c)
     }
-    pen.finish(mut line, mut piece, dash, st.dash_offset, false, drawn, cx, cy)
-    std.mem.replace(mut pen.out, Path.new())
+    std.mem.replace(mut pen.outer, Path.new())
+}
+
+fn Contour.is_point(c: Contour) -> bool {
+    for q in c.pieces { if !q.is_point() { return false } }
+    true
+}
+
+priv fn Piece.is_point(c: Piece) -> bool {
+    let n: u64 = match c.kind { .Line => 1, .Cubic => 3, _ => 2 }
+    for i in 1..=n { if c.p[i] != c.p[0] { return false } }
+    true
+}
+
+/// The frame of a rectangle.
+priv fn box_outline(r: base.Rect, st: Stroke, h: f32) -> Path {
+    let out = Path.new()
+    let o = base.Rect { x: r.x - h, y: r.y - h, w: r.w + st.width, h: r.h + st.width }
+    let join = if st.join is .Miter && st.miter < 1.41421356 { Join.Bevel } else { st.join }
+    match join {
+        .Miter => out.rect(o)
+        .Round => {
+            let c = base.Size { w: h, h }
+            out.round_rect(o, Radii { tl: c, tr: c, br: c, bl: c })
+        }
+        .Bevel => {
+            out.move_to(r.x, o.y)
+            for q in [pt(r.right(), o.y), pt(o.right(), r.y), pt(o.right(), r.bottom()), pt(r.right(), o.bottom()), pt(r.x, o.bottom()), pt(o.x, r.bottom()), pt(o.x, r.y)] { out.line_to(q.x, q.y) }
+            out.close()
+        }
+    }
+    if st.width < min32(r.w, r.h) {
+        let (l, t, e, b) = (r.x + h, r.y + h, r.right() - h, r.bottom() - h)
+        out.move_to(l, t)
+        out.line_to(l, b)
+        out.line_to(e, b)
+        out.line_to(e, t)
+        out.close()
+    }
+    out
 }
 
 /// Dashes that can be drawn: all finite and not negative, some longer than nothing, an even
@@ -132,29 +124,6 @@ priv fn usable_dash(d: Vec<f32>) -> Vec<f32> {
     out
 }
 
-/// Adds a corner, or just turns the last point into one.
-priv fn add_vert(mut l: Vec<Vert>, x: f32, y: f32, dx: f32, dy: f32) {
-    // The last point now leaves in this direction.
-    let n = l.len()
-    if n > 0 {
-        l[n - 1].ox = dx
-        l[n - 1].oy = dy
-        return
-    }
-    l.push(Vert { x, y, ix: dx, iy: dy, ox: dx, oy: dy })
-}
-
-priv fn add_line(mut l: Vec<Vert>, x0: f32, y0: f32, x1: f32, y1: f32) {
-    let dx = x1.to_f64() - x0.to_f64()
-    let dy = y1.to_f64() - y0.to_f64()
-    let d = (dx * dx + dy * dy).sqrt()
-    if !(d > 0.0) { return }
-    let ux = (dx / d).to_f32()
-    let uy = (dy / d).to_f32()
-    add_vert(mut l, x0, y0, ux, uy)
-    l.push(Vert { x: x1, y: y1, ix: ux, iy: uy, ox: ux, oy: uy })
-}
-
 @derive(Copy)
 struct Curve { x0: f32, y0: f32, x1: f32, y1: f32, x2: f32, y2: f32, x3: f32, y3: f32 }
 
@@ -167,283 +136,537 @@ fn Curve.at(c: Curve, t: f32) -> base.Point {
     base.Point { x: a * c.x0 + b * c.x1 + d * c.x2 + e * c.x3, y: a * c.y0 + b * c.y1 + d * c.y2 + e * c.y3 }
 }
 
-priv fn unit(x: f32, y: f32) -> base.Point {
-    let l = (x * x + y * y).sqrt()
-    if !(l > 1.0e-18) { return base.Point { x: 0.0, y: 0.0 } }
-    base.Point { x: x / l, y: y / l }
+
+fn plus(a: base.Point, b: base.Point) -> base.Point { pt(a.x + b.x, a.y + b.y) }
+fn times(a: base.Point, k: f32) -> base.Point { pt(a.x * k, a.y * k) }
+fn dot2(a: base.Point, b: base.Point) -> f32 { a.x * b.x + a.y * b.y }
+fn cross2(a: base.Point, b: base.Point) -> f32 { a.x * b.y - a.y * b.x }
+priv fn is_zero(a: base.Point) -> bool { a.x == 0.0 && a.y == 0.0 }
+
+/// `v` made `to` long, or nothing for one without length.
+priv fn sized(v: base.Point, to: f32) -> Option<base.Point> {
+    let (x, y) = (v.x.to_f64(), v.y.to_f64())
+    let k = to.to_f64() / (x * x + y * y).sqrt()
+    let q = pt((x * k).to_f32(), (y * k).to_f32())
+    if finite2(q.x, q.y) && !is_zero(q) { .Some(q) } else { .None }
 }
 
-/// The unit tangent; (0, 0) where the curve has none.
-priv fn Curve.tangent(c: Curve, t: f32) -> base.Point {
-    if t <= 0.0 {
-        let a = unit(c.x1 - c.x0, c.y1 - c.y0)
-        if a.x != 0.0 || a.y != 0.0 { return a }
-        let b = unit(c.x2 - c.x0, c.y2 - c.y0)
-        if b.x != 0.0 || b.y != 0.0 { return b }
-        return unit(c.x3 - c.x0, c.y3 - c.y0)
-    }
-    if t >= 1.0 {
-        let a = unit(c.x3 - c.x2, c.y3 - c.y2)
-        if a.x != 0.0 || a.y != 0.0 { return a }
-        let b = unit(c.x3 - c.x1, c.y3 - c.y1)
-        if b.x != 0.0 || b.y != 0.0 { return b }
-        return unit(c.x3 - c.x0, c.y3 - c.y0)
-    }
-    let s = 1.0 - t
-    let a = s * s
-    let b = 2.0 * s * t
-    let d = t * t
-    unit(
-        a * (c.x1 - c.x0) + b * (c.x2 - c.x1) + d * (c.x3 - c.x2)
-        a * (c.y1 - c.y0) + b * (c.y2 - c.y1) + d * (c.y3 - c.y2)
-    )
+priv fn counter(v: base.Point) -> base.Point { pt(v.y, 0.0 - v.x) }
+
+/// The unit normal of the way from `a` to `b`.
+priv fn Pen.normal(pen: Pen, a: base.Point, b: base.Point) -> Option<base.Point> {
+    match sized(times(minus(b, a), pen.scale), 1.0) { .Some(v) => .Some(counter(v)), .None => .None }
 }
 
-priv fn add_cubic(mut l: Vec<Vert>, tol: f32, step: f32, c: Curve) {
-    let t0 = c.tangent(0.0)
-    if t0.x == 0.0 && t0.y == 0.0 { return }
-    add_vert(mut l, c.x0, c.y0, t0.x, t0.y)
-    let n = curve_chords(c, tol)
-    // An odd number of pieces, so that a symmetric cusp isn't stepped on exactly.
-    let n = n | 1
-    let k = 1.0 / n.to_f32()
-    let limit = if step < 0.5 { step.cos() } else { 0.877 }
-    let ta = t0
-    for i in 0..n {
-        let a = i.to_f32() * k
-        let b = if i + 1 == n { 1.0 } else { (i + 1).to_f32() * k }
-        ta = split(mut l, c, a, b, ta, limit, 0)
-    }
-}
-
-/// Adds the curve from `a` to `b`, halving while it turns too much for the pen. Answers the
-/// tangent it ends with.
-priv fn split(mut l: Vec<Vert>, c: Curve, a: f32, b: f32, ta: base.Point, limit: f32, depth: u32) -> base.Point {
-    let tb = c.tangent(b)
-    if tb.x == 0.0 && tb.y == 0.0 { tb = ta }
-    let dot = ta.x * tb.x + ta.y * tb.y
-    if dot < limit && depth < 10 {
-        let mid = (a + b) * 0.5
-        let tm = split(mut l, c, a, mid, ta, limit, depth + 1)
-        return split(mut l, c, mid, b, tm, limit, depth + 1)
-    }
-    let p = if b >= 1.0 { base.Point { x: c.x3, y: c.y3 } } else { c.at(b) }
-    // Still a sharp turn this deep: a cusp.
-    if dot < 0.8 {
-        l.push(Vert { x: p.x, y: p.y, ix: ta.x, iy: ta.y, ox: tb.x, oy: tb.y, cusp: true })
-    } else {
-        l.push(Vert { x: p.x, y: p.y, ix: tb.x, iy: tb.y, ox: tb.x, oy: tb.y })
-    }
-    tb
-}
-
-/// Strokes the collected subpath and empties it.
-fn Pen.finish(mut pen: Pen, mut l: Vec<Vert>, mut piece: Vec<Vert>, dash: Vec<f32>, offset: f32, closed: bool, drawn: bool, x: f32, y: f32) {
-    if l.len() < 2 {
-        l.clear()
-        // Segments without length left no vertices. Don't drop zero-length
-        // dashes here: those are cut out of nonempty paths later.
-        if drawn && !pen.prune_empty && !(pen.cap is .Butt) {
-            l.push(Vert { x, y, ix: 1.0, iy: 0.0, ox: 1.0, oy: 0.0 })
-            pen.open(l)
-            l.clear()
-        }
+/// An arc from where the contour is, with the weight of its corner. The filling knows a quarter turn when it sees one.
+priv fn Path.conic_to(mut p: Path, b: base.Point, c: base.Point, w: f32, scale: f32) {
+    let a = p.pts[p.pts.len() - 1]
+    if (w - TURN).abs() < 1.0e-6 {
+        p.cubic_to(a.x + (b.x - a.x) * KAPPA, a.y + (b.y - a.y) * KAPPA, c.x + (b.x - c.x) * KAPPA, c.y + (b.y - c.y) * KAPPA, c.x, c.y)
         return
     }
-    if closed {
-        // The last point is the first again: keep one, arriving as the last did.
-        let n = l.len() - 1
-        l[0].ix = l[n].ix
-        l[0].iy = l[n].iy
-        l[0].cusp = false
-        if dash.len() == 0 {
-            l.truncate(n)
-            pen.side(l, false, true)
-            pen.side(l, true, true)
-            l.clear()
-            return
+    let k = (w - 1.0) / (4.0 * (1.0 + w))
+    let far = distance(pt(0.0, 0.0), pt(k * (a.x - 2.0 * b.x + c.x), k * (a.y - 2.0 * b.y + c.y))) * scale
+    let n: u32 = 0
+    while far > 0.25 && n < 5 { far *= 0.25; n += 1 }
+    p.arcs += (2u32 << n) - 2
+    p.halve_conic(a, b, c, w, n)
+}
+
+priv fn Path.halve_conic(mut p: Path, a: base.Point, b: base.Point, c: base.Point, w: f32, n: u32) {
+    if n == 0 { p.quad_to(b.x, b.y, c.x, c.y); return }
+    let k = 1.0 / (1.0 + w)
+    let q = times(b, w)
+    let mid = pt((a.x + 2.0 * q.x + c.x) * k * 0.5, (a.y + 2.0 * q.y + c.y) * k * 0.5)
+    let v = (0.5 + w * 0.5).sqrt()
+    p.halve_conic(a, times(plus(a, q), k), mid, v, n - 1)
+    p.halve_conic(mid, times(plus(q, c), k), c, v, n - 1)
+}
+
+/// Adds the only contour of `q` backwards. This path is already where it ends.
+priv fn Path.back_along(mut p: Path, q: Path) {
+    p.arcs += q.arcs
+    let at = q.pts.len() - 1
+    let i = q.verbs.len()
+    while i > 1 {
+        i -= 1
+        match q.verbs[i] {
+            .Line => { p.line_to(q.pts[at - 1].x, q.pts[at - 1].y); at -= 1 }
+            .Quad => { p.quad_to(q.pts[at - 1].x, q.pts[at - 1].y, q.pts[at - 2].x, q.pts[at - 2].y); at -= 2 }
+            .Cubic => { p.cubic_to(q.pts[at - 1].x, q.pts[at - 1].y, q.pts[at - 2].x, q.pts[at - 2].y, q.pts[at - 3].x, q.pts[at - 3].y); at -= 3 }
+            _ => break
         }
-        l[n].ox = l[0].ox
-        l[n].oy = l[0].oy
     }
-    if dash.len() == 0 { pen.open(l) } else { pen.dashed(l, mut piece, dash, offset, closed) }
-    l.clear()
 }
 
-/// One stroke with two caps.
-priv fn Pen.open(mut pen: Pen, l: Vec<Vert>) {
-    let first = l[0]
-    let last = l[l.len() - 1]
-    pen.side(l, false, false)
-    pen.end(last.x, last.y, last.ix, last.iy)
-    pen.side(l, true, false)
-    pen.end(first.x, first.y, 0.0 - first.ox, 0.0 - first.oy)
-    pen.out.close()
+priv fn Path.set_last(mut p: Path, q: base.Point) { let n = p.pts.len(); p.pts[n - 1] = q }
+
+fn Pen.contour(mut pen: Pen, c: Contour) {
+    pen.first = c.start
+    pen.last = c.start
+    pen.pieces = 0
+    pen.joined = false
+    let line = false
+    for i in 0..c.pieces.len() {
+        let q = c.pieces[i]
+        line = q.kind is .Line
+        match q.kind {
+            .Line => {
+                // A line without length only shows its caps, unless something with a direction follows.
+                let more = false
+                for k in i + 1..c.pieces.len() { if !c.pieces[k].is_point() { more = true; break } }
+                pen.line(q.p[1], more)
+            }
+            .Quad => pen.bow(q)
+            .Conic => pen.bow(q)
+            .Cubic => pen.cubic(q)
+        }
+    }
+    let closed = c.closed
+    if closed && !(pen.cap is .Butt) && c.is_point() {
+        if pen.pieces == 0 { pen.line(c.start, false) }
+        closed = false
+    }
+    pen.finish(closed, line)
 }
 
-/// Goes to a point, starting the contour if there isn't one.
-priv fn Pen.to(mut pen: Pen, x: f32, y: f32) {
-    if pen.out.pts.len() >= 1000000 { return }
-    let n = pen.out.verbs.len()
-    if n == 0 || pen.out.verbs[n - 1] is .Close { pen.out.move_to(x, y) } else { pen.out.line_to(x, y) }
+priv fn Pen.finish(mut pen: Pen, closed: bool, line: bool) {
+    if pen.pieces > 0 {
+        let inner = std.mem.replace(mut pen.inner, Path.new())
+        let end = inner.pts[inner.pts.len() - 1]
+        if closed {
+            pen.inner = move inner
+            pen.turn(times(pen.first_normal, 1.0 / pen.radius), line)
+            inner = std.mem.replace(mut pen.inner, Path.new())
+            end = inner.pts[inner.pts.len() - 1]
+            pen.outer.close()
+            pen.outer.move_to(end.x, end.y)
+            pen.outer.back_along(inner)
+        } else {
+            pen.end(pen.last, pen.last_normal, end)
+            pen.outer.back_along(inner)
+            pen.end(pen.first, times(pen.first_normal, -1.0), pen.first_outer)
+        }
+        pen.outer.close()
+        if !pen.cusps.verbs.is_empty() {
+            for v in pen.cusps.verbs { pen.outer.verbs.push(v) }
+            for q in pen.cusps.pts { pen.outer.pts.push(q) }
+            pen.outer.arcs += pen.cusps.arcs
+            pen.cusps = Path.new()
+        }
+    }
+    pen.inner = Path.new()
+    pen.pieces = 0
 }
 
-/// Caps the end the contour has reached, going round to the other side. (dx, dy) points outward.
-priv fn Pen.end(mut pen: Pen, x: f32, y: f32, dx: f32, dy: f32) {
-    let h = pen.h
+priv fn Pen.end(mut pen: Pen, at: base.Point, normal: base.Point, stop: base.Point) {
+    let out = pt(at.x - normal.y, at.y + normal.x)
     match pen.cap {
-        .Butt => {}
+        .Butt => pen.outer.line_to(stop.x, stop.y)
+        .Round => {
+            pen.outer.conic_to(plus(out, normal), out, TURN, pen.scale)
+            pen.outer.conic_to(minus(out, normal), stop, TURN, pen.scale)
+        }
         .Square => {
-            pen.to(x + (dy + dx) * h, y + (dy - dx) * h)
-            pen.to(x + (dx - dy) * h, y + (dy + dx) * h)
+            pen.outer.line_to(out.x + normal.x, out.y + normal.y)
+            pen.outer.line_to(out.x - normal.x, out.y - normal.y)
+            pen.outer.line_to(stop.x, stop.y)
         }
-        .Round => pen.arc(x, y, dy, 0.0 - dx, dx, dy, 3.141_592_7)
     }
 }
 
-/// Points strictly inside the arc that starts at normal (nx, ny) and turns towards (tx, ty).
-priv fn Pen.arc(mut pen: Pen, x: f32, y: f32, nx: f32, ny: f32, tx: f32, ty: f32, angle: f32) {
-    let n = (angle / pen.step).ceil().to_u32()
-    if n < 2 { return }
-    let k = angle / n.to_f32()
-    for i in 1..n {
-        let (s, c) = (i.to_f32() * k).sin_cos()
-        pen.to(x + (nx * c + tx * s) * pen.h, y + (ny * c + ty * s) * pen.h)
-    }
-}
-
-/// The line `h` to the left of the points, walking them forwards or backwards. The right side is
-/// the left of the way back.
-priv fn Pen.side(mut pen: Pen, l: Vec<Vert>, back: bool, closed: bool) {
-    let n = l.len()
-    let h = pen.h
-    for i in 0..n {
-        let v = l[if back { n - 1 - i } else { i }]
-        let ax = if back { 0.0 - v.ox } else { v.ix }
-        let ay = if back { 0.0 - v.oy } else { v.iy }
-        let bx = if back { 0.0 - v.ix } else { v.ox }
-        let by = if back { 0.0 - v.iy } else { v.oy }
-        if !closed && i == 0 {
-            pen.to(v.x + by * h, v.y - bx * h)
-            continue
-        }
-        if !closed && i + 1 == n {
-            pen.to(v.x + ay * h, v.y - ax * h)
-            continue
-        }
-        let dot = ax * bx + ay * by
-        let cross = ax * by - ay * bx
-        if dot > 0.99999 {
-            pen.to(v.x + by * h, v.y - bx * h)
-            continue
-        }
-        pen.to(v.x + ay * h, v.y - ax * h)
-        if cross > 0.0 || dot < -0.99999 {
-            // The outside of the turn.
-            let join = if v.cusp { Join.Round } else { pen.join }
-            match join {
-                .Round => pen.arc(v.x, v.y, ay, 0.0 - ax, ax, ay, clamp32(dot, -1.0, 1.0).acos())
-                .Miter => {
-                    // 1 / sin(half the angle between the segments) against the limit.
-                    let k = (1.0 + dot) * 0.5
-                    if k > 0.0 && k * pen.miter * pen.miter >= 1.0 {
-                        let q = h / (1.0 + dot)
-                        pen.to(v.x + (ay + by) * q, v.y - (ax + bx) * q)
-                    }
+/// Goes round the corner from the direction the path had to one with the unit normal `after`.
+priv fn Pen.turn(mut pen: Pen, after: base.Point, line: bool) {
+    let before = times(pen.last_normal, 1.0 / pen.radius)
+    let at = pen.last
+    let dot = dot2(before, after)
+    // Nearly straight on: nothing to join, but a bevel is always drawn.
+    if !(pen.join is .Bevel) && dot >= 0.0 && (1.0 - dot).abs() <= NEARLY { return }
+    let swapped = !(before.x * after.y > before.y * after.x)
+    if swapped { std.mem.swap(mut pen.outer, mut pen.inner) }
+    let (a, b) = if swapped { (times(before, -1.0), times(after, -1.0)) } else { (before, after) }
+    let edge = plus(at, times(b, pen.radius))
+    match pen.join {
+        .Bevel => pen.outer.line_to(edge.x, edge.y)
+        .Round => pen.round(a, b, at, swapped)
+        .Miter => {
+            let back = dot < 0.0 && (1.0 + dot).abs() <= NEARLY
+            let half = ((1.0 + dot) * 0.5).sqrt()
+            let sharp = back || (!(dot == 0.0 && pen.inv_miter <= 0.70710678) && half < pen.inv_miter)
+            if !sharp {
+                let mid = if dot == 0.0 && pen.inv_miter <= 0.70710678 { times(plus(a, b), pen.radius) } else {
+                    let v = if dot < 0.0 { let u = pt(b.y - a.y, a.x - b.x); if swapped { times(u, -1.0) } else { u } } else { plus(a, b) }
+                    sized(v, pen.radius / half) ?? pt(0.0, 0.0)
                 }
-                .Bevel => {}
+                if pen.was_line { pen.outer.set_last(plus(at, mid)) } else { pen.outer.line_to(at.x + mid.x, at.y + mid.y) }
             }
-        } else if dot < 0.999 {
-            // Through the corner itself, so that short segments don't leave holes.
-            pen.to(v.x, v.y)
+            if sharp || !line { pen.outer.line_to(edge.x, edge.y) }
         }
-        pen.to(v.x + by * h, v.y - bx * h)
     }
-    if closed { pen.out.close() }
+    // Through the corner itself, for segments shorter than the stroke is wide.
+    pen.inner.line_to(at.x, at.y)
+    pen.inner.line_to(at.x - b.x * pen.radius, at.y - b.y * pen.radius)
+    if swapped { std.mem.swap(mut pen.outer, mut pen.inner) }
 }
 
-/// Cuts the points into dashes and strokes each.
-priv fn Pen.dashed(mut pen: Pen, l: Vec<Vert>, mut piece: Vec<Vert>, dash: Vec<f32>, offset: f32, closed: bool) {
-    let total: f64 = 0.0
-    for d in dash { total += d.to_f64() }
-    let length: f64 = 0.0
-    for i in 1..l.len() { length += gap(l[i - 1], l[i]) }
-    if !(length / total * dash.len().to_f64() < MAX_DASHES) {
-        // Too fine to see: a solid line looks closest.
-        pen.open(l)
+/// The arc between two unit normals, in quarter turns from the first and one conic for the rest.
+priv fn Pen.round(mut pen: Pen, a: base.Point, b: base.Point, at: base.Point, back: bool) {
+    let flip: f32 = if back { -1.0 } else { 1.0 }
+    let x = dot2(a, b)
+    let y = cross2(a, b) * flip
+    let quarters: u64 = if y == 0.0 { 2 } else if x == 0.0 { if y > 0.0 { 1 } else { 3 } } else { (if y < 0.0 { 2u64 } else { 0 }) + (if (x < 0.0) != (y < 0.0) { 1u64 } else { 0 }) }
+    let axis: [base.Point; 4] = [pt(1.0, 0.0), pt(0.0, 1.0), pt(-1.0, 0.0), pt(0.0, -1.0)]
+    let m = base.Affine { a: a.x * pen.radius, b: a.y * pen.radius, c: -a.y * flip * pen.radius, d: a.x * flip * pen.radius, e: at.x, f: at.y }
+    let arcs: Vec<(base.Point, base.Point, f32)> = []
+    for i in 0..quarters { arcs.push((placed(m, plus(axis[i], axis[(i + 1) % 4])), placed(m, axis[(i + 1) % 4]), TURN)) }
+    let last = axis[quarters % 4]
+    let dot = dot2(last, pt(x, y))
+    if dot < 1.0 {
+        let half = ((1.0 + dot) * 0.5).sqrt()
+        if sized(plus(last, pt(x, y)), 1.0 / half) is .Some(q) && !((q.x - last.x).abs() <= NEARLY && (q.y - last.y).abs() <= NEARLY) {
+            arcs.push((placed(m, q), placed(m, pt(x, y)), half))
+        }
+    }
+    for (q, e, w) in arcs { pen.outer.conic_to(q, e, w, pen.scale) }
+}
+
+priv fn placed(m: base.Affine, q: base.Point) -> base.Point { m.apply(q.x, q.y) }
+
+/// Starts or joins on what goes towards `to`. Answers its normal, `radius` long.
+priv fn Pen.join_to(mut pen: Pen, to: base.Point, line: bool) -> Option<base.Point> {
+    // Round and square caps of a line without length stand upright.
+    let unit = pen.normal(pen.last, to) ?? (if pen.cap is .Butt { return .None } else { pt(1.0, 0.0) })
+    let normal = times(unit, pen.radius)
+    if pen.pieces == 0 {
+        pen.first_normal = normal
+        pen.first_outer = plus(pen.last, normal)
+        pen.outer.move_to(pen.first_outer.x, pen.first_outer.y)
+        pen.inner.move_to(pen.last.x - normal.x, pen.last.y - normal.y)
+    } else { pen.turn(unit, line) }
+    pen.was_line = line
+    .Some(normal)
+}
+
+priv fn Pen.reached(mut pen: Pen, to: base.Point, normal: base.Point) {
+    pen.joined = true
+    pen.last = to
+    pen.last_normal = normal
+    pen.pieces += 1
+}
+
+priv fn Pen.line(mut pen: Pen, to: base.Point, more: bool) {
+    let teeny = (pen.last.x - to.x).abs() <= NEARLY * pen.near && (pen.last.y - to.y).abs() <= NEARLY * pen.near
+    if teeny && (pen.cap is .Butt || pen.joined || more) { return }
+    let Some(normal) = pen.join_to(to, true) else { return }
+    pen.outer.line_to(to.x + normal.x, to.y + normal.y)
+    pen.inner.line_to(to.x - normal.x, to.y - normal.y)
+    pen.reached(to, normal)
+}
+
+/// How far a point is from a line, squared, or from its start when it's beside it.
+priv fn off_line(p: base.Point, a: base.Point, way: base.Point) -> f32 {
+    let t = dot2(way, minus(p, a)) / dot2(way, way)
+    let q = if t >= 0.0 && t <= 1.0 { minus(plus(a, times(way, t)), p) } else { minus(p, a) }
+    dot2(q, q)
+}
+
+/// Whether the first `n` points are in a line, by the two that are farthest apart.
+priv fn in_line(p: [base.Point; 4], n: u64, slop: f32) -> bool {
+    let most: f32 = -1.0
+    let (i, j) = (0u64, 0u64)
+    for a in 0..n - 1 {
+        for b in a + 1..n {
+            let d = minus(p[b], p[a])
+            let far = max32(d.x.abs(), d.y.abs())
+            if most < far { most = far; i = a; j = b }
+        }
+    }
+    for k in 0..n { if k != i && k != j && !(off_line(p[k], p[i], minus(p[j], p[i])) <= most * most * slop) { return false } }
+    true
+}
+
+/// Draws lines to the points where a flat curve turns back, with round joins there.
+priv fn Pen.folded(mut pen: Pen, turns: [base.Point], to: base.Point) {
+    let join = pen.join
+    for q in turns { pen.line(q, false); pen.join = .Round }
+    pen.line(to, false)
+    pen.join = join
+}
+
+/// A parabola or a conic.
+priv fn Pen.bow(mut pen: Pen, c: Piece) {
+    let c = c
+    c.p[0] = pen.last
+    let p = c.p
+    if p[0] == p[1] || p[1] == p[2] { pen.line(p[2], false); return }
+    if in_line(p, 3, 0.000005) {
+        let a = minus(p[1], p[0])
+        let b = plus(minus(p[0], p[1]), minus(p[2], p[1]))
+        let up = 0.0 - dot2(a, b)
+        let down = dot2(b, b)
+        let t = if up <= 0.0 { 0.0 } else if up >= down { 1.0 } else { up / down }
+        if t == 0.0 || t.is_nan() || t == 1.0 && c.kind is .Quad { pen.line(p[2], false) } else { pen.folded([c.at(t)], p[2]) }
         return
     }
-    let off = if offset.is_finite() { offset.to_f64() } else { 0.0 }
-    let phase = off.rem_euclid(total)
-    let k: u64 = 0
-    while phase >= dash[k].to_f64() && (phase > 0.0 || dash[k] > 0.0) {
-        phase -= dash[k].to_f64()
-        k += 1
-        if k == dash.len() {
-            k = 0
-            break
+    let Some(normal) = pen.join_to(p[1], false) else { pen.line(p[2], false); return }
+    pen.beside(c, 0.0, 1.0)
+    let after = match pen.normal(p[1], p[2]) { .Some(v) => times(v, pen.radius), .None => normal }
+    pen.reached(p[2], after)
+}
+
+priv fn Pen.cubic(mut pen: Pen, c: Piece) {
+    let c = c
+    c.p[0] = pen.last
+    let p = c.p
+    let same = (p[0] == p[1], p[1] == p[2], p[2] == p[3])
+    let few = (if same.0 { 1u32 } else { 0 }) + (if same.1 { 1u32 } else { 0 }) + (if same.2 { 1u32 } else { 0 })
+    if few >= 2 { pen.line(p[3], false); return }
+    if in_line(p, 4, 0.00001) {
+        let back: Vec<base.Point> = []
+        for t in max_curvature(p) {
+            if !(t > 0.0 && t < 1.0) { continue }
+            let q = c.at(t)
+            if q != p[0] && q != p[3] { back.push(q) }
         }
-    }
-    let start_on = k % 2 == 0
-    let left = dash[k].to_f64() - phase
-    piece.clear()
-    if start_on { piece.push(l[0]) }
-    // A closed path that starts and ends inside a dash has them joined: hold the first back.
-    let held: Vec<Vert> = []
-    let hold = closed && start_on
-    for i in 1..l.len() {
-        let a = l[i - 1]
-        let b = l[i]
-        let d = gap(a, b)
-        let pos: f64 = 0.0
-        while d - pos > left {
-            if pen.out.pts.len() >= 1000000 { return }
-            pos += left
-            let v = between(a, b, (pos / d).to_f32())
-            if k % 2 == 0 {
-                piece.push(v)
-                if hold { std.mem.swap(mut held, mut piece) } else { pen.open(piece) }
-                hold = false
-                piece.clear()
-            } else {
-                piece.clear()
-                piece.push(v)
-            }
-            k = (k + 1) % dash.len()
-            left = dash[k].to_f64()
-        }
-        left -= d - pos
-        if k % 2 == 0 { piece.push(b) }
-    }
-    if hold {
-        // One dash is longer than the whole loop.
-        piece.truncate(piece.len() - 1)
-        pen.side(piece, false, true)
-        pen.side(piece, true, true)
-        piece.clear()
+        if back.is_empty() { pen.line(p[3], false) } else { pen.folded(back, p[3]) }
         return
     }
-    if k % 2 == 0 && held.len() > 0 && piece.len() > 0 {
-        // The end of the loop meets its start.
-        for i in 1..held.len() { piece.push(held[i]) }
-        held.clear()
+    let Some(normal) = pen.join_to(if same.0 { p[2] } else { p[1] }, false) else { pen.line(p[3], false); return }
+    let from: f32 = 0.0
+    let cuts = inflections(p)
+    cuts.push(1.0)
+    for t in cuts { pen.beside(c, from, t); from = t }
+    if cusp(c) is .Some(t) {
+        let q = c.at(t)
+        pen.cusps.ellipse(q.x, q.y, pen.radius, pen.radius)
     }
-    if piece.len() > 0 && k % 2 == 0 { pen.open(piece) }
-    if held.len() > 0 { pen.open(held) }
-    piece.clear()
+    let ab = if same.0 { minus(p[2], p[0]) } else { minus(p[1], p[0]) }
+    let cd = if same.2 { minus(p[3], p[1]) } else { minus(p[3], p[2]) }
+    let after = normal
+    if !is_zero(ab) && !is_zero(cd) && sized(cd, 1.0) is .Some(v) { after = times(counter(v), pen.radius) }
+    pen.reached(p[3], after)
 }
 
-priv fn gap(a: Vert, b: Vert) -> f64 {
-    let x = b.x.to_f64() - a.x.to_f64()
-    let y = b.y.to_f64() - a.y.to_f64()
-    (x * x + y * y).sqrt()
+/// Draws both sides of a part of a curve.
+priv fn Pen.beside(mut pen: Pen, c: Piece, from: f32, to: f32) {
+    let zero = pt(0.0, 0.0)
+    for side in [1.0f32, -1.0] {
+        pen.side = side
+        pen.met = false
+        pen.depth = 0
+        pen.sweep(c, Beside { a: zero, b: zero, c: zero, ta: zero, tc: zero, from, to, a_set: false, c_set: false, opposite: false })
+    }
 }
 
-/// The point `t` of the way along, facing the way the path does there.
-priv fn between(a: Vert, b: Vert, t: f32) -> Vert {
-    let u = unit(a.ox + (b.ix - a.ox) * t, a.oy + (b.iy - a.oy) * t)
-    let u = if u.x == 0.0 && u.y == 0.0 { unit(b.x - a.x, b.y - a.y) } else { u }
-    Vert { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, ix: u.x, iy: u.y, ox: u.x, oy: u.y }
+priv fn Pen.put_line(mut pen: Pen, q: base.Point) { if pen.side > 0.0 { pen.outer.line_to(q.x, q.y) } else { pen.inner.line_to(q.x, q.y) } }
+
+/// The way a curve goes at `t`. Doubled or not doesn't matter.
+priv fn Piece.heading(c: Piece, t: f32) -> base.Point {
+    let p = c.p
+    if !(c.kind is .Cubic) {
+        let (p10, p20) = (minus(p[1], p[0]), minus(p[2], p[0]))
+        if t == 0.0 && is_zero(p10) || t == 1.0 && p[1] == p[2] { return p20 }
+        if c.kind is .Quad {
+            let a = minus(minus(p[2], p[1]), p10)
+            return plus(times(a, t), p10)
+        }
+        let k = times(p10, c.w)
+        let a = minus(times(p20, c.w), p20)
+        let b = minus(minus(p20, k), k)
+        return plus(times(plus(times(a, t), b), t), k)
+    }
+    let ends = if t == 0.0 && p[0] == p[1] { minus(p[2], p[0]) } else if t == 1.0 && p[2] == p[3] { minus(p[3], p[1]) } else {
+        let a = pt(p[3].x + 3.0 * (p[1].x - p[2].x) - p[0].x, p[3].y + 3.0 * (p[1].y - p[2].y) - p[0].y)
+        let b = pt(2.0 * (p[2].x - 2.0 * p[1].x + p[0].x), 2.0 * (p[2].y - 2.0 * p[1].y + p[0].y))
+        plus(times(plus(times(a, t), b), t), minus(p[1], p[0]))
+    }
+    if !is_zero(ends) { return ends }
+    let near = if t <= NEARLY { minus(p[2], p[0]) } else if 1.0 - t <= NEARLY { minus(p[3], p[1]) } else {
+        let l = c.part(0.0, t).p
+        if l[3] != l[2] { minus(l[3], l[2]) } else if l[3] != l[1] { minus(l[3], l[1]) } else { minus(l[3], l[0]) }
+    }
+    if is_zero(near) { minus(p[3], p[0]) } else { near }
+}
+
+/// The point beside the curve at `t`, and which way the curve goes there, `radius` long.
+priv fn Pen.ray(pen: Pen, c: Piece, t: f32) -> (base.Point, base.Point) {
+    let way = c.heading(t)
+    if !(c.kind is .Cubic) && is_zero(way) { way = minus(c.p[2], c.p[0]) }
+    let v = sized(way, pen.radius) ?? pt(pen.radius, 0.0)
+    let q = c.at(t)
+    (pt(q.x + pen.side * v.y, q.y - pen.side * v.x), v)
+}
+
+/// Finds the corner of a parabola from its ends and their directions.
+priv fn Pen.crossing(pen: Pen, mut q: Beside) -> Fit {
+    let denom = cross2(q.ta, q.tc)
+    if denom == 0.0 || !denom.is_finite() { q.opposite = dot2(q.ta, q.tc) < 0.0; return .Straight }
+    q.opposite = false
+    let ab = minus(q.a, q.c)
+    let over_a = cross2(q.tc, ab)
+    let over_b = cross2(q.ta, ab)
+    if (over_a >= 0.0) == (over_b >= 0.0) {
+        let far = max32(off_line(q.a, q.c, q.tc), off_line(q.c, q.a, q.ta))
+        return if far <= pen.near * pen.near { .Straight } else { .Split }
+    }
+    let t = over_a / denom
+    if t > t - 1.0 { q.b = plus(q.a, times(q.ta, t)); return .Good }
+    q.opposite = dot2(q.ta, q.tc) < 0.0
+    .Straight
+}
+
+priv fn Pen.set_ends(pen: Pen, c: Piece, mut q: Beside) {
+    if !q.a_set { let (a, v) = pen.ray(c, q.from); q.a = a; q.ta = v; q.a_set = true }
+    if !q.c_set { let (a, v) = pen.ray(c, q.to); q.c = a; q.tc = v; q.c_set = true }
+}
+
+priv fn sharp_angle(q: Beside) -> bool {
+    let (a, b) = (minus(q.b, q.a), minus(q.b, q.c))
+    let (la, lb) = (dot2(a, a), dot2(b, b))
+    let (small, large, far) = if la > lb { (b, a, la) } else { (a, b, lb) }
+    match sized(small, far) { .Some(v) => dot2(v, large) > 0.0, .None => false }
+}
+
+/// Whether the middle of the parabola is close enough to where the curve's middle would have it.
+priv fn Pen.fits(pen: Pen, c: Piece, q: Beside) -> Fit {
+    let t = (q.from + q.to) * 0.5
+    let (p, _) = pen.ray(c, t)
+    let o = c.at(t)
+    let par = Piece { kind: .Quad, p: [q.a, q.b, q.c, q.c] }
+    let near = pen.near
+    let good = if sharp_angle(q) { Fit.Split } else { Fit.Good }
+    let d = minus(p, par.at(0.5))
+    if dot2(d, d) <= near * near { return good }
+    if p.x + near < min32(q.a.x, min32(q.b.x, q.c.x)) || p.x - near > max32(q.a.x, max32(q.b.x, q.c.x)) { return .Split }
+    if p.y + near < min32(q.a.y, min32(q.b.y, q.c.y)) || p.y - near > max32(q.a.y, max32(q.b.y, q.c.y)) { return .Split }
+    let v = minus(o, p)
+    let (r0, r1, r2) = (cross2(v, minus(q.a, p)), cross2(v, minus(q.b, p)), cross2(v, minus(q.c, p)))
+    let roots = unit_roots(r2 + r0 - 2.0 * r1, 2.0 * (r1 - r0), r0)
+    if roots.len() != 1 { return .Split }
+    let e = minus(p, par.at(roots[0]))
+    let most = near * (1.0 - (roots[0] - 0.5).abs() * 2.0)
+    if dot2(e, e) <= most * most { good } else { .Split }
+}
+
+/// One side of a part of a curve, in halves until parabolas fit. False when a point isn't finite.
+priv fn Pen.sweep(mut pen: Pen, c: Piece, q: Beside) -> bool {
+    let q = q
+    let cubic = c.kind is .Cubic
+    pen.set_ends(c, mut q)
+    if cubic && !pen.met {
+        let fit = pen.crossing(mut q)
+        let d = minus(q.a, q.c)
+        if fit is .Good { pen.met = true }
+        else if fit is .Straight || dot2(d, d) <= pen.near * pen.near {
+            let (mid, _) = pen.ray(c, (q.from + q.to) * 0.5)
+            if off_line(mid, q.a, minus(q.c, q.a)) < pen.near * pen.near { pen.put_line(q.c); return true }
+        }
+    }
+    if !cubic || pen.met {
+        let fit = pen.crossing(mut q)
+        if fit is .Good { fit = pen.fits(c, q) }
+        if fit is .Good {
+            if pen.side > 0.0 { pen.outer.quad_to(q.b.x, q.b.y, q.c.x, q.c.y) } else { pen.inner.quad_to(q.b.x, q.b.y, q.c.x, q.c.y) }
+            return true
+        }
+        if fit is .Straight && !(cubic && q.opposite) { pen.put_line(q.c); return true }
+    }
+    if !finite2(q.c.x, q.c.y) { return false }
+    pen.depth += 1
+    let most: u32 = if !cubic { 16 } else if pen.met { 24 } else { 15 }
+    let mid = (q.from + q.to) * 0.5
+    if pen.depth > most || pen.outer.pts.len() > 1000000 { pen.put_line(q.c); pen.depth -= 1; return true }
+    for second in [false, true] {
+        let half = if second { Beside { from: mid, a_set: false, ..q } } else { Beside { to: mid, c_set: false, ..q } }
+        let m = (half.from + half.to) * 0.5
+        if !(half.from < m && m < half.to) { pen.put_line(q.c); pen.depth -= 1; return true }
+        if !pen.sweep(c, half) { return false }
+    }
+    pen.depth -= 1
+    true
+}
+
+/// `a / b` when that's inside a curve.
+priv fn within_curve(a: f32, b: f32) -> Option<f32> {
+    let (a, b) = if a < 0.0 { (0.0 - a, 0.0 - b) } else { (a, b) }
+    if b == 0.0 || a == 0.0 || !(a < b) { return .None }
+    let r = a / b
+    if r > 0.0 { .Some(r) } else { .None }
+}
+
+/// Where a t² + b t + c is 0 between 0 and 1, in order.
+priv fn unit_roots(a: f32, b: f32, c: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    if a == 0.0 { if within_curve(0.0 - c, b) is .Some(t) { out.push(t) }; return out }
+    let d = b.to_f64() * b.to_f64() - 4.0 * a.to_f64() * c.to_f64()
+    if !(d >= 0.0) { return out }
+    let r = d.sqrt().to_f32()
+    let q = if b < 0.0 { (r - b) / 2.0 } else { 0.0 - (b + r) / 2.0 }
+    if within_curve(q, a) is .Some(t) { out.push(t) }
+    if within_curve(c, q) is .Some(t) { out.push(t) }
+    if out.len() == 2 {
+        if out[0] == out[1] { out.truncate(1) } else if out[0] > out[1] { out.reverse() }
+    }
+    out
+}
+
+priv fn inflections(p: [base.Point; 4]) -> Vec<f32> {
+    let a = minus(p[1], p[0])
+    let b = pt(p[2].x - 2.0 * p[1].x + p[0].x, p[2].y - 2.0 * p[1].y + p[0].y)
+    let c = pt(p[3].x + 3.0 * (p[1].x - p[2].x) - p[0].x, p[3].y + 3.0 * (p[1].y - p[2].y) - p[0].y)
+    unit_roots(cross2(b, c), cross2(a, c), cross2(a, b))
+}
+
+/// Where a cubic bends most, or least.
+priv fn max_curvature(p: [base.Point; 4]) -> Vec<f32> {
+    let k: [f32; 4] = [0.0; 4]
+    for v in [[p[0].x, p[1].x, p[2].x, p[3].x], [p[0].y, p[1].y, p[2].y, p[3].y]] {
+        let a = v[1] - v[0]
+        let b = v[2] - 2.0 * v[1] + v[0]
+        let c = v[3] + 3.0 * (v[1] - v[2]) - v[0]
+        k[0] += c * c
+        k[1] += 3.0 * b * c
+        k[2] += 2.0 * b * b + c * a
+        k[3] += a * b
+    }
+    if k[0].abs() <= NEARLY { return unit_roots(k[1], k[2], k[3]) }
+    let (a, b, c) = (k[1] / k[0], k[2] / k[0], k[3] / k[0])
+    let q = (a * a - b * 3.0) / 9.0
+    let r = (2.0 * a * a * a - 9.0 * a * b + 27.0 * c) / 54.0
+    let q3 = q * q * q
+    let d = r * r - q3
+    let third = a / 3.0
+    if d < 0.0 {
+        let angle = clamp32(r / q3.sqrt(), -1.0, 1.0).acos()
+        let m = -2.0 * q.sqrt()
+        let out: Vec<f32> = []
+        for turn in [0.0f32, 6.2831853, -6.2831853] { out.push(clamp32(m * ((angle + turn) / 3.0).cos() - third, 0.0, 1.0)) }
+        out.sort_by() { x, y => if x < y { .Less } else if x > y { .Greater } else { .Equal } }
+        out.dedup()
+        return out
+    }
+    let s = std.f32.pow(r.abs() + d.sqrt(), 0.3333333)
+    if r > 0.0 { s = 0.0 - s }
+    if s != 0.0 { s += q / s }
+    [clamp32(s - third, 0.0, 1.0)]
+}
+
+/// Where a cubic comes to a point.
+priv fn cusp(c: Piece) -> Option<f32> {
+    let p = c.p
+    if p[0] == p[1] || p[2] == p[3] { return .None }
+    let ab = minus(p[1], p[0])
+    let cd = minus(p[3], p[2])
+    if cross2(cd, minus(p[0], p[2])) * cross2(cd, minus(p[1], p[2])) >= 0.0 { return .None }
+    if cross2(ab, minus(p[2], p[0])) * cross2(ab, minus(p[3], p[0])) >= 0.0 { return .None }
+    let size: f32 = 0.0
+    for i in 0u64..3 { let d = minus(p[i + 1], p[i]); size += dot2(d, d) }
+    for t in max_curvature(p) {
+        if !(t > 0.0 && t < 1.0) { continue }
+        let d = c.heading(t)
+        if dot2(d, d) < size * 1.0e-8 { return .Some(t) }
+    }
+    .None
 }
 
 /// The larger of how much `m` stretches either axis.
@@ -452,8 +675,11 @@ fn stretch(m: base.Affine) -> f32 { max32((m.a * m.a + m.b * m.b).sqrt(), (m.c *
 /// A width of 0 draws the thinnest line that's solid: one device pixel, however it's scaled.
 pub fn Canvas.stroke(mut c: Canvas, p: Path, st: Stroke, s: Source, blend: Blend) {
     if c.clip.is_empty() { return }
-    // Skia fills the frame of a rectangle in any width.
-    if st.dash.is_empty() && !(path_box(p).is_some() && st.join is .Miter) {
+    if st.dash.is_empty() {
+        if !p.free && st.width > 0.0 && st.join is .Miter && st.miter >= 1.4142135 && path_box(p) is .Some(r) && upright(c.m, r) is .Some(b) {
+            c.frame(b, st.width * (c.m.a + c.m.c).abs(), st.width * (c.m.b + c.m.d).abs(), Ink { sh: shader(s, c.m), tex: Texture {}, alpha: 255, blend })
+            return
+        }
         if hair_weight(st.width, c.m) is .Some(weight) { c.hairline(p, st.cap, s, blend, weight); return }
     }
     let ink = Ink { sh: shader(s, c.m), tex: Texture {}, alpha: 255, blend }
@@ -464,15 +690,11 @@ pub fn Canvas.stroke(mut c: Canvas, p: Path, st: Stroke, s: Source, blend: Blend
         for v in st.dash { dash.push(v * scale) }
         let thin = Stroke { width: 1.0, cap: st.cap, prune_empty: st.prune_empty, join: st.join, miter: st.miter, dash, dash_offset: st.dash_offset * scale }
         let o = outline(p.transformed(c.m), thin, 1.0)
-        c.scan.fine = true
         c.fill_ink(o, base.IDENTITY, .NonZero, ink, no_image())
-        c.scan.fine = false
         return
     }
     let o = outline(p, st, stretch(c.m))
-    c.scan.fine = true
     c.fill_ink(o, c.m, .NonZero, ink, no_image())
-    c.scan.fine = false
 }
 
 /// A stroke whose width and dashes are measured in the space of `host` and not in the path's own, which the current
@@ -482,9 +704,7 @@ pub fn Canvas.stroke_fixed(mut c: Canvas, p: Path, st: Stroke, s: Source, blend:
     let .Some(back) = invert(host) else { return }
     let ink = Ink { sh: shader(s, c.m), tex: Texture {}, alpha: 255, blend }
     let o = outline(p.transformed(back.mul(c.m)), st, stretch(host))
-    c.scan.fine = true
     c.fill_ink(o, host, .NonZero, ink, no_image())
-    c.scan.fine = false
 }
 
 priv fn curve_chords(c: Curve, tol: f32) -> u32 {
