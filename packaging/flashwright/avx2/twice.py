@@ -118,6 +118,19 @@ class Function:
         return f'"{self.symbol[1:-1]}{suffix}"' if self.symbol.startswith('"') else self.symbol + suffix
 
 
+def busy(f):
+    """Whether it has a loop or works on vectors, and isn't one of the small ones that come along."""
+    seen, last = {}, {}
+    for i, line in enumerate(f.body):
+        m = re.match(r'([\w.$-]+):', line)
+        if m:
+            seen[m[1]] = i
+        for label in re.findall(r'label %([\w.$-]+)', line) if ' = phi ' not in line else []:
+            last[label] = i
+    loop = any(at <= last.get(label, -1) for label, at in seen.items())
+    return (loop or re.search(r'<\d+ x ', '\n'.join(f.body))) and not re.search(r'\b(inlinehint|alwaysinline|cold)\b', f.traits)
+
+
 def calls(body):
     """What the lines call by name, and whether a vector of 32 bytes goes along. None: called through a pointer."""
     for line in body:
@@ -151,7 +164,7 @@ def shuffles(body):
 
 
 def twice(text, listed):
-    """The text with the functions whose names match `listed`, or None."""
+    """The text with the functions that `listed` says, or None."""
     lines = text.split('\n')
     functions, start = {}, None
     for i, line in enumerate(lines):
@@ -162,7 +175,7 @@ def twice(text, listed):
             functions[f.symbol] = f
             start = None
     groups = dict(re.findall(r'^attributes (#\d+) = \{(.*)\}$', text, re.M))
-    wanted = [f for f in functions.values() if listed.fullmatch(plain_name(f.symbol) or '')]
+    wanted = [f for f in functions.values() if listed(plain_name(f.symbol) or '', f)]
     chosen, elsewhere, copies = {}, {}, {}
 
     def along(f, why=None):
@@ -190,6 +203,8 @@ def twice(text, listed):
         found, why = along(f, 'it takes or gives a vector of 32 bytes' if f.signature_is_wide else None)
         if why:
             print(f'twice.py: {plain_name(f.symbol)} stays as it is: {why}', file=sys.stderr)
+            if 'TWICE_LOG' in os.environ: # Temporary
+                with open(os.environ['TWICE_LOG'], 'a') as log: print(plain_name(f.symbol), why, file=log)
             continue
         chosen[f.symbol] = f
         copies.update(found)
@@ -253,9 +268,10 @@ def returned(gives):
 
 if __name__ == '__main__':
     with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'functions.txt')) as f:
-        listed = re.compile('|'.join(fnmatch.translate(l.strip()) for l in f if l.strip() and not l.startswith('#')))
+        names = {l.strip() for l in f if l.strip() and not l.startswith('#')}
+    many = re.compile('|'.join(fnmatch.translate(n) for n in names if '*' in n))
     with open(sys.argv[1]) as f:
-        made = twice(f.read(), listed)
+        made = twice(f.read(), lambda name, function: name in names or many.fullmatch(name) and busy(function))
     if made is None:
         sys.exit(3)
     with open(sys.argv[2], 'w') as f:
