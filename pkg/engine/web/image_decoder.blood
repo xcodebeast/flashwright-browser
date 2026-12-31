@@ -1,0 +1,292 @@
+/// Flashwright: `ImageDecoder`. `pkg/paint/image_frames.blood` finds and decodes the frames; this is what scripts see of
+/// it, and when.
+namespace web
+
+pub struct ImageDecoder {
+    priv mime: str = ""
+    priv known: bool = false
+    priv data: Vec<u8> = []
+    /// Bytes have come that nobody has looked at.
+    priv fresh: bool = true
+    priv complete: bool = false
+    priv closed: bool = false
+    priv frames: Option<paint.ImageFrames> = .None
+    priv fit: Option<(u32, u32)> = .None
+    priv managed: bool = true
+    priv completed: js.Value = js.UNDEFINED
+    priv tracks: js.Value = js.UNDEFINED
+    /// Decodes that wait, and the frame each asked for.
+    priv waits: Vec<(js.Value, u32)> = []
+    /// Its task is on its way.
+    priv due: bool = false
+}
+pub fn ImageDecoder.trace(d: ImageDecoder, mut m: Trace) {
+    m.value(d.completed)
+    m.value(d.tracks)
+    for w in d.waits { m.value(w.0) }
+}
+pub struct ImageTrackList { priv ready: js.Value = js.UNDEFINED, priv track: js.Value = js.NULL }
+pub fn ImageTrackList.trace(l: ImageTrackList, mut m: Trace) { m.value(l.ready); m.value(l.track) }
+/// A file has one at most.
+pub struct ImageTrack { priv animated: bool = false, priv count: u32 = 0, priv again: f64 = 0.0, priv chosen: bool = true }
+
+/// What we can decode. Chromium has JPEG XL besides.
+priv fn image_kind(mime: str) -> str {
+    match mime {
+        "image/png" | "image/apng" => "image/png"
+        "image/jpeg" | "image/jpg" => "image/jpeg"
+        "image/webp" => "image/webp"
+        "image/gif" => "image/gif"
+        "image/avif" => "image/avif"
+        "image/bmp" => "image/bmp"
+        _ => ""
+    }
+}
+pub fn ImageDecoder_is_type_supported(mut rt: js.Runtime, t: str) -> js.Value {
+    let yes = !image_kind(lower(t)).is_empty()
+    fetch_ok(mut rt, js.Value.bool(yes))
+}
+
+pub fn ImageDecoder_new(mut rt: js.Runtime, init: js.Value) -> Handle fails { js.Throw } {
+    need_dict(mut rt, init, "ImageDecoderInit")?
+    let o = ImageDecoderInit.from_js(mut rt, init)?
+    let source = o.data
+    let r = if source.is_object() { unwrap(rt, source) } else { NO_REF }
+    let streams = source.is_object() && r.cls == CLS_READABLE_STREAM
+    if !streams && !web.bind.is_buffer(rt, source, "BufferSource") {
+        fail rt.type_error("${construct_label("ImageDecoderInit")}Failed to read the 'data' property from 'ImageDecoderInit': The provided value is not of type '(ReadableStream or [AllowShared] ArrayBuffer or [AllowShared] ArrayBufferView)'.")
+    }
+    if streams && ReadableStream_locked(rt, Handle { ix: r.ix }) { fail rt.type_error("ImageDecoder can only accept readable streams that are not yet locked to a reader") }
+    let data: Vec<u8> = if streams { [] } else { given_bytes(mut rt, source, "ImageDecoderInit")? }
+    if !streams && data.is_empty() { fail rt.type_error("No image data provided") }
+    give_away(mut rt, o.transfer)?
+    let mime = lower(o.r#type)
+    let known = !image_kind(mime).is_empty()
+    let fit: Option<(u32, u32)> = if o.desired_width is .Some(w) && o.desired_height is .Some(h) { .Some((w, h)) } else { .None }
+    rt.no_gc += 1
+    let ready = rt.new_promise()
+    let completed = rt.new_promise()
+    mark_handled(mut rt, ready)
+    mark_handled(mut rt, completed)
+    let list = add_image_track_list(mut rt, ImageTrackList { ready })
+    let tracks = wrap_image_track_list(mut rt, list)
+    rt.charge(data.len())
+    let d = add_image_decoder(mut rt, ImageDecoder { mime: move mime, known, data: move data, complete: known && !streams, fit, managed: o.color_space_conversion is .Default, completed, tracks })
+    rt.no_gc -= 1
+    let me = wrap_image_decoder(mut rt, d)
+    let keep = rt.root(me)
+    defer rt.unroot(keep)
+    if !known {
+        let e = unknown_image(mut rt, d)
+        rt.reject(ready, e.v)
+    } else if streams {
+        let _ = acquire_reader(mut rt, Handle { ix: r.ix }, false)?
+        image_read(mut rt, me, source)?
+    } else {
+        rt.resolve(completed, js.UNDEFINED)
+        image_later(mut rt, d)
+    }
+    d
+}
+priv fn unknown_image(mut rt: js.Runtime, d: Handle) -> js.Throw {
+    let mime = rt.host.slots.image_decoder.at[d.ix].mime.clone()
+    dom_error(mut rt, "NotSupportedError", "The provided image type ($mime) is not supported")
+}
+
+// ---- A stream
+
+priv fn image_read(mut rt: js.Runtime, me: js.Value, stream: js.Value) fails { js.Throw } {
+    let result = internal_read(mut rt, stream, js.UNDEFINED, 1)?
+    let ok = stream_native(mut rt, 116, [me, stream])
+    let no = stream_native(mut rt, 117, [me, stream])
+    let _ = rt.then(result, ok, no)
+}
+/// A piece has come. One that isn't bytes, or an error, is the end like any other.
+priv fn image_piece(mut rt: js.Runtime, d: Handle, stream: js.Value, arg: js.Value, failed: bool) {
+    if rt.host.slots.image_decoder.at[d.ix].closed { return }
+    let me = wrap_image_decoder(mut rt, d)
+    let more = try {
+        if failed || rt.get(arg, js.sym.DONE)? == js.TRUE { false } else {
+            let chunk = rt.get(arg, js.sym.VALUE)?
+            if web.bind.is_buffer(rt, chunk, "BufferSource") {
+                let bytes = source_bytes(mut rt, chunk)?
+                rt.charge(bytes.len())
+                rt.host.slots.image_decoder.at[d.ix].data.append_move(move bytes)
+                rt.host.slots.image_decoder.at[d.ix].fresh = true
+                image_read(mut rt, me, stream)?
+                true
+            } else { false }
+        }
+    } catch { js.Throw { .. } => false }
+    if !more {
+        rt.host.slots.image_decoder.at[d.ix].complete = true
+        rt.host.slots.image_decoder.at[d.ix].fresh = true
+        rt.resolve(rt.host.slots.image_decoder.at[d.ix].completed, js.UNDEFINED)
+    }
+    image_later(mut rt, d)
+}
+
+// ---- Its task
+
+priv fn image_later(mut rt: js.Runtime, d: Handle) {
+    if rt.host.slots.image_decoder.at[d.ix].due { return }
+    rt.host.slots.image_decoder.at[d.ix].due = true
+    let me = wrap_image_decoder(mut rt, d)
+    let decoder = rt.root(me)
+    do_later(mut rt.host, .Picture { decoder })
+}
+priv fn image_turn(mut rt: js.Runtime, d: Handle) {
+    rt.host.slots.image_decoder.at[d.ix].due = false
+    if rt.host.slots.image_decoder.at[d.ix].closed { return }
+    if rt.host.slots.image_decoder.at[d.ix].fresh && !image_look(mut rt, d) { return }
+    let waits = std.mem.take(mut rt.host.slots.image_decoder.at[d.ix].waits)
+    rt.no_gc += 1
+    for w in waits { if !image_answer(mut rt, d, w.0, w.1) { rt.host.slots.image_decoder.at[d.ix].waits.push((w.0, w.1)) } }
+    rt.no_gc -= 1
+}
+/// What the bytes tell now. False when they aren't a picture of that type.
+priv fn image_look(mut rt: js.Runtime, d: Handle) -> bool {
+    rt.host.slots.image_decoder.at[d.ix].fresh = false
+    let complete = rt.host.slots.image_decoder.at[d.ix].complete
+    let list = value_handle(rt, rt.host.slots.image_decoder.at[d.ix].tracks)
+    let x: view ImageDecoder = rt.host.slots.image_decoder.at[d.ix]
+    let found: Option<paint.ImageFrames> = if sniff(x.data) == image_kind(x.mime) { paint.image_frames(x.data, complete) } else { .None }
+    let .Some(f) = move found else {
+        if !complete || rt.host.slots.image_decoder.at[d.ix].frames.is_some() { return true }
+        let e = dom_error(mut rt, "InvalidStateError", "Failed to retrieve track metadata.")
+        rt.reject(rt.host.slots.image_track_list.at[list.ix].ready, e.v)
+        image_close(mut rt, d)
+        return false
+    }
+    let track = ImageTrack { animated: f.animated, count: f.frames.len().to_u32(), again: if f.again is .Some(n) { n.to_f64() } else { std.f64.INFINITY } }
+    rt.host.slots.image_decoder.at[d.ix].frames = .Some(move f)
+    let old = rt.host.slots.image_track_list.at[list.ix].track
+    if old.is_object() {
+        let t = value_handle(rt, old)
+        track.chosen = rt.host.slots.image_track.at[t.ix].chosen
+        rt.host.slots.image_track.at[t.ix] = move track
+        return true
+    }
+    let t = add_image_track(mut rt, move track)
+    let v = wrap_image_track(mut rt, t)
+    rt.host.slots.image_track_list.at[list.ix].track = v
+    rt.resolve(rt.host.slots.image_track_list.at[list.ix].ready, js.UNDEFINED)
+    true
+}
+/// False when it has to wait for more of the file.
+priv fn image_answer(mut rt: js.Runtime, d: Handle, p: js.Value, i: u32) -> bool {
+    let complete = rt.host.slots.image_decoder.at[d.ix].complete
+    let (count, done) = if rt.host.slots.image_decoder.at[d.ix].frames is .Some(f) { (f.frames.len().to_u32(), i.to_u64() < f.frames.len() && f.frames[i].done) } else { return false }
+    let list = value_handle(rt, rt.host.slots.image_decoder.at[d.ix].tracks)
+    if ImageTrackList_selected_index(rt, list) < 0 {
+        let e = dom_error(mut rt, "InvalidStateError", "No selected track.")
+        rt.reject(p, e.v)
+        return true
+    }
+    if !done && !complete { return false }
+    if i >= count {
+        let e = rt.range_error("The frame index provided ($i) is outside the range [0, $count).")
+        rt.reject(p, e.v)
+        return true
+    }
+    let .Some(frame) = image_frame(mut rt.host.slots.image_decoder.at[d.ix], i.to_u64()) else {
+        let e = dom_error(mut rt, "EncodingError", "Failed to decode frame at index $i")
+        rt.reject(p, e.v)
+        return true
+    }
+    let h = new_frame(mut rt, move frame)
+    let v = wrap_video_frame(mut rt, h)
+    let o = rt.new_object()
+    win_put(mut rt, o, "image", v)
+    win_put(mut rt, o, "complete", js.TRUE)
+    rt.resolve(p, o)
+    true
+}
+priv fn image_frame(mut d: ImageDecoder, i: u64) -> Option<VideoFrame> {
+    let kept = std.mem.take(mut d.frames)
+    let .Some(f) = move kept else { return .None }
+    let got = f.picture(d.data, i, d.managed)
+    let veiled = f.veiled()
+    let ts: u64 = 0
+    for k in 0..i { ts += f.frames[k].lasts }
+    let lasts: Option<u64> = if f.animated { .Some(f.frames[i].lasts) } else { .None }
+    d.frames = .Some(move f)
+    let .Some(bm) = move got else { return .None }
+    // Only JPEG comes smaller, in eighths.
+    if d.fit is .Some(to) && image_kind(d.mime) == "image/jpeg" { bm = image_fitted(move bm, to.0, to.1) }
+    let (w, h) = (bm.w, bm.h)
+    let px = move bm.px
+    paint.unpremultiply(mut px)
+    let k: u64 = 0
+    while k + 3 < px.len() { let red = px[k]; px[k] = px[k + 2]; px[k + 2] = red; k += 4 }
+    let color = if d.managed { rgb_color() } else { FrameColor {} }
+    .Some(VideoFrame { open: true, format: if veiled { .BGRA } else { .BGRX }, data: move px, w, h, seen: FrameRect { w, h }, show_w: w, show_h: h, ts: ts.to_i64(), lasts, color })
+}
+priv fn image_fitted(move bm: raster.Bitmap, w: u32, h: u32) -> raster.Bitmap {
+    let room = w.to_u64() * h.to_u64()
+    let k: u32 = 8
+    while k > 1 && ((bm.w * k + 7) / 8).to_u64() * ((bm.h * k + 7) / 8).to_u64() > room { k -= 1 }
+    if k == 8 { return bm }
+    let (nw, nh) = ((bm.w * k + 7) / 8, (bm.h * k + 7) / 8)
+    let to = raster.Canvas.new(nw, nh)
+    if to.w == 0 { return bm }
+    to.image(bm, base.Rect { x: 0.0, y: 0.0, w: bm.w.to_f32(), h: bm.h.to_f32() }, base.Rect { x: 0.0, y: 0.0, w: nw.to_f32(), h: nh.to_f32() }, .Smooth, 1.0, .SrcOver)
+    to.finish()
+}
+
+// ---- What scripts do with it
+
+pub fn ImageDecoder_decode(mut rt: js.Runtime, this: Handle, options: ImageDecodeOptions) -> js.Value fails { js.Throw } {
+    if rt.host.slots.image_decoder.at[this.ix].closed { fail dom_error(mut rt, "InvalidStateError", "The decoder has been closed.") }
+    if !rt.host.slots.image_decoder.at[this.ix].known { fail unknown_image(mut rt, this) }
+    let p = rt.new_promise()
+    rt.host.slots.image_decoder.at[this.ix].waits.push((p, options.frame_index))
+    image_later(mut rt, this)
+    p
+}
+priv fn image_give_up(mut rt: js.Runtime, d: Handle, why: str) {
+    let waits = std.mem.take(mut rt.host.slots.image_decoder.at[d.ix].waits)
+    rt.no_gc += 1
+    for w in waits { let e = dom_error(mut rt, "AbortError", why); rt.reject(w.0, e.v) }
+    rt.no_gc -= 1
+}
+pub fn ImageDecoder_reset(mut rt: js.Runtime, this: Handle) { image_give_up(mut rt, this, "Aborted by reset.") }
+pub fn ImageDecoder_close(mut rt: js.Runtime, this: Handle) { image_close(mut rt, this) }
+priv fn image_close(mut rt: js.Runtime, d: Handle) {
+    if rt.host.slots.image_decoder.at[d.ix].closed { return }
+    let list = value_handle(rt, rt.host.slots.image_decoder.at[d.ix].tracks)
+    // Promises that were settled before stay as they are.
+    let e = dom_error(mut rt, "AbortError", "Aborted by failure.")
+    rt.reject(rt.host.slots.image_track_list.at[list.ix].ready, e.v)
+    rt.reject(rt.host.slots.image_decoder.at[d.ix].completed, e.v)
+    image_give_up(mut rt, d, "Aborted by failure.")
+    rt.host.slots.image_track_list.at[list.ix].track = js.NULL
+    rt.host.slots.image_decoder.at[d.ix].closed = true
+    rt.host.slots.image_decoder.at[d.ix].mime = ""
+    rt.host.slots.image_decoder.at[d.ix].data = []
+    rt.host.slots.image_decoder.at[d.ix].frames = .None
+}
+
+pub fn ImageDecoder_type(rt: js.Runtime, this: Handle) -> str { rt.host.slots.image_decoder.at[this.ix].mime.clone() }
+pub fn ImageDecoder_complete(rt: js.Runtime, this: Handle) -> bool { rt.host.slots.image_decoder.at[this.ix].complete }
+pub fn ImageDecoder_completed(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.image_decoder.at[this.ix].completed }
+pub fn ImageDecoder_tracks(rt: js.Runtime, this: Handle) -> Handle { value_handle(rt, rt.host.slots.image_decoder.at[this.ix].tracks) }
+
+pub fn ImageTrackList_ready(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.image_track_list.at[this.ix].ready }
+pub fn ImageTrackList_length(rt: js.Runtime, this: Handle) -> u32 { if rt.host.slots.image_track_list.at[this.ix].track.is_object() { 1 } else { 0 } }
+pub fn ImageTrackList_indexed_get(rt: js.Runtime, this: Handle, index: u32) -> Handle {
+    let v = rt.host.slots.image_track_list.at[this.ix].track
+    if index == 0 && v.is_object() { value_handle(rt, v) } else { NO_HANDLE }
+}
+pub fn ImageTrackList_selected_index(rt: js.Runtime, this: Handle) -> i32 {
+    let v = rt.host.slots.image_track_list.at[this.ix].track
+    if v.is_object() && rt.host.slots.image_track.at[value_handle(rt, v).ix].chosen { 0 } else { -1 }
+}
+pub fn ImageTrackList_selected_track(rt: js.Runtime, this: Handle) -> Handle {
+    if ImageTrackList_selected_index(rt, this) == 0 { ImageTrackList_indexed_get(rt, this, 0) } else { NO_HANDLE }
+}
+pub fn ImageTrack_animated(rt: js.Runtime, this: Handle) -> bool { rt.host.slots.image_track.at[this.ix].animated }
+pub fn ImageTrack_frame_count(rt: js.Runtime, this: Handle) -> u32 { rt.host.slots.image_track.at[this.ix].count }
+pub fn ImageTrack_repetition_count(rt: js.Runtime, this: Handle) -> f64 { rt.host.slots.image_track.at[this.ix].again }
+pub fn ImageTrack_selected(rt: js.Runtime, this: Handle) -> bool { rt.host.slots.image_track.at[this.ix].chosen }
+pub fn ImageTrack_set_selected(mut rt: js.Runtime, this: Handle, on: bool) { rt.host.slots.image_track.at[this.ix].chosen = on }
