@@ -11,6 +11,10 @@ pub struct Phone {
     pub lowest: f32 = 0.25
     pub most: f32 = 5.0
     pub given: Option<f32> = .None
+    /// The scale it was turned or gone back to, which then stays.
+    pub kept: Option<f32> = .None
+    /// After the screen got another width: the scale by how much the page can be zoomed out (RotationViewportAnchor).
+    pub turned: Option<f32> = .None
     /// The scale at which all of the page's width shows, and the one it shows at now.
     pub min: f32 = 1.0
     pub scale: f32 = 1.0
@@ -108,7 +112,18 @@ priv fn phone_fit(mut h: Host) {
         else if !said && (name == "handheldfriendly" && std.text.eq_ignore_ascii_case(content, "true") || name == "mobileoptimized") { ask = PhoneAsk { w: .Some(device.w) } }
     }
     let (size, p) = phone_of(ask, device)
-    if h.view.phone is .Some(old) { p.min = old.min; p.scale = old.scale }
+    if h.view.phone is .Some(old) {
+        p.min = old.min
+        p.scale = old.scale
+        p.kept = old.kept
+        p.turned = if old.device.w != device.w && (old.given.is_some() || old.kept.is_some()) && old.min > 0.0 { .Some(old.scale / old.min) } else { old.turned }
+    } else {
+        if h.view.look_due is .Some(l) { p.kept = l.scale }
+        // Chromium starts with the size of a page that says nothing, and tells scripts when this one says something else.
+        if h.view.scripts.realm != NO_SLOT && !(h.view.phase is .Complete) && !h.cssom.frames.contains(h.at) {
+            h.cssom.frames.insert(h.at, FrameWork { size: phone_of(PhoneAsk {}, device).0, media: h.view.css.media })
+        }
+    }
     h.view.phone = .Some(p)
     set_frame_size(mut h.view, h.o, size)
 }
@@ -118,7 +133,8 @@ priv fn phone_zoom(mut h: Host) {
     let .Some(p) = h.view.phone else { return }
     let wide = std.f32.max(h.view.tree.page.w, h.view.size.w)
     p.min = std.f32.clamp(p.device.w / std.f32.max(wide, 1.0), p.lowest, p.most)
-    p.scale = std.f32.clamp(p.given ?? p.min, p.min, p.most)
+    if p.turned is .Some(k) { p.kept = .Some(p.min * k); p.turned = .None }
+    p.scale = std.f32.clamp(p.kept ?? p.given ?? p.min, p.min, p.most)
     h.view.phone = .Some(p)
     let pan = h.view.pan
     set_pan(mut h, pan)
@@ -127,12 +143,23 @@ priv fn phone_zoom(mut h: Host) {
 /// What `innerWidth` and `innerHeight` say: on a phone, all that can be seen when it's zoomed out.
 pub fn Host.inner_size(h: Host) -> base.Size {
     let .Some(p) = h.view.phone else { return h.view.size }
-    base.Size { w: std.f32.ceil(p.device.w / p.min), h: std.f32.ceil(p.device.h / p.min) }
+    // gfx::ScaleToCeiledSize(size, 1 / minimum scale)
+    let by = 1.0 / p.min
+    base.Size { w: std.f32.ceil(p.device.w * by), h: std.f32.ceil(p.device.h * by) }
 }
 
 /// Where what shows begins in the page. A phone that is zoomed in shows a part of what the page scrolls in, and that part
 /// pans around in it (Chromium's visual viewport inside its layout viewport).
 pub fn Host.look(h: Host) -> base.Point { base.Point { x: h.view.scroll.x + h.view.pan.x, y: h.view.scroll.y + h.view.pan.y } }
+
+/// What the history keeps of a zoomed-in view: where it panned to, and its scale when that isn't the page's own choice.
+@derive(Copy, Eq)
+pub struct Look { pan: base.Point = base.Point { x: 0.0, y: 0.0 }, scale: Option<f32> = .None }
+
+priv fn look_of(h: Host) -> Look {
+    let .Some(p) = h.view.phone else { return Look {} }
+    Look { pan: h.view.pan, scale: if p.given.is_some() || p.kept.is_some() { .Some(p.scale) } else { .None } }
+}
 
 /// How far it can pan: VisualViewport::MaximumScrollOffsetAtScale.
 priv fn pan_most(h: Host) -> base.Point {
