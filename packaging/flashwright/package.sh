@@ -8,8 +8,10 @@ trap 'rm -rf "$work"' EXIT
 dir=$work/flashwright-browser
 mkdir -p "$dir" "$target"
 out=$(cd "$target" && pwd)/flashwright-browser-$system.zip
-cp "$program" "$dir/flashwright-browser"
-chmod 755 "$dir/flashwright-browser"
+name=flashwright-browser
+if [[ $system == windows-* ]]; then name=$name.exe; "$root/packaging/flashwright/zones.sh" "$dir/zoneinfo"; fi
+cp "$program" "$dir/$name"
+chmod 755 "$dir/$name"
 cp "$root/LICENSE" "$dir/LICENSE"
 {
     cat "$root/THIRD-PARTY.md"

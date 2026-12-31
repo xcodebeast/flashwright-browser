@@ -123,8 +123,8 @@ static uint32_t float_to_half(float f) {
 
 #define A area[0]
 #define B area[1]
-#define FN(name, e) static void name(vf *area, const void *none, Thread *t) { (void)none; (void)t; area[RESULT] = e; }
-#define LANES(name, e) static void name(vf *area, const void *none, Thread *t) { (void)none; (void)t; vu p = (vu)A, q = (vu)B, r; vi i = (vi)p, j = (vi)q; (void)i; (void)j; (void)q; for (int k = 0; k < 8; k++) r[k] = (uint32_t)(e); area[RESULT] = (vf)r; }
+#define FN(name, e) static void SHADER_CALL name(vf *area, const void *none, Thread *t) { (void)none; (void)t; area[RESULT] = e; }
+#define LANES(name, e) static void SHADER_CALL name(vf *area, const void *none, Thread *t) { (void)none; (void)t; vu p = (vu)A, q = (vu)B, r; vi i = (vi)p, j = (vi)q; (void)i; (void)j; (void)q; for (int k = 0; k < 8; k++) r[k] = (uint32_t)(e); area[RESULT] = (vf)r; }
 FN(f_sin, sine(A, 0)) FN(f_cos, sine(A, 1)) FN(f_tan, sine(A, 0) / sine(A, 1)) FN(f_asin, asin_(A)) FN(f_acos, acos_(A)) FN(f_atan, atan_(A)) FN(f_atan2, atan2_(A, B))
 FN(f_sinh, sinh_(A)) FN(f_cosh, cosh_(A)) FN(f_tanh, tanh_(A)) FN(f_asinh, asinh_(A)) FN(f_acosh, log_(A + vsqrt(A * A - vset(1)))) FN(f_atanh, log_((vset(1) + A) / (vset(1) - A)) * vset(0.5f))
 FN(f_pow, pow_(A, B)) FN(f_exp, exp_(A)) FN(f_exp2, exp2_(A)) FN(f_log, log_(A)) FN(f_log2, log2_(A))
@@ -132,9 +132,9 @@ LANES(f_idiv, j[k] == 0 ? 0xffffffffu : j[k] == -1 ? 0u - p[k] : (uint32_t)(i[k]
 LANES(f_imod, j[k] == 0 || j[k] == -1 ? 0 : i[k] % j[k]) LANES(f_umod, q[k] ? p[k] % q[k] : 0)
 LANES(f_ftou, A[k] >= 0 && A[k] < 4294967296.f ? (uint32_t)A[k] : A[k] < 0 && A[k] >= -2147483648.f ? (uint32_t)(int32_t)A[k] : 0x80000000u)
 LANES(f_half, float_to_half(A[k]) | float_to_half(B[k]) << 16)
-static void f_unhalf(vf *area, const void *none, Thread *t) { (void)none; (void)t; vu p = (vu)A; vf r; for (int k = 0; k < 8; k++) r[k] = half_to_float(p[k] & 65535); area[RESULT] = r; }
+static void SHADER_CALL f_unhalf(vf *area, const void *none, Thread *t) { (void)none; (void)t; vu p = (vu)A; vf r; for (int k = 0; k < 8; k++) r[k] = half_to_float(p[k] & 65535); area[RESULT] = r; }
 
-void (*math_call(uint32_t op))(vf *, const void *, Thread *) {
+Called math_call(uint32_t op) {
     switch (op) {
         case SIN: return f_sin; case COS: return f_cos; case TAN: return f_tan; case ASIN: return f_asin; case ACOS: return f_acos;
         case ATAN: return f_atan; case ATAN2: return f_atan2; case SINH: return f_sinh; case COSH: return f_cosh; case TANH: return f_tanh;

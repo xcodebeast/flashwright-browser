@@ -15,6 +15,8 @@ The [MIT licence](LICENSE) covers our own code. What comes from others keeps its
 | Mbed TLS | the compiled program | Apache License 2.0 ([text](packaging/media-notices.md)) |
 | libjuice, with the changes in `packaging/flashwright/media.sh` | the compiled program | Mozilla Public License 2.0 ([text](packaging/media-notices.md)) |
 | MinGW-w64 runtime | Windows executable | Public domain and ZPL-2.1 (notice below) |
+| winpthreads, from MinGW-w64 | Windows executable | MIT and BSD 3-Clause ([text](packaging/media-notices.md)) |
+| Time zone database 2026f, from IANA | `zoneinfo` beside the Windows executable | Public domain |
 | Elementary functions after Sun's fdlibm | `pkg/engine/js/num_math.blood` | Free to use, with the notice kept in the file |
 | `pow` after Arm's optimized-routines | `pkg/engine/js/num_pow.blood` | MIT, copyright 2018 Arm Limited |
 | Numeric tables of the AV1 specification | `pkg/avif` | [Notice of the Alliance for Open Media](pkg/avif/NOTICE) |

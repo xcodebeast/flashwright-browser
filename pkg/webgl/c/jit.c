@@ -5,12 +5,6 @@
  * that only ever holds truth is a mask instead, so that comparisons, && and ?: are one instruction each. */
 #include <stdio.h>
 #include <stdlib.h>
-#include <sys/mman.h>
-#include <unistd.h>
-#ifdef __APPLE__
-#include <libkern/OSCacheControl.h>
-#include <pthread.h>
-#endif
 #include "fwgl.h"
 
 enum {
@@ -202,7 +196,7 @@ static void lower(J *j, const Ins *i) {
         case STOP: put(j, (L){.op = L_STOP, .d = -1, .a = M(a), .b = -1, .c = -1}); return;
         case SKIP: case REPEAT: put(j, (L){.op = i->op == SKIP ? L_JNONE : L_LOOP, .d = -1, .a = M(a), .b = -1, .c = -1, .imm = i->dst}); return;
         default: {
-            void (*fn)(vf *, const void *, Thread *) = math_call(i->op); if (!fn) { j->failed = true; return; }
+            Called fn = math_call(i->op); if (!fn) { j->failed = true; return; }
             put(j, (L){.op = L_ARG, .d = -1, .a = F(a), .b = -1, .c = -1, .imm = 0});
             if (i->op == ATAN2 || i->op == POW || (i->op >= IDIV && i->op <= UMOD) || i->op == HALF) put(j, (L){.op = L_ARG, .d = -1, .a = F(b), .b = -1, .c = -1, .imm = 1});
             put(j, (L){.op = L_CALL, .d = -1, .a = -1, .b = -1, .c = -1, .fn = (const void *)fn});
@@ -306,7 +300,7 @@ static int alive(J *j, int k, int *next, int *holds) {
     for (int r = 0; r < REGS; r++) if (holds[r] >= 0 && j->end[holds[r]] > 2 * k) set |= 1 << r;
     return set;
 }
-static void scatter_call(vf *area, const void *with, Thread *t) {
+static void SHADER_CALL scatter_call(vf *area, const void *with, Thread *t) {
     const Steps *p = with; vf *to = t->scatter; vu at = (vu)area[0]; vi mask = (vi)area[2];
     for (int k = 0; k < 8; k++) if (mask[k] && at[k] < p->count) to[at[k] * p->stride][k] = area[1][k];
 }
@@ -317,22 +311,10 @@ static void scatter_call(vf *area, const void *with, Thread *t) {
 #endif
 
 static bool finish(Bytes *b, Stage *s) {
-    size_t page = (size_t)sysconf(_SC_PAGESIZE), len = (b->n + page - 1) / page * page;
-#ifdef __APPLE__
-    void *p = mmap(NULL, len, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
-    if (p == MAP_FAILED) return false;
-    pthread_jit_write_protect_np(0); memcpy(p, b->p, b->n); pthread_jit_write_protect_np(1); sys_icache_invalidate(p, b->n);
-#else
-    void *p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (p == MAP_FAILED) return false;
-    memcpy(p, b->p, b->n);
-    if (mprotect(p, len, PROT_READ | PROT_EXEC)) { munmap(p, len); return false; }
-    __builtin___clear_cache((char *)p, (char *)p + b->n);
-#endif
-    s->mem = p; s->mem_len = len;
+    if (!(s->mem = code_new(b->p, b->n, &s->mem_len))) return false;
 #ifdef FWGL_PERF
     char name[64]; snprintf(name, sizeof name, "/tmp/perf-%d.map", getpid()); FILE *o = fopen(name, "a");
-    if (o) { fprintf(o, "%lx %zx shader_%s_%llx\n", (unsigned long)p, b->n, s->vertex ? "v" : "f", (unsigned long long)s->hash); fclose(o); }
+    if (o) { fprintf(o, "%lx %zx shader_%s_%llx\n", (unsigned long)s->mem, b->n, s->vertex ? "v" : "f", (unsigned long long)s->hash); fclose(o); }
 #endif
     return true;
 }
@@ -421,7 +403,7 @@ done:
     return o;
 }
 void stage_free(Stage *s) {
-    if (s->mem) munmap(s->mem, s->mem_len);
+    code_free(s->mem, s->mem_len);
     free(s->key); free(s->consts); free(s->home); free(s->looks); free(s->steps); free(s);
 }
 #include "end.h"
