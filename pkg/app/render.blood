@@ -61,24 +61,21 @@ priv fn run_job(job: Job, timezone: str, move io: net.Handle, mut cache: web.Wor
         }
         io.send(.PutCookies(move pairs))
     }
+    on_page(job, timezone, move io, mut cache, share, replay, replay_io, trace_turns, cap)
+}
+
+/// Flashwright: a function of its own. What was sent through `io` counts as lent to it, and the compiler refuses to change a page that holds it.
+priv fn on_page(job: Job, timezone: str, move io: net.Handle, mut cache: web.WorkerFonts, share: bool, replay:bool, replay_io:bool, trace_turns:bool, cap:u64 = 150) -> (Output,net.Handle) needs { std.tasks.Tasks } {
     let opened = std.perf.now_ns()
     let page = web.Page.open(move io, page_options(job))
     page.host.o.replay_tasks = replay
     page.host.o.replay_io = replay_io
     page.host.o.trace_turns = trace_turns
     page.host.o.data_cap_ms = cap
-    let reuse = cache.scripts.enabled && job.session_ticket != 0 && share && job.cookies.is_empty()
-    let out = job_on(mut page, job, timezone, mut cache, share, reuse, opened)
-    let closing = std.perf.now_ns()
-    let pipe = if reuse && out.ok() { page.release_reusing(mut cache.scripts) } else { web.Page.release_io(move page) }
-    if job.timings { out.timings.push(Timing { stage: "page close", us: (std.perf.now_ns() - closing) / 1000 }) }
-    (move out,move pipe)
-}
-
-priv fn job_on(mut page: web.Page, job: Job, timezone: str, mut cache: web.WorkerFonts, share: bool, reuse: bool, opened: u64) -> Output needs { std.tasks.Tasks } {
     // Use the same identity in script feature selection and HTTP requests.
     page.host.tools.agent = job.user_agent.clone()
     page.host.borrow_fonts(mut cache)
+    let reuse = cache.scripts.enabled && job.session_ticket != 0 && share && job.cookies.is_empty()
     if reuse { std.mem.swap(mut page.host.script_cache, mut cache.scripts) }
     if job.timings { page.host.clock.add("page setup", (std.perf.now_ns() - opened) / 1000) }
     let out = render_page(mut page,job,timezone)
@@ -100,8 +97,11 @@ priv fn job_on(mut page: web.Page, job: Job, timezone: str, mut cache: web.Worke
     }
     if out.ok() && job.session_jar.is_some() { out.session_jar = snapshot_jar(mut page.host.io) }
     if share && out.ok() { out.session_cache = snapshot_http_cache(mut page.host.io) }
+    let closing = std.perf.now_ns()
     if out.ok() { page.host.return_fonts(mut cache) }
-    move out
+    let pipe = if reuse && out.ok() { page.release_reusing(mut cache.scripts) } else { web.Page.release_io(move page) }
+    if job.timings { out.timings.push(Timing { stage: "page close", us: (std.perf.now_ns() - closing) / 1000 }) }
+    (move out,move pipe)
 }
 
 priv fn render_page(mut page: web.Page, job: Job, timezone: str) -> Output needs { std.tasks.Tasks } {
