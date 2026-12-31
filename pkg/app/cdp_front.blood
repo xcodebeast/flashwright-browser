@@ -756,7 +756,7 @@ priv fn stop_page(mut f: Front, t: u64) needs { std.sys.Poll, std.sys.ProcSys, S
         }
     }
     if f.targets[t].pid > 0 {
-        let _ = std.sys.ProcSys.kill(f.targets[t].pid, 9)
+        let _ = Sys.kill(f.targets[t].pid, 9)
         f.dead.push(f.targets[t].pid)
         f.targets[t].pid = 0
     }
@@ -790,11 +790,11 @@ priv fn accept_peers(mut f: Front, listener: std.os.Fd) needs { std.sys.Host, Sy
     }
 }
 
-priv fn reap(mut f: Front) needs { std.sys.ProcSys } {
+priv fn reap(mut f: Front) needs { std.sys.ProcSys, Sys } {
     let i: u64 = 0
     while i < f.dead.len() {
         let st = std.sys.SpawnStatus { value: 0 }
-        let r = std.sys.ProcSys.wait(f.dead[i], mut st, 1) ?? -1
+        let r = Sys.wait(f.dead[i], mut st, 1) ?? -1
         if r == 0 { i += 1 } else { let _ = try f.dead.swap_remove(i) }
     }
 }
@@ -892,7 +892,7 @@ priv fn serve_kept(move cfg: CdpConfig, kept: str) -> u8 needs { std.sys.Host, s
         std.sys.Net.set_nonblocking(listeners[0], true)?
         port = std.sys.Net.local_port(listeners[0])?
     }
-    let signals = std.sys.Signals.open([.Term, .Int])?
+    let signals = std.sys.Signals.open(stop_signals())?
     defer { std.sys.Signals.close(move signals) ?? () }
     let env: Vec<str> = []
     for e in std.sys.inherited_env() {
@@ -911,7 +911,7 @@ priv fn serve_kept(move cfg: CdpConfig, kept: str) -> u8 needs { std.sys.Host, s
         for k in 0..f.dead.len() {
             let pid = f.dead[k]
             let st = std.sys.SpawnStatus { value: 0 }
-            let _ = std.sys.ProcSys.wait(pid, mut st, 0) ?? 0
+            let _ = Sys.wait(pid, mut st, 0) ?? 0
         }
         std.sys.Poll.close(mut f.poller) ?? ()
     }
@@ -945,9 +945,9 @@ priv fn serve_kept(move cfg: CdpConfig, kept: str) -> u8 needs { std.sys.Host, s
     f.starting = false
     prime_pool(mut f)
     if f.cfg.pipe {
-        let fd: i32 = if f.cfg.tool_policy.enabled { 0 } else { 3 }
+        let fd: i32 = if f.cfg.tool_policy.enabled { 0 } else if std.os.target() is .Windows { windows_pipe() } else { 3 }
         let p = new_peer(fd, 16)
-        p.out = if f.cfg.tool_policy.enabled { 1 } else { 4 }
+        p.out = if f.cfg.tool_policy.enabled { 1 } else if std.os.target() is .Windows { fd } else { 4 }
         p.pipe = true
         let i = add_peer(mut f, move p)
         std.sys.Poll.register(mut f.poller, fd, std.sys.Token { raw: 16 + i }, std.sys.Interest.of(.Readable))?
@@ -974,6 +974,10 @@ priv fn serve_kept(move cfg: CdpConfig, kept: str) -> u8 needs { std.sys.Host, s
     }
     let end = try front_loop(mut f, listeners, signals)
     for c in mut f.contexts { if c.keep.unsaved { save_cookies(mut c) } }
+    if std.os.target() is .Windows && f.cfg.pipe {
+        for p in f.peers { if p.pipe && p.fd >= 0 { let _ = Sys.shutdown(p.fd, 1) } }
+        windows_pipe_end()
+    }
     if f.http_begun { let _ = try std.sys.Fs.remove_tree(share_folder(f)) }
     if end is .Err(e) { fail e }
     0

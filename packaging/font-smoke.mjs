@@ -6,8 +6,9 @@ import path from 'node:path';
 import {decode} from '../tests/lab/png.mjs';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'font-check-'));
-const env = {...process.env, XDG_CACHE_HOME: tmp};
-const mac = process.platform === 'darwin';
+const env = {...process.env, XDG_CACHE_HOME: tmp, LOCALAPPDATA: tmp};
+// Systems with an emoji font of their own.
+const own = process.platform === 'darwin' || process.platform === 'win32';
 
 // Use the repository's tiny red sbix fixture on Linux, inside a data-fork
 // suitcase. No platform font is downloaded or copied between machines.
@@ -32,9 +33,9 @@ function suitcase() {
 }
 
 try {
-  if (!mac) suitcase();
-  const text = mac ? '😀' : 'AA';
-  const font = mac ? '28px sans-serif' : '16px Fix Bitmap';
+  if (!own) suitcase();
+  const text = own ? '😀' : 'AA';
+  const font = own ? '28px sans-serif' : '16px Fix Bitmap';
   const html = `<!doctype html><body style="margin:0;background:white;color:black">
     <canvas id="cv" width=90 height=40 style="display:block"></canvas>
     <div style="font:${font}">${text}</div>

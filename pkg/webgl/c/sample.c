@@ -148,7 +148,7 @@ INL vf across(vf a, vf order) {
 }
 static void put(vf *area, Color c) { memcpy(area + RESULT, c.c, sizeof c.c); }
 
-void sample_call(vf *area, const Look *l, Thread *t) {
+void SHADER_CALL sample_call(vf *area, const Look *l, Thread *t) {
     uint32_t n = ((vu)area[11])[0]; const Unit *u = n < 32 ? t->units[n][l->slot] : NULL;
     vf one = l->kind == 5126 ? vset(1) : (vf)viset(1); Color out = {{vset(0), vset(0), vset(0), l->shadow ? vset(0) : one}};
     if (!u || !u->chain) { put(area, out); return; }
@@ -204,7 +204,7 @@ void sample_call(vf *area, const Look *l, Thread *t) {
     }
     put(area, out);
 }
-void size_call(vf *area, const Look *l, Thread *t) {
+void SHADER_CALL size_call(vf *area, const Look *l, Thread *t) {
     uint32_t n = ((vu)area[11])[0]; const Unit *u = n < 32 ? t->units[n][l->slot] : NULL; vi level = (vi)area[3]; vu out[3] = {{0}};
     for (int k = 0; u && k < 8; k++) {
         if ((uint32_t)level[k] >= u->levels_known) continue;

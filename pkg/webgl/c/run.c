@@ -6,7 +6,7 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <time.h>
-#include <unistd.h>
+#include "system.h"
 #if defined(__x86_64__)
 /* Before `fwgl.h`, which lets the compiler use AVX2 for everything after it. Asks the processor itself:
  * `__builtin_cpu_supports("f16c")` is false everywhere with the runtime library of some compilers. */
@@ -28,7 +28,7 @@ void *take(Arena *a, size_t n) {
     n = (n + 31) & ~(size_t)31;
     while (!a->now || a->now->used + n > a->now->cap) {
         if (a->now && a->now->next) { a->now = a->now->next; a->now->used = 64; continue; }
-        size_t cap = n + 64 > 1 << 18 ? n + 64 : 1 << 18; Block *b = NULL; if (posix_memalign((void **)&b, 64, cap)) return NULL;
+        size_t cap = n + 64 > 1 << 18 ? n + 64 : 1 << 18; Block *b = aligned_new(64, cap); if (!b) return NULL;
         b->cap = cap; b->used = 64; b->next = NULL;
         if (a->now) a->now->next = b; else a->first = b;
         a->now = b;
@@ -38,7 +38,7 @@ void *take(Arena *a, size_t n) {
 void arena_reset(Arena *a) { a->now = a->first; if (a->now) a->now->used = 64; }
 void arena_free(Arena *a, size_t keep) {
     Block **at = &a->first; size_t sum = 0;
-    while (*at) { Block *b = *at; if (sum + b->cap <= keep) { sum += b->cap; at = &b->next; } else { *at = b->next; free(b); } }
+    while (*at) { Block *b = *at; if (sum + b->cap <= keep) { sum += b->cap; at = &b->next; } else { *at = b->next; aligned_free(b); } }
     arena_reset(a);
 }
 
@@ -59,7 +59,7 @@ static uint32_t word(In *i) { if (i->p >= i->end) { i->bad = true; return 0; } r
 static const uint32_t *words(In *i, size_t n) { if ((size_t)(i->end - i->p) < n) { i->bad = true; return NULL; } const uint32_t *p = i->p; i->p += n; return p; }
 
 static void program_free(Program *p) {
-    for (int k = 0; k < 2; k++) { free(p->tmpl[k]); free(p->given[k]); }
+    for (int k = 0; k < 2; k++) { aligned_free(p->tmpl[k]); free(p->given[k]); }
     if (p->vs) stage_free(p->vs);
     if (p->fs) stage_free(p->fs);
     free(p);
@@ -86,7 +86,7 @@ static Coded coded(In *in, bool vertex) {
     return c;
 }
 static bool constants(Program *p, int k, const Stage *s, const uint32_t *seed, const int32_t *at) {
-    if (posix_memalign((void **)&p->tmpl[k], 32, (K_FIXED + s->nconsts) * sizeof(vf))) { p->tmpl[k] = NULL; return false; }
+    p->tmpl[k] = aligned_new(32, (K_FIXED + s->nconsts) * sizeof(vf)); if (!p->tmpl[k]) return false;
     p->given[k] = malloc((s->nconsts + 1) * 4); if (!p->given[k]) return false;
     memset(p->tmpl[k], 0, K_FIXED * sizeof(vf));
     for (uint32_t c = 0; c < s->nconsts; c++) {
@@ -203,8 +203,8 @@ static void share(Session *s, uint32_t n, bool big, void (*work)(Session *, Thre
 }
 static bool frame_for(Thread *t, const Stage *a, const Stage *b) {
     size_t n = a->frame > b->frame ? a->frame : b->frame; if (n <= t->frame_slots) return true;
-    vf *p; if (posix_memalign((void **)&p, 64, n * sizeof(vf))) return false;
-    free(t->frame); t->frame = p; t->frame_slots = n; return true;
+    vf *p = aligned_new(64, n * sizeof(vf)); if (!p) return false;
+    aligned_free(t->frame); t->frame = p; t->frame_slots = n; return true;
 }
 
 /* -- vertices --------------------------------------------------------------------------------------------- */
@@ -660,8 +660,8 @@ static void add_draw(Session *s, const Draw *d) {
 /* 0 without memory. */
 static uint64_t open_session(uint32_t threads) {
     static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, sample_tables);
-    Session *s; if (posix_memalign((void **)&s, 64, sizeof *s)) return 0;
-    memset(s, 0, sizeof *s); long cores = sysconf(_SC_NPROCESSORS_ONLN); if (threads > MOST_THREADS) threads = MOST_THREADS; if (cores > 0 && threads > (uint32_t)cores) threads = (uint32_t)cores; s->nthreads = threads ? (int)threads : 1;
+    Session *s = aligned_new(64, sizeof *s); if (!s) return 0;
+    memset(s, 0, sizeof *s); long cores = processors(); if (threads > MOST_THREADS) threads = MOST_THREADS; if (cores > 0 && threads > (uint32_t)cores) threads = (uint32_t)cores; s->nthreads = threads ? (int)threads : 1;
     pthread_mutex_init(&s->lock, NULL); pthread_cond_init(&s->wake, NULL); pthread_cond_init(&s->idle, NULL); order_fill(s->order[0], false); order_fill(s->order[1], true);
     for (int k = 0; k < s->nthreads; k++) { Thread *t = &s->threads[k]; t->batch = &s->batch; t->seen.key = calloc(SEEN, 4); t->seen.slot = calloc(SEEN, 4); t->seen.epoch = calloc(SEEN, 4); if (!t->seen.key || !t->seen.slot || !t->seen.epoch) abort(); }
     return (uint64_t)(uintptr_t)s;
@@ -673,10 +673,10 @@ void fwgl_close(uint64_t session) {
     Session *s = (Session *)(uintptr_t)session; if (!s) return;
     pthread_mutex_lock(&s->lock); s->quit = true; pthread_cond_broadcast(&s->wake); pthread_mutex_unlock(&s->lock);
     for (int k = 1; k < s->started; k++) pthread_join(s->ids[k], NULL);
-    for (int k = 0; k < s->nthreads; k++) { Thread *t = &s->threads[k]; arena_free(&t->arena, 0); free(t->frame); free(t->seen.key); free(t->seen.slot); free(t->seen.epoch); }
+    for (int k = 0; k < s->nthreads; k++) { Thread *t = &s->threads[k]; arena_free(&t->arena, 0); aligned_free(t->frame); free(t->seen.key); free(t->seen.slot); free(t->seen.epoch); }
     while (s->programs) { Program *p = s->programs; s->programs = p->next; program_free(p); }
     surfaces_free(s); arena_free(&s->arena, 0); free(s->textures); free(s->buffers); free(s->plain); free(s->batch.chunks); free(s->batch.pieces); free(s->samples);
-    pthread_mutex_destroy(&s->lock); pthread_cond_destroy(&s->wake); pthread_cond_destroy(&s->idle); free(s);
+    pthread_mutex_destroy(&s->lock); pthread_cond_destroy(&s->wake); pthread_cond_destroy(&s->idle); aligned_free(s);
 }
 /* Compiles a program. 0 when it can't be, or when code may not be made here. */
 uint32_t fwgl_program(uint64_t session, const uint32_t *w, uint64_t n) {
