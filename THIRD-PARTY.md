@@ -8,6 +8,7 @@ The [MIT licence](LICENSE) covers our own code. What comes from others keeps its
 |---|---|---|
 | Unicode character data, CLDR names and formats, ICU4X calendar data, the ICU word lists for Thai, Khmer and Burmese | `pkg/fonts/unidata.blood`, `pkg/unorm`, `pkg/engine/js/intl_data.blood`, `temporal_data.blood`, `date_names.blood`, `pkg/layout/thai_data.blood`, `sea_words_data.blood` | [Unicode License V3](UNICODE-LICENSE.txt); the word lists' own notices are in the same file |
 | Built-in fallback font, a renamed subset of Liberation Sans | `pkg/fonts/fallback_data.blood` | [SIL Open Font License 1.1](pkg/fonts/OFL.txt) |
+| Hyphenation dictionaries for English, German, Spanish, French, Italian, Portuguese and Danish, from the TeX patterns, as Chromium has them | `pkg/layout/hyphen_data.blood` | Permissive, each its own ([texts](packaging/hyphen-notices.md)) |
 | Public Suffix List | `pkg/net/suffixes.blood` | [Mozilla Public License 2.0](https://mozilla.org/MPL/2.0/); that file stays under it |
 | Blood's standard library and packages, and cryptography adapted from its TLS package | the compiled program, `pkg/webcrypto` | MIT, copyright 2026 Anomaly ([text](pkg/webcrypto/LICENSE)); [Blood's own third-party notices](packaging/blood-notices.md) |
 | FFmpeg 9.0.3 (decoders, demuxers and the WebM muxer; neither GPL nor non-free parts) | the compiled program | GNU LGPL 2.1 or later ([text](packaging/media-notices.md)) |
