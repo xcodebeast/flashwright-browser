@@ -1,11 +1,66 @@
-/// Flashwright: a dot or a round box in one colour: its cells don't overlap, so they go straight to the picture.
+/// Flashwright: a dot or a round box in one colour goes straight to the picture: its cells don't overlap. A small one hasn't got cells
+/// but the coverage of each pixel: cells of one pixel or two cost far more than blending eight at a time does.
 namespace raster
+
+fn Scan.start_dots(mut s: Scan) {
+    s.dotted = true
+    s.dot_row = s.w.to_u64() + 7 & ~7
+    let n = s.dot_row * s.h.to_u64()
+    s.dots.clear()
+    s.dots.resize_u8(n, 0)
+}
+
+@inline
+@overflow(wrap)
+fn Scan.add_dots(mut s: Scan, y: i64, x0: i64, x1: i64, a: i64) {
+    if a <= 0 || y < 0 || y >= s.h.to_i64() { return }
+    let at = y.to_u64() * s.dot_row
+    let i = i64_max(x0, 0)
+    let end = i64_min(x1, s.w.to_i64())
+    while i < end {
+        let k = at + i.to_u64()
+        s.dots[k] = i64_min(s.dots[k].to_i64() + a, 255).to_u8()
+        i += 1
+    }
+}
+
+@overflow(wrap)
+fn Scan.add_dot_row(mut s: Scan, y: i64, x: i64, part: [i64]) {
+    if y < 0 || y >= s.h.to_i64() { return }
+    let at = y.to_u64() * s.dot_row
+    let w = s.w.to_i64()
+    let i = x
+    for a in part {
+        if a > 0 && i >= 0 && i < w {
+            let k = at + i.to_u64()
+            s.dots[k] = i64_min(s.dots[k].to_i64() + a, 255).to_u8()
+        }
+        i += 1
+    }
+}
+
+/// For whoever needs cells after all: a gradient, a clip.
+fn Scan.cells_of_dots(mut s: Scan) {
+    s.dotted = false
+    let w = s.w.to_u64()
+    for y in 0..s.h {
+        let at = y.to_u64() * s.dot_row
+        let i: u64 = 0
+        while i < w {
+            let a = s.dots[at + i]
+            let from = i
+            while i < w && s.dots[at + i] == a { i += 1 }
+            if a != 0 { s.cells.push(Cell { y, x0: from.to_u32(), x1: i.to_u32(), a: a.to_u32() }) }
+        }
+    }
+}
 
 fn Canvas.paint_convex(mut c: Canvas, ink: Ink) -> bool {
     if !c.scan.rimmed || !c.scan.convex || !(ink.sh.kind is .Solid) || !(ink.blend is .SrcOver) || !c.half.is_empty()
         || c.clip.mask != NO_MASK || c.clip.soft { return false }
     let px = if ink.alpha == 255 { ink.sh.solid } else { scale_px(ink.sh.solid, ink.alpha) }
     let row = (c.scan.y - c.oy).to_u64() * c.bm.w.to_u64() + (c.scan.x - c.ox).to_u64()
+    if c.scan.dotted { paint_dots(mut c.bm.px, c.scan.dots, c.scan.dot_row, c.scan.w.to_u64(), row, c.bm.w.to_u64(), px); return true }
     paint_cells(mut c.bm.px, c.scan.cells, row, c.bm.w.to_u64(), px)
     true
 }
@@ -27,5 +82,18 @@ priv fn paint_cells(mut d: [u8], cells: [Cell], first: u64, w: u64, px: u32) {
             let b = (((p >> 8) & 0x00FF_00FF) * inv + ga) & 0xFF00_FF00
             std.bytes.store_u32_le_slice(mut d, at + i * 4, a | b)
         }
+    }
+}
+
+/// Rows of `step` coverages. Pixels past the shape's right side have none, so blending them changes nothing.
+priv fn paint_dots(mut d: [u8], dots: [u8], step: u64, wide: u64, first: u64, w: u64, px: u32) {
+    if step == 0 { return }
+    let at = first * 4
+    let i: u64 = 0
+    while i < dots.len() {
+        let n = if at + step * 4 <= d.len() { step } else { wide }
+        over_cov(mut d[at..at + n * 4], dots[i..i + n], px)
+        at += w * 4
+        i += step
     }
 }
