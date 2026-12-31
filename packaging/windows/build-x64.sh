@@ -15,8 +15,10 @@ obj=$(mktemp -d "${TMPDIR:-/tmp}/blood-win-obj.XXXXXX")
 trap 'rm -rf "$obj"' EXIT
 cflags=$(sed -n 's/^cflags: //p' MANIFEST.txt)
 mapfile -t shards < <(sed -n 's/^\([0-9][0-9][0-9][0-9]-[^ ]*\.ll\) [0-9].*/\1/p' MANIFEST.txt)
-export CC cflags obj
-printf '%s\0' "${shards[@]}" | xargs -0 -r -n1 -P "$JOBS" sh -c 'set -f; exec "$CC" -c $cflags "$1" -o "$obj/$1.o"' sh
+# Flashwright: with the slowest loops for AVX2 too.
+twice=$root/packaging/flashwright/avx2/twice.py
+export CC cflags obj twice
+printf '%s\0' "${shards[@]}" | xargs -0 -r -n1 -P "$JOBS" sh -c 'set -f; in=$1; if python3 "$twice" "$1" "$obj/$1"; then in=$obj/$1; else test $? = 3 || exit; fi; exec "$CC" -c $cflags "$in" -o "$obj/$1.o"' sh
 # Compile the generated native sources using their manifest flags.
 flags="-O3 -fms-runtime-lib=dll --target=x86_64-pc-windows-msvc"
 while IFS= read -r line; do

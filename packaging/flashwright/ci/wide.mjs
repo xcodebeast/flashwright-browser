@@ -94,7 +94,7 @@ for (const name of names) {
     } catch (e) { notes.add(`${name}: ${String(e.message).split('\n')[0]}`); }
     await page.close();
   }
-  if (said[0] !== said[1]) notes.add(`${name}: different results`);
+  if (said[0] !== said[1]) notes.add(`${name}: different results ${said.map((s) => String(s).slice(-60)).join(' | ')}`);
   const [x, y] = times.map((t) => (t[name] ?? []).toSorted((p, q) => p - q)); if (!x.length || !y.length) continue;
   const at = (l, k) => l[Math.floor(l.length * k)];
   console.log(`${name.padEnd(28)} ${at(x, 0).toFixed(1).padStart(8)} ${at(y, 0).toFixed(1).padStart(8)} ${(at(y, 0) / at(x, 0)).toFixed(2)}x ${(at(y, .5) / at(x, .5)).toFixed(2)}x`);

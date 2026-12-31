@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // names.mjs FLASHWRIGHT: how long a request to this machine takes while the browser waits for a name that no server answers.
-// PLAYWRIGHT_BROWSERS_PATH says which build. The caller makes the name servers silent.
+// PLAYWRIGHT_BROWSERS_PATH says which build.
 import { createRequire } from 'node:module';
 import dns from 'node:dns/promises';
 import http from 'node:http';
