@@ -31,12 +31,12 @@ class UnitTests(unittest.TestCase):
         return "\n".join(unit_tests.count(TESTS, self.reports, listed)[0])
 
     def test_groups_hold_every_test_once_in_whole_files(self):
-        self.assertEqual(list(self.groups), ["web-1", "web-2", "web-3", "app", "rest"])
+        self.assertEqual(list(self.groups), ["web-1", "web-2", "app", "rest"])
         names = [row["name"] for rows in self.groups.values() for row in rows]
         self.assertEqual(sorted(names), sorted(row["name"] for row in TESTS))
         files = [file for rows in self.groups.values() for file in {row["file"] for row in rows}]
         self.assertEqual(len(files), len(set(files)))
-        sizes = [len(self.groups[f"web-{i}"]) for i in (1, 2, 3)]
+        sizes = [len(self.groups[f"web-{i}"]) for i in (1, 2)]
         self.assertLess(max(sizes) - min(sizes), 200)
 
     def test_few_tests_stay_in_one_job(self):

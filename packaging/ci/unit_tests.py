@@ -17,7 +17,7 @@ import subprocess
 import sys
 
 # Groups by path, and the number of jobs for each. What no other group takes goes to "rest".
-GROUPS = {"web": ("pkg/engine/web/", 3), "app": ("pkg/app/", 1)}
+GROUPS = {"web": ("pkg/engine/web/", 2), "app": ("pkg/app/", 1)}
 # More tests than this in one job are worth another one.
 WORTH_A_JOB = 100
 
