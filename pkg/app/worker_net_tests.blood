@@ -1,0 +1,35 @@
+namespace app
+
+test "a shared worker's requests go on without the page's routes, and a preflight's answer reaches the request it is for" {
+    let c = Cdp {
+        id: "0123456789", config: CdpPageConfig {}, objects: Map.new(), functions: Map.new()
+        net: NetLog { reqs: Map.new() }, streams: Map.new(), cover: Coverage { used: Set.new() }
+        trace: Trace { events: std.bytes.Bytes.new(), before: Map.new() }, tx: std.bytes.Bytes.new(), rng: 0
+    }
+    c.frames.push(FrameRec { doc: 0, id: "0123456789", loader: "first", url: "https://page.test/" })
+    c.sess.push(PageSess { ix: 1, sid: "", network: true, fetch: true })
+    c.fetch.patterns.push(FetchPattern { url: "*", kind: "", response: false })
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("<p>x", "https://page.test/")
+    p.host.tools.on = true
+    p.host.io.tap.mode = .Hold
+    let _ = p.evaluate("var w=new SharedWorker(URL.createObjectURL(new Blob(['fetch(\"https://page.test/worker\")']))); 1")?
+    for _ in 0..200 {
+        if !p.host.io.tap.held.is_empty() { break }
+        let _ = p.pump(std.perf.now_ns() + 10_000_000)
+    }
+    assert p.host.io.tap.held.len() == 1
+    let id = p.host.io.tap.held[0].0
+    sync_workers(mut c, mut p, true)
+    net_notes(mut c, mut p)
+    assert p.host.io.tap.held.is_empty() && !std.text.from_utf8_lossy(c.tx).contains("page.test/worker")
+    let preflight = net.ReqId { raw: id.raw + 100 }
+    p.host.io.tap.notes.push(.Start { id: preflight, req: net.Request { url: "https://page.test/worker", method: "OPTIONS", probe: .Some(id) }, held: false, at: 0.0 })
+    net_notes(mut c, mut p)
+    assert c.net.probes.lookup(preflight.raw) is .Some(parent) && parent == id.raw
+    // The page's own still stop there.
+    let _ = p.evaluate("fetch('https://page.test/own'); 1")?
+    net_notes(mut c, mut p)
+    assert p.host.io.tap.held.len() == 1 && std.text.from_utf8_lossy(c.tx).contains("page.test/own")
+}
