@@ -208,8 +208,6 @@ def twice(text, listed):
         found, why = along(f, 'it takes or gives a vector of 32 bytes' if f.signature_is_wide else None)
         if why:
             print(f'twice.py: {plain_name(f.symbol)} stays as it is: {why}', file=sys.stderr)
-            if 'BLOOD_TWICE_LOG' in os.environ: # Temporary
-                with open(os.environ['BLOOD_TWICE_LOG'], 'a') as log: print(plain_name(f.symbol), why, file=log)
             continue
         chosen[f.symbol] = f
         copies.update(found)
