@@ -243,7 +243,7 @@ if test "$os" = Linux && test -r /proc/meminfo && test -z "${BUILD_ANYWAY:-}"; t
         exit 1
     fi
 fi
-bounded 5400 blood build app.main --self-profile -o "$work/blood-browser"
+bounded 1800 blood build app.main -o "$work/blood-browser"
 rm -f "$receipt"
 place "$work/blood-browser"
 on_path
