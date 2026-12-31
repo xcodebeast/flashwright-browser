@@ -22,8 +22,9 @@ pub struct IDBDatabase {
     priv stores: Vec<IdbStore> = []
     priv upgrade: js.Value = js.NULL
     priv closed: bool = false
-    priv image_chain: u64 = 0
-    priv image_revision: u64 = 0
+    /// What it's called among the pages of the context, and the last change of theirs it has: idb_shared.blood.
+    priv shared: str = ""
+    priv shared_revision: u64 = 0
 }
 
 priv struct IdbStore {
@@ -34,12 +35,14 @@ priv struct IdbStore {
     rows: Vec<IdbRow> = []
     indexes: Vec<IdbIndexDef> = []
     deleted: bool = false
+    shared: str = ""
 }
+/// `js.EMPTY` is what hasn't been read from the text the pages share.
 priv struct IdbRow { key: js.Value, bytes: Vec<u8>, value: js.Value }
 priv struct IdbIndexDef { name: str, path: TextOrTextList, unique: bool, multi: bool }
 
 pub struct IDBTransaction {
-    priv undo: Map<u32,IdbStore> = Map.new()
+    priv undo: Map<u32,IdbUndo> = Map.new()
     priv waiting: bool = false
     priv queue: Vec<js.Value> = []
     priv turn: u64 = 0
@@ -83,8 +86,12 @@ pub fn IDBRequest.trace(r: IDBRequest, mut m: Trace) {
     m.value(r.tx)
     m.value(r.source)
 }
+priv fn trace_row(row: IdbRow, mut m: Trace) {
+    if !row.key.is_empty() { m.value(row.key) }
+    if !row.value.is_empty() { m.value(row.value) }
+}
 priv fn trace_stores(stores: Vec<IdbStore>, mut m: Trace) {
-    for s in stores { for row in s.rows { m.value(row.key); m.value(row.value) } }
+    for s in stores { for row in s.rows { trace_row(row,mut m) } }
 }
 pub fn IDBDatabase.trace(db: IDBDatabase, mut m: Trace) {
     for v in db.transactions { m.value(v) }
@@ -94,7 +101,7 @@ pub fn IDBDatabase.trace(db: IDBDatabase, mut m: Trace) {
 }
 pub fn IDBTransaction.trace(tx: IDBTransaction, mut m: Trace) {
     for v in tx.queue { m.value(v) }
-    for store in tx.undo.values_view() { for row in store.rows { m.value(row.key); m.value(row.value) } }
+    for undo in tx.undo.values_view() { for old in undo.log { if old.row is .Some(row) { trace_row(row,mut m) } } }
     m.value(tx.database)
     m.value(tx.open)
     m.value(tx.error)
@@ -136,7 +143,9 @@ pub fn IDBFactory_delete_database(mut rt: js.Runtime, move name: str) -> Handle 
 }
 pub fn IDBFactory_databases(mut rt: js.Runtime) -> js.Value fails { js.Throw } {
     check_idb_origin(mut rt)?
-    restore_databases(mut rt)
+    let origin = db_origin(rt.host)
+    if origin != "null" { for name in shared_names(rt.host, origin) { restore_database(mut rt, name) } }
+    for name in rt.host.platform.realm.databases.keys() { drop_deleted(mut rt, name) }
     let out = rt.new_array([])
     for i in 0..rt.host.platform.realm.databases.len() {
         let v = rt.rooted(rt.host.platform.realm.databases.values_view()[i])
@@ -181,9 +190,10 @@ priv fn new_transaction(mut rt: js.Runtime, db: u32, move names: Vec<str>, mode:
 }
 
 priv fn open_idb(mut rt: js.Runtime, request: js.Value) {
-    restore_databases(mut rt)
     let i = unwrap(rt, request).ix
     let name = rt.host.slots.idb_request.at[i].name.clone()
+    drop_deleted(mut rt, name)
+    restore_database(mut rt, name)
     let version = rt.host.slots.idb_request.at[i].version
     if rt.host.platform.realm.databases.lookup(name) is .Some(root) {
         let db = unwrap(rt,rt.rooted(root)).ix
@@ -202,7 +212,8 @@ priv fn open_idb(mut rt: js.Runtime, request: js.Value) {
             let v = rt.rooted(root)
             let db = unwrap(rt, v).ix
             old = rt.host.slots.idb_database.at[db].version
-            publish_database(mut rt, db, true)
+            let origin = db_origin(rt.host)
+            unpublish_database(mut rt.host, origin, name)
             if !rt.host.slots.idb_database.at[db].closed { idb_changed(mut rt, v, "versionchange", old, js.NULL) }
             rt.host.slots.idb_database.at[db].closed = true
             rt.unroot(root)
@@ -244,6 +255,16 @@ priv fn open_idb(mut rt: js.Runtime, request: js.Value) {
 priv fn finish_transaction(mut rt: js.Runtime, tx: js.Value) {
     let i = unwrap(rt, tx).ix
     if rt.host.slots.idb_transaction.at[i].done || rt.host.slots.idb_transaction.at[i].pending != 0 { return }
+    // A readwrite transaction may only read, or have all writes fail with
+    // canceled errors. Upgrades also change metadata.
+    let upgrade = rt.host.slots.idb_transaction.at[i].mode == "versionchange"
+    let writes = !rt.host.slots.idb_transaction.at[i].abort && (rt.host.slots.idb_transaction.at[i].changed || upgrade)
+    let changes = if writes { database_changes(mut rt, i) } else { [] }
+    if !database_fits(rt.host, changes) {
+        let full = win_error(mut rt, "QuotaExceededError", "The transaction needs more space than there is")
+        rt.host.slots.idb_transaction.at[i].error = full.v
+        rt.host.slots.idb_transaction.at[i].abort = true
+    }
     let db: u32 = rt.host.slots.idb_transaction.at[i].db
     let open: js.Value = rt.host.slots.idb_transaction.at[i].open
     let abort: bool = rt.host.slots.idb_transaction.at[i].abort
@@ -258,15 +279,12 @@ priv fn finish_transaction(mut rt: js.Runtime, tx: js.Value) {
     let undo = std.mem.replace(mut rt.host.slots.idb_transaction.at[i].undo,Map.new())
     if abort {
         for s in undo.keys() {
-            if s < rt.host.slots.idb_database.at[db].stores.len() && undo.remove(s) is .Some(old) {
-                rt.host.slots.idb_database.at[db].stores[s] = old.clone()
+            if s < rt.host.slots.idb_database.at[db].stores.len() && move (undo.remove(s)) is .Some(old) {
+                undo_store(mut rt.host.slots.idb_database.at[db].stores[s], move old)
             }
         }
     }
-    // A readwrite transaction may only read, or have all writes fail with
-    // canceled errors. Publishing its unchanged replica can overwrite a
-    // newer image committed by another realm. Upgrades also change metadata.
-    if !abort && (rt.host.slots.idb_transaction.at[i].changed || rt.host.slots.idb_transaction.at[i].mode == "versionchange") { publish_database(mut rt, db, false) }
+    if !abort && writes { publish_database(mut rt, db, upgrade, move changes) }
     if open.is_object() { rt.host.slots.idb_database.at[db].upgrade = js.NULL }
     unlock_idb(mut rt,db,tx)
     let _ = idb_fire(mut rt, tx, if abort { "abort" } else { "complete" })

@@ -1,5 +1,5 @@
-/// Media session, media capabilities and key systems. Nothing plays here, so nothing can be decoded, and what
-/// pages tell the system's media controls is only kept for them to read back.
+/// Media session, media capabilities and key systems. What pages tell the system's media controls is only kept
+/// for them to read back.
 namespace web
 
 pub struct MediaMetadata {
@@ -74,19 +74,34 @@ priv fn media_type(kind: str, contents: str) -> bool {
     let mime = std.text.ascii_lower_str(contents[..end].trim())
     (mime.starts_with("$kind/") || mime.starts_with("application/")) && mime.len() > kind.len() + 1
 }
-priv fn media_info(mut rt: js.Runtime, video: Option<MediaVideoConfiguration>, audio: Option<MediaAudioConfiguration>, decoding: bool) -> js.Value fails { js.Throw } {
+/// Flashwright: whether files, streams or calls of this one codec play. Chromium says no when the codec is missing or
+/// leaves its profile open, or when there are several.
+priv fn media_plays(video: bool, contents: str, call: bool) -> bool {
+    let end = contents.find(";") ?? contents.len()
+    let kind = contents[..end].trim().lower()
+    if call { return kind == (if video { "video/vp8" } else { "audio/opus" }) }
+    if kind is "video/mp2t" | "audio/mp2t" { return false }
+    let codec = media_codecs(contents[end..]).lower()
+    if codec.contains(",") || codec is "vp9" | "avc1" | "avc3" { return false }
+    if mse.parse_type(contents) is .Some(t) { return t.1.len() == 1 && t.1[0].is_video() == video }
+    let sound = codec.is_empty() || codec is "1" | "3" | "opus" | "vorbis" | "flac" | "mp3" || codec.starts_with("mp4a")
+    sound != video && HTMLMediaElement_can_play_type(contents) == "probably"
+}
+priv fn media_info(mut rt: js.Runtime, video: Option<MediaVideoConfiguration>, audio: Option<MediaAudioConfiguration>, call: bool, decoding: bool) -> js.Value fails { js.Throw } {
     if video is .None && audio is .None { fail rt.type_error("The configuration dictionary has neither |video| nor |audio| specified and needs at least one of them.") }
-    if video is .Some(v) && !media_type("video", v.content_type) { fail rt.type_error("The video configuration dictionary is not valid.") }
+    if video is .Some(v) && (!media_type("video", v.content_type) || !v.framerate.is_finite() || v.framerate <= 0.0) { fail rt.type_error("The video configuration dictionary is not valid.") }
     if audio is .Some(a) && !media_type("audio", a.content_type) { fail rt.type_error("The audio configuration dictionary is not valid.") }
+    let good = (if video is .Some(v) { media_plays(true, v.content_type, call) } else { true }) && if audio is .Some(a) { media_plays(false, a.content_type, call) } else { true }
     let o = rt.new_object()
-    win_put(mut rt, o, "powerEfficient", js.FALSE)
-    win_put(mut rt, o, "smooth", js.FALSE)
-    win_put(mut rt, o, "supported", js.FALSE)
+    // Only sound is no work for the processor.
+    win_put(mut rt, o, "powerEfficient", if good && video is .None { js.TRUE } else { js.FALSE })
+    win_put(mut rt, o, "smooth", if good { js.TRUE } else { js.FALSE })
+    win_put(mut rt, o, "supported", if good { js.TRUE } else { js.FALSE })
     if decoding { win_put(mut rt, o, "keySystemAccess", js.NULL) }
     o
 }
-pub fn MediaCapabilities_decoding_info(mut rt: js.Runtime, c: MediaDecodingConfiguration) -> js.Value fails { js.Throw } { media_info(mut rt, c.video, c.audio, true)? }
-pub fn MediaCapabilities_encoding_info(mut rt: js.Runtime, c: MediaEncodingConfiguration) -> js.Value fails { js.Throw } { media_info(mut rt, c.video, c.audio, false)? }
+pub fn MediaCapabilities_decoding_info(mut rt: js.Runtime, c: MediaDecodingConfiguration) -> js.Value fails { js.Throw } { media_info(mut rt, c.video, c.audio, c.r#type is .Webrtc, true)? }
+pub fn MediaCapabilities_encoding_info(mut rt: js.Runtime, c: MediaEncodingConfiguration) -> js.Value fails { js.Throw } { media_info(mut rt, c.video, c.audio, true, false)? }
 
 pub fn Navigator_request_media_key_system_access(mut rt: js.Runtime, system: str, configurations: Vec<js.Value>) -> js.Value fails { js.Throw } {
     if system.is_empty() { fail rt.type_error("The keySystem parameter is empty.") }

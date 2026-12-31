@@ -1,0 +1,130 @@
+/// The file in which a profile keeps what one site stored: docs/PROFILES.md. Changes are only ever added at
+/// its end, so a browser that is killed leaves at most a last one that isn't whole, which nobody takes for one.
+/// A change is one or more keys with their texts, as in shared_state.blood, where an empty text takes away.
+namespace web
+
+/// Of a change: how long it is from its number on, the checksum of that, and the number.
+priv const JOURNAL_HEAD: u64 = 16
+
+/// Where the text of a key is in the file.
+@derive(Copy)
+pub struct JournalSpan { pub at: u64, pub size: u64 }
+
+/// What of a file still counts.
+pub struct SiteJournal {
+    /// In the order of their first writing.
+    pub items: Map<str, JournalSpan> = Map.new()
+    /// Those of databases, which need no order.
+    pub rows: Map<str, JournalSpan> = Map.new()
+    /// Of the last change.
+    pub number: u64 = 0
+    /// The file is whole up to here.
+    pub good: u64 = 0
+}
+
+pub fn journal_push(mut out: std.bytes.Bytes, number: u64, changes: Vec<(str, str)>) {
+    let at = out.len()
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_u64_le(number)
+    for c in changes { journal_entry(mut out, c.0, std.bytes.of_str(c.1)) }
+    journal_seal(mut out, at)
+}
+
+priv fn journal_entry(mut out: std.bytes.Bytes, key: str, body: [u8]) {
+    out.push_u32_le(key.len().to_u32())
+    out.push_u32_le(body.len().to_u32())
+    out.push_str(key)
+    out.push_bytes(body)
+}
+
+priv fn journal_seal(mut out: std.bytes.Bytes, at: u64) {
+    let size = out.len() - at - 8
+    let sum = std.hash.crc32c(out.view_range(at + 8, out.len()))
+    out.put_u32_le(at, size.to_u32())
+    out.put_u32_le(at + 4, sum)
+}
+
+pub fn read_journal(data: [u8]) -> SiteJournal {
+    let out = SiteJournal {}
+    let at: u64 = 0
+    while data.len() - at >= JOURNAL_HEAD {
+        let size = std.bytes.load_u32_le(data, at).to_u64()
+        if size < 8 || size > data.len() - at - 8 { break }
+        let end = at + 8 + size
+        if std.hash.crc32c(data[at + 8..end]) != std.bytes.load_u32_le(data, at + 4) { break }
+        let i = at + JOURNAL_HEAD
+        while end - i >= 8 {
+            let key_size = std.bytes.load_u32_le(data, i).to_u64()
+            let size = std.bytes.load_u32_le(data, i + 4).to_u64()
+            i += 8
+            if key_size + size > end - i { break }
+            let key = std.text.from_utf8_lossy(data[i..i + key_size])
+            let span = JournalSpan { at: i + key_size, size }
+            i += key_size + size
+            if size == 0 { let _ = forget_key(mut out.items, mut out.rows, key, { s => s.size }) }
+            else if is_row(key) { out.rows.insert(move key, span) }
+            else { out.items.insert(move key, span) }
+        }
+        out.number = std.num.max(out.number, std.bytes.load_u64_le(data, at + 8))
+        at = end
+    }
+    out.good = at
+    move out
+}
+
+/// How long the file would be with nothing in it but what counts.
+pub fn SiteJournal.live(j: SiteJournal) -> u64 {
+    let size = JOURNAL_HEAD
+    j.items.for_each { key, span => size += 8 + key.len() + span.size }
+    j.rows.for_each { key, span => size += 8 + key.len() + span.size }
+    size
+}
+
+/// The file again, with nothing in it but what counts.
+pub fn SiteJournal.rewrite(j: SiteJournal, data: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(j.live() + JOURNAL_HEAD)
+    journal_push(mut out, j.number, [])
+    // In parts, whose length a u32 can hold.
+    let at = out.len()
+    j.items.for_each { key, span => rewrite_entry(mut out, mut at, j.number, key, data[span.at..span.at + span.size]) }
+    j.rows.for_each { key, span => rewrite_entry(mut out, mut at, j.number, key, data[span.at..span.at + span.size]) }
+    if out.len() != at { journal_seal(mut out, at) }
+    move out
+}
+
+priv fn rewrite_entry(mut out: std.bytes.Bytes, mut at: u64, number: u64, key: str, body: [u8]) {
+    if out.len() == at || out.len() - at > 67_108_864 {
+        if out.len() != at { journal_seal(mut out, at); at = out.len() }
+        out.push_u64_le(0)
+        out.push_u64_le(number)
+    }
+    journal_entry(mut out, key, body)
+}
+
+priv fn is_row(key: str) -> bool { key.starts_with("db\n") }
+
+/// Whether `key` stands for all that is below it too. The names behind the last line break of others may hold
+/// line breaks of their own.
+priv fn has_below(key: str) -> bool {
+    let depth: u64 = 0
+    for i in 0..key.len() { if key.byte(i) == '\n' { depth += 1 } }
+    if is_row(key) { return depth < 3 }
+    if key.starts_with("cache\n") { return depth < 2 }
+    if key.starts_with("local") { return depth == 0 }
+    !key.starts_with("worker\n") && !key.starts_with("cookie\n")
+}
+
+/// Take away `key` and what is below it, and say how much that was.
+pub fn forget_key<V>(mut items: Map<str, V>, mut rows: Map<str, V>, key: str, size: V -> u64) -> u64 {
+    let gone: u64 = 0
+    if !has_below(key) {
+        let old = if is_row(key) { rows.remove(key) } else { items.shift_remove(key) }
+        if old is .Some(v) { gone = key.len() + size(v) }
+        return gone
+    }
+    let below = "$key\n"
+    if is_row(key) { rows.retain { k, v => if k != key && !k.starts_with(below) { true } else { gone += k.len() + size(v); false } } }
+    else { items.retain { k, v => if k != key && !k.starts_with(below) { true } else { gone += k.len() + size(v); false } } }
+    gone
+}

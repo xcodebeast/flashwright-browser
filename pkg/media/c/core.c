@@ -12,6 +12,7 @@ struct Port {
     Codecs *codecs;
     Recorders *recorders;
     Calls *calls;
+    Coders *coders;
 };
 
 void out_bytes(Out *o, const void *p, size_t n) { if (n) memcpy(out_room(o, n), p, n); }
@@ -89,6 +90,7 @@ void fwm_send(uint64_t h, const uint8_t *data, size_t len) {
     uint32_t id = in_u32(&in);
     if (op < IN_REC_OPEN) { if (!p->codecs) p->codecs = codecs_new(p); codecs_message(p->codecs, op, id, in); }
     else if (op < IN_RTC_FIRST) { if (!p->recorders) p->recorders = recorders_new(p); recorders_message(p->recorders, op, id, in); }
+    else if (op >= IN_CODER_OPEN) { if (!p->coders) p->coders = coders_new(p); coders_message(p->coders, op, id, in); }
     else { if (!p->calls) p->calls = calls_new(p); calls_message(p->calls, op, id, in); }
 }
 int64_t fwm_next(uint64_t h) {
@@ -118,11 +120,13 @@ void fwm_close(uint64_t h) {
     if (!p) return;
     if (p->calls) calls_stop(p->calls);
     if (p->codecs) codecs_stop(p->codecs);
+    if (p->coders) coders_stop(p->coders);
     pthread_mutex_lock(&p->lock);
     while (p->threads) pthread_cond_wait(&p->idle, &p->lock);
     pthread_mutex_unlock(&p->lock);
     if (p->calls) calls_free(p->calls);
     if (p->codecs) codecs_free(p->codecs);
+    if (p->coders) coders_free(p->coders);
     if (p->recorders) recorders_free(p->recorders);
     while (p->first) { Msg *m = p->first; p->first = m->next; free(m->data); free(m); }
     close(p->fds[0]); close(p->fds[1]);

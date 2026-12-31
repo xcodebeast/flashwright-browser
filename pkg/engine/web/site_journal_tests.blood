@@ -1,0 +1,38 @@
+namespace web
+
+priv fn text_at(data: std.bytes.Bytes, j: SiteJournal, key: str) -> str {
+    let span = j.items.lookup(key) ?? (j.rows.lookup(key) ?? return "?")
+    std.text.from_utf8_lossy(data.view_range(span.at, span.at + span.size))
+}
+
+test "a journal keeps the last text of each key, in the order they came, and forgets what is below a key" {
+    let out = std.bytes.Bytes.new()
+    journal_push(mut out, 5, [("cache\nhttps://a.test 1", "1"), ("cache\nhttps://a.test 1\nx", "one"), ("cache\nhttps://a.test 1\ny", "two")])
+    journal_push(mut out, 6, [("db\nhttps://a.test d", "head"), ("db\nhttps://a.test d\ns", "1"), ("db\nhttps://a.test d\ns\n01", "row"), ("db\nhttps://a.test d\nt\n01", "other")])
+    journal_push(mut out, 7, [("cache\nhttps://a.test 1\nx", "three"), ("db\nhttps://a.test d\ns", ""), ("file\nhttps://a.test\nf", "d"), ("file\nhttps://a.test\nf\ng", "f1:")])
+    journal_push(mut out, 9, [("file\nhttps://a.test\nf", ""), ("local\na", "=1"), ("local\na\nb", "=2"), ("local\na", "")])
+    let j = read_journal(out.view_of())
+    assert j.number == 9 && j.good == out.len()
+    assert j.items.keys() == ["cache\nhttps://a.test 1", "cache\nhttps://a.test 1\nx", "cache\nhttps://a.test 1\ny", "local\na\nb"]
+    assert text_at(out, j, "cache\nhttps://a.test 1\nx") == "three"
+    assert j.rows.len() == 2 && text_at(out, j, "db\nhttps://a.test d\nt\n01") == "other"
+    let small = j.rewrite(out.view_of())
+    let again = read_journal(small.view_of())
+    assert small.len() < out.len() && again.good == small.len() && again.number == 9
+    assert again.items.keys() == j.items.keys() && again.rows.len() == 2
+    assert text_at(small, again, "local\na\nb") == "=2"
+}
+
+test "a change that isn't whole ends a journal" {
+    let out = std.bytes.Bytes.new()
+    journal_push(mut out, 1, [("local\na", "=1")])
+    let good = out.len()
+    journal_push(mut out, 2, [("local\na", "=2"), ("local\nb", "=3")])
+    for cut in good..out.len() {
+        let j = read_journal(out.view_range(0, cut))
+        assert j.good == good && j.number == 1 && j.items.len() == 1
+    }
+    let raw = std.bytes.Bytes.into_vec(move out)
+    raw[good + 20] = raw[good + 20] ^ 1
+    assert read_journal(raw).good == good
+}

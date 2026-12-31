@@ -7,6 +7,7 @@ The website's landing page is built from the two lists below, so keep each item 
 - **JavaScript.** Modern syntax with modules, promises, async functions and generators.
 - **Pages.** HTML, CSS with flexbox, grid, tables, 3D transforms and vertical text, web fonts, images and SVG.
 - **Output.** PNG and JPEG screenshots, Markdown, HTML, text, links, metadata, tables, PDF and structured extraction.
+- **Audio and video.** Files, streams from scripts (hls.js, dash.js, Shaka), Web Audio, calls, recordings and WebCodecs, with H.264, VP8, VP9, AV1, AAC, MP3, Opus, Vorbis and FLAC. Nothing comes out of a speaker.
 - **Actions.** Click, type, press, hover, select, scroll, wait and run scripts before reading a page.
 - **Network.** HTTP and HTTPS, cookies, compression, and HTTP, HTTPS and SOCKS5 proxies.
 - **Playwright and Puppeteer.** Common scripts run unmodified over the Chrome DevTools Protocol, with isolated script worlds, workers, popups and downloads.
@@ -24,7 +25,7 @@ The website's landing page is built from the two lists below, so keep each item 
 - **All of WebDriver.** Some of the standard's own tests that Chrome passes still fail here.
 - **Live service tests.** Hosted model providers and paid search APIs were tested with local responses only.
 - **All of DevTools.** Traces contain fewer events than Chrome’s, and JavaScript coverage works by function, not by block.
-- **MediaSource and WebCodecs.** Players that feed the video element themselves, as most streaming sites do, find neither. Files play: see Details.
+- **All of media.** Encrypted media, subtitles, picture-in-picture, HLS without a script, HEVC and `ImageDecoder` aren't there. Calls and recordings use VP8 and Opus only.
 - **Stealth.** Pages that block automated browsers will block this one.
 - **An audit.** Blood is pre-alpha and its TLS code hasn't been audited, so don't rely on it for secrets.
 - **Long WebGL draws.** What a page draws waits until something looks at it (a paint, `readPixels`, a query) and is then drawn together by compiled shaders on up to four threads (`pkg/webgl/c`). It may take as long as it needs, as in Chromium: the page waits. Only where the script that draws has a time limit (`evaluate` on the command line, for example) does a draw end with it, and then reports `OUT_OF_MEMORY` and one console warning per context, because its framebuffer may contain partial geometry. On the command line and on x64 processors without AVX2, shaders are interpreted, which takes many times longer.
@@ -32,4 +33,4 @@ The website's landing page is built from the two lists below, so keep each item 
 
 ## Details
 
-- **Audio and video.** Pages that a client such as Playwright drives fetch, decode and play H.264, VP8, VP9 and AV1 video and MP3, AAC, Opus, Vorbis, FLAC and WAV sound, also through Web Audio, `drawImage` and `texImage2D`. Nothing reaches a speaker. On the command line media is not loaded: the element stays without data and `play()` is rejected.
+- **Audio and video.** Media is loaded and played only while a client is connected, by Playwright, Puppeteer or WebDriver for example. For a single screenshot from the command line a page shows its player and its cover, and `play()` waits.

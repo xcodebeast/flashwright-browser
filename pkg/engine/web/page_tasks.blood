@@ -157,6 +157,7 @@ pub fn Host.cancel_callback(mut h: Host, kind: Callback, handle: u32) {
 
 /// Forget the page's documents and their heaps: a navigation has its response.
 pub fn reset_page(mut p: Page) {
+    dismiss_hands(mut p)
     while move (try p.runtimes.pop_linear()) is .Ok(rt) { rt.close() }
     p.host.bindings = Bindings {}
     p.host.dom = DomState {}
@@ -167,12 +168,14 @@ pub fn reset_page(mut p: Page) {
 priv fn enter_heap(mut p: Page, ix: u32) {
     p.runtimes[ix].sync_hook = p.sync_hook
     lend_host(mut p.runtimes[ix].host, mut p.host)
-    switch_syntax(mut p.runtimes[ix],ix)
+    // What heaps share only this thread may touch.
+    if p.runtimes[ix].host.desk.is_empty_linear() { switch_syntax(mut p.runtimes[ix],ix) }
 }
 
 priv fn leave_heap(mut p: Page, ix: u32) {
-    switch_syntax(mut p.runtimes[ix],ix)
-    if p.runtimes.len_linear() > 1 {
+    let alone = !p.runtimes[ix].host.desk.is_empty_linear()
+    if !alone { switch_syntax(mut p.runtimes[ix],ix) }
+    if !alone && p.runtimes.len_linear() > 1 {
         let heap = p.runtimes[ix].serial
         park_new_syntax(mut p.runtimes[ix].host.html_api.bridge.syntax,ix,heap,mut p.runtimes[ix].units)
     }
@@ -222,6 +225,10 @@ priv fn dispatch(mut p: Page, move task: Task) -> bool {
         p.host.clock.add("realm", (now() - creating) / 1000)
     }
     let ix = p.host.view.scripts.realm
+    let hand = hand_for(mut p, ix)
+    let task = if hand == NO_SLOT { move task } else {
+        match move keep_for_later(mut p, hand, move task) { .Some(t) => move t, .None => return true }
+    }
     let doc = p.host.at
     let before: (u64, u64) = if p.host.o.timings { render_times(p.host.clock) } else { (0, 0) }
     let start = now()
@@ -236,10 +243,13 @@ priv fn dispatch(mut p: Page, move task: Task) -> bool {
     let source = if p.host.o.timings { task_source(task) } else { "" }
     if p.host.o.trace_turns { mark_task(mut p.host, task) }
     p.host.task = move task
-    enter_heap(mut p, ix)
-    if p.runtimes[ix].host.tools.zone is .Some(zone) { p.runtimes[ix].date_zone = zone.clone() }
-    let success = execute_with_frames(mut p, ix, fresh)
-    leave_heap(mut p, ix)
+    let success = if hand != NO_SLOT { hand_task(mut p, hand, fresh) } else {
+        enter_heap(mut p, ix)
+        if p.runtimes[ix].host.tools.zone is .Some(zone) { p.runtimes[ix].date_zone = zone.clone() }
+        let done = execute_with_frames(mut p, ix, fresh)
+        leave_heap(mut p, ix)
+        done
+    }
     p.host.scheduler.turn = prior
     p.host.enter(doc)
     p.host.task = .None
