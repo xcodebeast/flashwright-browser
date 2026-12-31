@@ -657,7 +657,6 @@ static void add_draw(Session *s, const Draw *d) {
 
 /* -- what native.blood calls ------------------------------------------------------------------------------ */
 
-/* 0 without memory. */
 static uint64_t open_session(uint32_t threads) {
     static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, sample_tables);
     Session *s = aligned_new(64, sizeof *s); if (!s) return 0;
@@ -666,8 +665,6 @@ static uint64_t open_session(uint32_t threads) {
     for (int k = 0; k < s->nthreads; k++) { Thread *t = &s->threads[k]; t->batch = &s->batch; t->seen.key = calloc(SEEN, 4); t->seen.slot = calloc(SEEN, 4); t->seen.epoch = calloc(SEEN, 4); if (!t->seen.key || !t->seen.slot || !t->seen.epoch) abort(); }
     return (uint64_t)(uintptr_t)s;
 }
-/* 0 without memory, or on a processor this code isn't for. */
-uint64_t fwgl_open(uint32_t threads) { return fits() ? open_session(threads) : 0; }
 static void surfaces_free(Session *s) { for (uint32_t i = 0; i < s->ntextures; i++) free(s->textures[i].levels); s->ntextures = s->nbuffers = s->nplain = 0; }
 void fwgl_close(uint64_t session) {
     Session *s = (Session *)(uintptr_t)session; if (!s) return;
@@ -746,3 +743,6 @@ uint32_t fwgl_capture(uint64_t session, const uint32_t *w, uint64_t n, uint32_t 
     return batch_end(s);
 }
 #include "end.h"
+/* 0 without memory, or on a processor this code isn't for. After `end.h`, for every processor: with AVX2 the compiler puts an instruction
+ * of it before the return, also where `fits` said no. */
+uint64_t fwgl_open(uint32_t threads) { return fits() ? open_session(threads) : 0; }
