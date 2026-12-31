@@ -12,11 +12,18 @@ fn C.loop_best(mut p: C, mark: u64) fails { Bad } {
     let start = p.s.code.len()
     let prev = p.mask
     let counted = p.t[from] == "for"
+    p.loops += 1
+    defer { p.loops -= 1 }
+    p.unsure = false
     p.looped(mark)?
+    let needed = p.unsure
     let size = p.s.code.len()-start
     // One inside a `switch` would only leave that.
-    for j in from..p.i { if p.t[j] == "continue" { counted = false } }
-    if !counted || p.live != 1 || size > MOST_UNROLLED || p.steps < 4000000 || p.s.seed.len() > 16384 { return }
+    for j in from..p.i { if p.t[j] == "continue" && !needed { counted = false } }
+    if !counted || p.live != 1 || !needed && (size > MOST_UNROLLED || p.steps < 4000000 || p.s.seed.len() > 32768) {
+        if needed && p.loops == 1 { fail Bad { why:"array index for samplers must be constant integral expressions",at:"[" } }
+        return
+    }
     let kept: Vec<Ins> = []
     for k in start..p.s.code.len() { kept.push(p.s.code[k]) }
     p.s.code.truncate(start)
@@ -30,7 +37,10 @@ fn C.loop_best(mut p: C, mark: u64) fails { Bad } {
     p.loop_mask = 0
     p.body_mask = 0
     p.in_switch = false
-    let done = p.unroll(size) catch { Bad { .. } => false }
+    p.unsure = false
+    let done = p.unroll(size,needed) catch { Bad { .. } => false }
+    if !done { p.unsure = needed }
+    if p.unsure && p.loops == 1 { fail Bad { why:"array index for samplers must be constant integral expressions",at:"[" } }
     p.locals.truncate(mark)
     p.indexed.truncate(indexed)
     p.i = end
@@ -49,13 +59,14 @@ fn C.loop_best(mut p: C, mark: u64) fails { Bad } {
         for x in kept { p.s.code.push(x) }
     }
 }
-fn C.unroll(mut p: C, size: u64) -> bool fails { Bad } {
+/// `needed`: the counter has to be a constant, whatever the loop does and however long it is.
+fn C.unroll(mut p: C, size: u64, needed: bool) -> bool fails { Bad } {
     let mark = p.locals.len()
     let prev = p.mask
     p.need("(")?
-    let _ = p.qual()
+    let q = p.qual()
     if !(p.peek() is "int" | "uint" | "float") { return false }
-    let ty = p.type()?
+    let ty = p.type(q)?
     let name = p.name()?
     if !p.eat("=") { return false }
     let v = p.assignment()?
@@ -77,15 +88,21 @@ fn C.unroll(mut p: C, size: u64) -> bool fails { Bad } {
         if p.peek() != ";" || !p.known[go] { return false }
         if p.s.seed[go] == 0.0 { break }
         values.push(v)
-        if values.len() > MOST_PASSES || values.len()*size > MOST_UNROLLED { return false }
+        if values.len() > 1024 || !needed && (values.len() > MOST_PASSES || values.len()*size > MOST_UNROLLED) { return false }
         p.i = step
         if move p.stepped(name,v)? is .Some(next) { v = next } else { return false }
     }
     if values.is_empty() { return false }
+    let active = if needed { p.fresh(.Mov,prev)? } else { 0 }
     for x in values {
         p.locals[mark].v = x
         p.i = body
         p.mask = prev
+        if needed {
+            p.loop_mask = active
+            p.body_mask = p.fresh(.Mov,active)?
+            p.mask = p.body_mask
+        }
         p.block_of()?
     }
     true

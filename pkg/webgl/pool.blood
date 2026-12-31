@@ -13,21 +13,26 @@ pub linear struct Pool {
     pub native: bool = false
     /// Holds something once the page has asked for its thread.
     asked: std.sync.Channel<bool>
+    /// Flashwright: a second thread for loops of scripts, beside the one that draws.
+    pub loops: loops.Pool
 }
 /// Flashwright: the other end of a `Pool`, for `serve_beside`.
 pub linear struct Server {
     jobs: std.sync.Channel<Job>
     back: std.sync.Sink<Context>
+    loops: loops.Server
 }
 /// Flashwright: nobody serves it yet. The page asks for a thread when it first draws (`Pool.asks`).
 pub fn native_pool() -> (Pool,Server) {
     let jobs: std.sync.Channel<Job> = std.sync.Channel.new(1)
     let replies: std.sync.Channel<Context> = std.sync.Channel.new(1)
     let back = replies.sink()
-    (Pool { send:jobs.sink(),replies:move replies,native:true,asked:std.sync.Channel.new(1) },Server { jobs:move jobs,back:move back })
+    let (more,server) = loops.pool()
+    (Pool { send:jobs.sink(),replies:move replies,native:true,asked:std.sync.Channel.new(1),loops:move more },Server { jobs:move jobs,back:move back,loops:move server })
 }
 pub fn Server.close(move s: Server) {
-    let Server { jobs,back } = move s
+    let Server { jobs,back,loops } = move s
+    loops.close()
     jobs.close()
     jobs.release()
     back.release()
@@ -36,7 +41,8 @@ pub fn Server.close(move s: Server) {
 pub fn Pool.asks(p: Pool) -> bool { p.native && p.asked.try_send(true) is .Ok(_) }
 
 pub fn Pool.close(move pool: Pool) {
-    let Pool { send,replies,asked,.. } = move pool
+    let Pool { send,replies,asked,loops,.. } = move pool
+    loops.close()
     asked.release()
     send.release()
     replies.release()
@@ -48,7 +54,10 @@ pub fn with_pool<R>(body: (move Pool) -> R) -> R needs { std.tasks.Tasks } {
     let back = replies.sink()
     let result = scope {
         let worker = fork { serve(jobs,back) }
-        let r = body(Pool { send:jobs.sink(),replies:move replies,asked:std.sync.Channel.new(1) })
+        // Nobody serves these loops.
+        let (more,server) = loops.pool()
+        server.close()
+        let r = body(Pool { send:jobs.sink(),replies:move replies,asked:std.sync.Channel.new(1),loops:move more })
         jobs.close()
         std.tasks.Task.join_ok(move worker)
         r

@@ -1,0 +1,56 @@
+namespace raster
+
+/// Every sample on its own, as `image_row` takes them.
+priv fn placed_ref(mut out: Bitmap, img: Bitmap, src: base.Rect, dst: base.Rect, near: bool) {
+    let (kx, ky) = (src.w / dst.w, src.h / dst.h)
+    let t = Texture { x0: src.x.to_i32(), y0: src.y.to_i32(), x1: src.right().to_i32(), y1: src.bottom().to_i32(), q: if near { .Nearest } else { .Linear } }
+    for y in dst.y.to_u32()..dst.bottom().to_u32() {
+        for x in dst.x.to_u32()..dst.right().to_u32() {
+            let u = src.x + (x.to_f32() + 0.5 - dst.x) * kx
+            let v = src.y + (y.to_f32() + 0.5 - dst.y) * ky
+            let c = if near { fetch(img, t, nearest(u), nearest(v)) } else { bilinear(img, t, u - 0.5, v - 0.5) }
+            std.bytes.store_u32_le_slice(mut out.px, (y.to_u64() * out.w.to_u64() + x.to_u64()) * 4, c)
+        }
+    }
+}
+
+test "images moved and scaled come out as their samples say, one by one" {
+    let img = Bitmap.new(37, 29)
+    fill_img_noise(mut img, 77)
+    for i in 0..img.px.len() / 4 { img.px[i * 4 + 3] = 255 }
+    let whole = base.Rect { x: 0.0, y: 0.0, w: 37.0, h: 29.0 }
+    let part = base.Rect { x: 5.0, y: 3.0, w: 16.0, h: 8.0 }
+    // Sizes whose steps are exact, so that where a run starts makes no difference.
+    let cases = [(whole, base.Rect { x: 3.0, y: 2.0, w: 37.0, h: 29.0 }), (part, base.Rect { x: 4.0, y: 5.0, w: 32.0, h: 32.0 }), (part, base.Rect { x: 9.0, y: 1.0, w: 8.0, h: 4.0 }), (part, base.Rect { x: 1.0, y: 1.0, w: 64.0, h: 8.0 }), (part, base.Rect { x: 7.0, y: 7.0, w: 4.0, h: 32.0 })]
+    for near in [true, false] {
+        for c in cases {
+            let got = Canvas.new(72, 48)
+            got.image(img, c.0, c.1, if near { .Nearest } else { .Linear }, 1.0, .SrcOver)
+            let want = Bitmap.new(72, 48)
+            placed_ref(mut want, img, c.0, c.1, near)
+            assert got.finish().px == want.px
+        }
+    }
+}
+
+priv fn paled(mut b: Bitmap) {
+    for i in 0..b.px.len() / 4 { for k in 0u64..3 { b.px[i * 4 + k] = mul255(b.px[i * 4 + k].to_u32(), b.px[i * 4 + 3].to_u32()).to_u8() } }
+}
+
+test "blends in whole numbers stay within a step of the exact ones" {
+    let modes = [Blend.SrcIn, .SrcOut, .SrcAtop, .DstOver, .DstIn, .DstOut, .DstAtop, .Xor, .Copy, .Lighter, .Multiply, .Screen, .Overlay, .HardLight, .Darken, .Lighten, .Difference, .Exclusion]
+    let (s, d) = (Bitmap.new(61, 8), Bitmap.new(61, 8))
+    fill_img_noise(mut s, 5)
+    fill_img_noise(mut d, 9)
+    paled(mut s)
+    paled(mut d)
+    let none: [u8; 1] = [0]
+    for m in modes {
+        for k in [255u32, 90] {
+            let (whole, exact) = (d.px.clone(), d.px.clone())
+            assert blend_whole(mut whole, s.px, none[0..0], k, m)
+            float_rows(m, mut exact, s.px, none[0..0], k)
+            for i in 0..whole.len() { assert (whole[i].to_i32() - exact[i].to_i32()).abs() <= 2 }
+        }
+    }
+}

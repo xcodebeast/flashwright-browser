@@ -44,20 +44,27 @@ priv fn f32_u32(v: simd<f32, 8>) -> simd<u32, 8> {
 /// Bytes 0..255 in 32-bit lanes to floats of the same value.
 @inline(always)
 priv fn byte_f32(v: simd<u32, 8>) -> simd<f32, 8> {
-    u32_f32(v | std.simd.u32x8.splat(0x4B00_0000)) - std.simd.f32x8.splat(8388608.0)
+    let t: [u8; 32] = [0; 32]
+    std.simd.u32x8.store(v | std.simd.u32x8.splat(0x4B00_0000), mut t, 0)
+    std.simd.f32x8.load(t, 0) - std.simd.f32x8.splat(8388608.0)
 }
 
 /// Floats in 0..255 to the nearest integer, in 32-bit lanes.
 @inline(always)
 priv fn f32_byte(v: simd<f32, 8>) -> simd<u32, 8> {
-    f32_u32(v + std.simd.f32x8.splat(8388608.0)) & std.simd.u32x8.splat(0xFF)
+    // Flashwright: not by `f32_u32`. In calls this deep the compiler stops putting functions into their callers.
+    let t: [u8; 32] = [0; 32]
+    std.simd.f32x8.store(v + std.simd.f32x8.splat(8388608.0), mut t, 0)
+    std.simd.u32x8.load(t, 0) & std.simd.u32x8.splat(0xFF)
 }
 
 /// Eight coverage bytes at `cov[at..]`, each copied into both 16-bit halves of its pixel.
 @inline(always)
 priv fn cov_u16(cov: [u8], at: u64) -> simd<u16, 16> {
-    let lo = std.bytes.load_u32_le(cov, at)
-    let hi = std.bytes.load_u32_le(cov, at + 4)
+    spread_u16(std.bytes.load_u32_le(cov, at), std.bytes.load_u32_le(cov, at + 4))
+}
+@inline(always)
+priv fn spread_u16(lo: u32, hi: u32) -> simd<u16, 16> {
     let v = std.simd.u32x8.from_array([lo, lo, lo, lo, hi, hi, hi, hi])
     let t: [u8; 32] = [0; 32]
     std.simd.u32x8.store(v, mut t, 0)
@@ -329,6 +336,21 @@ priv fn splat8(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
 /// Blends pixels `s` onto `d` with any mode. `cov` holds one byte per pixel, or is empty for
 /// `k` everywhere. Uncovered pixels keep their colour.
 fn blend_row(mut d: [u8], s: [u8], cov: [u8], k: u32, mode: Blend) {
+    // Flashwright: most modes in whole numbers, and a loop of its own for each of the others.
+    if blend_whole(mut d, s, cov, k, mode) { return }
+    match mode {
+        .ColorDodge => float_rows(.ColorDodge, mut d, s, cov, k)
+        .ColorBurn => float_rows(.ColorBurn, mut d, s, cov, k)
+        .SoftLight => float_rows(.SoftLight, mut d, s, cov, k)
+        .Hue => float_rows(.Hue, mut d, s, cov, k)
+        .Saturation => float_rows(.Saturation, mut d, s, cov, k)
+        .Color => float_rows(.Color, mut d, s, cov, k)
+        _ => float_rows(.Luminosity, mut d, s, cov, k)
+    }
+}
+
+@inline(always)
+priv fn float_rows(mode: Blend, mut d: [u8], s: [u8], cov: [u8], k: u32) {
     let n = d.len() / 4
     let i: u64 = 0
     while i + 8 <= n {
@@ -371,6 +393,7 @@ priv fn mix8(s: Px8, d: Px8, fs: simd<f32, 8>, fd: simd<f32, 8>) -> Px8 {
     Px8 { r: s.r * fs + d.r * fd, g: s.g * fs + d.g * fd, b: s.b * fs + d.b * fd, a: s.a * fs + d.a * fd }
 }
 
+@inline(always)
 priv fn blend8(mode: Blend, s: Px8, d: Px8) -> Px8 {
     let one = splat8(1.0)
     let zero = splat8(0.0)
@@ -402,7 +425,7 @@ priv fn blend8(mode: Blend, s: Px8, d: Px8) -> Px8 {
 }
 
 /// The separable blend modes on premultiplied channels, as in Skia's raster pipeline.
-@inline
+@inline(always)
 priv fn chan(mode: Blend, s: simd<f32, 8>, d: simd<f32, 8>, sa: simd<f32, 8>, da: simd<f32, 8>) -> simd<f32, 8> {
     let one = splat8(1.0)
     let two = splat8(2.0)
@@ -443,7 +466,7 @@ priv fn chan(mode: Blend, s: simd<f32, 8>, d: simd<f32, 8>, sa: simd<f32, 8>, da
     }
 }
 
-@inline
+@inline(always)
 priv fn vsqrt(v: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.sqrt(v) }
 
 @inline(always)
@@ -487,6 +510,7 @@ priv fn clip1(c: simd<f32, 8>, l: simd<f32, 8>, lo: simd<f32, 8>, hi: simd<f32, 
 @inline(always)
 priv fn scale8(p: Px8, k: simd<f32, 8>) -> Px8 { Px8 { r: p.r * k, g: p.g * k, b: p.b * k, a: p.a * k } }
 
+@inline(always)
 priv fn blend_hsl(mode: Blend, s: Px8, d: Px8) -> Px8 {
     let one = splat8(1.0)
     let a = s.a * d.a
@@ -531,12 +555,49 @@ priv fn glyph_row(mut dst:[u8], cov:[u8], px:u32) {
     while i < cov.len() {
         let k = cov[i].to_u32()
         if k != 0 {
-            for j in 0..4 {
-                let x = i*4+j
-                let mix = dst[x].to_u32()*(255-k) + ((px >> (8*j).to_u32()) & 255)*k + 128
-                dst[x] = ((mix + (mix >> 8)) >> 8).to_u8()
-            }
+            let (p, pair) = (std.bytes.load_u32_le(dst, i*4), 0x00ff_00ffu32)
+            let a = (p & pair)*(255-k) + (px & pair)*k + 0x0080_0080
+            let b = ((p >> 8) & pair)*(255-k) + ((px >> 8) & pair)*k + 0x0080_0080
+            a = ((a + ((a >> 8) & pair)) >> 8) & pair
+            b = (b + ((b >> 8) & pair)) & 0xff00_ff00
+            std.bytes.store_u32_le_slice(mut dst, i*4, a | b)
         }
         i += 1
     }
+}
+
+/// Flashwright: `glyph_row` for `rows` rows of a letter in an opaque colour, always eight pixels at once: those beside it are
+/// covered by nothing and come out as they were. `first` is the byte where it starts in the picture, whose rows take `pitch`.
+/// The coverage starts at `from`, `w` to a row, and `n` of them show. False when eight pixels don't fit at the end.
+@overflow(wrap)
+fn glyph_rows(mut dst: [u8], first: u64, pitch: u64, cov: [u8], from: u64, w: u64, n: u64, rows: u64, px: u32) -> bool {
+    if px >> 24 != 255 || rows == 0 || first + (rows - 1) * pitch + (n + 7) / 8 * 32 > dst.len() { return false }
+    let ink = u32_u16(std.simd.u32x8.splat(px))
+    let byte = std.simd.u16x16.splat(255)
+    let half = std.simd.u16x16.splat(128)
+    let (ink_rb, ink_ga) = (ink & byte, ink >> 8)
+    for y in 0..rows {
+        let (at, to) = (from + y * w, first + y * pitch)
+        let i: u64 = 0
+        while i < n {
+            let some = n - i
+            let v: u64 = 0
+            if at + i + 8 <= cov.len() {
+                v = std.bytes.load_u64_le(cov, at + i)
+                if some < 8 { v = v & ((1 << (some * 8)) - 1) }
+            } else { for j in 0..some { v = v | (cov[at + i + j].to_u64() << (j * 8)) } }
+            if v != 0 {
+                let d = std.simd.u16x16.load(dst, to + i * 4)
+                let k = spread_u16((v & 0xffff_ffff).to_u32(), (v >> 32).to_u32())
+                let inv = byte - k
+                let a = (d & byte) * inv + ink_rb * k + half
+                let g = (d >> 8) * inv + ink_ga * k + half
+                let rb = (a + (a >> 8)) >> 8
+                let ga = (g + (g >> 8)) & std.simd.u16x16.splat(0xff00)
+                std.simd.u16x16.store(rb | ga, mut dst, to + i * 4)
+            }
+            i += 8
+        }
+    }
+    true
 }

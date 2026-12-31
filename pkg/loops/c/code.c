@@ -1,6 +1,6 @@
-/* Flashwright: memory for compiled shaders. It's never writable and executable at once for the thread that runs it. */
+/* Flashwright: memory for compiled shaders and loops. It's never writable and executable at once for the thread that runs it. */
 #include <string.h>
-#include "system.h"
+#include "code.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -15,6 +15,7 @@ uint8_t *code_new(const uint8_t *from, size_t n, size_t *size) {
 void code_free(uint8_t *p, size_t size) { (void)size; if (p) VirtualFree(p, 0, MEM_RELEASE); }
 #else
 #include <sys/mman.h>
+#include <unistd.h>
 #ifdef __APPLE__
 #include <libkern/OSCacheControl.h>
 #include <pthread.h>

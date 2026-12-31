@@ -1,0 +1,263 @@
+/// Flashwright: the menu behind the ⋮ button of the controls: what it offers, and what its rows do. The page hears nothing
+/// of the pointer or the keys while they're in it, as in Chromium. pkg/paint/media_menu.blood draws it.
+namespace web
+
+/// The open one. It's above everything in its page, and there's never a second.
+pub struct MediaMenu {
+    priv node: base.NodeId = base.NO_NODE
+    priv doc: u32 = 0
+    priv since: u64 = 0
+    priv look: paint.PlayerMenu = paint.PlayerMenu { rows: [] }
+}
+
+/// Whether `controlslist` leaves something out.
+priv fn controls_without(h: Host, n: base.NodeId, what: str) -> bool { has_word(ha(h.doc, n, "controlslist"), what) }
+priv fn media_saves(h: Host, n: base.NodeId) -> bool {
+    let .Some(i) = media_known(h, n) else { return false }
+    let m: view HtmlMedia = h.html_api.media[i]
+    m.network != EMPTY && m.network != NO_SOURCE && m.mse.is_none() && m.live.is_none() && !m.duration.is_infinite() &&
+        !m.url.is_empty() && !m.url.starts_with("blob:") && !m.url.starts_with("file:") && !controls_without(h, n, "nodownload")
+}
+priv fn media_captioned(h: Host, n: base.NodeId) -> bool {
+    if !h.html_api.texts.on { return false }
+    for f in h.html_api.texts.files {
+        if f.media == n && f.ready != TRACK_FAILED && !(lower(ha(h.doc, f.node, "kind")) is "descriptions" | "chapters" | "metadata") { return true }
+    }
+    false
+}
+priv fn menu_has_rows(h: Host, n: base.NodeId) -> bool {
+    !controls_without(h, n, "noplaybackrate") || media_saves(h, n) || pip_offered(h, n) || h.doc.is_element(n, base.atom.VIDEO) && media_captioned(h, n)
+}
+
+priv fn menu_open(h: Host, n: base.NodeId) -> bool { h.html_api.menu is .Some(m) && m.node == n && m.doc == h.at }
+
+/// Bring it to where its button is now: `None` when it isn't there, or its button has gone.
+priv fn menu_area(mut h: Host) -> Option<base.Rect> {
+    let (n, doc) = if h.html_api.menu is .Some(m) { (m.node, m.doc) } else { return .None }
+    if doc != h.at { return .None }
+    let corner: Option<base.Point> = if connected(h.doc, n) { menu_corner(mut h, n) } else { .None }
+    let was = std.mem.take(mut h.html_api.menu)
+    let .Some(m) = move was else { return .None }
+    let c = corner ?? return .None
+    let tall = m.look.tall()
+    let area = base.Rect { x: c.x - paint.MENU_WIDTH, y: c.y - tall, w: paint.MENU_WIDTH, h: tall }
+    m.look.area = area
+    m.look.age = (h.page_now().saturating_sub(m.since).to_f64() / 1.0e9).to_f32()
+    h.html_api.menu = .Some(move m)
+    .Some(area)
+}
+/// Its lower right corner in the viewport, which is inside the button's.
+priv fn menu_corner(mut h: Host, n: base.NodeId) -> Option<base.Point> {
+    if !shows_controls(h, n) { return .None }
+    let (places, _) = player_layout(mut h, n)?
+    let r = places.of(.More)?
+    let b = fresh_box(mut h, n)
+    if b == layout.NONE { return .None }
+    let box: view layout.LBox = h.view.tree.boxes[b]
+    let x = box.border.l + box.padding.l + r.right() - 4.0
+    let y = box.border.t + box.padding.t + r.bottom() - 4.0
+    .Some(box_matrix(h, b, layout.NONE).apply(x, y))
+}
+/// The element whose menu covers a point of the viewport.
+priv fn menu_covers(mut h: Host, x: f32, y: f32) -> base.NodeId {
+    if h.html_api.menu.is_none() { return base.NO_NODE }
+    let area = menu_area(mut h) ?? return base.NO_NODE
+    if x < area.x || x >= area.right() || y < area.y || y >= area.bottom() { return base.NO_NODE }
+    if h.html_api.menu is .Some(m) { m.node } else { base.NO_NODE }
+}
+priv fn menu_spot(mut h: Host, n: base.NodeId) -> Option<paint.PlayerPart> {
+    let p = h.events.input.point
+    if !menu_open(h, n) || menu_covers(mut h, p.x, p.y) != n { return .None }
+    if h.html_api.menu is .Some(m) { .Some(.Row((m.look.at(p.x, p.y) ?? 0).to_u8())) } else { .None }
+}
+/// For a screenshot.
+priv fn menu_picture(mut h: Host) {
+    let area = menu_area(mut h) ?? return
+    let was = std.mem.take(mut h.html_api.menu)
+    let .Some(m) = move was else { return }
+    h.fonts_ready()
+    for _ in 0..4 {
+        paint.menu_fonts(mut h.db, m.look)
+        if !h.load_missing_fonts() { break }
+    }
+    let look = m.look.clone()
+    look.area = area.offset(h.view.scroll.x, h.view.scroll.y)
+    h.pictures.menu = .Some(move look)
+    h.html_api.menu = .Some(move m)
+}
+
+// ---- What is in it
+
+priv fn menu_show(mut rt: js.Runtime, n: base.NodeId, move rows: Vec<paint.MenuRow>, focus: u64) {
+    let video = rt.host.doc.is_element(n, base.atom.VIDEO)
+    let look = paint.PlayerMenu { rows: move rows, video }
+    look.go(focus, true)
+    let since = rt.host.page_now()
+    let doc = rt.host.at
+    rt.host.html_api.menu = .Some(MediaMenu { node: n, doc, since, look: move look })
+}
+priv fn menu_first(mut rt: js.Runtime, n: base.NodeId) {
+    let p = player_of(rt.host, n)
+    let .Some((places, _)) = player_layout(mut rt.host, n) else { return }
+    let rows: Vec<paint.MenuRow> = []
+    if places.of(.Play).is_none() { rows.push(paint.MenuRow { act: .Play, text: if p.paused { "Play" } else { "Pause" } }) }
+    if p.video && p.enlarges && places.of(.Full).is_none() { rows.push(paint.MenuRow { act: .Full, text: if p.full { "Exit fullscreen" } else { "Fullscreen" } }) }
+    if media_saves(rt.host, n) { rows.push(paint.MenuRow { act: .Download, text: "Download" }) }
+    if p.sound && places.of(.Mute).is_none() { rows.push(paint.MenuRow { act: .Mute, text: if p.muted { "Unmute" } else { "Mute" } }) }
+    if p.video {
+        let tracks = caption_tracks(mut rt, n)
+        if !tracks.is_empty() {
+            let shown: str = "Off"
+            for t in tracks { if rt.host.slots.text_track.at[t].mode is .Showing { shown = track_name(mut rt, n, t); break } }
+            rows.push(paint.MenuRow { act: .Captions, text: "Captions", note: move shown })
+        }
+    }
+    if !controls_without(rt.host, n, "noplaybackrate") { rows.push(paint.MenuRow { act: .Speeds, text: "Playback speed" }) }
+    if pip_offered(rt.host, n) { rows.push(paint.MenuRow { act: .Window, text: if pip_element(rt.host) == n { "Exit picture-in-picture" } else { "Picture in picture" } }) }
+    if rows.is_empty() { return }
+    menu_show(mut rt, n, move rows, 0)
+}
+priv fn menu_speeds(mut rt: js.Runtime, n: base.NodeId) {
+    let rate = HTMLMediaElement_playback_rate(mut rt, n)
+    let rows: Vec<paint.MenuRow> = [paint.MenuRow { act: .Back, text: "Options" }]
+    let focus: u64 = 0
+    for k in 0u8..8 {
+        let x = (k.to_f64() + 1.0) / 4.0
+        if x == rate { focus = rows.len() }
+        rows.push(paint.MenuRow { act: .Speed(k), text: if k == 3 { "Normal" } else { "$x" }, checked: x == rate })
+    }
+    menu_show(mut rt, n, move rows, focus)
+}
+priv fn menu_captions(mut rt: js.Runtime, n: base.NodeId) {
+    let rows: Vec<paint.MenuRow> = [paint.MenuRow { act: .Back, text: "Options" }, paint.MenuRow { act: .Settings, text: "Caption settings" }]
+    let tracks = caption_tracks(mut rt, n)
+    let none = true
+    for t in tracks { if rt.host.slots.text_track.at[t].mode is .Showing { none = false } }
+    rows.push(paint.MenuRow { act: .Off, text: "Off", checked: none })
+    for t in tracks {
+        let checked = rt.host.slots.text_track.at[t].mode is .Showing
+        let kind: paint.MenuKind = if !TextTrack_label(rt, Handle { ix: t }).is_empty() { .Named } else if rt.host.slots.text_track.at[t].kind is .Captions { .Spoken } else { .Subtitles }
+        rows.push(paint.MenuRow { act: .Track(t), text: track_name(mut rt, n, t), checked, kind })
+    }
+    menu_show(mut rt, n, move rows, 0)
+}
+/// The tracks that can be drawn.
+priv fn caption_tracks(mut rt: js.Runtime, n: base.NodeId) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for t in text_tracks_of(mut rt, n) { if track_draws(mut rt, t) { out.push(t) } }
+    out
+}
+priv fn track_name(mut rt: js.Runtime, n: base.NodeId, t: u32) -> str {
+    let name = TextTrack_label(rt, Handle { ix: t })
+    if name.is_empty() { name = TextTrack_language(rt, Handle { ix: t }) }
+    if !name.is_empty() { return name }
+    let at = text_tracks_of(mut rt, n).find_index({ x => x == t }) ?? 0
+    "Track ${at + 1}"
+}
+
+// ---- What a person does in it
+
+/// It goes, and the element's focus with it unless that has gone elsewhere or stays by Escape.
+priv fn menu_close(mut rt: js.Runtime, n: base.NodeId, blur: bool) {
+    rt.host.html_api.menu = .None
+    menu_hover(mut rt.host, n)
+    if blur && input_focused(rt.host) == n { input_focus(mut rt, base.NO_NODE) }
+}
+/// The pointer is over something else now, though it didn't move.
+priv fn menu_hover(mut h: Host, n: base.NodeId) {
+    let .Some(i) = media_known(h, n) else { return }
+    if !(h.html_api.media[i].bar.hover is .Row(_)) { return }
+    let part = player_spot(mut h, n)
+    h.html_api.media[i].bar.hover = part
+}
+/// The pointer moved over a row.
+priv fn menu_point(mut h: Host, n: base.NodeId, row: u64) {
+    if !menu_open(h, n) { return }
+    let was = std.mem.take(mut h.html_api.menu)
+    if move was is .Some(m) {
+        if m.look.listed() { m.look.focus = row }
+        h.html_api.menu = .Some(move m)
+    }
+}
+/// A click that began and ended elsewhere.
+priv fn menu_dismiss(mut rt: js.Runtime) {
+    if rt.host.html_api.menu.is_none() || rt.host.events.input.part_down is .Row(_) | .More { return }
+    rt.host.html_api.menu = .None
+}
+priv fn menu_toggle(mut rt: js.Runtime, n: base.NodeId) { if menu_open(rt.host, n) { menu_close(mut rt, n, true) } else { menu_first(mut rt, n) } }
+
+priv fn menu_pick(mut rt: js.Runtime, n: base.NodeId, row: u64) {
+    let act: paint.MenuAct = if rt.host.html_api.menu is .Some(m) && row < m.look.rows.len() { m.look.rows[row].act } else { return }
+    match act {
+        .Speeds => { menu_speeds(mut rt, n); return }
+        .Back => { menu_first(mut rt, n); return }
+        .Captions => { menu_captions(mut rt, n); return }
+        .Play => player_press(mut rt, n, .Play)
+        .Mute => player_press(mut rt, n, .Mute)
+        .Full => player_press(mut rt, n, .Full)
+        .Download => menu_download(mut rt.host, n)
+        .Window => pip_toggle(mut rt, n)
+        // The settings are the browser's own page, which a browser without a window doesn't have.
+        .Settings => {}
+        .Off | .Track(_) => {
+            menu_heard(mut rt, n)
+            for t in caption_tracks(mut rt, n) { track_pick_mode(mut rt, t, if act == paint.MenuAct.Track(t) { .Showing } else { .Disabled }) }
+        }
+        .Speed(k) => {
+            menu_heard(mut rt, n)
+            let rate = (k.to_f64() + 1.0) / 4.0
+            HTMLMediaElement_set_default_playback_rate(mut rt, n, rate)
+            let _ = try HTMLMediaElement_set_playback_rate(mut rt, n, rate)
+        }
+    }
+    menu_close(mut rt, n, true)
+}
+priv fn track_pick_mode(mut rt: js.Runtime, t: u32, mode: TextTrackMode) {
+    if rt.host.slots.text_track.at[t].mode != mode { TextTrack_set_mode(mut rt, Handle { ix: t }, mode) }
+}
+/// The check marks are check boxes, whose `input` comes out of the controls.
+priv fn menu_heard(mut rt: js.Runtime, n: base.NodeId) {
+    let target = node_target(rt.host.doc, n)
+    let _ = fire_event(mut rt, target, "input", true, false, true)
+}
+priv fn menu_download(mut h: Host, n: base.NodeId) {
+    let .Some(i) = media_known(h, n) else { return }
+    if !h.tools.on || h.tools.downloads.len() >= 128 { return }
+    let url = h.html_api.media[i].url.clone()
+    h.tools.downloads.push((move url, "", .None))
+}
+
+/// A key while it's open. True when nobody else may have it.
+priv fn menu_key(mut rt: js.Runtime, n: base.NodeId, name: str, k: KeyStroke) -> bool {
+    if !menu_open(rt.host, n) { return false }
+    if name == "keyup" && k.key == " " || name == "keydown" && k.key == "Enter" {
+        let at: u64 = if rt.host.html_api.menu is .Some(m) { m.look.focus } else { 0 }
+        menu_pick(mut rt, n, at)
+        return true
+    }
+    if name != "keydown" { return true }
+    let step: i32 = match k.key { "ArrowDown" => 1, "ArrowUp" => -1, "Tab" => if k.shift { -1 } else { 1 }, _ => 0 }
+    if k.key == "Escape" {
+        menu_close(mut rt, n, false)
+        if input_focused(rt.host) == n { rt.host.html_api.part = .More; rt.host.html_api.part_ring = true }
+    }
+    if step == 0 { return true }
+    let was = std.mem.take(mut rt.host.html_api.menu)
+    if move was is .Some(m) {
+        let len = m.look.rows.len()
+        let to = if step > 0 { (m.look.focus + 1) % len } else { (m.look.focus + len - 1) % len }
+        m.look.go(to, false)
+        rt.host.html_api.menu = .Some(move m)
+    }
+    true
+}
+/// The wheel over it.
+priv fn menu_wheel(mut h: Host, pt: base.Point, dy: f32) -> bool {
+    if menu_covers(mut h, pt.x, pt.y).is_none() { return false }
+    let was = std.mem.take(mut h.html_api.menu)
+    if move was is .Some(m) {
+        m.look.scroll_by(dy)
+        h.html_api.menu = .Some(move m)
+    }
+    true
+}

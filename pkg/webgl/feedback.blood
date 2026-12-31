@@ -10,6 +10,8 @@ priv struct Feedback {
     mode: u32 = 0
     bindings: [Range;4] = [Range {};4]
     cursor: [u32;4] = [0;4]
+    /// Flashwright: what it began with.
+    program: u32 = 0
 }
 priv struct Stream { on: bool, words: Vec<u32> = [] }
 
@@ -45,7 +47,7 @@ priv fn feedback_call(mut g: Context, name: str, a: Args) -> Reply {
     let i = g.feedback
     if name == "transformFeedbackVaryings" || name == "getTransformFeedbackVarying" {
         if id == 0 || id >= g.programs.len() { return error(mut g,1281) }
-        if name == "getTransformFeedbackVarying" { return info(g.programs[id].outputs,a.u[1]) }
+        if name == "getTransformFeedbackVarying" { return if a.u[1] < g.programs[id].outputs.len() { info(g.programs[id].outputs,a.u[1]) } else { error(mut g,1281) } }
         if a.u[2] != 0x8c8c && a.u[2] != 0x8c8d { return error(mut g,1280) }
         if a.names.len() > 64 { return error(mut g,1281) }
         for item in a.names { if item.len() > 256 { return error(mut g,1281) } }
@@ -84,7 +86,14 @@ priv fn feedback_call(mut g: Context, name: str, a: Args) -> Reply {
     }
     if name == "beginTransformFeedback" {
         if k != 0 && k != 1 && k != 4 { return error(mut g,1280) }
-        if stream.active || g.programs[g.program].outputs.is_empty() || stream.bindings[0].buffer == 0 { return error(mut g,1282) }
+        if stream.active || g.programs[g.program].outputs.is_empty() { return error(mut g,1282) }
+        let n = if g.programs[g.program].separate { g.programs[g.program].outputs.len().to_u32() } else { 1 }
+        for j in 0u32..std.num.min(n,4) {
+            let b = stream.bindings[j].buffer
+            if b == 0 { return error(mut g,1282) }
+            for l in 0u32..4 { if l != j && stream.bindings[l].buffer == b { return error(mut g,1282) } }
+        }
+        stream.program = g.program
         stream.active = true
         stream.paused = false
         stream.mode = k
@@ -96,12 +105,49 @@ priv fn feedback_call(mut g: Context, name: str, a: Args) -> Reply {
             stream.paused = false
         } else {
             let pause = name == "pauseTransformFeedback"
-            if stream.paused == pause { return error(mut g,1282) }
+            if stream.paused == pause || !pause && stream.program != g.program { return error(mut g,1282) }
             stream.paused = pause
         }
     }
     g.streams[i] = stream
     .Void
+}
+/// Flashwright: whether the buffer takes results of the transform feedback and is bound for something else, too.
+priv fn torn(g: Context, id: u32) -> bool {
+    if id == 0 { return false }
+    let n: u32 = 0
+    for b in g.streams[g.feedback].bindings { if b.buffer == id { n += 1 } }
+    if n == 0 { return false }
+    if n > 1 || id == g.array || id == g.ubo || id == g.vaos[g.vao].index { return true }
+    for j in 0u32..4 { if g.other[j] == id { return true } }
+    for b in g.bindings { if b.buffer == id { return true } }
+    for a in g.vaos[g.vao].attrs { if a.buffer == id { return true } }
+    false
+}
+/// Whether an active transform feedback writes to the buffer.
+priv fn fed(g: Context, id: u32) -> bool {
+    let s = g.streams[g.feedback]
+    if !s.active || id == 0 { return false }
+    for b in s.bindings { if b.buffer == id { return true } }
+    false
+}
+/// The same for one that is paused and another bound in its place.
+priv fn filling(g: Context, id: u32) -> bool {
+    if id == 0 { return false }
+    for s in g.streams { if s.active { for b in s.bindings { if b.buffer == id { return true } } } }
+    false
+}
+/// Whether a transform feedback can't be deleted yet.
+pub fn Context.capturing(g: Context, id: u32) -> bool { id < g.streams.len() && g.streams[id].active }
+/// Whether a draw would read from what takes its results, or write to it some other way.
+priv fn knotted(g: Context) -> bool {
+    let s = g.streams[g.feedback]
+    let bound = s.bindings
+    if bound[0].buffer|bound[1].buffer|bound[2].buffer|bound[3].buffer == 0 { return false }
+    if s.active && !s.paused { for b in bound { if torn(g,b.buffer) { return true } } }
+    for a in g.vaos[g.vao].attrs { if a.enabled && torn(g,a.buffer) { return true } }
+    for b in g.programs[g.program].blocks { if b.binding < 24 && torn(g,g.bindings[b.binding].buffer) { return true } }
+    false
 }
 priv fn capture(mut out: Stream, p: Program, m: Machine) {
     for entry in p.outputs {
@@ -110,34 +156,41 @@ priv fn capture(mut out: Stream, p: Program, m: Machine) {
         }
     }
 }
+/// Whether the buffers have room for what so many vertices give.
+priv fn holds_results(g: Context, vertices: u64) -> bool {
+    let s = g.streams[g.feedback]
+    let p: view Program = g.programs[g.program]
+    let num: u32 = if p.separate { p.outputs.len().to_u32() } else { 1 }
+    if num > 4 { return false }
+    for i in 0u32..num {
+        let b = s.bindings[i]
+        if b.buffer == 0 || b.buffer >= g.buffers.len() { return false }
+        let n = if p.separate { p.outputs[i].n*p.outputs[i].count } else { p.out_words }
+        let len = n.to_u64()*vertices*4+s.cursor[i].to_u64()
+        if b.size != 0 && len > b.size || b.offset.to_u64()+len > g.buffers[b.buffer].data.len() { return false }
+    }
+    true
+}
 priv fn finish_feedback(mut g: Context, data: Stream, vertices: u32) -> bool {
     let s = g.streams[g.feedback]
     let total = g.programs[g.program].out_words
     if data.words.len() != vertices.to_u64()*total.to_u64() { return false }
     let separate = g.programs[g.program].separate
     let num: u32 = if separate { g.programs[g.program].outputs.len().to_u32() } else { 1 }
-    if num > 4 { return false }
-    for commit in [false,true] {
-        for i in 0u32..num {
-            let b = s.bindings[i]
-            if b.buffer == 0 || b.buffer >= g.buffers.len() { return false }
-            let n = if separate { g.programs[g.program].outputs[i].n*g.programs[g.program].outputs[i].count } else { total }
-            let at = if separate { g.programs[g.program].outputs[i].loc } else { 0 }
-            let start = b.offset.to_u64()+s.cursor[i].to_u64()
-            let len = n*vertices*4
-            if (b.size != 0 && s.cursor[i].to_u64()+len.to_u64() > b.size) ||
-                start+len.to_u64() > g.buffers[b.buffer].data.len() { return false }
-            if !commit { continue }
-            let off = start
-            for v in 0u32..vertices {
-                for j in 0u32..n {
-                    let word = data.words[v*total+at+j]
-                    for k in 0u32..4 { g.buffers[b.buffer].data[off+k.to_u64()] = (word>>(k*8)).to_u8() }
-                    off += 4
-                }
+    if !holds_results(g,vertices.to_u64()) { return false }
+    for i in 0u32..num {
+        let b = s.bindings[i]
+        let n = if separate { g.programs[g.program].outputs[i].n*g.programs[g.program].outputs[i].count } else { total }
+        let at = if separate { g.programs[g.program].outputs[i].loc } else { 0 }
+        let off = b.offset.to_u64()+s.cursor[i].to_u64()
+        for v in 0u32..vertices {
+            for j in 0u32..n {
+                let word = data.words[v*total+at+j]
+                for k in 0u32..4 { g.buffers[b.buffer].data[off+k.to_u64()] = (word>>(k*8)).to_u8() }
+                off += 4
             }
-            s.cursor[i] += len
         }
+        s.cursor[i] += n*vertices*4
     }
     g.streams[g.feedback] = s
     if g.counters.primitives != 0 {

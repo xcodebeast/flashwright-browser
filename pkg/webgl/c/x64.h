@@ -32,8 +32,8 @@ static bool emit(J *j, Bytes *b, const uint8_t *input) {
         [L_LT] = {0, 1, 0xc2, 0}, [L_LE] = {0, 1, 0xc2, 0}, [L_EQ] = {0, 1, 0xc2, 1}, [L_NE] = {0, 1, 0xc2, 1}, [L_SHUF] = {1, 2, 0x0c, 0}};
     size_t *at = zeroed((size_t)j->nl + 1, sizeof *at); struct { size_t at; int to; } *jumps_ = NULL; int nj = 0, cj = 0, next = 0, holds[REGS];
     memset(holds, -1, sizeof holds);
-    static const uint8_t begin[] = {0x53, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xec, 0x08, 0x48, 0x89, 0xfb, 0x49, 0x89, 0xf6, 0x49, 0x89, 0xd7, 0xbd, 0, 0, 1, 0};
-    for (size_t k = 0; k < sizeof begin; k++) byte(b, begin[k]); /* push rbx, rbp, r14, r15; sub rsp, 8; mov rbx, rdi; mov r14, rsi; mov r15, rdx; mov ebp, 65536 */
+    static const uint8_t begin[] = {0x53, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xec, 0x08, 0x48, 0x89, 0xfb, 0x49, 0x89, 0xf6, 0x49, 0x89, 0xd7, 0xbd, 0, 0, (uint8_t)(MOST_TURNS >> 16), (uint8_t)(MOST_TURNS >> 24)};
+    for (size_t k = 0; k < sizeof begin; k++) byte(b, begin[k]); /* push rbx, rbp, r14, r15; sub rsp, 8; mov rbx, rdi; mov r14, rsi; mov r15, rdx; mov ebp, MOST_TURNS */
     if (!j->pre) for (uint32_t r = 2; r < j->s->nregs; r++) {
         int v = j->val[r]; if (v < 0 || j->kind[v] != TEMP || j->end[v] < 0 || j->start[v] >= 0) continue;
         Place to = place(j, v); int t = to.mem ? T0 : to.at; load(b, t, entry_of(j, r, input));

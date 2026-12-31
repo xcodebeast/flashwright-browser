@@ -10,12 +10,17 @@ pub struct Attributes {
     pub stencil: bool = false
     pub premultiplied: bool = true
     pub preserve: bool = false
+    pub antialias: bool = false
 }
 pub struct Context {
     pub settings: Attributes
     pub lost: bool = false
     error: u32 = 0
     indices32: bool = false
+    /// Flashwright: `EXT_*` of the extensions that the page turned on.
+    /// The interpreter does a draw again for another colour, without depth and stencil.
+    again: bool = false
+    extensions: u32 = 0
     state: State = State {}
     target: Target = Target {}
     shaders: Vec<Shader> = [Shader {}]
@@ -27,6 +32,9 @@ pub struct Context {
     counters: Counters = Counters {}
     frames: Frames = Frames {}
     tex: Textures = Textures {}
+    /// Flashwright: READ_BUFFER and DRAW_BUFFER0 of the canvas.
+    reads: u32 = 1029
+    draws: u32 = 1029
     array: u32 = 0
     other: [u32;5] = [0;5]
     ubo: u32 = 0
@@ -36,26 +44,24 @@ pub struct Context {
     generic: [[f32;4];16] = [[0.0,0.0,0.0,1.0];16]
     /// Generic attributes that were given as integers: their bits.
     whole: [bool;16] = [false;16]
-    /// Extensions: floats can be drawn on.
-    float_color: bool = false
+    /// Flashwright: and unsigned.
+    unsigned: [bool;16] = [false;16]
     bytes: u64 = 0
-    fuel: i64 = 150000000
     /// Flashwright: draws that wait for the C renderer.
     batch: Batch = Batch {}
-    /// Time all draws took.
-    spent: u64 = 0
+    waited_ns: u64 = 0
     pub deadline_ns: u64 = 0
-    /// A renderer limit truncated a draw; used to emit one warning per context.
+    /// The time limit of the script that draws truncated a draw; used to emit one warning per context.
     pub draw_cut_off: bool = false
-    /// The truncation used the initial 1.2 s limit rather than the 350 ms limit.
-    pub generous_draw_limit: bool = false
     /// Flashwright: the canvas has to be cleared before anything draws on it or reads it.
     blank: bool = false
+    /// Flashwright: the task of the page that runs: answers of queries wait for the next one, as in Chromium.
+    pub task: u64 = 0
     /// The cutoff warning was already reported for this context.
     pub warned_draw_cut_off: bool = false
 }
 /// Flashwright: `ref_id` names its storage in the batch, when that has it (`used`).
-priv struct Buffer { data: Vec<u8> = [], usage: u32 = 35044, target: u32 = 0, ref_id: u32 = 0, used: bool = false }
+priv struct Buffer { data: Vec<u8> = [], usage: u32 = 35044, target: u32 = 0, ref_id: u32 = 0, used: bool = false, dead: bool = false }
 @derive(Copy)
 priv struct Attribute {
     enabled: bool = false
@@ -79,6 +85,9 @@ priv struct Stencil {
     value: u32 = 0
     read: u32 = 255
     write: u32 = 255
+    /// Flashwright: the masks as they were given.
+    asked_read: u32 = 0xffffffff
+    asked_write: u32 = 0xffffffff
     fail_op: u32 = 7680
     zfail: u32 = 7680
     pass_op: u32 = 7680
@@ -140,10 +149,15 @@ priv struct Target {
     opaque: bool = false
     dirty: bool = false
     samples: u64 = 0
+    /// Flashwright: drawn with several samples for each pixel, once `multi` has room for them.
+    smooth: bool = false
+    multi: Samples = Samples {}
 }
 
 pub fn Context.new(settings: Attributes, w: u32, h: u32) -> Context {
     let g = Context { settings }
+    g.tex.old = !settings.two
+    g.tex.half_linear = settings.two
     g.resize(w,h)
     g.state.viewport = [0,0,g.target.w.to_i32(),g.target.h.to_i32()]
     g.state.scissor = g.state.viewport
@@ -151,20 +165,18 @@ pub fn Context.new(settings: Attributes, w: u32, h: u32) -> Context {
 }
 pub fn Context.width(g: Context) -> u32 { g.target.w }
 pub fn Context.height(g: Context) -> u32 { g.target.h }
-pub fn Context.memory(g: Context) -> u64 { g.bytes + g.target.w.to_u64()*g.target.h.to_u64()*9 }
+pub fn Context.memory(g: Context) -> u64 { g.bytes + g.target.w.to_u64()*g.target.h.to_u64()*9 + sample_bytes(g.target.multi) }
 pub fn Context.resize(mut g: Context, width: u32, height: u32) {
+    // Flashwright: the same size changes nothing, but the canvas needs the pixels again.
+    if width == g.target.w && height == g.target.h && width != 0 && height != 0 { g.target.dirty = true; return }
     drop_canvas(mut g)
     g.blank = false
-    let w = std.num.max(1u32,width)
-    let h = std.num.max(1u32,height)
+    let w = std.num.min(MOST_WIDE,std.num.max(1u32,width))
+    let h = std.num.min(MOST_WIDE,std.num.max(1u32,height))
+    // Flashwright: as Chromium without enough memory, it gets smaller until it fits.
+    while w.to_u64()*h.to_u64() > 16777216 { w = std.num.max(1u32,w/2); h = std.num.max(1u32,h/2) }
     let n = w.to_u64()*h.to_u64()
-    if w > 16384 || h > 16384 || n > 16777216 {
-        g.target = Target {}
-        g.lost = true
-        g.error = 37442
-        return
-    }
-    let t = Target { w,h,opaque:!g.settings.alpha,color:Vec.filled(n*4,0) }
+    let t = Target { w,h,opaque:!g.settings.alpha,smooth:g.settings.antialias,color:Vec.filled(n*4,0) }
     if g.settings.depth { t.depth = Vec.filled(n,1.0) }
     if g.settings.stencil { t.stencil = Vec.filled(n,0) }
     if t.opaque { for i in 0..n { t.color[i*4+3] = 255 } }
@@ -172,10 +184,41 @@ pub fn Context.resize(mut g: Context, width: u32, height: u32) {
 }
 pub fn Context.dirty(g: Context) -> bool { g.target.dirty }
 pub fn Context.presented(mut g: Context) { g.target.dirty = false }
-/// Flashwright: the page's picture has the canvas now. Unless its context preserves them, the pixels are gone for the page.
+/// Flashwright: a frame has shown the canvas. Unless its context preserves them, the pixels are gone for the page.
 pub fn Context.composited(mut g: Context) { g.blank = !g.settings.preserve }
-pub fn Context.present(g: Context, mut pixels: [u8]) {
-    if !g.target.dirty || pixels.len() != g.target.color.len() { return }
+/// Flashwright: the page took the pixels away.
+pub fn Context.taken(mut g: Context) { g.blank = true }
+/// Flashwright: whether the pixels are gone, as nothing was drawn since the last frame showed them.
+pub fn Context.gone(g: Context) -> bool { g.blank }
+/// Whether pictures change to the colour space of the context first: UNPACK_COLORSPACE_CONVERSION_WEBGL.
+pub fn Context.converts(g: Context) -> bool { g.tex.converts }
+/// The pixels from top to bottom as the page drew them, if `present` multiplies them by alpha.
+pub fn Context.straight(g: Context) -> Vec<u8> {
+    if g.settings.premultiplied || !g.settings.alpha { return [] }
+    let row = g.target.w.to_u64()*4
+    let out = Vec.zeroed_u8(g.target.color.len())
+    for y in 0..g.target.h.to_u64() {
+        let to = out.len()-row-y*row
+        let _ = std.slice.copy_bytes(mut out[to..to+row],g.target.color[y*row..y*row+row])
+    }
+    out
+}
+pub fn Context.present(g: Context, mut pixels: [u8], width: u32, height: u32) {
+    if !g.target.dirty { return }
+    if width != g.target.w || height != g.target.h {
+        // Flashwright: a canvas larger than any drawing buffer shows a stretched one.
+        for y in 0..height.to_u64() {
+            let v = g.target.h.to_u64()-1-y*g.target.h.to_u64()/height.to_u64()
+            for x in 0..width.to_u64() {
+                let i = (v*g.target.w.to_u64()+x*g.target.w.to_u64()/width.to_u64())*4
+                let j = (y*width.to_u64()+x)*4
+                let a = if g.settings.premultiplied || !g.settings.alpha { 255u32 } else { g.target.color[i+3].to_u32() }
+                for k in 0..3 { pixels[j+k] = ((g.target.color[i+k].to_u32()*a+127)/255).to_u8() }
+                pixels[j+3] = g.target.color[i+3]
+            }
+        }
+        return
+    }
     let row = g.target.w.to_u64()*4
     let src: [u8] = g.target.color
     for y in 0..g.target.h.to_u64() {

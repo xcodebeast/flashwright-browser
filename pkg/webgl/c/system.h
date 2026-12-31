@@ -18,6 +18,6 @@ static inline void *aligned_new(size_t align, size_t n) { void *p; return posix_
 static inline void aligned_free(void *p) { free(p); }
 static inline long processors(void) { return sysconf(_SC_NPROCESSORS_ONLN); }
 #endif
-/* Memory with a copy of `n` bytes of machine code that may run. NULL when that isn't allowed. */
+/* Of pkg/loops/c/code.c: memory with a copy of `n` bytes of machine code that may run. NULL when that isn't allowed. */
 uint8_t *code_new(const uint8_t *from, size_t n, size_t *size);
 void code_free(uint8_t *p, size_t size);
