@@ -513,11 +513,16 @@ priv fn Ctx.tab_width(c: Ctx, tx: u32, at: f32) -> f32 {
     if w < t.zero * 0.5 { w + stop } else { w }
 }
 
-/// Where text that ends at `x` lets what follows begin. Every text fragment takes whole 64ths of a pixel, rounded up, also the
+/// Where text `w` wide from `from` lets what follows begin. Every text fragment takes whole 64ths of a pixel, rounded up, also the
 /// last of its line. Only a change of font inside one run of text isn't the end of a fragment.
-priv fn inline_end(items: [Item], i: u32, stop: u32, x: f32) -> f32 {
-    if i + 1 < stop && items[i + 1].k is .Text && items[i + 1].box == items[i].box && items[i + 1].level == items[i].level { x }
-    else { up64(x) }
+priv fn inline_end(items: [Item], i: u32, stop: u32, from: f32, w: f32) -> f32 {
+    if i + 1 < stop && items[i + 1].k is .Text && items[i + 1].box == items[i].box && items[i + 1].level == items[i].level { from + w }
+    else { text_end(from, w) }
+}
+
+/// Only the width is rounded, because far to the right the sum has no room for what little may be over a 64th.
+priv fn text_end(from: f32, w: f32) -> f32 {
+    if (from * 64.0).floor() == from * 64.0 { from + up64(w) } else { up64(from + w) }
 }
 
 /// Rounds a sum of advances up to whole 64ths of a pixel. Advances are whole 65536ths, and any of them counts: 39.000015
@@ -623,6 +628,8 @@ priv fn Ctx.fill_line(
                 let wraps = !(t.ws is .NoWrap | .Pre)
                 let s = p.s
                 let g = p.g
+                let from = used
+                let own: f32 = 0.0
                 while s < it.s1 {
                     let sg = c.segs[s]
                     let w = sg.w
@@ -677,6 +684,7 @@ priv fn Ctx.fill_line(
                         }
                     }
                     used += w
+                    own += w
                     trail = sg.sp
                     if w > 0.0 { any = true }
                     s += 1
@@ -689,7 +697,7 @@ priv fn Ctx.fill_line(
                         op = if s < it.s1 { Pos { i: p.i, s, g, t: sg.to } } else { c.start_of(p.i + 1, q) }
                     }
                 }
-                used = inline_end(c.items,p.i,q.to,used)
+                used = inline_end(c.items,p.i,q.to,from,own)
                 p = c.start_of(p.i + 1, q)
             }
             .Tab => {
@@ -1005,14 +1013,14 @@ priv fn Ctx.place_line(mut c: Ctx, k: Cont, q: Ifc, p0: Pos, fill: Fill, l: f32,
                 let fr = c.t.frags.len().to_u32()
                 c.t.frags.push(Frag { box: it.box, x, y: 0.0, w, h: ts.ascent + ts.descent, run: NONE, ascent: ts.ascent, text_from: t0, text_to: t1, starts: i != p0.i || p0.g == 0, ends: i != end.i })
                 c.cuts.push(Cut { run: it.run, g0, g1 })
-                c.pieces.push(Piece { frag: fr, ib: cur, item: i, kind: .Text, asc: 0.0, desc: 0.0, shift: 0.0, edge: 0, level: it.level, before: 0.0, after: inline_end(c.items,i,end.i,x + w) - x - w, spaces: 0 })
+                c.pieces.push(Piece { frag: fr, ib: cur, item: i, kind: .Text, asc: 0.0, desc: 0.0, shift: 0.0, edge: 0, level: it.level, before: 0.0, after: inline_end(c.items,i,end.i,x,w) - x - w, spaces: 0 })
                 if w > 0.0 {
                     trail = sp
                     trail_piece = c.pieces.len().to_u32() - 1
                 }
                 // Keep the text fragment's measured width. Only the
                 // positions around it are quantized.
-                x = inline_end(c.items,i,end.i,x + w)
+                x = inline_end(c.items,i,end.i,x,w)
             }
             .Tab => {
                 let w = c.tab_width(it.tx, x + dent)
@@ -1079,7 +1087,7 @@ priv fn Ctx.place_line(mut c: Ctx, k: Cont, q: Ifc, p0: Pos, fill: Fill, l: f32,
             // What is left is rounded up on its own.
             let kept = c.t.frags[pc.frag].w - trail
             let from = c.t.frags[pc.frag].x
-            let after = up64(from + kept) - from - kept
+            let after = text_end(from,kept) - from - kept
             let gone = trail + pc.after - after
             c.t.frags[pc.frag].w = kept
             c.pieces[trail_piece].after = after
@@ -1546,6 +1554,7 @@ pub fn Ctx.measure_lines(mut c: Ctx, b: u32, q: Ifc, beside: f32) -> (f32, f32) 
             .Text => {
                 let t = c.ts[it.tx]
                 let run_start = line
+                let own: f32 = 0.0
                 let spaced = false
                 let anywhere = (t.overflow_wrap is .Anywhere || t.word_break is .BreakWord) && !(t.ws is .NoWrap | .Pre)
                 // Text that may break anywhere leaves what stands before it, such as a picture, on its own. The edges
@@ -1558,6 +1567,7 @@ pub fn Ctx.measure_lines(mut c: Ctx, b: u32, q: Ifc, beside: f32) -> (f32, f32) 
                     }
                     piece += sg.w
                     line += sg.w
+                    own += sg.w
                     if sg.w > 0.0 { hang = sg.sp; spaced = true }
                     if anywhere {
                         let g0 = if s > it.s0 { c.segs[s - 1].g } else { 0 }
@@ -1576,8 +1586,8 @@ pub fn Ctx.measure_lines(mut c: Ctx, b: u32, q: Ifc, beside: f32) -> (f32, f32) 
                         piece = 0.0
                     }
                 }
-                let words = inline_end(c.items,i,q.to,fmax(line - hang,run_start))
-                line = inline_end(c.items,i,q.to,line)
+                let words = inline_end(c.items,i,q.to,run_start,fmax(own - hang,0.0))
+                line = inline_end(c.items,i,q.to,run_start,own)
                 if spaced { tail = if hang > 0.0 { line - words } else { 0.0 } }
             }
             .Tab => {
