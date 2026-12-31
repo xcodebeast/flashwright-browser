@@ -4,7 +4,7 @@
 # Sources are pinned by SHA-256 and compiled here, never downloaded as binaries. Each library is built once and kept in
 # MEDIA_WORK (default: .blood/media), so a second run only checks stamps. MEDIA_JOBS sets how many compilers run at once.
 # Needs clang, make, cmake, ninja, python3, perl and, for x86-64, nasm. BLOOD_SYSROOT is used when it's set (glibc 2.28).
-# MEDIA_SYSTEM=macos-x64 builds for Intel Macs on Apple silicon. MEDIA_CPU is the oldest x86-64 processor the plain C code runs on;
+# MEDIA_SYSTEM=macos-x64 builds for Intel Macs on Apple silicon, windows-x64 for Windows on Linux with mingw-w64. MEDIA_CPU is the oldest x86-64 processor the plain C code runs on;
 # the libraries choose their faster code when they run.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
@@ -41,9 +41,12 @@ case "${MEDIA_SYSTEM:-$os $arch}" in
     'Darwin arm64') export MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-15.0}; vpx=arm64-darwin24-gcc ;;
     macos-x64) export MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-15.0}; flags="$flags $x64"; vpx=x86_64-darwin24-gcc
         arch=x86_64 cross="-arch x86_64" ;;
+    windows-x64) flags="$flags $x64 -D_WIN32_WINNT=0x0A00"; vpx=x86_64-win64-gcc
+        arch=x86_64 cross="--target=x86_64-w64-windows-gnu -fuse-ld=lld -Wno-unused-command-line-argument" os=Windows ;;
     *) echo "media.sh: no recipe for ${MEDIA_SYSTEM:-$os $arch}" >&2; exit 1 ;;
 esac
-system=$(tr A-Z a-z <<<"$os")
+system=$(tr A-Z a-z <<<"$os") host=$arch-pc-$system ffmpeg_os=$system threads=pthreads
+if test "$os" = Windows; then host=x86_64-w64-mingw32 ffmpeg_os=mingw32 threads=w32threads; fi
 if test -n "$cross"; then
     # A compiler of its own, so that the checks and links of every build system use the target too.
     printf '#!/bin/sh\nexec "%s" %s "$@"\n' "$cc" "$cross" >"$work/cc"
@@ -52,6 +55,7 @@ fi
 if test -n "${BLOOD_SYSROOT:-}"; then flags="$flags --sysroot=$BLOOD_SYSROOT"; fi
 ar=ar
 command -v llvm-ar >/dev/null && ar=llvm-ar
+test "$os" != Windows || ar=$host-ar
 sum() { if command -v sha256sum >/dev/null; then sha256sum; else shasum -a 256; fi | cut -d' ' -f1; }
 
 tar() { # -xf FILE -C DIR --strip-components=1, where GNU tar would want a bzip2 program
@@ -83,14 +87,14 @@ compile() { # LIBRARY FLAGS -- FILES: plain C sources of small libraries, withou
 
 build_opus() {
     fetch opus; cd "$work/src/opus"
-    ./configure -q CC="$cc" CFLAGS="$flags" --host="$arch-pc-$system" --prefix="$work/prefix" --disable-shared --disable-doc --disable-extra-programs --disable-dred --disable-deep-plc --disable-osce
+    ./configure -q CC="$cc" CFLAGS="$flags" --host="$host" --prefix="$work/prefix" --disable-shared --disable-doc --disable-extra-programs --disable-dred --disable-deep-plc --disable-osce
     make -s -j"$jobs" install
 }
 build_dav1d() {
     fetch meson; fetch dav1d; cd "$work/src/dav1d"
     if test -n "$cross"; then
         local list; list="'$(sed "s/ /', '/g" <<<"$flags")'"
-        printf "[binaries]\nc = '%s'\nar = '%s'\n[built-in options]\nc_args = [%s]\n[host_machine]\nsystem = '%s'\ncpu_family = '%s'\ncpu = '%s'\nendian = 'little'\n" \
+        printf "[binaries]\nc = '%s'\nar = '%s'\nwindres = 'x86_64-w64-mingw32-windres'\n[built-in options]\nc_args = [%s]\n[host_machine]\nsystem = '%s'\ncpu_family = '%s'\ncpu = '%s'\nendian = 'little'\n" \
             "$cc" "$(command -v "$ar")" "$list" "$system" "$arch" "$arch" >cross.ini
     fi
     CC="$cc" CFLAGS="$flags" python3 "$work/src/meson/meson.py" setup build ${cross:+--cross-file cross.ini} --prefix="$work/prefix" --libdir=lib --buildtype=release --default-library=static \
@@ -108,8 +112,8 @@ build_vpx() { # only the VP8 encoder: FFmpeg decodes
 build_ffmpeg() { # LGPL: neither --enable-gpl nor --enable-nonfree
     fetch ffmpeg; cd "$work/src/ffmpeg"
     PKG_CONFIG_LIBDIR="$work/prefix/lib/pkgconfig" ./configure --cc="$cc" --ar="$ar" --prefix="$work/prefix" --extra-cflags="$flags" --pkg-config-flags=--static \
-        ${cross:+--enable-cross-compile --arch="$arch" --target-os="$system"} ${BLOOD_SYSROOT:+--extra-ldflags="--sysroot=$BLOOD_SYSROOT -fuse-ld=lld"} --disable-everything --disable-autodetect --disable-programs --disable-doc --disable-network --disable-debug --disable-avdevice \
-        --disable-avfilter --disable-swscale --enable-static --disable-shared --enable-pic --enable-pthreads --enable-libdav1d --disable-iconv \
+        ${cross:+--enable-cross-compile --arch="$arch" --target-os="$ffmpeg_os"} ${BLOOD_SYSROOT:+--extra-ldflags="--sysroot=$BLOOD_SYSROOT -fuse-ld=lld"} --disable-everything --disable-autodetect --disable-programs --disable-doc --disable-network --disable-debug --disable-avdevice \
+        --disable-avfilter --disable-swscale --enable-static --disable-shared --enable-pic "--enable-$threads" --enable-libdav1d --disable-iconv \
         --enable-decoder=mp3float,aac,opus,vorbis,flac,alac,h264,vp8,vp9,libdav1d,pcm_s16le,pcm_s24le,pcm_s32le,pcm_u8,pcm_f32le,pcm_f64le,pcm_mulaw,pcm_alaw,pcm_s16be,pcm_s24be \
         --enable-demuxer=mov,matroska,ogg,mp3,aac,flac,wav --enable-parser=mpegaudio,aac,opus,vorbis,flac,h264,vp8,vp9,av1 \
         --enable-muxer=webm --enable-bsf=vp9_superframe_split,av1_frame_split,extract_extradata >/dev/null
@@ -123,10 +127,8 @@ build_mbedtls() {
 }
 build_srtp() {
     fetch libsrtp; cd "$work/src/libsrtp"
-    cat >config.h <<H
+    { if test "$os" = Windows; then echo '#define HAVE_WINSOCK2_H 1'; else printf '#define HAVE_%s_H 1\n' ARPA_INET NETINET_IN; fi; cat <<H; } >config.h
 #define CPU_CISC 1
-#define HAVE_ARPA_INET_H 1
-#define HAVE_NETINET_IN_H 1
 #define HAVE_INTTYPES_H 1
 #define HAVE_STDINT_H 1
 #define HAVE_STDLIB_H 1
@@ -136,7 +138,7 @@ build_srtp() {
 #define HAVE_UINT16_T 1
 #define HAVE_UINT32_T 1
 #define HAVE_UINT64_T 1
-#define SIZEOF_UNSIGNED_LONG 8
+#define SIZEOF_UNSIGNED_LONG $(test "$os" = Windows && echo 4 || echo 8)
 #define SIZEOF_UNSIGNED_LONG_LONG 8
 #define PACKAGE_STRING "libsrtp2 2.8.3"
 #define PACKAGE_VERSION "2.8.3"

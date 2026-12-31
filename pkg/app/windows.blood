@@ -1,0 +1,83 @@
+/// Flashwright: the page pool and the DevTools server on Windows. c/windows.c does the work; here is what it needs to know of
+/// Blood's descriptors. A page process starts with a socket as its standard input, and no fork: a spare one waits for the next page.
+namespace app
+
+/// C asks which socket a descriptor is, and has it closed.
+@target(os: "windows")
+@export("fwb_socket")
+pub fn windows_socket(fd: i32) -> u64 {
+    let f = std.os.from_raw(fd)
+    let sock = std.os.with_win32_socket(f.borrow(), { s => s }) ?? 0
+    let _ = std.os.into_raw(move f)
+    sock
+}
+
+@target(os: "windows")
+@export("fwb_release")
+pub fn windows_close(fd: i32) -> i32 {
+    provide { std.os.Libc } { if (try std.os.close(std.os.from_raw(fd))).is_ok() { 0 } else { -1 } }
+}
+
+/// A descriptor for a socket of C's, or -1.
+priv fn adopt(sock: u64) -> i32 {
+    match move (try std.os.from_win32_socket(sock)) { .Ok(f) => std.os.into_raw(move f), .Err(_) => -1 }
+}
+
+/// Strings one after another, each with a zero byte at its end.
+priv fn zero_ended(list: Vec<str>) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for s in list { b.push_str(s); b.push_byte(0) }
+    b
+}
+
+priv fn windows_spawn(exe: str, argv: Vec<str>, env: Vec<str>) -> (i32, i32) needs { Sys } fails { std.os.Errno } {
+    if !(std.os.target() is .Windows) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let pair: [u64; 2] = [0; 2]
+    let bad = Sys.socket_pair(mut pair)
+    if bad < 0 { fail std.os.Errno { code: 0 - bad } }
+    let args = argv.clone()
+    args[0] = exe.clone()
+    let pid = Sys.create_process(zero_ended(args).view_of(), zero_ended(env).view_of(), pair[1])
+    Sys.close_socket(pair[1])
+    if pid < 0 { Sys.close_socket(pair[0]); fail std.os.Errno { code: 0 - pid } }
+    (pid, adopt(pair[0]))
+}
+
+/// Once, before a page process does anything with descriptor 0.
+priv fn windows_wire() -> bool needs { Sys } {
+    if !(std.os.target() is .Windows) { return true }
+    let fd = adopt(Sys.inherited())
+    Sys.set_wire(fd)
+    fd >= 0
+}
+
+/// The open files and sockets of this process.
+priv fn windows_files() -> Vec<str> needs { Sys } {
+    let names: Vec<str> = []
+    if std.os.target() is .Windows {
+        let held: [u64; 1024] = [0; 1024]
+        let n = Sys.open_files(mut held)
+        for i in 0..std.num.max(n, 0).to_u64() { names.push("${held[i]}") }
+    }
+    names
+}
+
+priv fn windows_media(port: u64) -> i32 needs { media.Sys } {
+    if std.os.target() is .Windows {
+        let fd = adopt(media.Sys.socket(port))
+        media.Sys.keep(port, fd)
+        return fd
+    }
+    -1
+}
+
+priv fn windows_release(fd: i32) { if std.os.target() is .Windows { let _ = windows_close(fd) } }
+
+/// `--remote-debugging-pipe`: one socket stands for both of its descriptors. -1 when the client left none.
+priv fn windows_pipe() -> i32 needs { Sys } { if std.os.target() is .Windows { adopt(Sys.debugging_pipe()) } else { -1 } }
+
+/// Waits until the client has the last answer.
+priv fn windows_pipe_end() needs { Sys } { if std.os.target() is .Windows { Sys.debugging_pipe_end() } }
+
+/// Windows can't wait for a signal and a socket at once. There Ctrl+C ends the process at once, and its pages with it.
+priv fn stop_signals() -> Vec<std.sys.Signal> { if std.os.target() is .Windows { [.Quit] } else { [.Term, .Int] } }

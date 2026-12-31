@@ -1,0 +1,84 @@
+name: Flashwright's tests
+# Runs Flashwright's own tests in a build of the browser. systems.yml calls it for each system.
+on:
+  workflow_call:
+    inputs:
+      system: { type: string, required: true }
+      runner: { type: string, required: true }
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [page-1/2, page-2/2, library-1/3, library-2/3, library-3/3]
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 100
+    env:
+      SYSTEM: ${{ inputs.system }}
+      PART: ${{ matrix.part }}
+      GH_TOKEN: ${{ github.token }}
+      PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/browsers
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          repository: xcodebeast/flashwright
+          path: flashwright
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: flashwright/.bun-version
+      - name: The program
+        shell: bash
+        run: |
+          run=$GITHUB_RUN_ID
+          if [[ "$SYSTEM" == linux-x64 ]]; then run=$(gh run list -R "$GITHUB_REPOSITORY" --workflow build.yml --branch main --status success --limit 1 --json databaseId -q '.[0].databaseId'); fi
+          gh run download "$run" -R "$GITHUB_REPOSITORY" -n "flashwright-browser-$SYSTEM" -D in
+          node packaging/flashwright/ci/install.mjs flashwright browsers in/flashwright-browser-$SYSTEM.zip
+      - name: Flashwright
+        shell: bash
+        working-directory: flashwright
+        run: |
+          bun ci
+          bun run build
+          bun run playwright install ${{ runner.os == 'Linux' && '--with-deps' || '' }} chromium ffmpeg
+      - name: Launch to first page
+        if: endsWith(matrix.part, '1/2')
+        shell: bash
+        run: node packaging/flashwright/ci/launch.mjs flashwright
+      - name: Tests
+        shell: bash
+        working-directory: flashwright
+        env:
+          CI: ''
+          FLASHWRIGHT_SESSION: '0'
+          PWTEST_CHANNEL: flashwright-browser
+          PWTEST_KNOWN_FAILURES: run
+        run: |
+          suite=${PART%%-*} shard=${PART#*-}
+          export PLAYWRIGHT_JSON_OUTPUT_FILE=$GITHUB_WORKSPACE/reports/$SYSTEM-$suite-${shard%/*}.json
+          node packages/playwright-test/cli.js test --config=tests/library/playwright.config.ts --project=chromium-$suite --reporter=json,dot \
+            --workers=2 --max-failures=0 --shard=$shard >tests.log 2>&1 || true
+          tail -c 1500 tests.log
+          test -s "$PLAYWRIGHT_JSON_OUTPUT_FILE"
+      - name: Name of the report
+        id: name
+        if: always()
+        shell: bash
+        run: echo "name=report-$SYSTEM-${PART//\//of}" >>"$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ${{ steps.name.outputs.name }}
+          path: reports/
+          retention-days: 7

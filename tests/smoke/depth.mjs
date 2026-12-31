@@ -102,7 +102,6 @@ export async function depth(bin, check, { stack = 6144 } = {}) {
   const free = () => new Promise((ok) => { const s = net.createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => ok(port)); }); });
   const json = async (url, body, method) => { const r = await fetch(url, { method: method || (body ? 'POST' : 'GET'), headers: { 'content-type': 'application/json' }, body: body && JSON.stringify(body), signal: AbortSignal.timeout(60000) }); return r.json().catch(() => ({})); };
   const mode = async (name, args, work) => {
-    if (process.platform === 'win32') return; // Windows preview has no process pool.
     const port = await free(), p = start(...args, '--port', String(port)); let end = null, log = ''; p.stderr.on('data', (d) => log += d); p.stdout.on('data', () => {}); p.on('exit', (c, s) => end = { c, s });
     let got; try { for (let i = 0; i < 100 && !end; i++) { try { await fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(500) }); break; } catch { await new Promise((r) => setTimeout(r, 50)); } } got = await work(`http://127.0.0.1:${port}`); } catch (e) { got = [String(e)]; }
     const alive = !end; p.kill('SIGKILL');

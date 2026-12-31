@@ -31,7 +31,7 @@ priv linear struct Line {
     buf: std.bytes.Bytes
 }
 
-priv fn Line.open() -> Line needs { std.sys.Poll } fails { std.sys.IoError } {
+priv fn Line.open() -> Line needs { std.sys.Poll, Sys } fails { std.sys.IoError } {
     let poller = std.sys.Poll.open()?
     match move (try line_bell(mut poller)) {
         .Ok(bell) => Line { poller: move poller, bell: move bell, events: [], buf: std.bytes.Bytes.zeroed(16384) }
@@ -39,8 +39,8 @@ priv fn Line.open() -> Line needs { std.sys.Poll } fails { std.sys.IoError } {
     }
 }
 
-priv fn line_bell(mut poller: std.sys.Poller) -> net.Bell needs { std.sys.Poll } fails { std.sys.IoError } {
-    std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: LINE_WIRE }, std.sys.Interest.of(.Readable))?
+priv fn line_bell(mut poller: std.sys.Poller) -> net.Bell needs { std.sys.Poll, Sys } fails { std.sys.IoError } {
+    std.sys.Poll.register(mut poller, Sys.wire(), std.sys.Token { raw: LINE_WIRE }, std.sys.Interest.of(.Readable))?
     net.Bell.new(poller.waker(std.sys.Token { raw: LINE_BELL })?)
 }
 
@@ -135,10 +135,14 @@ priv fn release_turn(move t: NetworkTurn) {
 /// Flashwright: sound, video and calls for a client's pages.
 priv layer NativeMedia: net.Media needs { media.Sys } {
     fn open() -> u64 { media.Sys.open() }
-    fn descriptor(port: u64) -> i32 { media.Sys.descriptor(port) }
+    fn descriptor(port: u64) -> i32 { if std.os.target() is .Windows { windows_media(port) } else { media.Sys.descriptor(port) } }
     fn send(port: u64, message: [u8]) { media.Sys.send(port, message) }
     fn receive(port: u64) -> Option<Vec<u8>> { media.receive(port) }
-    fn close(port: u64) { media.Sys.close(port) }
+    fn close(port: u64) {
+        let fd = if std.os.target() is .Windows { media.Sys.descriptor(port) } else { -1 }
+        media.Sys.close(port)
+        if fd >= 0 { windows_release(fd) }
+    }
 }
 
 priv fn network_thread(starts: std.sync.Channel<NetworkTurn>, boots: std.sync.Channel<net.Boot>, done: std.sync.Channel<bool>)
@@ -304,7 +308,8 @@ priv fn serve_assignment(q: Crew, out: std.sync.Sink<Vec<u8>>, mut line: Line, m
 
 /// Baseline includes stdin and any inherited descriptors. Listing it opens
 /// the directory temporarily on each check, so compare like with like.
-priv fn open_descriptors() -> Vec<str> needs { std.sys.Fs } {
+priv fn open_descriptors() -> Vec<str> needs { std.sys.Fs, Sys } {
+    if std.os.target() is .Windows { return windows_files() }
     let dir = if std.os.target() is .Linux { "/proc/self/fd" } else { "/dev/fd" }
     let list = std.sys.Fs.list(dir) ?? return []
     let names: Vec<str> = []
@@ -313,7 +318,7 @@ priv fn open_descriptors() -> Vec<str> needs { std.sys.Fs } {
     names
 }
 
-priv fn at_baseline(q: Crew, baseline: Vec<str>) -> bool needs { std.sys.Fs } {
+priv fn at_baseline(q: Crew, baseline: Vec<str>) -> bool needs { std.sys.Fs, Sys } {
     if q.starts.len() != 0 || q.boots.len() != 0 || q.stopped.len() != 0 || q.sinks.len() != 0 || q.read.len() != 0 || q.rest.len() != 0 { return false }
     if (std.perf.peak_rss_bytes() ?? std.u64.MAX) > MAX_PEAK_RSS { return false }
     if (std.perf.rss_bytes() ?? std.u64.MAX) > MAX_IDLE_RSS { return false }

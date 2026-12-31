@@ -1,9 +1,18 @@
 #include "fwm.h"
+#ifdef _WIN32
+#include <winsock2.h>
+// Of packaging/windows/processes.c. A poller of Windows waits for sockets only.
+extern int32_t fwb_pair(uint64_t pair[2]);
+#else
 #include <fcntl.h>
 #include <unistd.h>
+#endif
 
 struct Port {
     int fds[2];
+#ifdef _WIN32
+    uint64_t socks[2];
+#endif
     pthread_mutex_t lock;
     pthread_cond_t idle;
     Msg *first, *last;
@@ -37,7 +46,11 @@ void out_send(Port *port, Out *o) {
     bool ring = !port->rung;
     port->rung = true;
     pthread_mutex_unlock(&port->lock);
+#ifdef _WIN32
+    if (ring) send(port->socks[1], "", 1, 0);
+#else
     if (ring && write(port->fds[1], "", 1) < 0) {} // the pipe never fills: one byte is in it at most
+#endif
 }
 char *in_str(In *i) {
     uint32_t n = in_u32(i);
@@ -75,12 +88,21 @@ void port_done(Port *port) {
 uint64_t fwm_open(void) {
     Port *p = calloc(1, sizeof *p);
     if (!p) return 0;
+#ifdef _WIN32
+    if (fwb_pair(p->socks)) { free(p); return 0; }
+#else
     if (pipe(p->fds)) { free(p); return 0; }
     for (int i = 0; i < 2; i++) { fcntl(p->fds[i], F_SETFL, O_NONBLOCK); fcntl(p->fds[i], F_SETFD, FD_CLOEXEC); }
+#endif
     pthread_mutex_init(&p->lock, NULL);
     pthread_cond_init(&p->idle, NULL);
     return (uint64_t)(uintptr_t)p;
 }
+#ifdef _WIN32
+// Blood keeps a table of descriptors there: the one it gives our socket stays with the port, and Blood closes it.
+uint64_t fwm_socket(uint64_t h) { return ((Port *)(uintptr_t)h)->socks[0]; }
+void fwm_keep(uint64_t h, int32_t fd) { ((Port *)(uintptr_t)h)->fds[0] = fd; }
+#endif
 int32_t fwm_descriptor(uint64_t h) { return ((Port *)(uintptr_t)h)->fds[0]; }
 void fwm_send(uint64_t h, const uint8_t *data, size_t len) {
     Port *p = (Port *)(uintptr_t)h;
@@ -97,7 +119,11 @@ int64_t fwm_next(uint64_t h) {
     int64_t n = p->first ? (int64_t)p->first->len : -1;
     if (n < 0 && p->rung) {
         char b[16];
+#ifdef _WIN32
+        while (recv(p->socks[0], b, sizeof b, 0) > 0) {}
+#else
         while (read(p->fds[0], b, sizeof b) > 0) {}
+#endif
         p->rung = false;
     }
     pthread_mutex_unlock(&p->lock);
@@ -125,7 +151,11 @@ void fwm_close(uint64_t h) {
     if (p->codecs) codecs_free(p->codecs);
     if (p->recorders) recorders_free(p->recorders);
     while (p->first) { Msg *m = p->first; p->first = m->next; free(m->data); free(m); }
+#ifdef _WIN32
+    closesocket(p->socks[1]);
+#else
     close(p->fds[0]); close(p->fds[1]);
+#endif
     pthread_mutex_destroy(&p->lock); pthread_cond_destroy(&p->idle);
     free(p);
 }
