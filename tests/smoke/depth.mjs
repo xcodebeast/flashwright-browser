@@ -64,6 +64,7 @@ run('groupBy', (g) => () => Object.groupBy([1], g));
 run('Map', (g) => () => new Map([[1, 2]]).forEach(g));
 run('defineProperty', (g) => () => Object.defineProperty({}, { toString: () => g() }, {}));
 run('instanceof', (g) => () => 1 instanceof { [Symbol.hasInstance]: () => g() });
+</script><script>
 run('event', (g) => () => { var t = new EventTarget; t.addEventListener('x', () => g()); t.dispatchEvent(new Event('x')) });
 run('click', (g) => () => { var b = document.createElement('button'); b.onclick = () => g(); b.click() });
 run('attribute', (g) => { customElements.define('x-attr', class extends HTMLElement { static observedAttributes = ['a']; attributeChangedCallback() { window.N && N() } }); return () => { window.N = g; document.createElement('x-attr').setAttribute('a', 1) } });
@@ -78,6 +79,7 @@ run('frame event', (g) => () => { var t = new fr.contentWindow.EventTarget; t.ad
 run('frame constructor', (g) => { fr.contentWindow.back = g; fr.contentWindow.eval('class K{constructor(){back()}};window.K=K'); return () => new fr.contentWindow.K });
 run('frame proxy', (g) => { fr.contentWindow.back = g; fr.contentWindow.eval('var px=new Proxy({},{get:function(){return back()}})'); return () => fr.contentWindow.px.x });
 run('mixed', (g) => { var i = 0, w = [() => [2, 1].sort(g), () => '' + { toString: () => g() }, () => JSON.parse('[1]', () => g()), () => 'a'.replace(/a/, () => g()), () => ({ get a() { return g() } }).a, () => g.apply(1, [1])]; return () => w[i++ % w.length]() });
+</script><script>
 // Data as deep as a page likes, without a script in between.
 run('deep data', () => () => { var a = [], o = {}; for (var i = 0; i < 1e5; i++) { a = [a]; o = { o } } for (var h of [() => JSON.stringify(a), () => JSON.stringify(o), () => String(a), () => a.flat(Infinity), () => structuredClone(o), () => JSON.parse('['.repeat(1e5)), () => (0, eval)('('.repeat(1e5)), () => new RegExp('('.repeat(1e5)), () => new RegExp('('.repeat(5e4) + ')'.repeat(5e4)).test('a')]) try { h() } catch (e) {} });
 run('deep page', () => () => { var d = document.createElement('div'), t = d; for (var i = 0; i < 2e4; i++) { var c = document.createElement(i % 2 ? 'span' : 'div'); t.append(c); t = c } box.replaceChildren(d); box.offsetHeight; box.innerHTML.length; box.innerText; d.cloneNode(true); box.replaceChildren() });
@@ -108,7 +110,7 @@ export async function depth(bin, check, { stack = 6144 } = {}) {
     const bad = got.filter(([, have, need]) => have !== need).map(([what, have]) => `${what}: ${String(have).slice(0, 300)}`);
     check(`depth: ${name}`, alive && got.length > 0 && !bad.length, bad.join('; ') + (alive ? '' : ` the process ended ${JSON.stringify(end)}`) + (bad.length || !alive ? ' ' + log.slice(-300) : ''));
   };
-  // One after the other: a page has 5 s for a script, and side by side they take longer than that on a slow machine.
+  // One after the other, and the page in three scripts: each has 5 s, and all at once take longer than that on a slow machine.
   for (const work of [
     async () => { const r = await once('eval', `${base}/deep`, '--script', EXPRESSION); let got = r.out.trim(); try { got = JSON.parse(got); } catch {} check('depth: command line', got === want, `${got.slice(0, 400)} exit ${r.code} ${r.sig ?? ''} ${r.err.slice(-300)}`); },
     async () => { const file = path.join(os.tmpdir(), `depth-${process.pid}.png`), r = await once('screenshot', `${base}/deep`, '-o', file); const size = fs.existsSync(file) ? fs.statSync(file).size : 0; fs.rmSync(file, { force: true }); check('depth: a picture', r.code === 0 && size > 0, `exit ${r.code} ${r.sig ?? ''} ${r.err.slice(-300)}`); },
