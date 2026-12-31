@@ -17,7 +17,6 @@ const { getComparator, PNG } = require(join(out, 'comparators.cjs'));
 const compare = getComparator('image/png');
 const only = new RegExp(flag('only', '.'));
 const refs = join(out, 'chromium'), dir = join(out, flag('name', 'last'));
-if (has('fresh')) rmSync(refs, { recursive: true, force: true });
 rmSync(dir, { recursive: true, force: true });
 for (const d of [refs, dir]) mkdirSync(d, { recursive: true });
 
@@ -55,6 +54,7 @@ function measure(a, b) {
 
 const report = [];
 const list = cases.filter(c => only.test(`${c.kind}/${c.name}`));
+if (has('fresh')) for (const c of list) rmSync(join(refs, c.name + '.png'), { force: true });
 const browsers = {};
 for (const [k, channel] of [['chromium', 'chromium-headless-shell'], ['ours', 'flashwright-browser']]) browsers[k] = await chromium.launch({ channel });
 try {
