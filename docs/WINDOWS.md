@@ -12,7 +12,7 @@ blood-browser html example.com
 
 The installer checks the executable and notices against the release SHA-256 manifest, runs a version check, and installs under `%LOCALAPPDATA%\Programs\Blood Browser`. It needs no administrator rights. Omit `-AddToPath` to leave PATH unchanged. Rerun the installer to update. If your execution policy blocks scripts, download the standalone executable and verify the checksum manually.
 
-The experimental CLI requires an x86-64-v3 CPU with AVX2. It supports HTML, text, Markdown, JavaScript, screenshots and PDFs. Use WSL or Docker for servers, CDP, WebDriver, MCP, agents and saved scripts.
+The experimental CLI requires an x86-64-v3 CPU with AVX2. It supports HTML, text, Markdown, JavaScript, screenshots and PDFs. Use WSL or Docker for MCP, agents and saved scripts.
 
 For a specific release, put its `SHA256SUMS`, `NOTICES.txt` and `blood-browser-windows-x64.exe` in one directory. Use `.\install.ps1 -FromDirectory .` there. Use `-InstallDir` for a custom destination. To uninstall, run `.\install.ps1 -Uninstall`, with the same `-InstallDir` if you used one. This removes `blood-browser.exe` and `NOTICES.txt`. If nothing else is in the directory, it also removes the directory and its entry in your user PATH.
 
@@ -34,7 +34,7 @@ Releases containing the Windows npm package also work with `npx -y @context-dot-
 
 ## Scope
 
-Page commands include HTML, text, Markdown, JavaScript evaluation, screenshots and PDFs. Multiple URLs run sequentially. For more than fit on a command line, put them in a UTF-8 text file, one per line, and pass `--urls-file urls.txt`. Each invocation shares a process, so a crash ends the batch. Only open trusted pages. The service, agent, saved scripts, MCP, CDP and WebDriver still need Unix worker support. Windows uses the system DNS resolver. A slow DNS lookup can block the I/O thread.
+Page commands include HTML, text, Markdown, JavaScript evaluation, screenshots and PDFs. For more than fit on a command line, put them in a UTF-8 text file, one per line, and pass `--urls-file urls.txt`. The service, CDP and WebDriver run each page in a process of its own, as on Linux. A page's time zone needs the `zoneinfo` folder beside the program. The agent, saved scripts and MCP need a terminal or descriptors of Unix and aren't there yet. Windows uses the system DNS resolver. A slow DNS lookup can block the I/O thread.
 
 A fresh Windows installation may have only a few cached trusted roots. On an unknown issuer during a direct handshake, the CLI asks Windows to resolve the chain under its automatic root update policy. The browser then repeats its normal certificate checks against the updated store. If an organization restricts root updates, ask the administrator to provision the required trusted roots. Use `blood-browser doctor` to inspect the count.
 

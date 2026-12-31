@@ -1,0 +1,219 @@
+name: Cross builds
+# Builds for systems that Blood has no compiler for, and checks them there: Intel Macs from Apple silicon, Windows from Linux.
+# build.yml and systems.yml call it.
+on:
+  workflow_call:
+    inputs:
+      mac: { type: boolean, default: true }
+      windows: { type: boolean, default: true }
+
+permissions:
+  contents: read
+
+jobs:
+  # Blood has no compiler for Intel Macs, but builds for them on Apple silicon.
+  mac-build:
+    if: inputs.mac
+    runs-on: macos-15
+    timeout-minutes: 120
+    env:
+      SYSTEM: macos-x64
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/cache/restore@v5
+        id: done
+        with:
+          path: out
+          key: program-macos-x64-${{ hashFiles('pkg/**', '!pkg/**/*_tests.blood', 'packaging/flashwright/*.sh', 'packaging/flashwright/compiler.patch', 'workspace.blood', 'package.lock') }}
+      - uses: actions/cache/restore@v5
+        id: compiler
+        if: steps.done.outputs.cache-hit != 'true'
+        with:
+          path: compiler-cache
+          key: compiler-macos-arm64-${{ hashFiles('packaging/flashwright/compiler.*', 'packaging/flashwright/std/**', 'workspace.blood') }}
+      - name: Compiler
+        if: steps.done.outputs.cache-hit != 'true'
+        run: packaging/flashwright/compiler.sh "$PWD/compiler-cache"
+      - uses: actions/cache/save@v5
+        if: steps.done.outputs.cache-hit != 'true' && steps.compiler.outputs.cache-hit != 'true'
+        with:
+          path: compiler-cache
+          key: ${{ steps.compiler.outputs.cache-primary-key }}
+      - uses: actions/cache/restore@v5
+        id: media
+        if: steps.done.outputs.cache-hit != 'true'
+        with:
+          path: |
+            pkg/media/vendor
+            .media/prefix
+            .media/stamps
+          key: media-macos-x64-${{ hashFiles('packaging/flashwright/media.sh') }}
+      - name: Sound, video and calls
+        if: steps.done.outputs.cache-hit != 'true' && steps.media.outputs.cache-hit != 'true'
+        run: |
+          brew install -q ninja nasm
+          MEDIA_SYSTEM=$SYSTEM MEDIA_WORK="$PWD/.media" MEDIA_JOBS=4 packaging/flashwright/media.sh
+          lipo -info pkg/media/vendor/lib/libfwmedia.a
+      - uses: actions/cache/save@v5
+        if: steps.done.outputs.cache-hit != 'true' && steps.media.outputs.cache-hit != 'true'
+        with:
+          path: |
+            pkg/media/vendor
+            .media/prefix
+            .media/stamps
+          key: ${{ steps.media.outputs.cache-primary-key }}
+      - name: Build
+        id: build
+        if: steps.done.outputs.cache-hit != 'true'
+        timeout-minutes: 80
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          time blood build app.main --target "$SYSTEM" -o program --all-errors --self-profile
+          file program
+          codesign --force --sign - --identifier dev.flashwright.browser program
+          codesign --verify --strict program
+          packaging/flashwright/package.sh program "$SYSTEM" out
+      - uses: actions/cache/save@v5
+        if: steps.done.outputs.cache-hit != 'true'
+        with:
+          path: out
+          key: ${{ steps.done.outputs.cache-primary-key }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: flashwright-browser-macos-x64
+          path: out/
+          retention-days: 7
+
+  mac-check:
+    needs: mac-build
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v8
+        with:
+          name: flashwright-browser-macos-x64
+          path: in
+      - run: |
+          sysctl machdep.cpu.brand_string hw.ncpu hw.memsize machdep.cpu.leaf7_features
+          unzip -q in/*.zip -d "$RUNNER_TEMP"
+          program=$RUNNER_TEMP/flashwright-browser/flashwright-browser
+          ls -l "$program"; otool -L "$program"; codesign -dv "$program"
+          "$program" version
+          node tests/smoke/smoke.mjs "$program" --js
+          node packaging/font-smoke.mjs "$program"
+
+  windows-build:
+    if: inputs.windows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Memory for the compiler
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift
+          packaging/ci/provision-compiler-memory.sh
+          packaging/ci/compressed-swap.sh
+      - name: Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld mingw-w64 zip nasm cmake ninja-build pkg-config >/dev/null
+          sudo update-alternatives --set x86_64-w64-mingw32-gcc /usr/bin/x86_64-w64-mingw32-gcc-posix
+          echo "$HOME/.blood/bin" >>"$GITHUB_PATH"
+      - uses: actions/cache/restore@v5
+        id: media
+        with:
+          path: |
+            pkg/media/vendor
+            .media/prefix
+            .media/stamps
+          key: media-windows-x64-${{ hashFiles('packaging/flashwright/media.sh') }}
+      - name: Sound, video and calls
+        if: steps.media.outputs.cache-hit != 'true'
+        run: MEDIA_SYSTEM=windows-x64 MEDIA_WORK="$PWD/.media" MEDIA_JOBS=4 packaging/flashwright/media.sh
+      - uses: actions/cache/save@v5
+        if: steps.media.outputs.cache-hit != 'true'
+        with:
+          path: |
+            pkg/media/vendor
+            .media/prefix
+            .media/stamps
+          key: ${{ steps.media.outputs.cache-primary-key }}
+      # Before the long part: takes seconds.
+      - name: C sources
+        run: |
+          for f in pkg/app/c/windows.c pkg/loops/c/*.c pkg/webgl/c/*.c pkg/media/c/*.c; do
+            clang --target=x86_64-w64-windows-gnu -std=gnu11 -O2 -Wall -D_GNU_SOURCE -Ipkg/media/vendor/include -c "$f" -o /dev/null
+          done
+      - uses: actions/cache/restore@v5
+        id: compiler
+        with:
+          path: compiler-cache
+          key: compiler-linux-x64-${{ hashFiles('packaging/flashwright/compiler.*', 'packaging/flashwright/std/**', 'workspace.blood') }}
+      - name: Compiler
+        run: packaging/flashwright/compiler.sh "$PWD/compiler-cache"
+      - uses: actions/cache/save@v5
+        if: steps.compiler.outputs.cache-hit != 'true'
+        with:
+          path: compiler-cache
+          key: ${{ steps.compiler.outputs.cache-primary-key }}
+      - uses: actions/cache/restore@v5
+        id: ir
+        with:
+          path: ir
+          key: ir-windows-x64-${{ hashFiles('pkg/**', '!pkg/**/*_tests.blood', '!pkg/**/c/**', '!pkg/media/vendor/**', 'packaging/flashwright/compiler.patch', 'workspace.blood', 'package.lock') }}
+      - name: Compile
+        if: steps.ir.outputs.cache-hit != 'true'
+        timeout-minutes: 80
+        run: |
+          time packaging/ci/limited.sh 75 blood build app.main --emit-ir --target x86_64-pc-windows-msvc -o ir --all-errors --self-profile
+          rm -rf ir/native/*/vendor
+      - uses: actions/cache/save@v5
+        if: steps.ir.outputs.cache-hit != 'true'
+        with:
+          path: ir
+          key: ${{ steps.ir.outputs.cache-primary-key }}
+      - name: Build
+        timeout-minutes: 30
+        run: |
+          time packaging/windows/build-x64.sh ir program.exe
+          packaging/flashwright/package.sh program.exe windows-x64 out
+      - uses: actions/upload-artifact@v7
+        with:
+          name: flashwright-browser-windows-x64
+          path: out/
+          retention-days: 7
+
+  windows-check:
+    needs: windows-build
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v8
+        with:
+          name: flashwright-browser-windows-x64
+          path: in
+      - shell: bash
+        run: |
+          C:/Windows/System32/tar.exe -xf in/*.zip -C "$RUNNER_TEMP"
+          program=$RUNNER_TEMP/flashwright-browser/flashwright-browser.exe
+          ls -l "$program"
+          "$program" version
+          "$program" doctor
+          node tests/smoke/smoke.mjs "$program" --js
+          node packaging/font-smoke.mjs "$program"

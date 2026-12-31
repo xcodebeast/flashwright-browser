@@ -4,6 +4,7 @@
 #pragma once
 #include <stdbool.h>
 #include <stddef.h>
+#include "system.h"
 #include "vec.h"
 
 /* The order of `Op` in vm.blood. */
@@ -25,7 +26,8 @@ enum { K_LANES, K_DX1, K_DX0, K_DY1, K_DY0, K_DX1B, K_DX0B, K_DY1B, K_DY0B, K_FI
 
 typedef struct { bool given; uint32_t v; } Constant; /* The bits, or the register that has them. */
 typedef struct Thread Thread;
-typedef int (*Code)(vf *frame, vf *consts, Thread *t);
+typedef int (SHADER_CALL *Code)(vf *frame, vf *consts, Thread *t);
+typedef void (SHADER_CALL *Called)(vf *area, const void *with, Thread *t);
 enum { RAN, GONE, STUCK }; /* What it returns: GONE when all lanes are discarded, STUCK after `MOST_TURNS` turns of a loop, minutes for one place of the canvas: it would never end. */
 #ifndef MOST_TURNS
 #define MOST_TURNS 0x40000000u /* Whole times 65536. */
@@ -148,9 +150,9 @@ void draw_tri(Thread *t, const Tri *tri, int tile_x, int tile_y);
 void flush_quads(Thread *t);
 void resolve(const Target *t, int tile_x, int tile_y);
 enum { TILE = 64 };
-void sample_call(vf *area, const Look *l, Thread *t);
+void SHADER_CALL sample_call(vf *area, const Look *l, Thread *t);
 void sample_tables(void);
-void size_call(vf *area, const Look *l, Thread *t);
+void SHADER_CALL size_call(vf *area, const Look *l, Thread *t);
 /* The function of math.c for an operation, or NULL. */
-void (*math_call(uint32_t op))(vf *area, const void *none, Thread *t);
+Called math_call(uint32_t op);
 float half_to_float(uint32_t h);

@@ -4,12 +4,6 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
-#include <unistd.h>
-#ifdef __APPLE__
-#include <libkern/OSCacheControl.h>
-#include <pthread.h>
-#endif
 #include "loops.h"
 
 #define INT_BITS 0xfff9000000000000ull
@@ -34,7 +28,7 @@ static P place(J *j, int s) {
     return j->reg[s] >= 0 ? (P){REG, j->reg[s], 0} : (P){MEM, s, 0};
 }
 
-double fwlp_help(uint32_t what, double a, double b) {
+double CODE_CALL fwlp_help(uint32_t what, double a, double b) {
     switch (what) {
         case MOD_D: return fmod(a, b);
         case MIN_D: return a != a || b != b ? NAN : a < b || (a == b && signbit(a)) ? a : b;
@@ -99,22 +93,11 @@ static bool valid(const J *j) {
 
 typedef struct { Code *codes; uint32_t last; } Session;
 uint64_t fwlp_open(void) { return fits() ? (uint64_t)(uintptr_t)calloc(1, sizeof(Session)) : 0; }
-static void drop(Code *c) { munmap(c->mem, c->len); free(c); }
+static void drop(Code *c) { code_free(c->mem, c->len); free(c); }
 void fwlp_close(uint64_t session) { Session *s = (Session *)(uintptr_t)session; if (!s) return; for (Code *c = s->codes; c;) { Code *next = c->next; drop(c); c = next; } free(s); }
 
 static Code *finish(const Buf *b) {
-    size_t page = (size_t)sysconf(_SC_PAGESIZE), len = (b->n + page - 1) / page * page;
-#ifdef __APPLE__
-    void *p = mmap(NULL, len, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
-    if (p == MAP_FAILED) return NULL;
-    pthread_jit_write_protect_np(0); memcpy(p, b->p, b->n); pthread_jit_write_protect_np(1); sys_icache_invalidate(p, b->n);
-#else
-    void *p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (p == MAP_FAILED) return NULL;
-    memcpy(p, b->p, b->n);
-    if (mprotect(p, len, PROT_READ | PROT_EXEC)) { munmap(p, len); return NULL; }
-    __builtin___clear_cache((char *)p, (char *)p + b->n);
-#endif
+    size_t len; uint8_t *p = code_new(b->p, b->n, &len); if (!p) return NULL;
     Code *c = calloc(1, sizeof *c); if (!c) abort();
     c->mem = p; c->len = len; return c;
 }
@@ -141,7 +124,7 @@ uint32_t fwlp_run(uint64_t session, uint32_t id, uint64_t *frame, uint64_t n) {
     Session *s = (Session *)(uintptr_t)session; (void)n;
     for (Code **at = &s->codes; *at; at = &(*at)->next) if ((*at)->id == id) {
         Code *c = *at; *at = c->next; c->next = s->codes; s->codes = c;
-        return ((uint32_t(*)(uint64_t *))c->mem)(frame);
+        return ((uint32_t(CODE_CALL *)(uint64_t *))(uintptr_t)c->mem)(frame);
     }
     return UINT32_MAX;
 }

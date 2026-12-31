@@ -59,7 +59,7 @@ int main(int argc, char **argv) {
     }
     printf("%d cases, %d wrong\n", cases, bad);
     if (argc > 2) { /* Speed: a full screen of the mesh. */
-        enum { BX = 1024, BY = 768 }; uint8_t *c = aligned_alloc(64, BX * BY * 4); float *d = aligned_alloc(64, BX * BY * 4); static V v[60000]; int m = 0; for (int k = 0; k < 20000; k++) { float x = rf(-1, 1), y = rf(-1, 1), z = rf(-1, 1); for (int q = 0; q < 3; q++) v[m++] = (V){{x + rf(-.05f, .05f), y + rf(-.05f, .05f), z, 1}, {rf(0, 1), rf(0, 1), rf(0, 1), 1}}; }
+        enum { BX = 1024, BY = 768 }; uint8_t *c = aligned_new(64, BX * BY * 4); float *d = aligned_new(64, BX * BY * 4); static V v[60000]; int m = 0; for (int k = 0; k < 20000; k++) { float x = rf(-1, 1), y = rf(-1, 1), z = rf(-1, 1); for (int q = 0; q < 3; q++) v[m++] = (V){{x + rf(-.05f, .05f), y + rf(-.05f, .05f), z, 1}, {rf(0, 1), rf(0, 1), rf(0, 1), 1}}; }
         for (int k = 0; k < 2; k++) { double t0 = ms(), c0 = (double)clock(); for (int q = 0; q < 20; q++) { n = 0; target(); clear(BX, BY); state(BX, BY, 2 | 4 | 32 | 15 << 9, 513, 1, 0); attrs(); draw(1, 4, 0, 60000); uint32_t info[8] = {BX, BY, 1, 0, 4, 0, 5126, 24}, counts[1]; fwgl_begin(s[k]); fwgl_buffer(s[k], 5, (uint8_t *)v, sizeof v); fwgl_surface(s[k], 1, 0, info, 8, c, BX * BY * 4, NULL, 0, d, BX * BY, NULL, 0); fwgl_run(s[k], W, n, 0, 5000000000ull, counts, 1); if (!q) printf("%u samples ", counts[0]); } printf("20000 triangles: %.2f ms, %.2f ms of processor\n", (ms() - t0) / 20, ((double)clock() - c0) / 20 / CLOCKS_PER_SEC * 1e3); }
     }
     fwgl_close(s[0]); fwgl_close(s[1]); return bad != 0;

@@ -7,6 +7,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "code.h"
 enum {
     MOV_I, MOV_D, I2D, U2D, D2I, /* ToInt32 */ D2I_X, /* exit x unless it is whole */
     BOX_I, BOX_B, BOX_D, UNBOX_D, UNBOX_I, /* exit x unless it is one */
@@ -21,10 +22,10 @@ enum { LT, LE, GT, GE, EQ, NE, TRUTHY };
 /* As in typed.blood. BOXED is an element of an array; CLAMPED + 16 takes a double. */
 enum { INT8, UINT8, CLAMPED, INT16, UINT16, INT32, UINT32, FLOAT32 = 10, FLOAT64, BOXED, CLAMPED_D = CLAMPED + 16 };
 typedef struct { uint8_t op, kind; int32_t d, a, b; uint32_t x; } Ins;
-typedef struct Code { struct Code *next; uint32_t id; void *mem; size_t len; } Code;
+typedef struct Code { struct Code *next; uint32_t id; uint8_t *mem; size_t len; } Code;
 
 uint64_t fwlp_open(void);
 void fwlp_close(uint64_t session);
 uint32_t fwlp_compile(uint64_t session, const uint32_t *words, uint64_t n);
 uint32_t fwlp_run(uint64_t session, uint32_t id, uint64_t *frame, uint64_t n);
-double fwlp_help(uint32_t what, double a, double b);
+double CODE_CALL fwlp_help(uint32_t what, double a, double b);
