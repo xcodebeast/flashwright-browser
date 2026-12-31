@@ -1,0 +1,69 @@
+/// The editing commands of macOS. There, a key does in text what the system binds to it: Control+A goes to the start of
+/// the paragraph and Command+Up to the start of the document. DevTools clients name those commands with the key.
+namespace web
+
+/// Runs them on the control or editable element that has the keys. False when the key does what it does everywhere.
+priv fn run_commands(mut rt: js.Runtime, n: base.NodeId, k: KeyStroke) -> bool {
+    if k.commands.is_empty() { return false }
+    let field = rt.host.doc.is_element(n, base.atom.TEXTAREA) ||
+        (rt.host.doc.is_element(n, base.atom.INPUT) && input_type(rt.host.doc, n) is "text" | "password" | "search" | "url" | "email" | "tel" | "number")
+    if !field && editing_host(rt.host.doc, n).is_none() { return false }
+    let known = false
+    for name in k.commands {
+        // A listener of the command before may have removed it.
+        if known && !connected(rt.host.doc, n) { return true }
+        if scrolls(name) { known = true; continue }
+        let .Some(s) = command_stroke(name) else { continue }
+        known = true
+        if field { edit_key(mut rt, n, s) } else { rich_key(mut rt, n, s) }
+    }
+    known
+}
+
+/// Commands that leave the text and the caret alone. Keys don't scroll here.
+priv fn scrolls(name: str) -> bool { name.starts_with("scroll") || name.starts_with("page") || name is "centerSelectionInVisibleArea" | "yank" | "transpose" }
+
+/// The key that does the same everywhere, or a name of our own for what no key does.
+priv fn command_stroke(name: str) -> Option<KeyStroke> {
+    let tail = "AndModifySelection"
+    let shift = name.ends_with(tail)
+    let act = if shift { base.own(name[..name.len() - tail.len()]) } else { base.own(name) }
+    let ctrl = act.starts_with("moveWord") || act.starts_with("deleteWord") || act.ends_with("OfDocument")
+    let key = match act {
+        "moveLeft" | "moveBackward" | "moveWordLeft" | "moveWordBackward" => "ArrowLeft"
+        "moveRight" | "moveForward" | "moveWordRight" | "moveWordForward" => "ArrowRight"
+        "moveUp" => "ArrowUp"
+        "moveDown" => "ArrowDown"
+        "moveToBeginningOfLine" | "moveToLeftEndOfLine" | "moveToBeginningOfDocument" => "Home"
+        "moveToEndOfLine" | "moveToRightEndOfLine" | "moveToEndOfDocument" => "End"
+        "moveToBeginningOfParagraph" => "ParagraphStart"
+        "moveToEndOfParagraph" => "ParagraphEnd"
+        "moveParagraphBackward" => "ParagraphUp"
+        "moveParagraphForward" => "ParagraphDown"
+        "deleteBackward" | "deleteBackwardByDecomposingPreviousCharacter" | "deleteWordBackward" | "deleteToBeginningOfLine" => "Backspace"
+        "deleteForward" | "deleteWordForward" => "Delete"
+        "deleteToEndOfParagraph" => "ParagraphDelete"
+        _ => return .None
+    }
+    .Some(KeyStroke { key: base.own(key), code: "", vk: 0, character: 0, shift, ctrl, alt: false, meta: act == "deleteToBeginningOfLine" })
+}
+
+/// The start or the end of the paragraph around position `k`.
+priv fn caret_paragraph(c: Spots, k: u64, end: bool) -> u64 {
+    let i = k
+    if end { while i < c.list.len() && c.list[i].ch != '\n' { i += 1 } }
+    else { while i > 0 && c.list[i - 1].ch != '\n' { i -= 1 } }
+    i
+}
+
+/// Lines up or down until the caret is in another paragraph.
+priv fn caret_paragraphs(mut h: Host, c: Spots, k: u64, down: bool) -> u64 {
+    let start = caret_paragraph(c, k, false)
+    let i = k
+    loop {
+        let next = caret_line(mut h, c, i, down)
+        if next == i { return i }
+        i = next
+        if caret_paragraph(c, i, false) != start { return i }
+    }
+}
