@@ -30,6 +30,7 @@ typedef struct { XID seg; int shmid; char *addr; int read_only; } XShm;
 typedef struct { long flags; int x, y, w, h, min_w, min_h, max_w, max_h, inc_w, inc_h, a[4], base_w, base_h, gravity; } XSizeHints;
 typedef struct { char *name, *class; } XClassHint;
 typedef struct { Display *display; int error; unsigned long resource, serial; unsigned char code, request, minor; } XError;
+typedef struct { unsigned long pixel; unsigned short red, green, blue; char flags, pad; } XColor;
 typedef struct { void *im; } *XIC;
 typedef struct XIMStruct *XIM;
 
@@ -38,7 +39,6 @@ enum { KeyPress = 2, KeyRelease, ButtonPress, ButtonRelease, MotionNotify, Enter
     ClientMessage = 33, MappingNotify };
 
 #define X_FUNCTIONS(F) \
-    F(int, XInitThreads, (void)) \
     F(Display *, XOpenDisplay, (const char *)) \
     F(int, XCloseDisplay, (Display *)) \
     F(int, XConnectionNumber, (Display *)) \
@@ -82,6 +82,8 @@ enum { KeyPress = 2, KeyRelease, ButtonPress, ButtonRelease, MotionNotify, Enter
     F(XImage *, XCreateImage, (Display *, Visual *, unsigned, int, int, char *, unsigned, unsigned, int, int)) \
     F(int, XPutImage, (Display *, XID, GC, XImage *, int, int, int, int, unsigned, unsigned)) \
     F(XID, XCreateFontCursor, (Display *, unsigned)) \
+    F(XID, XCreateBitmapFromData, (Display *, XID, const char *, unsigned, unsigned)) \
+    F(XID, XCreatePixmapCursor, (Display *, XID, XID, XColor *, XColor *, unsigned, unsigned)) \
     F(int, XDefineCursor, (Display *, XID, XID)) \
     F(int, XSetSelectionOwner, (Display *, Atom, XID, Time)) \
     F(XID, XGetSelectionOwner, (Display *, Atom)) \
