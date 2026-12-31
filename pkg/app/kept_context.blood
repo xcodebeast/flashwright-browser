@@ -56,18 +56,51 @@ priv fn keep_context(mut context: Context, folder: str) -> bool needs { std.sys.
     true
 }
 
-/// The file `name`, and what of it counts. What a killed browser left at its end goes.
+/// The file `name`, and what of it counts.
 priv fn kept_load(mut k: Kept, name: str) -> (std.bytes.Bytes, web.SiteJournal) needs { std.sys.Host, std.os.Libc } {
-    let path = "${k.dir}/$name"
-    let data = std.bytes.Bytes.new()
-    let lock = std.os.lock_file_blocking("${k.dir}/Lock") catch { _ => return (move data, web.read_journal([])) }
+    let lock = std.os.lock_file_blocking("${k.dir}/Lock") catch { _ => return (std.bytes.Bytes.new(), web.read_journal([])) }
     defer std.os.close_quiet(move lock)
-    data = std.sys.Fs.read_regular_bounded_nofollow(path, 2 * KEPT_BYTES) ?? std.bytes.Bytes.new()
+    load_locked(mut k, name)
+}
+
+/// The same for who has the lock. What a killed browser left at the end of the file goes.
+priv fn load_locked(mut k: Kept, name: str) -> (std.bytes.Bytes, web.SiteJournal) needs { std.sys.Host, std.os.Libc } {
+    let path = "${k.dir}/$name"
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, 2 * KEPT_BYTES) ?? std.bytes.Bytes.new()
     let j = web.read_journal(data)
     if j.good < data.len() { let _ = try cut_file(path, j.good) }
     k.files.insert(base.own(name), KeptFile { size: j.good, base: j.live() })
     k.number = std.num.max(k.number, j.number)
     (move data, move j)
+}
+
+/// What is known of the file, for who has the lock and goes on writing. Another browser may have added to it or
+/// written it anew, or have been killed halfway, and nobody finds what comes after half a change.
+priv fn kept_file(mut k: Kept, name: str) -> KeptFile needs { std.sys.Host, std.os.Libc } {
+    let path = "${k.dir}/$name"
+    let info = std.sys.Fs.stat(path) catch { _ => return KeptFile {} }
+    let known = k.files.lookup(name) ?? KeptFile {}
+    if info.len == known.size { return known }
+    if known.size != 0 && info.len > known.size && number_after(path, known.size, info.len) is .Some(number) {
+        k.number = std.num.max(k.number, number)
+        return KeptFile { size: info.len, base: known.base }
+    }
+    let _ = load_locked(mut k, name)
+    k.files.lookup(name) ?? KeptFile {}
+}
+
+/// The number of the last change if the file has only whole ones from `at` to `end`.
+priv fn number_after(path: str, at: u64, end: u64) -> Option<u64> needs { std.sys.Fs } {
+    let data = std.bytes.Bytes.new()
+    read_part(path, at, end - at, mut data) catch { _ => return .None }
+    let j = web.read_journal(data)
+    if data.len() == end - at && j.good == data.len() { .Some(j.number) } else { .None }
+}
+
+priv fn read_part(path: str, at: u64, size: u64, mut data: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = std.sys.Fs.read_at(fd, at, size, mut data)?
 }
 
 priv fn cut_file(path: str, size: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -97,11 +130,11 @@ priv fn tidy_file(path: str) -> KeptFile needs { std.sys.Fs } fails { std.sys.Io
 priv fn kept_write(mut k: Kept, name: str, changes: Vec<(str, str)>) -> u64 needs { std.sys.Host, std.os.Libc } {
     let lock = std.os.lock_file_blocking("${k.dir}/Lock") catch { _ => { k.number += 1; kept_lost(mut k, name); return k.number } }
     defer std.os.close_quiet(move lock)
+    let file = kept_file(mut k, name)
     k.number = std.num.max(k.number + 1, std.sys.Clock.wall().ns.to_u64())
     let path = "${k.dir}/$name"
     let data = std.bytes.Bytes.new()
     web.journal_push(mut data, k.number, changes)
-    let file = k.files.lookup(name) ?? KeptFile {}
     if file.size + data.len() > KEPT_BYTES {
         file = tidy_file(path) ?? file
         k.files.insert(base.own(name), file)
