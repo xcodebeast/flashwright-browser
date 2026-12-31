@@ -1,0 +1,304 @@
+/// Flashwright: text tracks at work: which of them show, the files of `<track>` elements, and the cues that are active.
+/// html_media.blood and html_cues.blood have what scripts see of them.
+namespace web
+
+priv const API_TRACK: u32 = 0x5452434b
+priv const TRACK_LOADING: u16 = 1
+priv const TRACK_LOADED: u16 = 2
+priv const TRACK_FAILED: u16 = 3
+
+/// A `<track>` element and its file.
+pub struct TrackFile {
+    priv node: base.NodeId = base.NO_NODE
+    /// The media element whose list it is in.
+    priv media: base.NodeId = base.NO_NODE
+    /// Its list hasn't told of it.
+    priv fresh: bool = false
+    priv track: Option<js.Root> = .None
+    /// Where that is among the tracks.
+    priv slot: u32 = 0
+    priv ready: u16 = 0
+    /// `src` is another one than what was loaded.
+    priv stale: bool = true
+    priv request: u64 = 0
+    priv refused: bool = false
+}
+pub struct TextTracks {
+    /// There has been a track: without one nobody looks for cues.
+    priv on: bool = false
+    priv files: Vec<TrackFile> = []
+    priv ix: Map<u64, u32> = Map.new()
+}
+
+priv fn track_file(mut h: Host, n: base.NodeId) -> u32 {
+    let key = html_key(h, n)
+    if h.html_api.texts.ix.lookup(key) is .Some(k) { return k }
+    let k = h.html_api.texts.files.len().to_u32()
+    h.html_api.texts.ix.insert(key, k)
+    h.html_api.texts.files.push(TrackFile { node: n })
+    h.html_api.texts.on = true
+    k
+}
+
+/// The slots of an element's tracks, in the order of its list.
+priv fn text_tracks_of(mut rt: js.Runtime, n: base.NodeId) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if !rt.host.html_api.texts.on { return out }
+    let list = HTMLMediaElement_text_tracks(mut rt, n)
+    for i in 0u32..TextTrackList_length(rt, list) { out.push(TextTrackList_indexed_get(mut rt, list, i).ix) }
+    out
+}
+priv fn track_media(h: Host, t: u32) -> base.NodeId {
+    let owner = h.slots.text_track.at[t].owner
+    if owner.is_none() { return h.slots.text_track.at[t].media }
+    let up = h.doc.at(owner).parent
+    if up.is_some() && is_media(h.doc, up) { up } else { base.NO_NODE }
+}
+/// Captions and subtitles are what can be drawn.
+priv fn track_draws(mut rt: js.Runtime, t: u32) -> bool {
+    if !(TextTrack_kind(rt, Handle { ix: t }) is .Captions | .Subtitles) { return false }
+    let owner = rt.host.slots.text_track.at[t].owner
+    if owner.is_none() { return true }
+    let k = track_file(mut rt.host, owner)
+    rt.host.html_api.texts.files[k].ready != TRACK_FAILED
+}
+
+priv fn track_list_tell(mut rt: js.Runtime, n: base.NodeId, name: str, track: Option<u32>) {
+    let list = HTMLMediaElement_text_tracks(mut rt, n)
+    let target = wrap_text_track_list(mut rt, list)
+    if track is .Some(ix) {
+        let e = new_event(mut rt, CLS_TRACK_EVENT, name, EventInit {})
+        let v = wrap_text_track(mut rt, Handle { ix })
+        event_field(mut rt, e, "track", v)
+        fire_later(mut rt, target, e)
+    } else { event_later(mut rt, target, name) }
+}
+
+// ---- What markup and scripts do to tracks
+
+/// The parser or a script has put a `<track>` where it is.
+priv fn track_seen(mut h: Host, n: base.NodeId) {
+    let up = h.doc.at(n).parent
+    if up.is_none() || !is_media(h.doc, up) { return }
+    let k = track_file(mut h, n)
+    if h.html_api.texts.files[k].media == up { return }
+    h.html_api.texts.files[k].media = up
+    h.html_api.texts.files[k].fresh = true
+    let i = media_ix(mut h, up)
+    media_task(mut h, i, .Tracks)
+}
+priv fn track_left(mut rt: js.Runtime, n: base.NodeId, from: base.NodeId) {
+    if !is_media(rt.host.doc, from) { return }
+    let k = track_file(mut rt.host, n)
+    rt.host.html_api.texts.files[k].media = base.NO_NODE
+    let t = HTMLTrackElement_track(mut rt, n)
+    rt.host.slots.text_track.at[t.ix].active = []
+    track_list_tell(mut rt, from, "removetrack", .Some(t.ix))
+    let i = media_ix(mut rt.host, from)
+    media_task(mut rt.host, i, .Timeline)
+}
+/// Its cues go at once, the new ones come when something needs them.
+priv fn track_src_changed(mut h: Host, n: base.NodeId) {
+    let k = track_file(mut h, n)
+    h.html_api.texts.files[k].stale = true
+    if h.html_api.texts.files[k].track.is_some() {
+        let t = h.html_api.texts.files[k].slot
+        h.slots.text_track.at[t].cues = []
+        h.slots.text_track.at[t].active = []
+    }
+    let up = h.doc.at(n).parent
+    if up.is_none() || !is_media(h.doc, up) { return }
+    let i = media_ix(mut h, up)
+    media_task(mut h, i, .Tracks)
+}
+
+priv fn track_mode(mut rt: js.Runtime, t: u32, mode: TextTrackMode) {
+    rt.host.slots.text_track.at[t].mode = mode
+    let n = track_media(rt.host, t)
+    if n.is_none() { return }
+    track_list_tell(mut rt, n, "change", .None)
+    let i = media_ix(mut rt.host, n)
+    if !(mode is .Disabled) && rt.host.slots.text_track.at[t].owner.is_some() { media_task(mut rt.host, i, .Tracks) }
+    media_task(mut rt.host, i, .Timeline)
+}
+
+/// Tell of new tracks, choose what shows by itself, and load what somebody needs.
+priv fn tracks_settle(mut rt: js.Runtime, i: u32) {
+    let n = rt.host.html_api.media[i].node
+    let list = text_tracks_of(mut rt, n)
+    for t in list {
+        let owner = rt.host.slots.text_track.at[t].owner
+        if owner.is_none() { continue }
+        let k = track_file(mut rt.host, owner)
+        if !rt.host.html_api.texts.files[k].fresh { continue }
+        rt.host.html_api.texts.files[k].fresh = false
+        track_list_tell(mut rt, n, "addtrack", .Some(t))
+    }
+    for group in 0u8..4 { track_choose(mut rt, list, group) }
+    for t in list {
+        let owner = rt.host.slots.text_track.at[t].owner
+        if owner.is_none() || rt.host.slots.text_track.at[t].mode is .Disabled { continue }
+        let k = track_file(mut rt.host, owner)
+        track_load(mut rt, k)
+    }
+}
+/// The first with a `default` attribute that hasn't had its turn. Chapters and descriptions show from one track only.
+priv fn track_choose(mut rt: js.Runtime, list: Vec<u32>, group: u8) {
+    let chosen: Option<u32> = .None
+    for t in list {
+        let its: u8 = match TextTrack_kind(rt, Handle { ix: t }) { .Captions | .Subtitles => 0, .Descriptions => 1, .Chapters => 2, .Metadata => 3 }
+        if its != group { continue }
+        let track: view TextTrack = rt.host.slots.text_track.at[t]
+        if (group == 1 || group == 2) && track.mode is .Showing { return }
+        if chosen.is_some() || track.chosen || track.owner.is_none() || !has_html(rt.host.doc, track.owner, "default") { continue }
+        if group == 3 { track_pick(mut rt, t, .Hidden) } else { chosen = .Some(t) }
+    }
+    if chosen is .Some(t) { track_pick(mut rt, t, .Showing) }
+}
+priv fn track_pick(mut rt: js.Runtime, t: u32, mode: TextTrackMode) {
+    rt.host.slots.text_track.at[t].chosen = true
+    if rt.host.slots.text_track.at[t].mode is .Disabled { track_mode(mut rt, t, mode) }
+}
+
+// ---- Files
+
+priv fn track_load(mut rt: js.Runtime, k: u32) {
+    if !rt.host.html_api.texts.files[k].stale || !rt.host.tools.on { return }
+    let (n, up, old) = (rt.host.html_api.texts.files[k].node, rt.host.html_api.texts.files[k].media, rt.host.html_api.texts.files[k].request)
+    if up.is_none() { return }
+    rt.host.html_api.texts.files[k].stale = false
+    rt.host.html_api.texts.files[k].refused = false
+    rt.host.html_api.texts.files[k].request = 0
+    rt.host.html_api.texts.files[k].ready = TRACK_LOADING
+    if old != 0 { cancel_binding(mut rt.host, net.ReqId { raw: old }) }
+    let src = base.own(attr_or_empty(rt.host.doc, n, base.atom.SRC).trim())
+    let found: Option<str> = if src.is_empty() { .None } else { rt.host.resolve(src) }
+    let .Some(url) = move found else { track_over(mut rt, k, .None); return }
+    let cors = rt.host.doc.has_attr(up, base.atom.CROSSORIGIN)
+    let all = std.text.eq_ignore_ascii_case(attr_or_empty(rt.host.doc, up, base.atom.CROSSORIGIN), "use-credentials")
+    let referrer = rt.host.doc.url.clone()
+    let id = rt.host.fetch(net.Request {
+        url: move url, dest: .Track, mode: if cors { .Cors } else { .SameOrigin }, credentials: if !cors || all { .Include } else { .SameOrigin }, referrer: move referrer
+    }, API_TRACK, k)
+    rt.host.html_api.texts.files[k].request = id.raw
+}
+priv fn track_heard(mut rt: js.Runtime, k: u32, move event: net.Event) {
+    if k >= rt.host.html_api.texts.files.len() || rt.host.html_api.texts.files[k].request != event_id(event) { return }
+    match move event {
+        .Head { head, .. } => { rt.host.html_api.texts.files[k].refused = head.status >= 400 }
+        .Done { bytes, .. } => {
+            rt.host.html_api.texts.files[k].request = 0
+            let file: Option<VttFile> = if rt.host.html_api.texts.files[k].refused { .None } else { read_vtt(std.text.from_utf8_lossy(bytes)) }
+            track_over(mut rt, k, move file)
+        }
+        .Failed { .. } => { rt.host.html_api.texts.files[k].request = 0; track_over(mut rt, k, .None) }
+        _ => {}
+    }
+}
+/// `.None`: there's nothing to be had.
+priv fn track_over(mut rt: js.Runtime, k: u32, move file: Option<VttFile>) {
+    let n = rt.host.html_api.texts.files[k].node
+    let .Some(f) = move file else {
+        rt.host.html_api.texts.files[k].ready = TRACK_FAILED
+        let _ = html_event(mut rt, n, "error", false, false)
+        return
+    }
+    let t = HTMLTrackElement_track(mut rt, n)
+    rt.no_gc += 1
+    let cues = std.mem.take(mut f.cues)
+    for cue in move cues {
+        let h = rt.host.slots.text_track_cue.add(move cue, CLS_VTT_CUE)
+        track_put(mut rt, t, h)
+    }
+    rt.no_gc -= 1
+    rt.host.slots.text_track.at[t.ix].style = std.mem.take(mut f.style)
+    rt.host.html_api.texts.files[k].ready = TRACK_LOADED
+    let up = rt.host.html_api.texts.files[k].media
+    if up.is_some() { let i = media_ix(mut rt.host, up); media_task(mut rt.host, i, .Timeline) }
+    let _ = html_event(mut rt, n, "load", false, false)
+}
+
+// ---- Cues
+
+/// One thing that became of a cue: when, the cue's place among all, and whether it ended.
+priv struct CueTurn { at: f64, place: u64, ends: bool, cue: js.Value }
+
+/// Find the cues of now. What listeners have to hear, in order, and whether a cue wants a pause.
+priv fn cues_turn(mut rt: js.Runtime, i: u32) -> (Vec<(js.Root, str)>, bool) {
+    let told: Vec<(js.Root, str)> = []
+    let n = rt.host.html_api.media[i].node
+    let last = rt.host.html_api.media[i].cues_at
+    // Until something plays or seeks there are none, as with the first picture and the poster.
+    let now = if rt.host.html_api.media[i].ready >= HAVE_METADATA && rt.host.html_api.media[i].touched { media_time(rt.host, i) } else { std.f64.NAN }
+    let next = std.f64.INFINITY
+    let pause = false
+    let turns: Vec<CueTurn> = []
+    let stirred: Vec<u32> = []
+    let place: u64 = 0
+    let says = Subtitles {}
+    let shown: u32 = 0
+    for t in text_tracks_of(mut rt, n) {
+        let draws = rt.host.slots.text_track.at[t].mode is .Showing && track_draws(mut rt, t)
+        let on = !(rt.host.slots.text_track.at[t].mode is .Disabled)
+        let before = std.mem.take(mut rt.host.slots.text_track.at[t].active)
+        let active: Vec<js.Value> = []
+        let count = turns.len()
+        for v in rt.host.slots.text_track.at[t].cues.clone() {
+            place += 1
+            let c: view TextTrackCue = rt.host.slots.text_track_cue.at[unwrap(rt, v).ix]
+            let is = on && c.start <= now && now < c.end
+            let was = before.contains(v)
+            // Too short for anyone to have looked.
+            let missed = on && !is && !was && c.start > last && std.f64.max(c.start, c.end) <= now
+            if on && c.start > now { next = std.f64.min(next, c.start) } else if is { next = std.f64.min(next, c.end) }
+            if is && !was || missed { turns.push(CueTurn { at: c.start, place, ends: false, cue: v }) }
+            if was && !is || missed {
+                turns.push(CueTurn { at: std.f64.max(c.start, c.end), place, ends: true, cue: v })
+                if c.pause && now > last { pause = true }
+            }
+            if is { active.push(v) }
+            if is && draws { says.cues.push(caption_of(c, shown)) }
+        }
+        if draws {
+            shown += 1
+            if !active.is_empty() && !rt.host.slots.text_track.at[t].style.is_empty() { says.styles.push(rt.host.slots.text_track.at[t].style.clone()) }
+        }
+        rt.host.slots.text_track.at[t].active = move active
+        if turns.len() > count { stirred.push(t) }
+    }
+    rt.host.html_api.media[i].cues_at = now
+    rt.host.html_api.media[i].cues_next = next
+    rt.host.html_api.media[i].says = move says
+    turns.sort_by { a, b => if a.at < b.at { Ordering.Less } else if a.at > b.at { Ordering.Greater } else if a.place != b.place { a.place.cmp(b.place) } else if a.ends == b.ends { Ordering.Equal } else if b.ends { Ordering.Less } else { Ordering.Greater } }
+    for turn in turns { told.push((rt.root(turn.cue), if turn.ends { "exit" } else { "enter" })) }
+    for t in stirred {
+        let v = wrap_text_track(mut rt, Handle { ix: t })
+        told.push((rt.root(v), "cuechange"))
+        let owner = rt.host.slots.text_track.at[t].owner
+        if owner.is_some() { let e = wrap_node(mut rt, owner); told.push((rt.root(e), "cuechange")) }
+    }
+    (move told, pause)
+}
+priv fn cues_tell(mut rt: js.Runtime, move told: Vec<(js.Root, str)>) {
+    for t in told {
+        let target = unwrap(rt, rt.rooted(t.0))
+        let e = new_event(mut rt, CLS_EVENT, t.1, EventInit {})
+        let _ = dispatch_event(mut rt, target, e, true)
+        rt.unroot(t.0)
+    }
+}
+/// The clock has moved, or the cues have changed. `later`: a script is in the middle of something.
+priv fn cues_due(mut rt: js.Runtime, i: u32, later: bool) {
+    if !rt.host.html_api.texts.on { return }
+    let (told, pause) = cues_turn(mut rt, i)
+    if pause { media_pause(mut rt.host, i, "The play() request was interrupted by a call to pause(). https://goo.gl/LdLk22") }
+    if told.is_empty() { return }
+    if pause || later { media_task(mut rt.host, i, .Cues(move told)) } else { cues_tell(mut rt, move told) }
+}
+/// A script has changed a cue or the list it is in.
+priv fn cues_changed(mut h: Host, track: u32) {
+    let n = track_media(h, track)
+    if n.is_none() { return }
+    let i = media_ix(mut h, n)
+    media_task(mut h, i, .Timeline)
+}

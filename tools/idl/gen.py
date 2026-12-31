@@ -20,6 +20,8 @@ NONE = 0xFFFFFFFF
 M_CTOR, M_REFLECT, M_HANDLER, M_ITER, FIRST_AREA = 0, 1, 2, 3, 4
 K_METHOD, K_ATTR, K_CONST, K_ARRAY_ITER = 0, 1, 2, 3
 F_STATIC, F_UNFORGEABLE, F_ITER, F_ASYNC_ITER, F_UNSCOPABLE, F_HIDDEN, F_NEGATIVE, F_SECURE = 1, 2, 4, 8, 16, 32, 64, 128
+# Flashwright: of attributes and operations, what F_NEGATIVE is of constants.
+F_WORKER = 64
 I_VISIBLE, I_NODE, I_GLOBAL, I_NAMESPACE, I_UNFORGEABLE, I_INDEXED, I_NAMED, I_HTML_CTOR, I_ERROR, I_OVERRIDE, I_UNENUM, I_WORKER, I_WINDOW, I_UNSCOPABLE, I_ITERATOR, I_SECURE = [1 << i for i in range(16)]
 # How a reflected attribute converts: see bind_reflect.blood.
 REFLECT = {'text': 0, 'bool': 1, 'i32': 2, 'u32': 3, 'url': 4, 'enum': 5, 'nonneg': 6, 'positive': 7, 'positive_fallback': 8, 'f64': 9, 'text_opt': 10, 'enum_opt': 11, 'tokens': 12, 'clamp': 13, 'f64_positive': 14, 'text_null_empty': 15}
@@ -33,6 +35,13 @@ def arity(op):
 
 def q(s):
     return '"' + s.replace('\\', '\\\\').replace('"', '\\"').replace('$', '$$') + '"'
+
+
+def worker_only(ext):
+    """A member that windows don't have, though they have its interface."""
+    exp = ext.get('Exposed') or []
+    exp = exp if isinstance(exp, list) else [exp]
+    return bool(exp) and not any(e in ('Window', '*') for e in exp)
 
 
 def show(t):
@@ -731,7 +740,7 @@ class Gen:
         area, n = m.area, snake(m.name)
         what = '%s.%s' % (iface.name, m.name)
         rt = self.m.resolve(m.type)
-        flags = (F_STATIC if m.static else 0) | (F_UNFORGEABLE if 'LegacyUnforgeable' in m.ext else 0) | (F_UNSCOPABLE if 'Unscopable' in m.ext else 0) | (F_SECURE if 'SecureContext' in m.ext else 0)
+        flags = (F_STATIC if m.static else 0) | (F_UNFORGEABLE if 'LegacyUnforgeable' in m.ext else 0) | (F_UNSCOPABLE if 'Unscopable' in m.ext else 0) | (F_SECURE if 'SecureContext' in m.ext else 0) | (F_WORKER if worker_only(m.ext) else 0)
         get = set_ = NONE
         f = self.find(iface, m, n)
         if not f and getattr(m, 'inherit', False):
@@ -834,7 +843,7 @@ class Gen:
         fn = snake(ops[0].ext['Fn'] if isinstance(ops[0].ext.get('Fn'), str) else name)
         length = min(arity(o) for o in ops)
         fs = [self.find(iface, o, o.ext['Fn'] if isinstance(o.ext.get('Fn'), str) else fn + ('_%d' % (k + 1) if k else '')) for k, o in enumerate(ops)]
-        flags = (F_STATIC if ops[0].static else 0) | (F_UNFORGEABLE if 'LegacyUnforgeable' in ops[0].ext else 0) | (F_UNSCOPABLE if 'Unscopable' in ops[0].ext else 0) | (F_SECURE if 'SecureContext' in ops[0].ext else 0)
+        flags = (F_STATIC if ops[0].static else 0) | (F_UNFORGEABLE if 'LegacyUnforgeable' in ops[0].ext else 0) | (F_UNSCOPABLE if 'Unscopable' in ops[0].ext else 0) | (F_SECURE if 'SecureContext' in ops[0].ext else 0) | (F_WORKER if worker_only(ops[0].ext) else 0)
         if not any(fs):
             self.ids[area] += 1
             return self.miss(iface, name + '()')

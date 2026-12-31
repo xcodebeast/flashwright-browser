@@ -101,11 +101,11 @@ build_dav1d() {
         -Denable_tools=false -Denable_tests=false -Dlogging=false -Dxxhash_muxer=disabled >/dev/null
     ninja -C build -j"$jobs" install >/dev/null
 }
-build_vpx() { # only the VP8 encoder: FFmpeg decodes
+build_vpx() { # only the encoders: FFmpeg decodes
     fetch libvpx; cd "$work/src/libvpx"
     sed -i.orig '/ratectrl_rtc/d' libs.mk # an interface in C++, which nothing here uses
     CC="$cc" LD="$cc" ./configure --target="$vpx" --prefix="$work/prefix" --extra-cflags="$flags" --enable-pic --disable-examples --disable-tools --disable-docs \
-        --disable-unit-tests --disable-vp9 --disable-vp8-decoder --enable-vp8-encoder --enable-realtime-only --disable-postproc --disable-webm-io --disable-libyuv \
+        --disable-unit-tests --disable-vp9-decoder --enable-vp9-encoder --disable-vp8-decoder --enable-vp8-encoder --enable-realtime-only --disable-postproc --disable-webm-io --disable-libyuv \
         --enable-runtime-cpu-detect --disable-debug >/dev/null
     make -s -j"$jobs" install >/dev/null
 }

@@ -1,0 +1,152 @@
+/// Flashwright: the captions of a video. Each cue is a small box of HTML that the engine lays out by itself; where it goes
+/// is WebVTT's own rule, as Chromium has it.
+namespace paint
+
+@derive(Copy, Eq)
+pub enum CaptionAlign { Start, Center, End, Left, Right }
+
+pub struct Caption {
+    pub html: str
+    pub id: str = ""
+    /// Its line counts lines of text, not percents.
+    pub snap: bool = true
+    /// `NaN` for "auto", as the position.
+    pub line: f32 = std.f32.NAN
+    pub position: f32 = std.f32.NAN
+    pub size: f32 = 100.0
+    pub align: CaptionAlign = .Center
+    /// Its lines go from top to bottom, and the next one is to the left, or to the right.
+    pub leftwards: bool = false
+    pub rightwards: bool = false
+    /// Of the tracks that show, which one it's from.
+    pub track: u32 = 0
+}
+
+/// Ready to be painted in a content box.
+pub struct Captions { priv doc: dom.Document, priv css: css.Styles, priv tree: layout.Tree }
+
+priv const CAPTION_SHEET: str = "html,body{margin:0}.box{position:absolute;box-sizing:border-box;color:#fff;overflow-wrap:break-word;unicode-bidi:plaintext}.cue{background:rgba(0,0,0,.8)}"
+
+priv fn caption_place(c: Caption) -> (f32, f32) {
+    let auto: f32 = match c.align { .Start | .Left => 0.0, .End | .Right => 100.0, .Center => 50.0 }
+    let at = if c.position.is_nan() { auto } else { c.position }
+    let most = match c.align { .Start | .Left => 100.0 - at, .End | .Right => at, .Center => 2.0 * min2(at, 100.0 - at) }
+    let size = min2(c.size, most)
+    let from = match c.align { .Start | .Left => at, .End | .Right => at - size, .Center => at - size / 2.0 }
+    (from, size)
+}
+/// The document to give to `lay_captions`.
+pub fn caption_html(cues: Vec<Caption>, w: f32, h: f32) -> str {
+    let out = "<!doctype html><body>"
+    let em = min2(w, h) * 0.05
+    for c in cues {
+        let (start, long) = caption_place(c)
+        let from = start / 100.0
+        let size = long / 100.0
+        let align = match c.align { .Start => "start", .Center => "center", .End => "end", .Left => "left", .Right => "right" }
+        let space = if c.snap { "pre-wrap" } else { "pre" }
+        let place = if c.leftwards || c.rightwards { "left:0;top:${from * h}px;height:${size * h}px;writing-mode:${if c.leftwards { "vertical-rl" } else { "vertical-lr" }}" }
+            else { "top:0;left:${from * w}px;width:${size * w}px" }
+        out.push("<div class=box style=\"font:${em}px sans-serif;white-space:$space;text-align:$align;$place\"><span class=cue id=\"${c.id}\">${c.html}</span></div>")
+    }
+    out
+}
+
+/// `bar`: how much of the bottom the controls cover. `style`: rules about `.cue` and what is in it. Fonts that aren't
+/// loaded are asked for as by any layout, and then it has to be done again.
+pub fn lay_captions(mut db: fonts.FontDb, move doc: dom.Document, cues: Vec<Caption>, style: str, w: f32, h: f32, bar: f32, scale: f32) -> Captions {
+    let engine = css.Engine.new(css.Media { width: w, height: h })
+    engine.set_sheets([css.parse_sheet(CAPTION_SHEET, ""), css.parse_sheet(style, "")])
+    let styles = engine.style_all(mut doc)
+    let tree = layout.run(doc, styles, mut db, Map.new(), layout.Options { viewport: base.Size { w, h }, scale })
+    let taken: Vec<base.Rect> = []
+    let n = doc.at(doc.find(doc.root, base.atom.BODY)).first
+    for c in cues {
+        if n.is_none() || n.ix >= tree.of_node.len() { break }
+        let b = tree.of_node[n.ix]
+        n = doc.at(n).next
+        if b == layout.NONE { continue }
+        let r = rect(tree.boxes[b].x, tree.boxes[b].y, tree.boxes[b].w, tree.boxes[b].h)
+        let (from, to) = (tree.boxes[b].lines_from, tree.boxes[b].lines_to)
+        let across = c.leftwards || c.rightwards
+        let step = if from < to { if across { tree.lines[from].w } else { tree.lines[from].h } } else if across { r.w } else { r.h }
+        let room = base.Size { w, h: if !c.snap || c.line >= 0.0 { h } else { max2(h - bar, 0.0) } }
+        r = caption_settle(c, r, step, room, taken)
+        tree.boxes[b].x = r.x
+        tree.boxes[b].y = r.y
+        taken.push(r)
+    }
+    Captions { doc: move doc, css: move styles, tree: move tree }
+}
+
+/// Where a cue ends up among those that are there: `step` is how big its first line is.
+priv fn caption_settle(c: Caption, r: base.Rect, step: f32, room: base.Size, taken: Vec<base.Rect>) -> base.Rect {
+    let across = c.leftwards || c.rightwards
+    let whole = if across { room.w } else { room.h }
+    let own = if across { r.w } else { r.h }
+    if !c.snap && !c.line.is_nan() || step <= 0.0 {
+        let line = if c.line.is_nan() { 100.0 } else { c.line }
+        let want = clamp3(whole * line / 100.0, 0.0, max2(whole - own, 0.0))
+        if caption_free(caption_at(r, across, want), taken) { return caption_at(r, across, want) }
+        // The nearest gap beside another one.
+        let best = std.f32.NAN
+        for t in taken {
+            let ends: [f32; 2] = if across { [t.x - own, t.right()] } else { [t.y - own, t.bottom()] }
+            for at in ends {
+                if at < 0.0 || at + own > whole || !caption_free(caption_at(r, across, at), taken) { continue }
+                if best.is_nan() || abs1(at - want) < abs1(best - want) { best = at }
+            }
+        }
+        return caption_at(r, across, if best.is_nan() { want } else { best })
+    }
+    let line = if c.line.is_nan() { -1.0 - c.track.to_f32() } else { std.f32.floor(c.line) }
+    // What goes to the left counts its lines from the right.
+    if c.leftwards { line = -1.0 - line }
+    let start = if line < 0.0 { whole + step * line } else { step * line }
+    let way: f32 = if line < 0.0 { -1.0 } else { 1.0 }
+    for _ in 0..2 {
+        let at = start
+        let left: u32 = 1000
+        while left > 0 {
+            left -= 1
+            if way < 0.0 && at < -0.01 || way > 0.0 && at + own > whole + 0.01 { break }
+            if at > -0.01 && at + own < whole + 0.01 && caption_free(caption_at(r, across, at), taken) { return caption_at(r, across, at) }
+            at += way * step
+        }
+        way = -way
+    }
+    caption_at(r, across, clamp3(start, 0.0, max2(whole - own, 0.0)))
+}
+priv fn caption_at(r: base.Rect, across: bool, at: f32) -> base.Rect { if across { rect(at, r.y, r.w, r.h) } else { rect(r.x, at, r.w, r.h) } }
+priv fn caption_free(r: base.Rect, taken: Vec<base.Rect>) -> bool {
+    for t in taken { if r.x < t.right() - 0.01 && t.x < r.right() - 0.01 && r.y < t.bottom() - 0.01 && t.y < r.bottom() - 0.01 { return false } }
+    true
+}
+
+priv fn paint_captions(mut p: Painter, mut db: fonts.FontDb, images: Images, area: base.Rect, c: Captions) {
+    if p.in_foreign || area.is_empty() || !valid_links(c.tree, c.doc, c.css) { return }
+    p.in_foreign = true
+    let scene = build(c.tree, c.doc, c.css)
+    save(mut p)
+    clip_rect(mut p, area)
+    concat(mut p, translate(area.x, area.y))
+    let v = View { tree: c.tree, doc: c.doc, css: c.css, images, scene, scale: 1.0, dots: scale_of(p.m) }
+    paint_item(mut p, mut db, v, 0, 0)
+    restore(mut p)
+    p.in_foreign = false
+}
+
+test "captions keep out of each other's way" {
+    let room = base.Size { w: 100.0, h: 100.0 }
+    // From the bottom upwards, and from the top downwards.
+    assert caption_settle(Caption { html: "", line: std.f32.NAN, snap: true }, rect(0.0, 0.0, 100.0, 20.0), 10.0, room, []).y == 80.0
+    assert caption_settle(Caption { html: "", line: std.f32.NAN, snap: true }, rect(0.0, 0.0, 100.0, 10.0), 10.0, room, [rect(0.0, 80.0, 100.0, 20.0)]).y == 70.0
+    assert caption_settle(Caption { html: "", line: 0.0, snap: true }, rect(0.0, 0.0, 100.0, 10.0), 10.0, room, [rect(0.0, 0.0, 100.0, 10.0)]).y == 10.0
+    // No room above, so below.
+    assert caption_settle(Caption { html: "", line: -9.0, snap: true }, rect(0.0, 0.0, 100.0, 20.0), 10.0, room, [rect(0.0, 0.0, 100.0, 20.0)]).y == 20.0
+    assert caption_settle(Caption { html: "", line: 50.0, snap: false }, rect(0.0, 0.0, 100.0, 10.0), 10.0, room, []).y == 50.0
+    assert caption_settle(Caption { html: "", line: 100.0, snap: false }, rect(0.0, 0.0, 100.0, 10.0), 10.0, room, []).y == 90.0
+    assert caption_settle(Caption { html: "", line: 50.0, snap: false }, rect(0.0, 0.0, 100.0, 10.0), 10.0, room, [rect(0.0, 48.0, 100.0, 10.0)]).y == 58.0
+    let (from, size) = caption_place(Caption { html: "", position: 30.0, size: 80.0 })
+    assert from == 0.0 && size == 60.0
+}
