@@ -18,6 +18,14 @@
 #include <sys/wait.h>
 #include <time.h>
 
+// The same everywhere, and newer than some headers.
+#ifndef SYS_pidfd_open
+#define SYS_pidfd_open 434
+#endif
+#ifndef SYS_close_range
+#define SYS_close_range 436
+#endif
+
 enum { NORMAL, MAXIMIZED, FULLSCREEN, MINIMIZED };
 enum { MOVE, DOWN, UP, LEAVE, WHEEL };
 #define ANYWHERE INT32_MIN
@@ -39,7 +47,7 @@ typedef struct Win {
     XIC ic;
     int left, top, w, h, state;        // what shows the page, on the screen
     int edge_l, edge_t, edge_r, edge_b; // the desktop's frame around it
-    bool mapped, framed;
+    bool mapped, focused;
     // The picture, which the page's process writes.
     const Share *share; int pw, ph;
     int x0, y0, x1, y1;                // what of it isn't on the screen yet
@@ -53,7 +61,7 @@ typedef struct Win {
 typedef struct {
     Page *pages;
     Win *wins;
-    Display *d; XID root, own; int screen, shm_event; bool managed; GC gc; XIM im;
+    Display *d; XID root, own; int screen, shm_event; bool managed, lettered; GC gc; XIM im;
     XID cursors[64];
     char *copied; size_t copied_len;
     uint8_t held[32];
@@ -272,6 +280,18 @@ static void name_window(Port *p, Win *w, Msg *m) {
     XChangeProperty(p->d, w->x, atoms[NET_NAME], atoms[UTF8], 8, 0, (uint8_t *)title, n);
     free(title);
 }
+static void take_letters(Port *p, Win *w) { w->ic = XCreateIC(p->im, "inputStyle", 0x0008L | 0x0400L, "clientWindow", w->x, "focusWindow", w->x, NULL); }
+// Accents typed with dead keys. Not a server of input methods: waiting for one that hangs would hang the windows. It takes
+// longer than all the rest of the start, so the first picture or key comes before.
+static void learn_letters(Port *p) {
+    if (p->lettered) return;
+    p->lettered = true;
+    setlocale(LC_CTYPE, "");
+    if (strcmp(setlocale(LC_CTYPE, NULL), "C") == 0) setlocale(LC_CTYPE, "C.UTF-8");
+    XSetLocaleModifiers("@im=none");
+    p->im = XOpenIM(p->d, NULL, NULL, NULL);
+    if (p->im) for (Win *w = p->wins; w; w = w->next) { take_letters(p, w); if (w->ic && w->focused) XSetICFocus(w->ic); }
+}
 static void open_window(Port *p, Page *page, uint32_t id, Msg *m) {
     if (win_by(p, page, id)) return;
     if (page->windows == MOST_WINDOWS) {
@@ -298,7 +318,7 @@ static void open_window(Port *p, Page *page, uint32_t id, Msg *m) {
     name_window(p, w, m);
     Atom first[2] = { atoms[state == FULLSCREEN ? NET_FULL : NET_MAX_V], atoms[NET_MAX_H] };
     if (state == MAXIMIZED || state == FULLSCREEN) XChangeProperty(p->d, w->x, atoms[NET_STATE], XA_ATOM, 32, 0, (uint8_t *)first, state == MAXIMIZED ? 2 : 1);
-    if (p->im) w->ic = XCreateIC(p->im, "inputStyle", 0x0008L | 0x0400L, "clientWindow", w->x, "focusWindow", w->x, NULL);
+    if (p->im) take_letters(p, w);
     if (p->managed) tell_root(p, w, atoms[NET_ASK_FRAME], 0, 0, 0);
     if (!p->gc) p->gc = XCreateGC(p->d, w->x, 0, NULL);
     w->next = p->wins; p->wins = w; page->windows++;
@@ -454,8 +474,8 @@ static void on_event(Port *p, XEvent *e) {
     }
     case EnterNotify: say_pointer(w, MOVE, &(XInput){ .x = e->cross.x, .y = e->cross.y, .state = e->cross.state }, 0, 0, 0, 0); break;
     case LeaveNotify: if (e->cross.mode == 0) say_pointer(w, LEAVE, &(XInput){ .state = e->cross.state }, 0, 0, 0, 0); break;
-    case FocusIn: if (w->ic) XSetICFocus(w->ic); if (e->focus.mode == 0 || e->focus.mode == 3) out_flag(w, OUT_FOCUS, 1); break;
-    case FocusOut: memset(p->held, 0, sizeof p->held); if (e->focus.mode == 0 || e->focus.mode == 3) out_flag(w, OUT_FOCUS, 0); break;
+    case FocusIn: w->focused = true; if (w->ic) XSetICFocus(w->ic); if (e->focus.mode == 0 || e->focus.mode == 3) out_flag(w, OUT_FOCUS, 1); break;
+    case FocusOut: w->focused = false; memset(p->held, 0, sizeof p->held); if (e->focus.mode == 0 || e->focus.mode == 3) out_flag(w, OUT_FOCUS, 0); break;
     case Expose: grow(w, e->expose.x, e->expose.y, e->expose.x + e->expose.w, e->expose.y + e->expose.h); break;
     case MapNotify: w->mapped = true; grow(w, 0, 0, 1 << 30, 1 << 30); out_flag(w, OUT_SEEN, 1); if (!p->managed) XSetInputFocus(p->d, w->x, 1, 0); break;
     case UnmapNotify: w->mapped = false; out_flag(w, OUT_SEEN, 0); break;
@@ -505,11 +525,6 @@ static const char *connect_to(Port *p) {
     for (int i = 0; i < ATOMS; i++) atoms[i] = XInternAtom(p->d, atom_names[i], 0);
     if (XShmQueryExtension && XShmQueryExtension(p->d) && XShmGetEventBase && XShmCreateImage && XShmAttach && XShmDetach && XShmPutImage) p->shm_event = XShmGetEventBase(p->d);
     XkbSetDetectableAutoRepeat(p->d, 1, NULL);
-    // Accents typed with dead keys. Not a server of input methods: waiting for one that hangs would hang the window.
-    setlocale(LC_CTYPE, "");
-    if (strcmp(setlocale(LC_CTYPE, NULL), "C") == 0) setlocale(LC_CTYPE, "C.UTF-8");
-    XSetLocaleModifiers("@im=none");
-    p->im = XOpenIM(p->d, NULL, NULL, NULL);
     Atom is; uint8_t *data;
     p->managed = read_property(p, p->root, atoms[NET_CHECK], XA_WINDOW, 0, &is, &data) == 1;
     if (data) XFree(data);
@@ -647,11 +662,17 @@ int32_t fww_serve(void) {
     if (why) snprintf(answer.why, sizeof answer.why, "%s", why);
     if (send(0, &answer, 4 + strlen(answer.why), MSG_NOSIGNAL) < 0 || why) return 1;
     for (bool ended = false; !ended;) {
-        while (XPending(p.d)) { XEvent e; XNextEvent(p.d, &e); if (!XFilterEvent(&e, 0)) on_event(&p, &e); }
+        while (XPending(p.d)) {
+            XEvent e;
+            XNextEvent(p.d, &e);
+            if (e.type == KeyPress) learn_letters(&p);
+            if (!XFilterEvent(&e, 0)) on_event(&p, &e);
+        }
         for (Win *w = p.wins; w; w = w->next) show(&p, w);
         drop_pages(&p);
         XFlush(p.d);
         if (XPending(p.d)) continue; // came while drawing
+        if (!p.lettered && p.wins && p.wins->image) { learn_letters(&p); continue; }
         struct pollfd on[4 + MOST_PAGES] = { { 0, POLLIN, 0 }, { browser, POLLIN, 0 }, { XConnectionNumber(p.d), POLLIN, 0 }, { p.asking ? p.answer : -1, POLLIN, 0 } };
         Page *of[MOST_PAGES];
         int n = 0;

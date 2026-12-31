@@ -136,7 +136,10 @@ void fww_picture(uint64_t h, uint32_t id, uint32_t all_w, uint32_t all_h, int32_
         if (moves) memcpy(line, s->px + (size_t)(row - dy) * all_w + (x - dx), (size_t)w * 4);
         else {
             const uint8_t *from = rgba + (size_t)k * w * 4;
-            for (int i = 0; i < w; i++) line[i] = 0xff000000u | (uint32_t)from[i * 4] << 16 | (uint32_t)from[i * 4 + 1] << 8 | from[i * 4 + 2];
+            for (int i = 0; i < w; i++) {
+                uint32_t v; memcpy(&v, from + i * 4, 4);
+                line[i] = 0xff000000u | (v & 0xff) << 16 | (v & 0xff00) | (v >> 16 & 0xff);
+            }
         }
         if (!memcmp(line, to, (size_t)w * 4)) continue;
         int a = 0, b = w;
