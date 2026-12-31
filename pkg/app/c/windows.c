@@ -122,6 +122,50 @@ bad:
     return -IO;
 }
 
+// The addresses of a name. Asked on a thread of its own, because getaddrinfo makes its caller wait.
+struct question { SOCKET answer; char name[256]; };
+
+static DWORD WINAPI asks(void *given) {
+    struct question *q = given;
+    struct addrinfo hints = {.ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM}, *list = NULL;
+    uint8_t out[17 * 64];
+    size_t n = 0, at = 0;
+    if (getaddrinfo(q->name, NULL, &hints, &list)) list = NULL;
+    for (struct addrinfo *a = list; a && n + 17 <= sizeof out; a = a->ai_next) {
+        int v4 = a->ai_family == AF_INET;
+        if (!v4 && a->ai_family != AF_INET6) continue;
+        out[n] = v4 ? 4 : 16;
+        if (v4) memcpy(out + n + 1, &((struct sockaddr_in *)a->ai_addr)->sin_addr, 4);
+        else memcpy(out + n + 1, &((struct sockaddr_in6 *)a->ai_addr)->sin6_addr, 16);
+        n += 1 + out[n];
+    }
+    if (list) freeaddrinfo(list);
+    while (at < n) {
+        int64_t put = transmit(q->answer, out + at, n - at, 1);
+        if (put < 0) break;
+        at += (size_t)put;
+    }
+    closesocket(q->answer);
+    free(q);
+    return 0;
+}
+
+// The socket gets each address behind a byte with its length, and ends.
+uint64_t fwb_lookup(const uint8_t *name, size_t n) {
+    uint64_t pair[2];
+    struct question *q = n < sizeof q->name ? calloc(1, sizeof *q) : NULL;
+    if (!q) return INVALID_SOCKET;
+    if (fwb_pair(pair)) { free(q); return INVALID_SOCKET; }
+    memcpy(q->name, name, n);
+    q->answer = pair[1];
+    HANDLE thread = CreateThread(NULL, 262144, asks, q, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    if (thread) { CloseHandle(thread); return pair[0]; }
+    closesocket(pair[0]);
+    closesocket(pair[1]);
+    free(q);
+    return INVALID_SOCKET;
+}
+
 // The socket a page process was started with.
 uint64_t fwb_inherited(void) {
     if (start_sockets()) return INVALID_SOCKET;

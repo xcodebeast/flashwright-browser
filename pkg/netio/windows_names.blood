@@ -1,0 +1,60 @@
+/// Flashwright: names on Windows. Its resolver knows the hosts file, VPNs and the rules of an administrator, but its caller has to
+/// wait, for ten seconds and more when a server doesn't answer. So pkg/app/c/windows.c asks on a thread of its own, and the
+/// answer arrives on a socket like any other.
+namespace net
+
+priv shareable extern service WindowsNames {
+    /// The socket gets each address behind a byte with its length, and ends.
+    @target(os: "windows")
+    fn ask(name: [u8]) -> u64 = "fwb_lookup";
+}
+
+/// Starts lookup `i`.
+pub fn Io.system_ask(mut io: Io, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    // It has timeouts of its own, and doesn't say how long an answer holds.
+    io.lookups[i].look.deadline_ns = std.u64.MAX
+    io.lookups[i].look.ttl = DNS_MIN_TTL
+    io.lookups[i].rx.clear()
+    let host = io.lookups[i].look.host.clone()
+    let sock = provide { WindowsNames } { WindowsNames.ask(host) }
+    let ok = match move (try std.os.from_win32_socket(sock)) {
+        .Err(_) => false
+        .Ok(f) => {
+            let token = std.sys.Token { raw: TOKEN_DNS | (io.lookups[i].look.gen.to_u64() << 32) | i }
+            let listening = try std.sys.Poll.register_fd(mut io.poller, f.borrow(), token, std.sys.Interest.of(.Readable))
+            io.lookups[i].fd.push_linear(move f)
+            listening.is_ok()
+        }
+    }
+    if !ok { io.dns_done(i, []) }
+}
+
+pub fn Io.system_answer(mut io: Io, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    while !io.lookups[i].fd.is_empty_linear() {
+        io.net_in.clear()
+        let got = read_packet(io.lookups[i].fd, mut io.net_in, 4096)
+        if got == -1 { return }
+        if got <= 0 { io.dns_done(i, listed(io.lookups[i].rx.view_of())); return }
+        io.lookups[i].rx.push_bytes(io.net_in)
+    }
+}
+
+priv fn listed(b: [u8]) -> Vec<std.sys.IpAddr> {
+    let out: Vec<std.sys.IpAddr> = []
+    let at: u64 = 0
+    while at < b.len() && at + 1 + b[at].to_u64() <= b.len() {
+        if b[at] == 4 { out.push(.V4(std.sys.Ipv4Addr { addr: std.bytes.load_u32_be(b, at + 1) })) }
+        if b[at] == 16 { out.push(.V6(std.sys.Ipv6Addr { hi: std.bytes.load_u64_be(b, at + 1), lo: std.bytes.load_u64_be(b, at + 9) })) }
+        at += 1 + b[at].to_u64()
+    }
+    out
+}
+
+test "the addresses that come through the socket, without one cut short" {
+    let v6: Vec<u8> = [16, 0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xa]
+    let both: Vec<u8> = [4, 10, 1, 2, 3]
+    for b in v6 { both.push(b) }
+    let a = listed(both)
+    assert a.len() == 2 && a[0].text() == "10.1.2.3" && a[1].text() == "2001:db8::a"
+    assert listed(both[0..12]).len() == 1 && listed([]).is_empty()
+}

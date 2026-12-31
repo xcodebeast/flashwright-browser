@@ -1,0 +1,52 @@
+namespace net
+
+/// Reads one request and answers it, or closes the connection without an answer.
+priv fn serve_one(peer: std.os.Fd, answer: bool) -> str needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    while !(got.to_str() ?? "").contains("\r\n\r\n") {
+        if (try std.sys.Net.recv_upto(peer, mut got, 4096)).ok() ?? 0 == 0 { return "" }
+    }
+    if answer { let _ = try std.sys.Net.send(peer, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok") }
+    base.own((got.to_str() ?? "").split(" ").next() ?? "")
+}
+
+/// Loads a page, sends a form on the same connection, and says how that went.
+priv fn send_form(port: u16) -> bool {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ok = with_io(net.Config {}, { move h =>
+            let url = "http://127.0.0.1:$port/"
+            let _ = h.start(net.Request { url: url.clone() })
+            while h.next(5000000000) is .Some(e) { if e is .Done | .Failed { break } }
+            let _ = h.start(net.Request { url, method: "POST", body: [97, 61, 98] })
+            let fine = false
+            while h.next(5000000000) is .Some(e) {
+                if e is .Head { head, .. } { fine = head.status == 200 }
+                if e is .Done | .Failed { break }
+            }
+            h.close()
+            fine
+        })
+        // The server waits for the second connection.
+        if !ok { if move (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) is .Ok(f) { std.sys.Net.close_quiet(move f) } }
+        ok
+    }
+}
+
+test "a form goes out again when the server closes the idle connection under it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let page: std.tasks.Task<bool, std.tasks.NoError> = fork { send_form(port) }
+            let first = std.sys.Net.accept(listener)?
+            assert serve_one(first, true) == "GET"
+            assert serve_one(first, false) == "POST"
+            std.sys.Net.close_quiet(move first)
+            let second = std.sys.Net.accept(listener)?
+            assert serve_one(second, true) == "POST"
+            assert (try page.join()).ok() ?? false
+            std.sys.Net.close_quiet(move second)
+        }
+    }
+}
