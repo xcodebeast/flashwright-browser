@@ -1,0 +1,127 @@
+diff --git a/compiler/codegen/simd_target.blood b/compiler/codegen/simd_target.blood
+index 2239889..1d8af2d 100644
+--- a/compiler/codegen/simd_target.blood
++++ b/compiler/codegen/simd_target.blood
+@@ -913,16 +913,19 @@ pub const TARGET_FEATURE_AVX512_V4: u16 = 1u16
+ pub const TARGET_FEATURE_AVX512_VNNI: u16 = 2u16
+ pub const TARGET_FEATURE_AVX512_VBMI2: u16 = 4u16
+ pub const TARGET_FEATURE_AVX512_BITALG: u16 = 8u16
+-pub const TARGET_FEATURE_ALL_MASK: u16 = 0x000Fu16
++/// AVX2 with what every processor that has it also has, for programs that start without it. Alone, never with the AVX-512 bits.
++pub const TARGET_FEATURE_AVX2: u16 = 16u16
++pub const TARGET_FEATURE_ALL_MASK: u16 = 0x001Fu16
+ 
+ pub struct TargetFeatureWord { bit: u16, name: str, llvm_features: str }
+ 
+ /// `+evex512` stays on `avx512_v4` for LLVM 18-21 parity (512-bit EVEX lowering on `x86-64-v3`; accepted by LLVM 23).
+-pub const TARGET_FEATURE_WORDS: [TargetFeatureWord; 4] = [
++pub const TARGET_FEATURE_WORDS: [TargetFeatureWord; 5] = [
+     TargetFeatureWord { bit: TARGET_FEATURE_AVX512_V4, name: "avx512_v4", llvm_features: "+avx512f,+avx512bw,+avx512dq,+avx512cd,+avx512vl,+evex512" },
+     TargetFeatureWord { bit: TARGET_FEATURE_AVX512_VNNI, name: "avx512_vnni", llvm_features: "+avx512vnni" },
+     TargetFeatureWord { bit: TARGET_FEATURE_AVX512_VBMI2, name: "avx512_vbmi2", llvm_features: "+avx512vbmi2" },
+     TargetFeatureWord { bit: TARGET_FEATURE_AVX512_BITALG, name: "avx512_bitalg", llvm_features: "+avx512bitalg" },
++    TargetFeatureWord { bit: TARGET_FEATURE_AVX2, name: "avx2", llvm_features: "+avx2,+fma,+f16c,+bmi,+bmi2,+popcnt" },
+ ]
+ 
+ /// Feature bits `cpu_has` may probe at runtime for `target`, `attrs`, and `simd_isa`.
+@@ -938,6 +941,11 @@ pub const TARGET_FEATURE_WORDS: [TargetFeatureWord; 4] = [
+ /// hardware.
+ pub fn x86_cpu_has_mask_allowed(target: LlvmTarget, attrs: TargetCpuAttrs, simd_isa: SimdIsa) -> u16 {
+     if !(target is LlvmTarget.X86_64Linux || target is LlvmTarget.X86_64Windows) { return 0u16 }
++    if simd_isa is SimdIsa.Generic || simd_isa is SimdIsa.X86Ssse3 {
++        let st = x86_cpu_init_state("x86-64-v3")
++        x86_apply_attr_features(mut st, attrs.features)
++        return if st.avx2 { TARGET_FEATURE_AVX2 } else { 0u16 }
++    }
+     if !(simd_isa is SimdIsa.X86Avx2 || simd_isa is SimdIsa.X86Avx512Bw) { return 0u16 }
+     let st = x86_cpu_init_state("znver4")
+     x86_apply_attr_features(mut st, attrs.features)
+@@ -954,6 +962,7 @@ pub fn x86_cpu_has_mask_allowed(target: LlvmTarget, attrs: TargetCpuAttrs, simd_
+ /// The SIMD ISA a function with effective target features `eff_mask` compiles for: any enabled
+ /// `@target_feature` bit implies the v4 base and therefore `X86Avx512Bw`.
+ pub fn fn_simd_isa(base: SimdIsa, eff_mask: u16) -> SimdIsa {
++    if eff_mask == TARGET_FEATURE_AVX2 { return SimdIsa.X86Avx2 }
+     if eff_mask != 0u16 { return SimdIsa.X86Avx512Bw }
+     base
+ }
+@@ -964,6 +973,7 @@ pub fn x86_target_feature_effective(target: LlvmTarget, attrs: TargetCpuAttrs, s
+     if mask == 0u16 || (mask & TARGET_FEATURE_ALL_MASK) != mask { return 0u16 }
+     let allowed = x86_cpu_has_mask_allowed(target, attrs, simd_isa)
+     if (mask & allowed) != mask { return 0u16 }
++    if mask == TARGET_FEATURE_AVX2 { return mask }
+     mask | TARGET_FEATURE_AVX512_V4
+ }
+ 
+diff --git a/compiler/llvm/crypto/probes.blood b/compiler/llvm/crypto/probes.blood
+index b57fc27..56e0017 100644
+--- a/compiler/llvm/crypto/probes.blood
++++ b/compiler/llvm/crypto/probes.blood
+@@ -109,6 +109,17 @@ pub fn x86_has_pclmul_ir() -> str {
+     "define internal fastcc i1 @__blood_has_pclmul() #0 {\nentry:\n${probe}  %pcl = and i32 %ecx1, 2\n  %has_pcl = icmp ne i32 %pcl, 0\n${tail}  %ok = icmp eq i8 %cur, 2\n  ret i1 %ok\n}\n"
+ }
+ 
++/// Runtime AVX2 detector for programs that start without it: `avx2` of TARGET_FEATURE_WORDS, and a system that keeps the wide registers.
++pub fn push_x86_avx2_probe(mut traps: TrapSiteTable) {
++    let probe = x86_cpuid_leaf1_probe_ir("@__blood_cpuid_avx2", "%has7", 7u64)
++    let c7 = x86_cpuid_asm("%c7", 7u64)
++    let tail = x86_cpuid_cache_tail_ir("@__blood_cpuid_avx2", "%has_avx2", "%probe7")
++    // Leaf 1: FMA, POPCNT, OSXSAVE, AVX, F16C. Leaf 7: BMI1, AVX2, BMI2.
++    let ir = "define internal fastcc i1 @__blood_has_avx2() #0 {\nentry:\n${probe}  %p1 = and i32 %ecx1, 947916800\n  %ok1 = icmp eq i32 %p1, 947916800\n  br i1 %ok1, label %xgetbv, label %store_no\nxgetbv:\n  %xcr = call { i32, i32 } asm sideeffect \"xgetbv\", \"={ax},={dx},{cx}\"(i32 0)\n  %xcr0 = extractvalue { i32, i32 } %xcr, 0\n  %kept = and i32 %xcr0, 6\n  %keeps = icmp eq i32 %kept, 6\n  br i1 %keeps, label %probe7, label %store_no\nprobe7:\n${c7}  %ebx7 = extractvalue { i32, i32, i32, i32 } %c7, 1\n  %b7 = and i32 %ebx7, 296\n  %has_avx2 = icmp eq i32 %b7, 296\n${tail}  %ok = icmp eq i8 %cur, 2\n  ret i1 %ok\n}\n"
++    traps.sites.push(global_row("@__blood_cpuid_avx2", "@__blood_cpuid_avx2 = internal global i8 0, align 1\n", true))
++    traps.allocs.push(text_def_row("@__blood_has_avx2", ir, true))
++}
++
+ /// IR for the one-time CPUID feature probe. `@__blood_cpuid_features` holds the feature bitmask
+ /// with bit 31 set once probed, so the first call writes the atomic cache global and the function
+ /// is deliberately not `speculatable` or `memory(none)`.
+diff --git a/compiler/llvm/llvm_body.blood b/compiler/llvm/llvm_body.blood
+index f81113f..b509642 100644
+--- a/compiler/llvm/llvm_body.blood
++++ b/compiler/llvm/llvm_body.blood
+@@ -368,6 +368,10 @@ pub fn push_control_op(mut e: Emit, mut fe: FnEmitter, c: FnCtx, scan: CheckScan
+                 }
+                 match km_opt {
+                     Option.Some(km) if km == 0u16 || (km & allowed) != km => inst_ir1(mut e.out, fe, "  ~0 = or i1 false, false", dst_s),
++                    Option.Some(km) if km == TARGET_FEATURE_AVX2 => {
++                        push_x86_avx2_probe(mut fe.traps)
++                        inst_ir1(mut e.out, fe, "  ~0 = call fastcc i1 @__blood_has_avx2()", dst_s)
++                    }
+                     Option.Some(km) => {
+                         push_x86_cpu_features_probe(mut fe.traps)
+                         let n = fresh_tmp(mut fe)
+diff --git a/compiler/resolve/items_more.blood b/compiler/resolve/items_more.blood
+index b3004a5..b8b16f9 100644
+--- a/compiler/resolve/items_more.blood
++++ b/compiler/resolve/items_more.blood
+@@ -224,9 +224,6 @@ priv fn item_fn_head_owned(mut c: Ctx, it: blood.SurfaceItem, move sig: FnSigPar
+             target_span = Option.Some(a.span)
+         }
+         "target_feature" => {
+-            if !in_std_realm_trusted(c.ns, c.self_key.bind_ns, c.path, c.trust) {
+-                fail word_reject(blood.Code.UnsupportedType, a.span, "@target_feature is written only in the std or compiler realm, not in an application file")
+-            }
+             if target_features_span is Option.Some(prev) {
+                 fail dup_reject_at(a.span, prev, "duplicate @target_feature attribute; list every feature in one @target_feature")
+             }
+diff --git a/std/cpu.blood b/std/cpu.blood
+index bb0c93d..c1af09e 100644
+--- a/std/cpu.blood
++++ b/std/cpu.blood
+@@ -13,9 +13,17 @@ priv const AVX512_V4: u16 = 1u16
+ priv const AVX512_VNNI: u16 = 2u16
+ priv const AVX512_VBMI2: u16 = 4u16
+ priv const AVX512_BITALG: u16 = 8u16
++priv const AVX2: u16 = 16u16
+ 
+ priv fn cpu_has(mask: u16) -> bool = @intrinsic("cpu_has");
+ 
++/// Whether this build starts without AVX2 and the running CPU and OS support it with FMA, F16C, BMI1, BMI2 and POPCNT:
++/// `@target_feature(x86: "avx2")`. False in builds that need AVX2 anyway, where the ordinary code uses it.
++@inline
++pub fn has_avx2() -> bool {
++    cpu_has(AVX2)
++}
++
+ /// Whether the running CPU and OS support the x86-64-v4 AVX-512 base
+ /// (`avx512f`, `avx512bw`, `avx512dq`, `avx512cd`, `avx512vl`) with OS-enabled ZMM state.
+ @inline

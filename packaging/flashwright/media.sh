@@ -4,8 +4,8 @@
 # Sources are pinned by SHA-256 and compiled here, never downloaded as binaries. Each library is built once and kept in
 # MEDIA_WORK (default: .blood/media), so a second run only checks stamps. MEDIA_JOBS sets how many compilers run at once.
 # Needs clang, make, cmake, ninja, python3, perl and, for x86-64, nasm. BLOOD_SYSROOT is used when it's set (glibc 2.28).
-# MEDIA_SYSTEM=macos-x64 builds for Intel Macs on Apple silicon, windows-x64 for Windows on Linux with mingw-w64. MEDIA_CPU is the oldest x86-64 processor the plain C code runs on;
-# the libraries choose their faster code when they run.
+# MEDIA_SYSTEM=macos-x64 builds for Intel Macs on Apple silicon, windows-x64 for Windows on Linux with mingw-w64. The
+# plain C code runs on every x64 processor, and the libraries choose their faster code when they run.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 out=${1:-$root/pkg/media/vendor/lib}
@@ -34,12 +34,12 @@ if test -z "$cc"; then
 fi
 os=$(uname -s) arch=$(uname -m)
 flags="-O2 -fPIC -ffunction-sections -fdata-sections -fvisibility=hidden -fno-stack-protector"
-x64="-march=${MEDIA_CPU:-x86-64-v3} -mtune=generic" cross=
+x64="-march=x86-64 -mtune=generic" cross=
 case "${MEDIA_SYSTEM:-$os $arch}" in
     'Linux x86_64') flags="$flags $x64"; vpx=x86_64-linux-gcc ;;
     'Linux aarch64') flags="$flags -march=armv8.2-a+dotprod"; vpx=arm64-linux-gcc ;;
     'Darwin arm64') export MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-15.0}; vpx=arm64-darwin24-gcc ;;
-    macos-x64) export MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-15.0}; flags="$flags $x64"; vpx=x86_64-darwin24-gcc
+    macos-x64) export MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-15.0}; flags="$flags -march=x86-64-v3 -mtune=generic"; vpx=x86_64-darwin24-gcc
         arch=x86_64 cross="-arch x86_64" ;;
     windows-x64) flags="$flags $x64 -D_WIN32_WINNT=0x0A00"; vpx=x86_64-win64-gcc
         arch=x86_64 cross="--target=x86_64-w64-windows-gnu -fuse-ld=lld -Wno-unused-command-line-argument" os=Windows ;;

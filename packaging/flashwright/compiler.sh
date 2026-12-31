@@ -10,6 +10,9 @@
 # function pointers go to another thread. They are addresses of code, and a script's heap is full of them, so
 # with the patch a worker's heap can (pkg/engine/web/worker_desk.blood). Closures may not.
 #
+# compiler.avx2.patch lets a program for every x64 processor hold functions for those with AVX2, @target_feature(x86: "avx2"), and ask
+# with std.cpu.has_avx2() whether it may call them.
+#
 # Two patches change nothing in the program that comes out:
 # - compiler.memory.patch: with every function of a program the compiler kept all types that the function's types reach.
 # - compiler.time.patch: for every function it looked through those types for borrowed values, again for each way to a type.
