@@ -54,15 +54,15 @@ Encoder *encoder_new(EncoderSetup set) {
     return e;
 }
 // As BT.709 of full range.
-static void from_rgba(vpx_image_t *to, int w, int h, const uint8_t *rgba) {
+void picture_planes(const uint8_t *rgba, int w, int h, uint8_t *const to[3], const int strides[3]) {
     for (int y = 0; y < h; y++) {
         const uint8_t *p = rgba + (size_t)y * w * 4;
-        uint8_t *o = to->planes[0] + (ptrdiff_t)y * to->stride[0];
+        uint8_t *o = to[0] + (ptrdiff_t)y * strides[0];
         for (int x = 0; x < w; x++) o[x] = (13933 * p[4 * x] + 46871 * p[4 * x + 1] + 4732 * p[4 * x + 2] + 32768) >> 16;
     }
     for (int y = 0; y < (h + 1) / 2; y++) {
         const uint8_t *a = rgba + (size_t)(2 * y) * w * 4, *b = 2 * y + 1 < h ? a + (size_t)w * 4 : a;
-        uint8_t *u = to->planes[1] + (ptrdiff_t)y * to->stride[1], *c = to->planes[2] + (ptrdiff_t)y * to->stride[2];
+        uint8_t *u = to[1] + (ptrdiff_t)y * strides[1], *c = to[2] + (ptrdiff_t)y * strides[2];
         for (int x = 0; x < (w + 1) / 2; x++) {
             int i = 8 * x, j = 2 * x + 1 < w ? i + 4 : i;
             int r = a[i] + a[j] + b[i] + b[j], g = a[i + 1] + a[j + 1] + b[i + 1] + b[j + 1], l = a[i + 2] + a[j + 2] + b[i + 2] + b[j + 2];
@@ -78,7 +78,7 @@ static void from_planes(vpx_image_t *to, int w, int h, const uint8_t *from) {
     }
 }
 bool encoder_encode(Encoder *e, const EncoderPicture *p, EncoderOut out, void *to) {
-    (p->planes ? from_planes : from_rgba)(&e->img, e->set.w, e->set.h, p->data);
+    if (p->planes) from_planes(&e->img, e->set.w, e->set.h, p->data); else picture_planes(p->data, e->set.w, e->set.h, e->img.planes, e->img.stride);
     if (e->set.nine && e->set.mode == ENCODER_QUANTIZER && p->quantizer < 64) vpx_codec_control(&e->ctx, VP9E_SET_QUANTIZER_ONE_PASS, p->quantizer);
     int64_t lasts = p->lasts > 0 && p->lasts < 1000000 ? p->lasts : e->set.pace;
     if (e->last < 0) e->base = p->at;

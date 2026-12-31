@@ -16,7 +16,7 @@ enum {
 };
 // To the page.
 enum {
-    OUT_INFO = 1, OUT_NEED, OUT_PCM, OUT_FRAME, OUT_DECODED, OUT_BROKEN, OUT_REC_DATA,
+    OUT_INFO = 1, OUT_NEED, OUT_PCM, OUT_FRAME, OUT_DECODED, OUT_BROKEN, OUT_REC_DATA, OUT_REC_FAILED,
     OUT_RTC_FIRST = 20,
     OUT_CODER_PICTURE = 40, OUT_CODER_SOUND, OUT_CODER_CHUNK, OUT_CODER_FLUSHED, OUT_CODER_TOOK, OUT_CODER_FAILED, OUT_CODER_OPENED, OUT_CODER_DONE,
 };
@@ -115,6 +115,9 @@ Encoder *encoder_new(EncoderSetup set);
 bool encoder_encode(Encoder *e, const EncoderPicture *p, EncoderOut out, void *to);
 void encoder_free(Encoder *e);
 
+// Opaque RGBA as I420, by BT.709 with the full range.
+void picture_planes(const uint8_t *rgba, int w, int h, uint8_t *const to[3], const int strides[3]);
+
 // Sound of any rate and channel count as 48 kHz Opus packets of 20 ms.
 typedef struct Voice Voice;
 typedef void (*VoiceOut)(void *to, const uint8_t *data, size_t len);
@@ -122,3 +125,33 @@ Voice *voice_new(int rate, int channels, int out_channels, int bits, bool speech
 void voice_encode(Voice *v, const float *pcm, size_t frames, VoiceOut out, void *to);
 int voice_delay(Voice *v);
 void voice_free(Voice *v);
+
+// H.264, for what scripts encode and for recordings. Sizes are even.
+typedef struct H264 H264;
+typedef struct H264Setup {
+    uint8_t profile, layers; // profile_idc, and layers of time
+    bool annexb, inside, screen; // start codes instead of lengths; the parameter sets also in front of each key picture, as start codes always have it; pictures of text
+    uint32_t w, h, bits, every; // no `bits`: always as fine; `every`: the distance of key pictures, 0 for none but the first
+    float rate;
+    uint8_t color[4]; // primaries, transfer and matrix by ISO/IEC 23091-2, and whether the range is full
+} H264Setup;
+typedef struct H264Picture { const uint8_t *planes[3]; int strides[3]; uint8_t color[4]; bool key; int64_t ms; } H264Picture;
+typedef void (*H264Out)(void *to, const uint8_t *data, size_t len, bool key, int layer, const uint8_t *sets, size_t sets_len); // `sets`: an avcC box's content
+H264 *h264_new(H264Setup set);
+bool h264_encode(H264 *h, const H264Picture *p, H264Out out, void *to);
+void h264_free(H264 *h);
+
+// An MP4 in fragments, for recordings of H.264, Opus, or both.
+typedef struct Mp4 Mp4;
+typedef struct Mp4Setup {
+    uint32_t w, h; // 0 without pictures
+    uint8_t channels; // 0 without sound
+    uint16_t delay; // of the sound, in samples
+    bool inside; // the parameter sets come with the pictures too, for which it has another name
+    uint8_t *sets; // what h264_encode gives
+    size_t sets_len;
+} Mp4Setup;
+Mp4 *mp4_new(Mp4Setup set);
+void mp4_packet(Mp4 *m, bool sound, const uint8_t *data, size_t len, double ms, bool key);
+void mp4_take(Mp4 *m, bool last, Out *to); // what's finished since the last time
+void mp4_free(Mp4 *m);
