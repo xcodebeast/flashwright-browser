@@ -4,7 +4,7 @@ namespace raster
 
 priv const NO_LINE: u32 = 0xffff_ffff
 /// So many draws go at a time: few enough for the thread to begin early, enough to make waking it worthwhile.
-priv const BATCH_ITEMS: u64 = 32
+priv const BATCH_WORK: u32 = 64
 priv const BATCH_POINTS: u64 = 4096
 priv const BATCH_COVERAGE: u64 = 32768
 
@@ -22,6 +22,8 @@ pub struct Batch {
     priv lines: Vec<Stroke> = []
     priv letters: Vec<Letter> = []
     priv cov: Vec<u8> = []
+    /// A shape counts twice as much as a word.
+    priv work: u32 = 0
 }
 
 pub fn Batch.new() -> Batch { Batch {} }
@@ -33,12 +35,14 @@ pub fn Batch.path(mut b: Batch, c: Canvas, p: Path, rule: FillRule, line: Option
         if n == 0 || !same_line(b.lines[n - 1],l) { b.lines.push(l.to_owned()) }
         at = b.lines.len().to_u32() - 1
     }
+    b.work += 2
     b.verbs.append_copy(p.verbs)
     b.pts.append_copy(p.pts)
     b.items.push(Item { m: c.m, clip: c.clip, color, rule, blend, line: at, verbs: p.verbs.len().to_u32(), pts: p.pts.len().to_u32(), letters: 0 })
 }
 /// `Canvas.draw_coverage`, for letters that follow one another. `begin` before the first.
 pub fn Batch.begin_letters(mut b: Batch, c: Canvas, color: base.Color) {
+    b.work += 1
     b.items.push(Item { m: c.m, clip: c.clip, color, rule: .NonZero, blend: .SrcOver, line: NO_LINE, verbs: 0, pts: 0, letters: 0 })
 }
 pub fn Batch.letter(mut b: Batch, m: Mask, x: i32, y: i32) {
@@ -48,8 +52,18 @@ pub fn Batch.letter(mut b: Batch, m: Mask, x: i32, y: i32) {
     b.letters.push(Letter { x: x.wrapping_add(m.x), y: y.wrapping_add(m.y), w: m.w, h: m.h })
     b.items[b.items.len() - 1].letters += 1
 }
+/// Its memory stays, for what comes next.
+priv fn Batch.clear(mut b: Batch) {
+    b.items.clear()
+    b.verbs.clear()
+    b.pts.clear()
+    b.lines.clear()
+    b.letters.clear()
+    b.cov.clear()
+    b.work = 0
+}
 pub fn Batch.is_empty(b: Batch) -> bool { b.items.is_empty() }
-pub fn Batch.is_full(b: Batch) -> bool { b.items.len() >= BATCH_ITEMS || b.pts.len() >= BATCH_POINTS || b.cov.len() >= BATCH_COVERAGE }
+pub fn Batch.is_full(b: Batch) -> bool { b.work >= BATCH_WORK || b.pts.len() >= BATCH_POINTS || b.cov.len() >= BATCH_COVERAGE }
 
 priv fn same_line(a: Stroke, b: view Stroke) -> bool {
     a.width == b.width && a.cap == b.cap && a.prune_empty == b.prune_empty && a.join == b.join && a.miter == b.miter && a.dash == b.dash && a.dash_offset == b.dash_offset
@@ -91,23 +105,28 @@ priv fn draw_batch(mut c: Canvas, b: Batch) {
 
 priv enum Step { Take(Bitmap), Draw(Batch), Give }
 /// The page's end.
-pub linear struct Pool { steps: std.sync.Sink<Step>, back: std.sync.Channel<Bitmap> }
+pub linear struct Pool { steps: std.sync.Sink<Step>, back: std.sync.Channel<Bitmap>, used: std.sync.Channel<Batch> }
 /// The thread's.
-pub linear struct Server { steps: std.sync.Channel<Step>, back: std.sync.Sink<Bitmap> }
+pub linear struct Server { steps: std.sync.Channel<Step>, back: std.sync.Sink<Bitmap>, used: std.sync.Sink<Batch> }
 
 pub fn pool() -> (Pool, Server) {
     let steps: std.sync.Channel<Step> = std.sync.Channel.new(8)
     let back: std.sync.Channel<Bitmap> = std.sync.Channel.new(1)
     let to = back.sink()
-    (Pool { steps: steps.sink(), back: move back }, Server { steps: move steps, back: move to })
+    // Drawn batches, to be filled again.
+    let used: std.sync.Channel<Batch> = std.sync.Channel.new(4)
+    let empty = used.sink()
+    (Pool { steps: steps.sink(), back: move back, used: move used }, Server { steps: move steps, back: move to, used: move empty })
 }
 pub fn Pool.close(move p: Pool) {
-    let Pool { steps, back } = move p
+    let Pool { steps, back, used } = move p
     steps.release()
+    used.release()
     back.release()
 }
 pub fn Server.close(move s: Server) {
-    let Server { steps, back } = move s
+    let Server { steps, back, used } = move s
+    used.release()
     steps.close()
     steps.release()
     back.release()
@@ -126,7 +145,10 @@ pub fn Pool.take(p: Pool, mut bm: Bitmap) -> bool {
         }
     }
 }
-pub fn Pool.draw(p: Pool, mut b: Batch) { let _ = p.steps.send(.Draw(std.mem.replace(mut b, Batch {}))) }
+pub fn Pool.draw(p: Pool, mut b: Batch) {
+    let next = match move p.used.try_recv() { .Ok(empty) => move empty, .Err(_) => Batch {} }
+    let _ = p.steps.send(.Draw(std.mem.replace(mut b, move next)))
+}
 /// The picture with everything drawn on it, or an empty one when the thread is gone.
 pub fn Pool.give(p: Pool) -> Bitmap {
     if move p.steps.send(.Give) is .Err(_) { return no_image() }
@@ -137,22 +159,27 @@ pub fn Pool.give(p: Pool) -> Bitmap {
 pub fn serve_beside<R>(server: Server, body: () -> R) -> R needs { std.tasks.Tasks } {
     let steps: view std.sync.Channel<Step> = server.steps
     let back: view std.sync.Sink<Bitmap> = server.back
+    let used: view std.sync.Sink<Batch> = server.used
     scope {
-        let task = fork { serve(steps, back) }
+        let task = fork { serve(steps, back, used) }
         let r = body()
         steps.close()
         std.tasks.Task.join_ok(move task)
         r
     }
 }
-priv fn serve(steps: std.sync.Channel<Step>, back: std.sync.Sink<Bitmap>) {
+priv fn serve(steps: std.sync.Channel<Step>, back: std.sync.Sink<Bitmap>, used: std.sync.Sink<Batch>) {
     if move back.send(no_image()) is .Err(_) { return }
     let c = Canvas.new(0, 0)
     loop {
         let step = steps.recv() catch { std.sync.ChannelClosed {} => break }
         match move step {
             .Take(bm) => { c.w = bm.w; c.h = bm.h; c.bm = move bm }
-            .Draw(b) => draw_batch(mut c, b)
+            .Draw(b) => {
+                draw_batch(mut c, b)
+                b.clear()
+                let _ = used.try_send(move b)
+            }
             .Give => { if move back.send(std.mem.replace(mut c.bm, no_image())) is .Err(_) { break } }
         }
     }
