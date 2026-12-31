@@ -1,0 +1,348 @@
+/// Flashwright: the frames of a picture, for scripts that ask for them one by one. A frame of an animation is a small
+/// picture with a place: it becomes a file of its own, which the decoders of still ones read.
+namespace paint
+
+@derive(Copy, Eq)
+priv enum FrameKind { Still, Png, Gif, Webp }
+
+pub struct ImageFrame {
+    /// How long it shows, in microseconds.
+    pub lasts: u64 = 0
+    /// Its data is here to its end.
+    pub done: bool = false
+    priv x: u32 = 0
+    priv y: u32 = 0
+    priv w: u32 = 0
+    priv h: u32 = 0
+    /// What becomes of its place before the next one: 1 clears it, 2 brings back what it covered.
+    priv after: u8 = 0
+    priv over: bool = true
+    /// Where its chunks are in the file, or for a PNG what's in them. A file that was cut off has a part of the last one.
+    priv parts: Vec<(u64, u64)> = []
+}
+pub struct ImageFrames {
+    pub w: u32 = 0
+    pub h: u32 = 0
+    pub frames: Vec<ImageFrame> = []
+    pub animated: bool = false
+    /// How often it starts over. Nothing when it never ends.
+    pub again: Option<u32> = .Some(0)
+    /// The file says that it has pixels one can see through.
+    priv alpha: bool = false
+    priv kind: FrameKind = .Still
+    /// The chunks that every frame needs.
+    priv shared: Vec<(u64, u64)> = []
+    /// What frame `next - 1` left, what it covered, and whether anything so far wasn't opaque.
+    priv next: u64 = 0
+    priv canvas: raster.Bitmap = raster.Bitmap { w: 0, h: 0, px: [] }
+    priv covered: raster.Bitmap = raster.Bitmap { w: 0, h: 0, px: [] }
+    priv clear: bool = false
+}
+
+/// The frames that the bytes so far tell of, or nothing when they don't say enough or aren't a picture.
+pub fn image_frames(b: [u8], ended: bool) -> Option<ImageFrames> {
+    let f = ImageFrames {}
+    if b.len() >= 33 && b[0..8].eq(b"\x89PNG\r\n\x1a\n") { scan_png(b, mut f) }
+    else if b.len() >= 13 && b[0..4].eq(b"GIF8") { scan_gif(b, mut f) }
+    else if b.len() >= 44 && b[0..4].eq(b"RIFF") && b[8..16].eq(b"WEBPVP8X") && b[20] & 2 != 0 { scan_webp(b, mut f) }
+    if f.frames.is_empty() {
+        // The other formats are read when they are whole.
+        if !ended || !(f.kind is .Still) { return .None }
+        let .Encoded(e) = probe(b.to_vec()) else { return .None }
+        f.w = e.w
+        f.h = e.h
+        f.alpha = !e.jpeg && (e.is_avif || (image.probe(b, IMAGE_CAPS) is .Some(h) && h.has_alpha))
+        f.frames.push(ImageFrame { done: true })
+    }
+    if f.w == 0 || f.h == 0 || f.w.to_u64() * f.h.to_u64() > IMAGE_CAPS.max_pixels { return .None }
+    .Some(move f)
+}
+priv fn le_16(b: [u8], at: u64) -> u32 { b[at].to_u32() | (b[at + 1].to_u32() << 8) }
+priv fn le_24(b: [u8], at: u64) -> u32 { le_16(b, at) | (b[at + 2].to_u32() << 16) }
+
+priv fn scan_png(b: [u8], mut f: ImageFrames) {
+    f.kind = .Png
+    f.w = std.bytes.load_u32_be(b, 16)
+    f.h = std.bytes.load_u32_be(b, 20)
+    f.alpha = b[25] & 4 != 0
+    let list: Vec<ImageFrame> = []
+    let count: u32 = 1
+    let (begun, pictures): (bool, bool) = (false, false)
+    let at: u64 = 8
+    while at + 8 <= b.len() {
+        let end = at + 12 + std.bytes.load_u32_be(b, at).to_u64()
+        let whole = end <= b.len()
+        let name = b[at + 4..at + 8]
+        if name.eq(b"IDAT") {
+            begun = true
+            // A first picture that isn't part of the animation is for programs that don't know animations.
+            if count > 1 && !list.is_empty() { list[list.len() - 1].parts.push((at + 8, std.num.min(end - 4, b.len()))) } else { pictures = true }
+        } else if name.eq(b"fdAT") && end >= at + 16 && b.len() > at + 12 {
+            if !list.is_empty() { list[list.len() - 1].parts.push((at + 12, std.num.min(end - 4, b.len()))) }
+        }
+        if !whole { break }
+        if name.eq(b"acTL") && end >= at + 20 && !begun {
+            count = std.bytes.load_u32_be(b, at + 8)
+            let plays = std.bytes.load_u32_be(b, at + 12)
+            if count > 1 { f.again = if plays == 0 { .None } else { .Some(plays - 1) } }
+        } else if name.eq(b"fcTL") && end >= at + 38 {
+            if !list.is_empty() { list[list.len() - 1].done = true }
+            let by = std.bytes.load_u16_be(b, at + 30).to_u64()
+            list.push(ImageFrame {
+                w: std.bytes.load_u32_be(b, at + 12), h: std.bytes.load_u32_be(b, at + 16), x: std.bytes.load_u32_be(b, at + 20), y: std.bytes.load_u32_be(b, at + 24)
+                lasts: std.bytes.load_u16_be(b, at + 28).to_u64() * 1_000_000 / (if by == 0 { 100 } else { by }), after: b[at + 32], over: b[at + 33] == 1
+            })
+        } else if name.eq(b"IEND") {
+            if !list.is_empty() { list[list.len() - 1].done = true }
+            f.frames = if count > 1 { move list } else { [ImageFrame { done: true }] }
+            f.animated = count > 1
+            if !f.animated { f.kind = .Still }
+            return
+        } else if !begun && !name.eq(b"fdAT") {
+            if name.eq(b"tRNS") { f.alpha = true }
+            f.shared.push((at, end))
+        }
+        at = end
+    }
+    // The file goes on, or was cut off.
+    f.animated = count > 1
+    if f.animated { if !list.is_empty() && list[list.len() - 1].parts.is_empty() { list.truncate(list.len() - 1) }; f.frames = move list }
+    else if pictures { f.kind = .Still; f.frames = [ImageFrame {}] }
+}
+
+priv fn scan_webp(b: [u8], mut f: ImageFrames) {
+    f.kind = .Webp
+    f.animated = true
+    f.alpha = b[20] & 16 != 0
+    f.w = le_24(b, 24) + 1
+    f.h = le_24(b, 27) + 1
+    let at: u64 = 30
+    while at + 8 <= b.len() {
+        let n = std.bytes.load_u32_le(b, at + 4).to_u64()
+        let end = at + 8 + n
+        let name = b[at..at + 4]
+        if end > b.len() { break }
+        if name.eq(b"ANIM") && n >= 6 {
+            let plays = le_16(b, at + 12)
+            f.again = if plays == 0 { .None } else { .Some(plays - 1) }
+        } else if name.eq(b"ICCP") { f.shared.push((at, end)) }
+        else if name.eq(b"ANMF") && n >= 24 {
+            let p = at + 8
+            f.frames.push(ImageFrame {
+                x: le_24(b, p) * 2, y: le_24(b, p + 3) * 2, w: le_24(b, p + 6) + 1, h: le_24(b, p + 9) + 1, lasts: le_24(b, p + 12).to_u64() * 1000
+                after: b[p + 15] & 1, over: b[p + 15] & 2 == 0, parts: [(p + 16, end)], done: true
+            })
+        }
+        at = end + (n & 1)
+    }
+}
+
+/// Where the blocks that begin at `at` end, with the empty one that closes them.
+priv fn gif_blocks_end(b: [u8], from: u64) -> Option<u64> {
+    let at = from
+    while at < b.len() {
+        if b[at] == 0 { return .Some(at + 1) }
+        at += b[at].to_u64() + 1
+    }
+    .None
+}
+priv fn gif_colours(packed: u8) -> u64 { if packed & 0x80 != 0 { 3u64 << ((packed & 7) + 1) } else { 0 } }
+priv fn scan_gif(b: [u8], mut f: ImageFrames) {
+    f.kind = .Gif
+    f.w = le_16(b, 6)
+    f.h = le_16(b, 8)
+    let at = 13 + gif_colours(b[10])
+    f.shared.push((13, at))
+    let control: u64 = 0
+    let loops = false
+    while at + 1 < b.len() {
+        if b[at] == 0x21 {
+            let .Some(end) = gif_blocks_end(b, at + 2) else { break }
+            if b[at + 1] == 0xf9 && end >= at + 8 { control = at }
+            else if b[at + 1] == 0xff && end >= at + 19 && b[at + 2] == 11 && (b[at + 3..at + 14].eq(b"NETSCAPE2.0") || b[at + 3..at + 14].eq(b"ANIMEXTS1.0")) && b[at + 15] == 1 {
+                loops = true
+                let n = le_16(b, at + 16)
+                f.again = if n == 0 { .None } else { .Some(n) }
+            }
+            at = end
+        } else if b[at] == 0x2c {
+            if at + 10 > b.len() { break }
+            let one = ImageFrame { x: le_16(b, at + 1), y: le_16(b, at + 3), w: le_16(b, at + 5), h: le_16(b, at + 7) }
+            if control != 0 {
+                one.lasts = le_16(b, control + 4).to_u64() * 10_000
+                one.after = match (b[control + 3] >> 2) & 7 { 2 => 1, 3 => 2, _ => 0 }
+                one.parts.push((control, control + 8))
+                control = 0
+            }
+            let end = gif_blocks_end(b, at + 11 + gif_colours(b[at + 9]))
+            one.done = end is .Some(_)
+            one.parts.push((at, end ?? b.len()))
+            f.frames.push(move one)
+            at = end ?? break
+        } else { break }
+    }
+    f.animated = loops || f.frames.len() > 1
+}
+
+/// A frame as a file. The colours of a WebP are managed with its profile, those of a PNG with what comes before its picture.
+priv fn frame_file(f: ImageFrames, b: [u8], i: u64) -> Vec<u8> {
+    let one: view ImageFrame = f.frames[i]
+    let out: Vec<u8> = []
+    match f.kind {
+        .Png => {
+            out.push_bytes(b[0..8])
+            for k in 0..f.shared.len() {
+                let part = f.shared[k]
+                if k > 0 { out.push_bytes(b[part.0..part.1]); continue }
+                // The header, with the size of this frame.
+                let head: Vec<u8> = []
+                head.push_u32_be(one.w)
+                head.push_u32_be(one.h)
+                head.push_bytes(b[part.0 + 16..part.1 - 4])
+                push_png(mut out, b"IHDR", head)
+            }
+            for part in one.parts { push_png(mut out, b"IDAT", b[part.0..part.1]) }
+            push_png(mut out, b"IEND", [])
+        }
+        .Gif => {
+            out.push_bytes(b[0..6])
+            for v in [one.w, one.h] { out.push((v & 255).to_u8()); out.push(((v >> 8) & 255).to_u8()) }
+            out.push_bytes(b[10..13])
+            for part in f.shared { out.push_bytes(b[part.0..part.1]) }
+            for part in one.parts {
+                if b[part.0] != 0x2c { out.push_bytes(b[part.0..part.1]); continue }
+                out.push_bytes([0x2c, 0, 0, 0, 0])
+                out.push_bytes(b[part.0 + 5..part.1])
+            }
+            out.push(0x3b)
+        }
+        _ => {
+            let (from, to) = one.parts[0]
+            let veiled = b[from..from + 4].eq(b"ALPH") || b[from..from + 4].eq(b"VP8L") && b[from + 12] & 16 != 0
+            let body: Vec<u8> = []
+            for part in f.shared { body.push_bytes(b[part.0..part.1]); if (part.1 - part.0) & 1 == 1 { body.push(0) } }
+            body.push_bytes(b[from..to])
+            if veiled || !f.shared.is_empty() {
+                let head: Vec<u8> = []
+                head.push_bytes(b"VP8X")
+                head.push_bytes([10, 0, 0, 0, (if veiled { 16u8 } else { 0 }) | (if f.shared.is_empty() { 0u8 } else { 32 }), 0, 0, 0])
+                for v in [one.w - 1, one.h - 1] { for k in 0u32..3 { head.push(((v >> (8 * k)) & 255).to_u8()) } }
+                head.append_move(move body)
+                body = move head
+            }
+            out.push_bytes(b"RIFF")
+            let n = body.len().to_u32() + 4
+            for k in 0u32..4 { out.push(((n >> (8 * k)) & 255).to_u8()) }
+            out.push_bytes(b"WEBP")
+            out.append_move(move body)
+        }
+    }
+    out
+}
+priv fn push_png(mut out: Vec<u8>, name: [u8], data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    let from = out.len()
+    out.push_bytes(name)
+    out.push_bytes(data)
+    let sum = png_sum(out[from..])
+    out.push_u32_be(sum)
+}
+/// The CRC-32 of a PNG's chunk.
+priv fn png_sum(b: [u8]) -> u32 {
+    let table = [0u32; 256]
+    for i in 0u32..256 {
+        let c = i
+        for _ in 0..8 { c = if c & 1 == 1 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 } }
+        table[i.to_u64()] = c
+    }
+    let c: u32 = 0xffff_ffff
+    for x in b { c = table[((c ^ x.to_u32()) & 255).to_u64()] ^ (c >> 8) }
+    c ^ 0xffff_ffff
+}
+
+/// Whether what `picture` gave last can be seen through, as the file says it or as it turned out.
+pub fn ImageFrames.veiled(f: ImageFrames) -> bool { f.alpha || f.clear }
+
+/// Frame `i` with all that it's drawn on. Going back begins anew.
+pub fn ImageFrames.picture(mut f: ImageFrames, b: [u8], i: u64, managed: bool) -> Option<raster.Bitmap> {
+    if i >= f.frames.len() { return .None }
+    if f.kind is .Still {
+        let .Encoded(e) = probe(b.to_vec()) else { return .None }
+        e.raw = !managed
+        return e.decode(e.w.to_f32(), e.h.to_f32())
+    }
+    if f.next == 0 || i + 1 < f.next {
+        f.next = 0
+        f.clear = false
+        f.canvas = raster.Bitmap.new(f.w, f.h)
+        if f.canvas.w == 0 { return .None }
+    }
+    while f.next <= i {
+        let k = f.next
+        if k > 0 {
+            if f.frames[k - 1].after == 1 { frame_wipe(mut f, k - 1) }
+            else if f.frames[k - 1].after == 2 { f.canvas = std.mem.replace(mut f.covered, raster.Bitmap { w: 0, h: 0, px: [] }) }
+        }
+        let .Encoded(e) = probe(frame_file(f, b, k)) else { f.next = 0; return .None }
+        e.raw = !managed
+        let .Some(one) = e.decode(e.w.to_f32(), e.h.to_f32()) else { f.next = 0; return .None }
+        if f.frames[k].after == 2 { f.covered = f.canvas.clone() }
+        frame_lay(mut f.canvas, one, f.frames[k])
+        if !f.clear { f.clear = !opaque_pixels(f.canvas.px) }
+        f.next = k + 1
+    }
+    .Some(f.canvas.clone())
+}
+priv fn opaque_pixels(px: [u8]) -> bool {
+    let i: u64 = 3
+    while i < px.len() { if px[i] != 255 { return false }; i += 4 }
+    true
+}
+priv fn frame_wipe(mut f: ImageFrames, k: u64) {
+    let (x, y, w, h) = (f.frames[k].x, f.frames[k].y, f.frames[k].w, f.frames[k].h)
+    if x >= f.w || y >= f.h { return }
+    let wide = std.num.min(w, f.w - x).to_u64() * 4
+    for row in 0..std.num.min(h, f.h - y).to_u64() {
+        let at = ((y.to_u64() + row) * f.w.to_u64() + x.to_u64()) * 4
+        for i in at..at + wide { f.canvas.px[i] = 0 }
+    }
+}
+priv fn frame_lay(mut to: raster.Bitmap, one: raster.Bitmap, place: ImageFrame) {
+    if place.x >= to.w || place.y >= to.h { return }
+    let wide = std.num.min(one.w, to.w - place.x).to_u64()
+    for row in 0..std.num.min(one.h, to.h - place.y).to_u64() {
+        let from = row * one.w.to_u64() * 4
+        let at = ((place.y.to_u64() + row) * to.w.to_u64() + place.x.to_u64()) * 4
+        for i in 0..wide {
+            let (s, d) = (from + i * 4, at + i * 4)
+            let a = one.px[s + 3].to_u32()
+            let under = if place.over { 255 - a } else { 0 }
+            if under == 255 { continue }
+            for c in 0u64..4 {
+                let t = to.px[d + c].to_u32() * under + 128
+                let v = one.px[s + c].to_u32() + ((t + (t >> 8)) >> 8)
+                to.px[d + c] = if v > 255 { 255 } else { v.to_u8() }
+            }
+        }
+    }
+}
+
+test "frames of a GIF: how long, how often, and what they leave behind" {
+    // Two pixels: red, then blue beside it for a moment, then green on the first.
+    let b: Vec<u8> = []
+    b.push_bytes(b"GIF89a")
+    b.push_bytes([2, 0, 1, 0, 0x81, 0, 0, 255, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0, 0, 0x21, 0xff, 11])
+    b.push_bytes(b"NETSCAPE2.0")
+    b.push_bytes([3, 1, 5, 0, 0])
+    for (code, x, delay, after) in [(0x44u8, 0u8, 10u8, 0u8), (0x4c, 1, 20, 3), (0x54, 0, 0, 0)] {
+        b.push_bytes([0x21, 0xf9, 4, after << 2, delay, 0, 0, 0, 0x2c, x, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, code, 1, 0])
+    }
+    b.push(0x3b)
+    assert image_frames(b[0..50], false).is_none()
+    let f = image_frames(b, true) ?? ImageFrames {}
+    assert f.frames.len() == 3 && f.animated && f.again == .Some(5) && f.frames[1].lasts == 200_000 && f.frames[2].done
+    let last = f.picture(b, 2, true) ?? raster.Bitmap.new(0, 0)
+    assert last.px == [0, 255, 0, 255, 0, 0, 0, 0] && f.veiled()
+    let second = f.picture(b, 1, true) ?? raster.Bitmap.new(0, 0)
+    assert second.px == [255, 0, 0, 255, 0, 0, 255, 255]
+}

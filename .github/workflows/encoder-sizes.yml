@@ -1,0 +1,43 @@
+name: Encoder sizes
+# Temporary, for media-3 only: what encoders for VP9, AV1 and H.264 would add to the program.
+on:
+  push:
+    branches: [media-3]
+    paths: [.github/workflows/encoder-sizes.yml]
+permissions:
+  contents: read
+jobs:
+  sizes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - run: sudo apt-get install -yq nasm ninja-build lld >/dev/null
+      - name: Build and link each
+        shell: bash
+        run: |
+          set -euo pipefail
+          F="-O2 -fPIC -ffunction-sections -fdata-sections -fvisibility=hidden -fno-stack-protector -march=x86-64-v3 -mtune=generic"
+          W=$PWD; J=$(nproc)
+          get() { mkdir -p $1; curl -fsSL --retry 3 "$2" | tar xz -C $1 --strip-components=1; }
+          get vpx https://github.com/webmproject/libvpx/archive/refs/tags/v1.17.0.tar.gz
+          get h264 https://github.com/cisco/openh264/archive/refs/tags/v2.7.0.tar.gz
+          get aom https://storage.googleapis.com/aom-releases/libaom-3.15.3.tar.gz || echo "no libaom at that address"
+          size() { # NAME DECLARATION EXPRESSION FLAGS...: the stripped program with it
+            printf '%s\nint main(int c, char **v) { return c > 5 ? (int)(long)(%s) : 0; }\n' "$2" "$3" >$1.c
+            clang $F $1.c "${@:4}" -o $1.out -fuse-ld=lld -Wl,--gc-sections -s -lm -lpthread -static-libstdc++ 2>$1.err || { tail -5 $1.err; return; }
+            echo "SIZE $1 $(stat -c %s $1.out)"
+          }
+          size empty '' 0
+          sed -i '/ratectrl_rtc/d' vpx/libs.mk
+          for nine in disable enable; do
+            mkdir -p vpx-$nine; (cd vpx-$nine; CC=clang LD=clang ../vpx/configure --target=x86_64-linux-gcc --extra-cflags="$F" --enable-pic --disable-examples --disable-tools --disable-docs --disable-unit-tests --disable-vp9-decoder --$nine-vp9-encoder --disable-vp8-decoder --enable-vp8-encoder --enable-realtime-only --disable-postproc --disable-webm-io --disable-libyuv --enable-runtime-cpu-detect --disable-debug >log 2>&1; make -s -j$J >>log 2>&1 || tail -20 log)
+          done
+          size vp8 'void *vpx_codec_vp8_cx(void), *vpx_codec_enc_init_ver(), *vpx_codec_encode(), *vpx_codec_get_cx_data();' '(char *)vpx_codec_vp8_cx() + (long)vpx_codec_enc_init_ver + (long)vpx_codec_encode + (long)vpx_codec_get_cx_data' vpx-disable/libvpx.a
+          size vp8-vp9 'void *vpx_codec_vp8_cx(void), *vpx_codec_vp9_cx(void), *vpx_codec_enc_init_ver(), *vpx_codec_encode(), *vpx_codec_get_cx_data();' '(char *)vpx_codec_vp8_cx() + (long)vpx_codec_vp9_cx() + (long)vpx_codec_enc_init_ver + (long)vpx_codec_encode + (long)vpx_codec_get_cx_data' vpx-enable/libvpx.a
+          for depth in 0 1; do
+            cmake -S aom -B aom-$depth -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_C_FLAGS="$F" -DCONFIG_REALTIME_ONLY=1 -DCONFIG_AV1_DECODER=0 -DCONFIG_AV1_HIGHBITDEPTH=$depth -DCONFIG_LIBYUV=0 -DCONFIG_WEBM_IO=0 -DCONFIG_AV1_TEMPORAL_DENOISING=0 -DENABLE_DOCS=0 -DENABLE_TESTS=0 -DENABLE_TOOLS=0 -DENABLE_EXAMPLES=0 -DCONFIG_TUNE_VMAF=0 >aom-$depth.log 2>&1 && ninja -C aom-$depth aom >>aom-$depth.log 2>&1 || tail -20 aom-$depth.log
+            size av1-high$depth 'void *aom_codec_av1_cx(void), *aom_codec_enc_init_ver(), *aom_codec_encode(), *aom_codec_get_cx_data();' '(char *)aom_codec_av1_cx() + (long)aom_codec_enc_init_ver + (long)aom_codec_encode + (long)aom_codec_get_cx_data' aom-$depth/libaom.a
+          done
+          (cd h264; make -s -j$J CC=clang CXX=clang++ BUILDTYPE=Release CFLAGS_OPT="$F" libraries >log 2>&1 || tail -20 log)
+          size h264 'int WelsCreateSVCEncoder(void **);' 'WelsCreateSVCEncoder((void **)v)' h264/libopenh264.a -l:libstdc++.a
+          grep -h "Libs\|WARNING" h264/log | head -3 || true
