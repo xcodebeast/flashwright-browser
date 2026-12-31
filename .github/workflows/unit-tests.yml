@@ -1,0 +1,97 @@
+name: Unit tests
+# Runs the unit tests on Linux x64 in several jobs at once, and counts at the end that each of them ran once and passed.
+# packaging/ci/unit_tests.py says which job takes which files. Used by branch.yml and build.yml.
+on:
+  workflow_call:
+    inputs:
+      all:
+        description: Every test, or those in the files that this branch changes
+        type: boolean
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      groups: ${{ steps.plan.outputs.groups }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: ./.github/actions/compiler
+        with:
+          system: linux-x64
+      - id: plan
+        name: Plan
+        run: |
+          python3 packaging/ci/test/unit_tests_test.py
+          only=()
+          if ! ${{ inputs.all }}; then
+            mapfile -t files < <(git diff --name-only --diff-filter=AM origin/main...HEAD -- '*.blood')
+            # The first one looks at code beside it: whether every field of `Host` is lent.
+            only=(--only pkg/engine/web/host_lend_tests.blood pkg/engine/js/{lib_weak,perf_ic_gc,pressure,collection_pressure,checkpoint}_tests.blood "${files[@]}")
+          fi
+          echo "groups=$(packaging/ci/unit_tests.py plan reports "${only[@]}")" >>"$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: unit-tests-plan
+          path: reports/
+          retention-days: 3
+  run:
+    name: ${{ matrix.group }}
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(needs.plan.outputs.groups) }}
+    runs-on: ubuntu-24.04
+    # The script stops the tests before, and says which file does not compile.
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/compiler
+        with:
+          system: linux-x64
+      - uses: actions/download-artifact@v8
+        with:
+          name: unit-tests-plan
+          path: reports
+      - name: Tests
+        run: packaging/ci/unit_tests.py run ${{ matrix.group }} reports
+      # Asks the compiler in another way than the plan does, so that no test is left out of it. This group has the time.
+      - name: List what a run of all tests picks
+        if: inputs.all && matrix.group == 'rest'
+        run: packaging/ci/limited.sh 20 blood test --all-reaching --list --json >reports/list.json
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: unit-tests-${{ matrix.group }}
+          path: |
+            reports/${{ matrix.group }}.json
+            reports/list.json
+          if-no-files-found: ignore
+          retention-days: 3
+  count:
+    name: Count
+    needs: [plan, run]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: unit-tests-*
+          merge-multiple: true
+          path: reports
+      - run: packaging/ci/unit_tests.py count reports
