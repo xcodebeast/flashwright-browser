@@ -374,7 +374,7 @@ priv fn cv_typeset(mut rt: js.Runtime, r: Ref, value: str, bitmaps: bool, use: T
 
 /// Flashwright: a text shaped before, and the fonts of that time. Empty while it's being drawn. Most are measured and then drawn, so
 /// measuring keeps the letters too; `measured` tells whether the bounds are there.
-priv struct KnownText { held: bool = false, measured: bool = false, version: u64 = 0, doc: u32 = 0, runs: Vec<(fonts.Run,f32)> = [], metrics: TextMetrics = TextMetrics {}, x: f32 = 0.0 }
+priv struct KnownText { held: bool = false, measured: bool = false, version: u64 = 0, doc: u32 = 0, runs: Vec<(fonts.Run,f32)> = [], metrics: TextMetrics = TextMetrics {}, x: f32 = 0.0, found: paint.Found = paint.Found.new() }
 
 /// Flashwright: everything that decides what a text looks like, but the fonts, and the texts drawn or measured with it, by their
 /// place in `shaped`.
@@ -428,6 +428,20 @@ priv fn cv_last(mut c: CanvasBook, text: str, look: u64, slot: u32) {
     c.last_slot = slot
 }
 
+/// Flashwright: what a text gets from the page, and when that was looked up.
+@derive(Copy)
+priv struct KnownEnv { of: Ref, doc: u32, pass: u64, view: base.Size, env: TypeEnv }
+/// Flashwright: `cv_env`, with the fonts ready. Texts are drawn one after the other, mostly without a new style in between.
+priv fn cv_same_env(mut rt: js.Runtime, r: Ref) -> TypeEnv {
+    rt.host.fonts_ready()
+    let settled = rt.host.view.styled && !rt.host.view.sheets_dirty && rt.host.view.styles.version == rt.host.doc.version && rt.host.cssom.anims.is_empty()
+    if settled && rt.host.canvases.env is .Some(k) && k.of.cls == r.cls && k.of.ix == r.ix && k.doc == rt.host.at && k.pass == rt.host.view.style_pass && k.view == rt.host.view.size { return k.env }
+    let env = cv_env(mut rt,r)
+    register_faces(mut rt.host)
+    rt.host.canvases.env = .Some(KnownEnv { of: r, doc: rt.host.at, pass: rt.host.view.style_pass, view: rt.host.view.size, env })
+    env
+}
+
 /// Flashwright: adds the bounds of its letters to a text that was only drawn so far, as `cv_shape` measures them. False when it has
 /// pictures.
 priv fn cv_bound(mut h: Host, mut k: KnownText) -> bool {
@@ -457,9 +471,7 @@ priv fn cv_bound(mut h: Host, mut k: KnownText) -> bool {
 
 /// Flashwright: `cv_typeset` for text that may have been shaped before. `cv_put_back` wants the result again.
 priv fn cv_known(mut rt: js.Runtime, r: Ref, value: str, use: TextUse) -> (u32, KnownText) {
-    let env = cv_env(mut rt,r)
-    rt.host.fonts_ready()
-    register_faces(mut rt.host)
+    let env = cv_same_env(mut rt,r)
     let kept = value.len() <= 256
     let look = if kept { cv_look(mut rt,r,env) } else { 0 }
     let doc = rt.host.at
@@ -504,7 +516,7 @@ priv fn cv_text(mut rt: js.Runtime, r: Ref, text: str, x: f64, y: f64, max_width
     if max_width is .Some(v) && (!v.is_finite() || v <= 0.0) { return }
     if !stroke && max_width.is_none() && cv_plain(rt,r) {
         let (slot,known) = cv_known(mut rt,r,text,.Letters)
-        cv_letters(mut rt,r,known.runs,x.to_f32()+known.x,y.to_f32()+known.metrics.baseline)
+        cv_letters(mut rt,r,known.runs,mut known.found,x.to_f32()+known.x,y.to_f32()+known.metrics.baseline)
         cv_put_back(mut rt,slot,move known)
         return
     }
@@ -533,15 +545,15 @@ priv fn cv_plain(rt: js.Runtime, r: Ref) -> bool {
         && cv_passes(c.state) == 1 && c.surface.half_pixels().is_empty()
 }
 
-priv fn cv_letters(mut rt: js.Runtime, r: Ref, runs: [(fonts.Run,f32)], x: f32, y: f32) {
+priv fn cv_letters(mut rt: js.Runtime, r: Ref, runs: [(fonts.Run,f32)], mut found: paint.Found, x: f32, y: f32) {
     if raster.invert(cv(rt,r).surface.transform()).is_none() { return }
     let ink = cv(rt,r).state.fill
     let color = cv_pigment(ink.color,ink.wide,cv(rt,r).settings.color_space)
     color.a = (color.a.to_f64() * cv(rt,r).state.alpha).round().to_u8()
-    if cv_letters_apart(mut rt,r,runs,x,y,color) { return }
+    if cv_letters_apart(mut rt,r,runs,mut found,x,y,color) { return }
     let known = if r.cls == CLS_CANVAS_RENDERING_CONTEXT2_D {
-        paint.draw_known(mut rt.host.slots.canvas_rendering_context2_d.at[r.ix].ctx.surface,mut rt.host.paint_cache,rt.host.db,runs,x,y,color)
-    } else { paint.draw_known(mut rt.host.slots.offscreen_canvas_rendering_context2_d.at[r.ix].ctx.surface,mut rt.host.paint_cache,rt.host.db,runs,x,y,color) }
+        paint.draw_known(mut rt.host.slots.canvas_rendering_context2_d.at[r.ix].ctx.surface,mut rt.host.paint_cache,rt.host.db,runs,mut found,x,y,color)
+    } else { paint.draw_known(mut rt.host.slots.offscreen_canvas_rendering_context2_d.at[r.ix].ctx.surface,mut rt.host.paint_cache,rt.host.db,runs,mut found,x,y,color) }
     if known { edit_cv(mut rt.host.slots,r) { mut c => cv_opaque(mut c) }; return }
     // A page draws thousands of words a frame, so what stands in for the canvas and the cache is kept.
     let desk = rt.host.canvases.desk.pop() ?? paint.Desk.new()
