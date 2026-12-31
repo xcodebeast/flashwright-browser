@@ -14,9 +14,11 @@
 # and values in memory of their own, std.Kept. What a page keeps is large and goes from thread to thread and from frame to frame,
 # so its parts are in those. compiler.kept.patch has the compiler look through one, so that nothing that uses such a part had to change.
 #
-# Two patches change nothing in the program that comes out:
+# Three patches change nothing in the program that comes out:
 # - compiler.memory.patch: with every function of a program the compiler kept all types that the function's types reach.
 # - compiler.time.patch: for every function it looked through those types for borrowed values, again for each way to a type.
+# - compiler.cycles.patch: types that hold each other have one answer to most questions, but each was asked by itself, and
+#   walked through all of the others for it. The state of a page is such a cycle.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 version=$(sed -n 's/.*toolchain: "\([0-9.]*\)".*/\1/p' "$root/workspace.blood")
@@ -38,6 +40,7 @@ if ! test -x "$name/blood"; then
     strip "$work/blood" 2>/dev/null || true
     test "$(uname -s)" != Darwin || codesign --force --sign - --timestamp=none "$work/blood"
     (cd "$work/ws" && BLOOD_STD_STORE=0 "$work/blood" test std/mem/kept_tests.blood std/sync/shared_block_tests.blood)
+    (cd "$work/ws" && BLOOD_STD_STORE=0 "$work/blood" test compiler/own/types_p1_tests.blood compiler/own/types_tests.blood) || echo "TYPE TESTS FAILED"
     # The library that comes with the release can only be read by the release's own compiler.
     (cd "$work/ws" && BLOOD_STD_STORE=0 "$work/blood" build --std-store "$work/std-store")
     mkdir -p "$cache"; rm -rf "$name.new"; mkdir "$name.new"
