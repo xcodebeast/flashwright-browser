@@ -38,9 +38,18 @@ index 187a0d6..fb0e5df 100644
  
  /// Bodies a close walk takes instead of reading and decoding them itself. `close_step` takes a
 diff --git a/compiler/query/session/close.blood b/compiler/query/session/close.blood
-index 2f2d268..d4cacd6 100644
+index 2f2d268..7aa5c5a 100644
 --- a/compiler/query/session/close.blood
 +++ b/compiler/query/session/close.blood
+@@ -220,7 +220,7 @@ priv struct CloseDecodeRows {
+ 
+ @derive(Copy)
+ priv enum CloseDecodeItems {
+-    Resident { keys: [DevKey] }
++    Resident { keys: [DevKey], lo: u64 }
+     Lazy { items: [RawLazyChecked] }
+ }
+ 
 @@ -257,7 +257,12 @@ priv fn predecode_close_unit(computed: Map<blood_core.Product, Vec<blood_core.Ou
      }
      let answer = match move body { .Some(b) => b, .None => return .None }
@@ -55,7 +64,16 @@ index 2f2d268..d4cacd6 100644
  }
  
  /// Decode each of `keys`' bodies and call lists for one close pass from the rows that pass is about
-@@ -306,16 +311,31 @@ priv fn predecode_close_parallel(mut wave: Wave, count: u64, source: CloseDecode
+@@ -267,7 +272,7 @@ priv fn predecode_close_at(job: CloseDecodeJob, idx: u64) -> Option<PredecodedUn
+     let decoded: Option<PredecodedUnit> = .None
+     std.rt.shared_with_at<CloseDecodeRows, ()>(job.rows, |s: CloseDecodeRows| {
+         decoded = match job.source {
+-            .Resident { keys } => predecode_close_unit(s.computed, keys[idx])
++            .Resident { keys, lo } => predecode_close_unit(s.computed, keys[lo + idx])
+             .Lazy { items } => predecode_lazy_close_unit(s.computed, items[idx].key, items[idx].bytes.view_of())
+         }
+     })
+@@ -306,16 +311,30 @@ priv fn predecode_close_parallel(mut wave: Wave, count: u64, source: CloseDecode
  
  /// `keys[i]`'s body stays in `slots[i]`: only the slot number enters the index, never the body. A
  /// key listed twice names its last decoded slot; both slots decode the same rows.
@@ -73,8 +91,7 @@ index 2f2d268..d4cacd6 100644
 +    let lo: u64 = 0
 +    while lo < keys.len() {
 +        let hi = std.num.min<u64>(lo + CLOSE_DECODE_BATCH, keys.len())
-+        let part = keys[lo..hi]
-+        for slot in predecode_close_parallel(mut wave, part.len(), .Resident { keys: part })? {
++        for slot in predecode_close_parallel(mut wave, hi - lo, .Resident { keys, lo })? {
 +            slots.push(keep_first_nominals(mut nominals, move slot))
 +        }
 +        lo = hi
@@ -92,7 +109,7 @@ index 2f2d268..d4cacd6 100644
  /// `slots` (one per key, in key order) with the slot of each decoded key indexed.
  priv fn index_close_slots(keys: [DevKey], move slots: Vec<Option<PredecodedUnit>>) -> ClosePredecoded {
      let index = Map.with_capacity<DevKey, u32>(keys.len())
-@@ -345,15 +365,17 @@ priv fn predecode_lazy_close_unit(computed: Map<blood_core.Product, Vec<blood_co
+@@ -345,15 +364,17 @@ priv fn predecode_lazy_close_unit(computed: Map<blood_core.Product, Vec<blood_co
      }
      let list = predecode_close_calls(rows.view_of()) ?? return .None
      let answer = (try decode_instance_body(checked_bytes)).ok() ?? return .None
@@ -112,7 +129,7 @@ index 2f2d268..d4cacd6 100644
              slots[item.slot] = .Some(move hit)
          }
          raw_batch.clear()
-@@ -367,6 +389,7 @@ priv fn flush_lazy_close_batch(mut wave: Wave, mut raw_batch: Vec<RawLazyChecked
+@@ -367,6 +388,7 @@ priv fn flush_lazy_close_batch(mut wave: Wave, mut raw_batch: Vec<RawLazyChecked
          j += 1
          let hit = match move slot { .Some(v) => v, .None => continue }
          index.insert(key, target.to_u32())
@@ -120,7 +137,7 @@ index 2f2d268..d4cacd6 100644
          slots[target] = .Some(move hit)
      }
      raw_batch.clear()
-@@ -395,6 +418,7 @@ priv fn prepare_close_predecoded(mut cache: Cache, mut wave: Wave, units: [DevRo
+@@ -395,6 +417,7 @@ priv fn prepare_close_predecoded(mut cache: Cache, mut wave: Wave, units: [DevRo
      let raw_batch: Vec<RawLazyChecked> = []
      let slots: Vec<Option<PredecodedUnit>> = []
      let index = Map.new<DevKey, u32>()
@@ -128,7 +145,7 @@ index 2f2d268..d4cacd6 100644
      if cache.parent is .Some(_) {
          let to_replay: Vec<blood_core.Product> = []
          for i in 0..n {
-@@ -498,14 +522,14 @@ priv fn prepare_close_predecoded(mut cache: Cache, mut wave: Wave, units: [DevRo
+@@ -498,14 +521,14 @@ priv fn prepare_close_predecoded(mut cache: Cache, mut wave: Wave, units: [DevRo
          }
      }
      if lazy_jobs.len() == 0 && raw_batch.len() == 0 && resident_indices.len() == n {
@@ -145,7 +162,7 @@ index 2f2d268..d4cacd6 100644
          let ri: u64 = 0
          for slot in move res_pre.slots {
              let target = resident_indices[ri]
-@@ -516,7 +540,7 @@ priv fn prepare_close_predecoded(mut cache: Cache, mut wave: Wave, units: [DevRo
+@@ -516,7 +539,7 @@ priv fn prepare_close_predecoded(mut cache: Cache, mut wave: Wave, units: [DevRo
          }
      }
      if raw_batch.len() >= CLOSE_DECODE_BATCH {
@@ -154,7 +171,7 @@ index 2f2d268..d4cacd6 100644
      }
      if lazy_jobs.len() > 1 {
          lazy_jobs.sort_unstable_by(|a: LazyCheckedJob, b: LazyCheckedJob| -> Ordering {
-@@ -542,13 +566,13 @@ priv fn prepare_close_predecoded(mut cache: Cache, mut wave: Wave, units: [DevRo
+@@ -542,13 +565,13 @@ priv fn prepare_close_predecoded(mut cache: Cache, mut wave: Wave, units: [DevRo
                  if track_reads { reads.checked[job.slot] = wave.memo.digests.get_cloned(checked_key) ?? addr.digest }
                  raw_batch.push(RawLazyChecked { slot: job.slot, key: job.key, bytes: move bytes })
                  if raw_batch.len() >= CLOSE_DECODE_BATCH {
