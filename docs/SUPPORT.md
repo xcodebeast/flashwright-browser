@@ -31,6 +31,7 @@ The website's landing page is built from the two lists below, so keep each item 
 - **Long WebGL draws.** What a page draws waits until something looks at it (a paint, `readPixels`, a query) and is then drawn together by compiled shaders on up to four threads (`pkg/webgl/c`). It may take as long as it needs, as in Chromium: the page waits. Only where the script that draws has a time limit (`evaluate` on the command line, for example) does a draw end with it, and then reports `OUT_OF_MEMORY` and one console warning per context, because its framebuffer may contain partial geometry. On the command line and on x64 processors without AVX2, shaders are interpreted, which takes many times longer.
 - **WebGL limits.** Canvases are antialiased with four samples, as Chromium draws them without a GPU. Compressed textures and anisotropic filtering are missing, and some limits are lower than Chromium's: 16 texture units for a shader (Chromium 32), 16 varying vectors (31) and uniform blocks of 16 KB (64 KB).
 - **One long built-in call in a worker.** A worker's script leaves the page free, but only between two steps. A single call that takes long, such as a regular expression, `sort()` without a function or `JSON.parse` of a large text, holds the page until it's done.
+- **A frame's canvas in a worker of the page.** `postMessage` refuses an `OffscreenCanvas` that a script of another document made with `transferControlToOffscreen()`. The document that has the canvas can hand it to a worker of its own.
 
 ## Details
 
