@@ -137,7 +137,7 @@ static int64_t seek_bytes(void *opaque, int64_t offset, int whence) {
     pthread_mutex_lock(&l->s->lock);
     int64_t total = l->s->total;
     pthread_mutex_unlock(&l->s->lock);
-    if (whence & AVSEEK_SIZE) return total ? total : AVERROR(ENOSYS);
+    if (whence & AVSEEK_SIZE) return total; // 0 when unknown: FFmpeg's MP3 demuxer takes an error for a huge file, and then doesn't believe the length in its header
     whence &= ~AVSEEK_FORCE;
     if (whence == SEEK_CUR) offset += l->at;
     else if (whence == SEEK_END) { if (!total) return AVERROR(ENOSYS); offset += total; }
