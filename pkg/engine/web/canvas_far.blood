@@ -1,0 +1,144 @@
+/// Flashwright: canvas elements that the script of another document draws, mostly a worker's:
+/// `transferControlToOffscreen`, then `postMessage`. The page shows what a task of that script left behind, never the
+/// middle of one. Between tasks it reads the canvas where that is, so frames that nobody looks at cost nothing. A script
+/// that lets the page go on beside it (worker_desk.blood) takes its canvas along. What was there before stays as a picture.
+namespace web
+
+@derive(Copy)
+priv struct FarCanvas {
+    /// The element, as `cv_key`, and where the canvas is: a context of document `doc`.
+    key: u64
+    doc: u32
+    r: Ref
+    /// `Drawing.drawn` when the last task ended, and when the page's picture was made.
+    shown: u64 = 0
+    saved: u64 = 0
+    /// A script drew and then went on without the page. It may do so again, and by then it's too late for a picture.
+    roams: bool = false
+}
+
+/// The canvas of element `key` has a context now, one of this document.
+priv fn far_canvas_begins(mut h: Host, key: u64, r: Ref) {
+    if !h.canvases.placeholders.contains(key) { return }
+    h.canvases.far.push(FarCanvas { key, doc: h.at, r })
+    h.view_at((key >> 32).to_u32()) { v => v.layout_dirty = true }
+}
+
+/// WebGL draws pass `edit_cv` by. Canvases of the page itself are looked at each time anyway.
+priv fn far_canvas_drew(mut s: Slots, r: Ref) {
+    if r.cls == CLS_OFFSCREEN_CANVAS_RENDERING_CONTEXT2_D { s.offscreen_canvas_rendering_context2_d.at[r.ix].ctx.drawn += 1 }
+}
+
+/// A task of document `doc` is over, whose heap has `s`. After an animation frame the pixels of a WebGL canvas are gone
+/// for its script, unless it wanted them preserved.
+priv fn far_canvas_commit(mut book: CanvasBook, mut s: Slots, doc: u32, frame: bool) {
+    for f in mut book.far {
+        if f.doc != doc { continue }
+        let drawn = cv_slots(s, f.r).drawn
+        if drawn == f.shown { continue }
+        f.shown = drawn
+        if frame { far_canvas_taken(mut s, f.r) }
+    }
+}
+
+priv fn far_canvas_taken(mut s: Slots, r: Ref) {
+    if r.cls == CLS_OFFSCREEN_CANVAS_RENDERING_CONTEXT2_D && !s.offscreen_canvas_rendering_context2_d.at[r.ix].ctx.gl.is_empty() {
+        s.offscreen_canvas_rendering_context2_d.at[r.ix].ctx.gl[0].state.composited()
+    }
+}
+
+/// Make the page's picture of canvas `i`. Gives the time that WebGL took.
+priv fn far_canvas_save(mut book: CanvasBook, mut pictures: paint.Images, mut s: Slots, i: u64, pool: Option<webgl.Pool>) -> u64 {
+    let f = book.far[i]
+    let ns = gl_show(mut s, f.r, 0, pool)
+    far_canvas_taken(mut s, f.r)
+    let picture = paint.Picture.Pixels(cv_srgb(cv_slots(s, f.r)))
+    let drawn = cv_slots(s, f.r).drawn
+    book.far[i].saved = drawn
+    book.far[i].shown = drawn
+    if book.pictures.lookup(f.key) is .Some(at) && at < pictures.items.len() {
+        pictures.items[at] = move picture
+    } else {
+        book.pictures.insert(f.key, pictures.items.len().to_u32())
+        pictures.items.push(move picture)
+    }
+    ns
+}
+
+/// Whether the page's picture is behind what the last task left. A worker that was stopped in the middle of a task has
+/// drawn more than anybody gets to see.
+priv fn far_canvas_stale(f: FarCanvas, s: Slots) -> bool {
+    let drawn = cv_slots(s, f.r).drawn
+    drawn == f.shown && drawn != f.saved
+}
+
+/// Bring the pictures up to date, before the page is painted.
+priv fn far_canvas_prepare(mut p: Page) {
+    for i in 0..p.host.canvases.far.len() {
+        let realm = realm_of(p.host, p.host.canvases.far[i].doc)
+        if realm >= p.runtimes.len_linear() || heap_away(p, realm) { continue }
+        far_canvas_refresh(mut p, realm, i)
+    }
+}
+
+priv fn far_canvas_refresh(mut p: Page, realm: u32, i: u64) {
+    if !far_canvas_stale(p.host.canvases.far[i], p.runtimes[realm].host.slots) { return }
+    let ns = far_canvas_save(mut p.host.canvases, mut p.host.pictures, mut p.runtimes[realm].host.slots, i, p.host.gl_pool)
+    p.host.tools.drawing_ns += ns
+}
+
+priv fn realm_of(h: Host, doc: u32) -> u32 {
+    if doc == h.at { return h.view.scripts.realm }
+    if doc >= h.parked.len() { return NO_SLOT }
+    h.parked[doc].view.scripts.realm
+}
+
+/// The current document's thread is about to get a task.
+priv fn far_canvas_lend(mut p: Page, realm: u32) {
+    for i in 0..p.host.canvases.far.len() {
+        if p.host.canvases.far[i].doc == p.host.at && p.host.canvases.far[i].roams { far_canvas_refresh(mut p, realm, i) }
+    }
+}
+
+/// The script that runs here goes on without the page.
+priv fn far_canvas_leave(mut h: Host) {
+    for i in 0..h.canvases.far.len() {
+        let f = h.canvases.far[i]
+        if f.doc != h.at { continue }
+        if cv_slots(h.slots, f.r).drawn != f.shown { h.canvases.far[i].roams = true; continue }
+        if !far_canvas_stale(f, h.slots) { continue }
+        let ns = far_canvas_save(mut h.canvases, mut h.pictures, mut h.slots, i, h.gl_pool)
+        h.tools.drawing_ns += ns
+    }
+}
+
+/// Document `d` goes away with its heap. What its script drew stays on the page.
+priv fn far_canvas_left(mut p: Page, d: u32) {
+    if p.host.canvases.far.is_empty() { return }
+    far_canvas_prepare(mut p)
+    p.host.canvases.far.retain { f => f.doc != d && f.key >> 32 != d.to_u64() }
+}
+
+/// What element `n` of this document shows, when another one's script draws it.
+priv fn far_canvas_look(mut rt: js.Runtime, n: base.NodeId) -> Option<raster.Bitmap> {
+    if rt.host.canvases.far.is_empty() { return .None }
+    let key = cv_key(rt.host, n)
+    for i in 0..rt.host.canvases.far.len() {
+        if rt.host.canvases.far[i].key != key { continue }
+        let realm = realm_of(rt.host, rt.host.canvases.far[i].doc)
+        let pos = rt.host.html_api.bridge.positions.get(realm.to_u64()) ?? NO_SLOT
+        if pos >= rt.peer_heaps.len_linear() || !far_canvas_there(rt.peer_heaps[pos].host.slots, rt.host.canvases.far[i].r) { break }
+        if far_canvas_stale(rt.host.canvases.far[i], rt.peer_heaps[pos].host.slots) {
+            let ns = far_canvas_save(mut rt.host.canvases, mut rt.host.pictures, mut rt.peer_heaps[pos].host.slots, i, rt.host.gl_pool)
+            rt.host.tools.drawing_ns += ns
+        }
+    }
+    let at = rt.host.canvases.pictures.lookup(key)?
+    paint.picture_bitmap(mut rt.host.db, rt.host.pictures, at)
+}
+
+/// A heap whose script runs on its thread has nothing here.
+priv fn far_canvas_there(s: Slots, r: Ref) -> bool {
+    if r.cls == CLS_IMAGE_BITMAP_RENDERING_CONTEXT { return r.ix < s.image_bitmap_rendering_context.at.len() }
+    r.ix < s.offscreen_canvas_rendering_context2_d.at.len()
+}
