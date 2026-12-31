@@ -16,6 +16,7 @@ for (const n of ['text-article', 'forms-styled', 'layout', 'table']) add('scale'
 const phone = { size: [390, 844], dsf: 3, mobile: true };
 for (const n of ['bootstrap', 'tailwind', 'text-article', 'forms-styled']) add('mobile', `${n}-phone`, `/${n}.html`, { ...phone });
 add('mobile', 'tailwind-phone-full', '/tailwind.html', { ...phone, full: true, device: true });
+for (const full of [false, true]) page('mobile', 'wide-phone', { name: 'wide-phone' + (full ? '-full' : ''), ...phone, full });
 add('mobile', 'mui-form-phone', '/mui.html?view=form', { ...phone, device: true });
 add('mobile', 'shadcn-kit-phone', '/shadcn.html?view=kit', { ...phone, full: true });
 add('mobile', 'site-phone', '/site/index.html', { ...phone });
