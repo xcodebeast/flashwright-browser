@@ -3,7 +3,9 @@
 #
 # Sources are pinned by SHA-256 and compiled here, never downloaded as binaries. Each library is built once and kept in
 # MEDIA_WORK (default: .blood/media), so a second run only checks stamps. MEDIA_JOBS sets how many compilers run at once.
-# Needs clang, make, cmake, ninja, python3, perl and, on x86-64, nasm. BLOOD_SYSROOT is used when it's set (glibc 2.28).
+# Needs clang, make, cmake, ninja, python3, perl and, for x86-64, nasm. BLOOD_SYSROOT is used when it's set (glibc 2.28).
+# MEDIA_SYSTEM=macos-x64 builds for Intel Macs on Apple silicon. MEDIA_CPU is the oldest x86-64 processor the plain C code runs on;
+# the libraries choose their faster code when they run.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 out=${1:-$root/pkg/media/vendor/lib}
@@ -32,12 +34,21 @@ if test -z "$cc"; then
 fi
 os=$(uname -s) arch=$(uname -m)
 flags="-O2 -fPIC -ffunction-sections -fdata-sections -fvisibility=hidden -fno-stack-protector"
-case "$os $arch" in
-    'Linux x86_64') flags="$flags -march=x86-64-v3 -mtune=generic"; vpx=x86_64-linux-gcc ;;
+x64="-march=${MEDIA_CPU:-x86-64-v3} -mtune=generic" cross=
+case "${MEDIA_SYSTEM:-$os $arch}" in
+    'Linux x86_64') flags="$flags $x64"; vpx=x86_64-linux-gcc ;;
     'Linux aarch64') flags="$flags -march=armv8.2-a+dotprod"; vpx=arm64-linux-gcc ;;
     'Darwin arm64') export MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-15.0}; vpx=arm64-darwin24-gcc ;;
-    *) echo "media.sh: no recipe for $os $arch" >&2; exit 1 ;;
+    macos-x64) export MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-15.0}; flags="$flags $x64"; vpx=x86_64-darwin24-gcc
+        arch=x86_64 cross="-arch x86_64" ;;
+    *) echo "media.sh: no recipe for ${MEDIA_SYSTEM:-$os $arch}" >&2; exit 1 ;;
 esac
+system=$(tr A-Z a-z <<<"$os")
+if test -n "$cross"; then
+    # A compiler of its own, so that the checks and links of every build system use the target too.
+    printf '#!/bin/sh\nexec "%s" %s "$@"\n' "$cc" "$cross" >"$work/cc"
+    chmod +x "$work/cc"; cc=$work/cc
+fi
 if test -n "${BLOOD_SYSROOT:-}"; then flags="$flags --sysroot=$BLOOD_SYSROOT"; fi
 ar=ar
 command -v llvm-ar >/dev/null && ar=llvm-ar
@@ -72,12 +83,17 @@ compile() { # LIBRARY FLAGS -- FILES: plain C sources of small libraries, withou
 
 build_opus() {
     fetch opus; cd "$work/src/opus"
-    ./configure -q CC="$cc" CFLAGS="$flags" --host="$arch-pc-$(tr A-Z a-z <<<"$os")" --prefix="$work/prefix" --disable-shared --disable-doc --disable-extra-programs --disable-dred --disable-deep-plc --disable-osce
+    ./configure -q CC="$cc" CFLAGS="$flags" --host="$arch-pc-$system" --prefix="$work/prefix" --disable-shared --disable-doc --disable-extra-programs --disable-dred --disable-deep-plc --disable-osce
     make -s -j"$jobs" install
 }
 build_dav1d() {
     fetch meson; fetch dav1d; cd "$work/src/dav1d"
-    CC="$cc" CFLAGS="$flags" python3 "$work/src/meson/meson.py" setup build --prefix="$work/prefix" --libdir=lib --buildtype=release --default-library=static \
+    if test -n "$cross"; then
+        local list; list="'$(sed "s/ /', '/g" <<<"$flags")'"
+        printf "[binaries]\nc = '%s'\nar = '%s'\n[built-in options]\nc_args = [%s]\n[host_machine]\nsystem = '%s'\ncpu_family = '%s'\ncpu = '%s'\nendian = 'little'\n" \
+            "$cc" "$(command -v "$ar")" "$list" "$system" "$arch" "$arch" >cross.ini
+    fi
+    CC="$cc" CFLAGS="$flags" python3 "$work/src/meson/meson.py" setup build ${cross:+--cross-file cross.ini} --prefix="$work/prefix" --libdir=lib --buildtype=release --default-library=static \
         -Denable_tools=false -Denable_tests=false -Dlogging=false -Dxxhash_muxer=disabled >/dev/null
     ninja -C build -j"$jobs" install >/dev/null
 }
@@ -92,7 +108,7 @@ build_vpx() { # only the VP8 encoder: FFmpeg decodes
 build_ffmpeg() { # LGPL: neither --enable-gpl nor --enable-nonfree
     fetch ffmpeg; cd "$work/src/ffmpeg"
     PKG_CONFIG_LIBDIR="$work/prefix/lib/pkgconfig" ./configure --cc="$cc" --ar="$ar" --prefix="$work/prefix" --extra-cflags="$flags" --pkg-config-flags=--static \
-        ${BLOOD_SYSROOT:+--extra-ldflags="--sysroot=$BLOOD_SYSROOT -fuse-ld=lld"} --disable-everything --disable-autodetect --disable-programs --disable-doc --disable-network --disable-debug --disable-avdevice \
+        ${cross:+--enable-cross-compile --arch="$arch" --target-os="$system"} ${BLOOD_SYSROOT:+--extra-ldflags="--sysroot=$BLOOD_SYSROOT -fuse-ld=lld"} --disable-everything --disable-autodetect --disable-programs --disable-doc --disable-network --disable-debug --disable-avdevice \
         --disable-avfilter --disable-swscale --enable-static --disable-shared --enable-pic --enable-pthreads --enable-libdav1d --disable-iconv \
         --enable-decoder=mp3float,aac,opus,vorbis,flac,alac,h264,vp8,vp9,libdav1d,pcm_s16le,pcm_s24le,pcm_s32le,pcm_u8,pcm_f32le,pcm_f64le,pcm_mulaw,pcm_alaw,pcm_s16be,pcm_s24be \
         --enable-demuxer=mov,matroska,ogg,mp3,aac,flac,wav --enable-parser=mpegaudio,aac,opus,vorbis,flac,h264,vp8,vp9,av1 \
@@ -170,7 +186,7 @@ all=$(cat "$work"/stamps/* | sum)
 if test "$(cat "$out/.stamp" 2>/dev/null)" != "$all" || ! test -f "$out/libfwmedia.a"; then
     rm -f "$out/libfwmedia.a"
     libs=(libavformat libavcodec libswresample libavutil libdav1d libopus libvpx libfwtls libfwsrtp libfwsctp libfwjuice)
-    if test "$os" = Darwin; then
+    if test "$os" = Darwin; then # its `ar` knows no scripts
         (cd "$work/prefix/lib" && libtool -static -no_warning_for_no_symbols -o "$out/libfwmedia.a" "${libs[@]/%/.a}")
     else
         { echo "create $out/libfwmedia.a"; for lib in "${libs[@]}"; do echo "addlib $work/prefix/lib/$lib.a"; done; echo save; echo end; } | "$ar" -M

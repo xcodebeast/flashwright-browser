@@ -1,0 +1,215 @@
+name: Systems
+# Builds for systems that are not in build.yml yet, and runs Flashwright's own tests in them. Only for the branch `systems`.
+on:
+  push:
+    branches: [systems]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: systems-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Blood has no compiler for Intel Macs, but builds for them on Apple silicon.
+  mac-build:
+    runs-on: macos-15
+    timeout-minutes: 120
+    env:
+      SYSTEM: macos-x64
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/cache/restore@v5
+        id: done
+        with:
+          path: out
+          key: program-macos-x64-${{ hashFiles('pkg/**', 'packaging/flashwright/*.sh', 'packaging/flashwright/compiler.patch', 'workspace.blood', 'package.lock') }}
+      - uses: actions/cache/restore@v5
+        id: compiler
+        if: steps.done.outputs.cache-hit != 'true'
+        with:
+          path: compiler-cache
+          key: compiler-macos-arm64-${{ hashFiles('packaging/flashwright/compiler.*', 'workspace.blood') }}
+      - name: Compiler
+        if: steps.done.outputs.cache-hit != 'true'
+        run: packaging/flashwright/compiler.sh "$PWD/compiler-cache"
+      - uses: actions/cache/save@v5
+        if: steps.done.outputs.cache-hit != 'true' && steps.compiler.outputs.cache-hit != 'true'
+        with:
+          path: compiler-cache
+          key: ${{ steps.compiler.outputs.cache-primary-key }}
+      - uses: actions/cache/restore@v5
+        id: media
+        if: steps.done.outputs.cache-hit != 'true'
+        with:
+          path: |
+            pkg/media/vendor
+            .media/prefix
+            .media/stamps
+          key: media-macos-x64-${{ hashFiles('packaging/flashwright/media.sh') }}
+      - name: Sound, video and calls
+        if: steps.done.outputs.cache-hit != 'true' && steps.media.outputs.cache-hit != 'true'
+        run: |
+          brew install -q ninja nasm
+          MEDIA_SYSTEM=$SYSTEM MEDIA_WORK="$PWD/.media" MEDIA_JOBS=4 packaging/flashwright/media.sh
+          lipo -info pkg/media/vendor/lib/libfwmedia.a
+      - uses: actions/cache/save@v5
+        if: steps.done.outputs.cache-hit != 'true' && steps.media.outputs.cache-hit != 'true'
+        with:
+          path: |
+            pkg/media/vendor
+            .media/prefix
+            .media/stamps
+          key: ${{ steps.media.outputs.cache-primary-key }}
+      # What the compiler worked out before it failed.
+      - uses: actions/cache/restore@v5
+        if: steps.done.outputs.cache-hit != 'true'
+        with:
+          path: .blood
+          key: systems-macos-x64-${{ github.sha }}
+          restore-keys: systems-macos-x64-
+      - name: Build
+        id: build
+        if: steps.done.outputs.cache-hit != 'true'
+        timeout-minutes: 80
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          time blood build app.main --target "$SYSTEM" -o program --all-errors --self-profile
+          file program
+          codesign --force --sign - --identifier dev.flashwright.browser program
+          codesign --verify --strict program
+          packaging/flashwright/package.sh program "$SYSTEM" out
+      - uses: actions/cache/save@v5
+        if: failure() && steps.build.outcome == 'failure'
+        with:
+          path: .blood
+          key: systems-macos-x64-${{ github.sha }}
+      - uses: actions/cache/save@v5
+        if: steps.done.outputs.cache-hit != 'true'
+        with:
+          path: out
+          key: ${{ steps.done.outputs.cache-primary-key }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: flashwright-browser-macos-x64
+          path: out/
+          retention-days: 7
+
+  mac-check:
+    needs: mac-build
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v8
+        with:
+          name: flashwright-browser-macos-x64
+          path: in
+      - run: |
+          sysctl machdep.cpu.brand_string hw.ncpu hw.memsize machdep.cpu.leaf7_features
+          unzip -q in/*.zip -d "$RUNNER_TEMP"
+          program=$RUNNER_TEMP/flashwright-browser/flashwright-browser
+          ls -l "$program"; otool -L "$program"; codesign -dv "$program"
+          "$program" version
+          node tests/smoke/smoke.mjs "$program" --js
+          node packaging/font-smoke.mjs "$program"
+
+  # The same tests in the build of main for Linux, to compare with.
+  tests:
+    needs: mac-build
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        system: [macos-x64, linux-x64]
+        part: [page-1/2, page-2/2, library-1/3, library-2/3, library-3/3]
+    runs-on: ${{ matrix.system == 'macos-x64' && 'macos-15-intel' || 'ubuntu-24.04' }}
+    timeout-minutes: 100
+    env:
+      SYSTEM: ${{ matrix.system }}
+      PART: ${{ matrix.part }}
+      GH_TOKEN: ${{ github.token }}
+      PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/browsers
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          repository: xcodebeast/flashwright
+          path: flashwright
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: flashwright/.bun-version
+      - name: The program
+        shell: bash
+        run: |
+          run=$GITHUB_RUN_ID
+          if [[ "$SYSTEM" == linux-x64 ]]; then run=$(gh run list -R "$GITHUB_REPOSITORY" --workflow build.yml --branch main --status success --limit 1 --json databaseId -q '.[0].databaseId'); fi
+          gh run download "$run" -R "$GITHUB_REPOSITORY" -n "flashwright-browser-$SYSTEM" -D in
+          node packaging/flashwright/ci/install.mjs flashwright browsers in/flashwright-browser-$SYSTEM.zip
+      - name: Flashwright
+        shell: bash
+        working-directory: flashwright
+        run: |
+          bun ci
+          bun run build
+          bun run playwright install ${{ runner.os == 'Linux' && '--with-deps' || '' }} chromium ffmpeg
+      - name: Launch to first page
+        if: endsWith(matrix.part, '1/2')
+        shell: bash
+        run: node packaging/flashwright/ci/launch.mjs flashwright
+      - name: Tests
+        shell: bash
+        working-directory: flashwright
+        env:
+          CI: ''
+          FLASHWRIGHT_SESSION: '0'
+          PWTEST_CHANNEL: flashwright-browser
+          PWTEST_KNOWN_FAILURES: run
+        run: |
+          suite=${PART%%-*} shard=${PART#*-}
+          export PLAYWRIGHT_JSON_OUTPUT_FILE=$GITHUB_WORKSPACE/reports/$SYSTEM-$suite-${shard%/*}.json
+          node packages/playwright-test/cli.js test --config=tests/library/playwright.config.ts --project=chromium-$suite --reporter=json,dot \
+            --workers=2 --max-failures=0 --shard=$shard >tests.log 2>&1 || true
+          tail -c 1500 tests.log
+          test -s "$PLAYWRIGHT_JSON_OUTPUT_FILE"
+      - name: Name of the report
+        id: name
+        if: always()
+        shell: bash
+        run: echo "name=report-$SYSTEM-${PART//\//of}" >>"$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ${{ steps.name.outputs.name }}
+          path: reports/
+          retention-days: 7
+
+  compare:
+    needs: tests
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: report-*
+          merge-multiple: true
+          path: reports
+      - run: node packaging/flashwright/ci/compare.mjs reports linux-x64 macos-x64
