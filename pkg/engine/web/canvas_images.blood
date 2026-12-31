@@ -9,6 +9,8 @@ pub struct ImageBitmap {
     priv mips: Vec<raster.Bitmap> = []
     /// Flashwright: for WebGL, its colours as they were before alpha, if the page asked for that and it isn't opaque.
     priv straight: Vec<u8> = []
+    /// Flashwright: WebGL gets its colours as they were before alpha, though nobody kept them.
+    priv loose: bool = false
 }
 
 pub struct ImageBitmapRenderingContext {
@@ -91,7 +93,7 @@ priv fn cv_source(mut rt: js.Runtime, value: js.Value, extended: bool) -> ImageB
     else if r.cls == CLS_OFFSCREEN_CANVAS { out = cv_offscreen(mut rt,id) }
     else if r.cls == CLS_IMAGE_BITMAP {
         let b: view ImageBitmap = rt.host.slots.image_bitmap.at[r.ix]
-        out = ImageBitmap { space: b.space, bm: b.bm.clone(), tainted: b.tainted, open_layers: b.open_layers, straight: b.straight.clone() }
+        out = ImageBitmap { space: b.space, bm: b.bm.clone(), tainted: b.tainted, open_layers: b.open_layers, straight: b.straight.clone(), loose: b.loose }
     }
     else if r.cls == CLS_IMAGE_DATA && extended {
         let .Some(s) = js.pixel_span(rt,ImageData_data(rt,id)) else { fail cv_error(mut rt,"InvalidStateError") }
@@ -246,7 +248,11 @@ priv fn cv_bitmap_promise(mut rt: js.Runtime, source: js.Value, move b: ImageBit
     let w = options.resize_width ?? (if options.resize_height is .Some(h) { (rect.w*h.to_f32()/rect.h).ceil().to_u32() } else { rect.w.to_u32() })
     let h = options.resize_height ?? (rect.h*w.to_f32()/rect.w).ceil().to_u32()
     let flip = options.image_orientation is .FlipY
-    b.straight = if options.premultiply_alpha is .None { cv_straight_part(mut rt,b,source,rect,w,h,flip) } else { [] }
+    // Chromium's default is "none" for WebGL. What multiplying can't undo is kept; the rest waits until WebGL asks.
+    let default = options.premultiply_alpha is .Default
+    let keeps = options.premultiply_alpha is .None || default && (!b.straight.is_empty() || unwrap(rt,source).cls == CLS_IMAGE_DATA)
+    b.straight = if keeps { cv_straight_part(mut rt,b,source,rect,w,h,flip) } else { [] }
+    b.loose = default && !keeps
     if flip || rect != cv_image_rect(b.bm) || w != b.bm.w || h != b.bm.h {
         let temp = raster.Canvas.new(w,h)
         if temp.w == 0 || temp.h == 0 { fail rt.range_error("Invalid bitmap dimensions") }

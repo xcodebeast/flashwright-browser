@@ -104,6 +104,8 @@ priv fn dimensions(g: Context, a: Attachment, plane: u32) -> (u32,u32) {
             _ => store == 3 && l.format.stencil
         }
         if !fits || a.layer >= l.d { return (0,0) }
+        // Flashwright: other levels than the first only count in a texture that has all of them.
+        if g.settings.two && !t.immutable && a.level != t.base_level && (t.chain != t.whole || a.level < t.base_level || a.level >= t.base_level+t.whole) { return (0,0) }
         if t.target == 34067 {
             // All six faces have to be there.
             let first = a.key-a.key%6
@@ -149,7 +151,8 @@ priv fn status(g: Context, id: u32) -> u32 {
         w = size.0
         h = size.1
     }
-    if w == 0 { 36055 } else { 36053 }
+    let split = f.depth.id != 0 && f.stencil.id != 0 && !one_image(f.depth,f.stencil)
+    if w == 0 { 36055 } else if split { 36061 } else { 36053 }
 }
 /// Takes the storage of the attachments for drawing on it, or lends a copy of one layer.
 priv fn target_in(mut g: Context, id: u32) -> Target {
@@ -253,6 +256,7 @@ priv fn blit(mut g: Context, a: Args) -> Reply {
     if (mask & 16384) == 0 || fb == g.frames.read { return blit_one(mut g,a) }
     let rest = Args { u:a.u,f:a.f }
     rest.u[8] = mask & ~16384u32
+    if !legible(g) { return if rest.u[8] == 0 { .Void } else { blit_one(mut g,rest) } }
     if fb == 0 { return if g.draws == 0 { blit_one(mut g,rest) } else { blit_one(mut g,a) } }
     let f = g.frames.fb[fb]
     if !several(f) { return blit_one(mut g,a) }
@@ -273,6 +277,12 @@ priv fn blit_one(mut g: Context, a: Args) -> Reply {
     let draw = g.frames.draw
     if read == draw { return error(mut g,1282) }
     if status(g,read) != 36053 || status(g,draw) != 36053 { return error(mut g,1286) }
+    let mask = a.u[8]
+    // Flashwright: both may have what isn't copied.
+    let from = g.frames.fb[read]
+    let to = g.frames.fb[draw]
+    g.frames.fb[read] = with_planes(from,mask)
+    g.frames.fb[draw] = with_planes(to,mask)
     settle(mut g,read,true)
     settle(mut g,draw)
     let s = target_in(mut g,read)
@@ -282,7 +292,6 @@ priv fn blit_one(mut g: Context, a: Args) -> Reply {
     let x1 = a.u[6].to_i32()
     let y0 = a.u[5].to_i32()
     let y1 = a.u[7].to_i32()
-    let mask = a.u[8]
     let dx = x1.to_f32()-x0.to_f32()
     let dy = y1.to_f32()-y0.to_f32()
     let has = (!s.color.is_empty() || !s.fp.is_empty()) && (!t.color.is_empty() || !t.fp.is_empty())
@@ -332,7 +341,17 @@ priv fn blit_one(mut g: Context, a: Args) -> Reply {
     }
     target_out(mut g,read,move s)
     target_out(mut g,draw,move t)
+    g.frames.fb[read] = from
+    g.frames.fb[draw] = to
     .Void
+}
+/// The frame with only what the bits of `clear` and `blitFramebuffer` name.
+priv fn with_planes(f: Frame, mask: u32) -> Frame {
+    let out = f
+    if (mask & 16384) == 0 { out.color = Attachment {}; out.more = [Attachment {};5] }
+    if (mask & 256) == 0 { out.depth = Attachment {} }
+    if (mask & 1024) == 0 { out.stencil = Attachment {} }
+    out
 }
 
 priv fn frame_call(mut g: Context, name: str, a: Args) -> Reply {
