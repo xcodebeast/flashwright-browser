@@ -1,7 +1,8 @@
 namespace paint
 
 priv fn primary_face(mut db: fonts.FontDb, ts: css.TextStyle, ch: u32) -> fonts.FaceId {
-    db.select_language(fonts.Query { families: ts.families.clone(), weight: ts.weight, slant: ts.slant, stretch: ts.stretch }, ch,ts.lang)
+    let face = db.select_language(fonts.Query { families: ts.families.clone(), weight: ts.weight, slant: ts.slant, stretch: ts.stretch }, ch,ts.lang)
+    layout.css_face(mut db,ts,face)
 }
 
 priv fn primary_metrics(mut db: fonts.FontDb, ts: css.TextStyle) -> fonts.Metrics {
@@ -13,7 +14,7 @@ priv fn shape_line(mut db: fonts.FontDb, ts: css.TextStyle, t: str) -> fonts.Run
     let first: u32 = 32
     for ch in t.chars() { if ch > 32 { first = 0u32 + ch; break } }
     let face = primary_face(mut db, ts, first)
-    db.shape(t, face, fonts.ShapeOptions { size: layout.face_size(ts.size), rtl: ts.direction is .Rtl, letter_spacing: ts.letter_spacing, word_spacing: ts.word_spacing })
+    db.shape(t, face, layout.shape_options(ts,layout.face_size(ts.size),1.0,ts.direction is .Rtl))
 }
 
 priv fn rounded(r: base.Rect, radius: f32) -> RBox {
@@ -36,7 +37,10 @@ priv fn track(mut p: Painter, v: View, b: u32, name: base.Atom, r: base.Rect, ts
     let n = v.tree.boxes[b].node
     let rtl = ts.direction is .Rtl
     if name == base.atom.PROGRESS {
-        progress(mut p,look_of(v,n,ts),r,if d.has_attr(n,base.atom.VALUE) { .Some(measure(d,n,false).0) } else { .None },v.scale,rtl)
+        // It has no disabled look: only what can take a value from the user has.
+        let look = look_of(v,n,ts)
+        look.state = 0
+        progress(mut p,look,r,if d.has_attr(n,base.atom.VALUE) { .Some(measure(d,n,false).0) } else { .None },v.scale,rtl)
         return
     }
     if name == base.atom.INPUT {
@@ -102,8 +106,8 @@ priv fn plain_track(mut p: Painter, v: View, n: base.NodeId, name: base.Atom, r:
     let len = r.w*got.0
     let done = rect(if rtl { r.right()-len } else { r.x },r.y,len,r.h)
     if !meter {
-        p.c.fill_rect(r,rgb(128,128,128))
-        if v.doc.has_attr(n,base.atom.VALUE) { p.c.fill_rect(done,rgb(0,128,0)) }
+        p.c.fill_rect(snap(r,v.scale),rgb(128,128,128))
+        if v.doc.has_attr(n,base.atom.VALUE) { p.c.fill_rect(snap(done,v.scale),rgb(0,128,0)) }
         return
     }
     // The bar is the middle half.
@@ -178,7 +182,7 @@ priv fn paint_control(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32, nam
     }
     if name == base.atom.PROGRESS || name == base.atom.METER || input && is_word(kind,"range") {
         if styled_parts(mut p,mut db,v,b,name,ts) {}
-        else if !input && (s.appearance_none || framed_by_page(v,b,false)) { plain_track(mut p,v,n,name,snap(content_box(v,b),v.scale),ts.direction is .Rtl) }
+        else if !input && (s.appearance_none || framed_by_page(v,b,false)) { plain_track(mut p,v,n,name,content_box(v,b),ts.direction is .Rtl) }
         else if !s.appearance_none { track(mut p,v,b,name,r,ts) }
         return
     }
@@ -205,7 +209,8 @@ priv fn paint_control(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32, nam
         else { field_frame(mut p,look_of(v,n,ts),r,v.scale,s.background.a > 0) }
     }
     save(mut p)
-    clip_rect(mut p,r)
+    // `overflow:clip`, whatever the page says.
+    if input { clip_shape(mut p,shrink(radii(v.css,s,border_box(v,b),r),snapped_border(v,b))) } else { clip_rect(mut p,r) }
     let label = v.images.editors.get(n.ix) ?? base.own(attr(d,n,"value"))
     let picker = false
     if input && date_label(kind,label) is .Some(display) {
@@ -230,7 +235,7 @@ priv fn paint_control(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32, nam
         if !s.appearance_none {
             // At the end of the line: on the left in right-to-left text.
             let rtl = ts.direction is .Rtl
-            menu_arrow(mut p,r,v.scale,rtl,color)
+            menu_arrow(mut p,r,v.scale,rtl,color,if rtl { v.tree.boxes[b].border.l } else { v.tree.boxes[b].border.r })
             area.w -= 17.0
             if rtl { area.x += 13.0 }
         }
@@ -240,27 +245,43 @@ priv fn paint_control(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32, nam
         for _ in label.chars() { masked.push("•") }
         label = move masked
     }
+    let name_line: Option<f32> = .None
     if file {
-        let many = !attr(d,n,"multiple").is_empty() || d.has_attr(n,base.atom.MULTIPLE)
+        let many = d.has_attr(n,base.atom.MULTIPLE)
         let title = if many { "Choose Files" } else { "Choose File" }
-        let ix = css.style_id(v.css,n,.FileSelectorButton)
-        let styled = ix < v.css.pool.len()
-        if !styled || !(v.css.pool[ix].display is .None) {
-            let font = used_text(v.scene,v.css,if styled { v.css.pool[ix].text } else { s.text })
+        let id = css.style_id(v.css,n,.FileSelectorButton)
+        let shown = id < v.css.pool.len() && !(v.css.pool[id].display is .None)
+        let font = if shown { used_text(v.scene,v.css,v.css.pool[id].text) } else { ts }
+        let m = primary_metrics(mut db,font)
+        let own = primary_metrics(mut db,ts)
+        let native = shown && layout.file_button_native(v.css,id)
+        let usual = fonts.whole(m.ascent)+fonts.whole(m.descent)+fonts.whole(m.line_gap)
+        let row = layout.file_line(v.css,id,(fonts.whole(own.ascent),fonts.whole(own.descent),down64(editor_line_height(db,ts,own))),
+            (fonts.whole(m.ascent),fonts.whole(m.descent),if native { usual } else { down64(editor_line_height(db,font,m)) }))
+        name_line = .Some(fonts.whole(area.y)+row.baseline)
+        if shown {
+            title = layout.label_case(font,title)
             let run = shape_line(mut db,font,title)
-            let w = up64(run.width)+16.0
-            let box = snap(rect(area.x,area.y,w,area.h),v.scale)
-            if font.visibility is .Visible {
-                let look = look_of(v,n,ts)
-                if styled { file_frame(mut p,v,ix,box,look) } else { push_frame(mut p,look,box,v.scale) }
-                let m = primary_metrics(mut db,font)
-                let ink = if styled { font.fill ?? font.color } else if disabled { with_alpha(base.BLACK,0.3) } else { color }
-                draw_label(mut p,mut db,run,title,area.x+8.0,area.y+((area.h+m.ascent-m.descent)/2.0).floor(),ink)
+            let w = layout.file_button_width(v.css,id,area.w,up64(run.width))
+            let before = v.css.part_margin(id,3,area.w)
+            let after = v.css.part_margin(id,1,area.w)
+            let rtl = ts.direction is .Rtl
+            let whole = rect(if rtl { area.right()-after-w } else { area.x+before },area.y+row.top,w,row.tall)
+            if font.visibility is .Visible && open_part(mut p,v,id,whole,own_ink(v.css.pool[id],whole)) is .Some(layer) {
+                if native { push_frame(mut p,look_of(v,n,ts),snap(whole,v.scale),v.scale) } else { part_box(mut p,mut db,v,id,whole) }
+                save(mut p)
+                let left = v.css.part_edge(id,3,0.0)
+                let spare = max2(w-left-v.css.part_edge(id,1,0.0)-up64(run.width),0.0)
+                let x = whole.x+left+(if font.align is .Center | .WebkitCenter { half_64ths(spare) } else if font.align is .Right | .End { spare } else { 0.0 })
+                clip_shape(mut p,part_hole(v,id,whole))
+                draw_label(mut p,mut db,run,title,x,whole_line(area.y+row.text),font.fill ?? font.color)
+                restore(mut p)
+                close_part(mut p,layer)
             }
-            area.x += w+4.0
-            area.w -= w+4.0
+            if !rtl { area.x += before+w+after }
+            area.w -= before+w+after
         }
-        label = file_label(mut db,ts,if many { "No files chosen" } else { "No file chosen" },area.w)
+        label = file_label(mut db,ts,v.images.editors.get(n.ix) ?? (if many { "No files chosen" } else { "No file chosen" }),area.w)
     }
     if label.is_empty() && input && button && !d.has_attr(n,base.atom.VALUE) {
         if is_word(kind,"submit") { label = "Submit" } else if is_word(kind,"reset") { label = "Reset" }
@@ -277,10 +298,11 @@ priv fn paint_control(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32, nam
         }
     }
     let mark: Option<FieldMark> = if textarea || input && !button && !file && !picker { field_mark(p,v,n,if empty { "" } else { label },color) } else { .None }
-    if (!label.is_empty() || mark.is_some()) && !area.is_empty() {
-        // Lines of a text area show over its padding.
+    let field = input && !button && !file && !picker
+    if (!label.is_empty() || mark.is_some()) && (!area.is_empty() || (field || file) && area.w > 0.0) {
+        // Letters show over the padding, those of a field only within its line.
         // Flashwright: a text area with more rows than it shows scrolls like other boxes.
-        let shown = snap(if textarea { padding_box(v,b) } else { area },v.scale)
+        let shown = snap(if textarea || button || field || file { padding_box(v,b) } else { area },v.scale)
         let rolls = false
         if textarea && layers_show(p,v) {
             let (top,high) = editor_reach(mut db,ts,label,area.w,!is_word(attr(d,n,"wrap"),"off"),label.len())
@@ -289,6 +311,7 @@ priv fn paint_control(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32, nam
             if rolls { fill_scrolled(mut p,v,b,0.0,tall) }
         }
         if rolls { enter_layer(mut p,v,b,plain(shown)) } else { clip_rect(mut p,shown) }
+        let place = area
         if textarea || input && !button {
             area.x -= v.tree.boxes[b].scroll_x
             area.y -= v.tree.boxes[b].scroll_y
@@ -299,13 +322,19 @@ priv fn paint_control(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32, nam
         } else {
             let m = primary_metrics(mut db,ts)
             let letters = fonts.whole(m.ascent)+fonts.whole(m.descent)
-            let y = area.y+half_64ths(area.h-letters)+fonts.whole(m.ascent)
-            let line = editor_line_height(db,ts,m)
-            // Flashwright: in a field with a height above its line's, Chromium centres the letters themselves.
-            if input && !button && line < area.h && !(s.height is .Auto) { line = letters }
-            if !(native && button) && !(select && !s.appearance_none) {
+            let y = area.y+half_64ths(max2(area.h-letters-2.0,0.0))+1.0+fonts.whole(m.ascent)
+            let line = down64(editor_line_height(db,ts,m))
+            // The system's buttons have a normal line whatever the page asks for.
+            if native && button { line = letters+fonts.whole(m.line_gap) }
+            else if input && !button && !picker {
+                let tall = if s.height is .Len(l) && !(l is .Pct(_)) { v.css.resolve(l,std.f32.NAN) } else { std.f32.NAN }
+                line = layout.field_line(s.height,tall,line,letters+fonts.whole(m.line_gap),ts.size)
+            }
+            if !select || s.appearance_none {
                 // The line is centred in the field, the letters in the line by whole pixels.
-                y = area.y+half_64ths(area.h-line)+((line-letters)*0.5).floor()+fonts.whole(m.ascent)
+                let above = if select || button { max2(area.h-line,0.0) } else { area.h-line }
+                y = area.y+half_64ths(above)+((line-letters)*0.5).floor()+fonts.whole(m.ascent)
+                if field { clip_rect(mut p,snap(rect(place.x,place.y+half_64ths(above),place.w,line),v.scale)) }
             }
             let dent = v.css.resolve(ts.indent,area.w)
             if !(ts.direction is .Rtl) { area.x += dent }
@@ -318,31 +347,15 @@ priv fn paint_control(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32, nam
                 draw_label(mut p,mut db,run,label,x,whole_line(y),color)
             } else if mark.is_some() {
                 let top = y-fonts.whole(m.ascent)-((line-letters)*0.5).floor()
-                if empty && !label.is_empty() { paint_label(mut p,mut db,ts,layout.label_case(ts,label),area,y,color,false) }
+                if empty && !label.is_empty() { paint_label(mut p,mut db,ts,layout.label_case(ts,label),area,whole_line(y),color) }
                 field_line(mut p,mut db,v,ts,if empty { "" } else { layout.label_case(ts,label) },0,true,area,top,line,y,color,mark)
-            } else { paint_label(mut p,mut db,ts,layout.label_case(ts,label),area,y,color,button) }
+            } else {
+                // Only the top of a name's line is on a whole pixel.
+                paint_label(mut p,mut db,ts,layout.label_case(ts,label),area,if name_line is .Some(at) { at } else { whole_line(y) },color)
+            }
         }
     }
     restore(mut p)
-    if textarea { resize_handle(mut p,v,b,ts.direction is .Rtl) }
-}
-
-/// Keep the native button defaults for unspecified parts of the frame.
-priv fn file_frame(mut p: Painter, v: View, ix: u32, r: base.Rect, look: Look) {
-    let s = v.css.pool[ix]
-    let custom = s.appearance_none
-    for side in [css.prop.BORDER_TOP_STYLE,css.prop.BORDER_RIGHT_STYLE,css.prop.BORDER_BOTTOM_STYLE,css.prop.BORDER_LEFT_STYLE] {
-        if resolved(v.css,ix,side).is_some() { custom = true }
-    }
-    let own = resolved(v.css,ix,css.prop.BACKGROUND_COLOR).is_some()
-    if !custom && !own { push_frame(mut p,look,r,v.scale); return }
-    let shape = if custom { radii(v.css,s,r,r) } else { rounded(r,2.0) }
-    fill_box(mut p,shape,if s.appearance_none || own { s.background } else { face_color(look,true) })
-    if custom {
-        let b = s.border
-        let e = base.Edges { t:b[0].width, r:b[1].width, b:b[2].width, l:b[3].width }
-        paint_border(mut p,v.scale,b,shape,e)
-    } else { fill_ring(mut p,shape,shrink(shape,even_edges(1.0)),edge_color(look),true) }
 }
 
 /// `accent-color` is inherited, and `auto` stops there.
@@ -390,15 +403,19 @@ priv fn push_button(d: dom.Document, n: base.NodeId) -> bool {
     is_word(kind,"submit") || is_word(kind,"button") || is_word(kind,"reset")
 }
 
-/// The handle in a text area's corner: two dark lines, each with a light one under it.
 /// Flashwright: a line of text starts at a whole pixel. Layout counts in 64ths; adding up floats can end just below a half.
 priv fn whole_line(y: f32) -> f32 { fonts.whole(std.f32.floor(y*64.0+0.5)/64.0) }
 
-priv fn resize_handle(mut p: Painter, v: View, b: u32, rtl: bool) {
+/// The handle in the corner of what `resize` is for: two dark lines, each with a light one under it.
+priv fn resize_handle(mut p: Painter, v: View, b: u32) {
+    // Of what has no boxes in it, only text areas.
+    if v.tree.boxes[b].kind is .Replaced && !v.doc.is_element(v.tree.boxes[b].node,base.atom.TEXTAREA) { return }
     let i = v.tree.boxes[b].style
-    if resolved(v.css,i,css.prop.RESIZE) is .Some(x) && x is .Kw(css.kw.NONE) { return }
+    let .Some(how) = resolved(v.css,i,css.prop.RESIZE) else { return }
+    if how is .Kw(css.kw.NONE) { return }
     let r = snap(padding_box(v,b),v.scale)
-    if r.w < 15.0 || r.h < 15.0 { return }
+    if r.w < 15.0 || r.h < 15.0 || !visible(text_style(v,b)) { return }
+    let rtl = text_style(v,b).direction is .Rtl
     if p.m.a > 1.001 && p.m.b == 0.0 && p.m.c == 0.0 {
         for n in [7.0f32,3.0f32] {
             for below in [0.0f32,1.0f32] {
@@ -417,7 +434,7 @@ priv fn resize_handle(mut p: Painter, v: View, b: u32, rtl: bool) {
         let long = std.f32.round(n*v.scale)
         for below in [false,true] {
             let ink = with_alpha(if below { base.WHITE } else { base.BLACK },0.6)
-            for k in 0..long.to_u32() {
+            for k in 0..(if below { long-line } else { long }).to_u32() {
                 let x = gap+k.to_f32()
                 let y = h-gap-long+k.to_f32()+(if below { line } else { 0.0 })
                 p.c.fill_rect(cells(r,v.scale,if rtl { x } else { w-x-1.0 },y,1.0,line),ink)
@@ -437,9 +454,8 @@ priv fn half_64ths(v: f32) -> f32 { std.f32.floor(v*32.0+0.01)/64.0 }
 
 /// Keep the control's baseline when its label needs more than one face.
 priv fn paint_label(mut p: Painter, mut db: fonts.FontDb, ts: css.TextStyle, line: str,
-                    area: base.Rect, y: f32, color: base.Color, button: bool) {
-    let y = whole_line(y)
-    let Laid { spans, runs, x, .. } = lay_label(mut db,ts,line,area,button)
+                    area: base.Rect, y: f32, color: base.Color) {
+    let Laid { spans, runs, x, .. } = lay_label(mut db,ts,line,area)
     for i in 0..runs.len() {
         let span = spans[i]
         if !p.c.record { label_shadows(mut p,mut db,ts,runs[i],x,y) }
@@ -478,10 +494,11 @@ priv fn option_rows(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32, ts: c
     let m = primary_metrics(mut db,ts)
     let height = max2(ts.size*1.2,fonts.whole(m.ascent)+fonts.whole(m.descent))+1.0
     let top = area.y
-    if layers_show(p,v) && port_of(v,b,p.dense,options_shown(d,n).to_f32()*height > area.h+0.5) { enter_layer(mut p,v,b,plain(area)) }
-    else { clip_rect(mut p,snap(area,scale_of(p.m))) }
+    let shown = overflow_box(v,b)
+    if layers_show(p,v) && port_of(v,b,p.dense,options_shown(d,n).to_f32()*height > area.h+0.5) { enter_layer(mut p,v,b,shown) }
+    else { clip_box(mut p,shown) }
     let at = d.next_in(n,n)
-    while at.is_some() && top < area.bottom() {
+    while at.is_some() && top < shown.r.bottom() {
         let group = d.is_element(at,base.atom.OPTGROUP)
         if !group && !d.is_element(at,base.atom.OPTION) { at = d.next_in(at,n); continue }
         if d.has_attr(at,base.atom.HIDDEN) { at = d.next_skipping(at,n); continue }
@@ -495,7 +512,7 @@ priv fn option_rows(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32, ts: c
         let color = if css.disabled(d,at) { if ts.dark { rgb(170,170,170) } else { rgb(128,128,128) } } else if selected { if ts.dark { base.WHITE } else { rgb(16,16,16) } } else { ts.color }
         let run = if group { shape_line(mut db,bold(ts),label) } else { shape_line(mut db,ts,label) }
         let x = if ts.direction is .Rtl { area.right()-indent-run.width } else { area.x+indent }
-        draw_label(mut p,mut db,run,label,x,top+fonts.whole(m.ascent),color)
+        draw_label(mut p,mut db,run,label,x,whole_line(top)+fonts.whole(m.ascent),color)
         top += height
         at = if group { d.next_in(at,n) } else { d.next_skipping(at,n) }
     }

@@ -308,6 +308,15 @@ priv fn Ctx.to_border(c: Ctx, b: u32, v: f32, bp: f32) -> f32 {
 @inline
 priv fn Ctx.pictured(c: Ctx, b: u32) -> bool { c.t.boxes[b].kind is .Replaced && !c.has(b,W_FIELD) }
 
+/// Flashwright: what a keyword stands for where the width follows from a height that's known by a ratio, NaN elsewhere.
+priv fn Ctx.keyword_shape(mut c: Ctx, b: u32, d: css.Dim) -> f32 {
+    let i = c.w[b].ls
+    if c.ls[i].aspect <= 0.0 || c.t.boxes[b].kind is .Replaced || !intrinsic_limit(d) { return std.f32.NAN }
+    let ch = replaced_basis(c,b)
+    let h = c.height_of(b,c.ls[i].height,ch)
+    if h.is_nan() { h } else { c.ratio_width(b,within(h,c.height_limits(b,ch))) }
+}
+
 /// `d` as a border box width, NaN for `auto` and what can't be known. `avail` is what `stretch`
 /// fills. The box's edges are set already.
 pub fn Ctx.width_of(mut c: Ctx, b: u32, d: css.Dim, cw: f32, avail: f32) -> f32 {
@@ -316,6 +325,8 @@ pub fn Ctx.width_of(mut c: Ctx, b: u32, d: css.Dim, cw: f32, avail: f32) -> f32 
         let measured = if basis is .Len(_) { std.f32.NAN } else { c.width_of(b,basis,cw,avail) }
         return c.adjust_size(b,d,cw,measured,bp)
     }
+    let shaped = c.keyword_shape(b,d)
+    if !shaped.is_nan() { return shaped }
     match d {
         .Auto | .None | .Content => std.f32.NAN
         .Len(l) => {
@@ -417,7 +428,7 @@ pub fn Ctx.ratio_h(c: Ctx, b: u32, w: f32) -> f32 {
     let box = l.border_box && !l.aspect_auto
     let size = if box { w } else { fmax(w - c.bp_x(b),0.0) }
     // Ratio transfer uses integral 1/64-px layout units, unlike glyph advances.
-    let h = (sane(size / l.aspect) * 64.0).floor() / 64.0
+    let h = in_units(sane(size / l.aspect))
     if box { fmax(h,c.bp_y(b)) } else { h + c.bp_y(b) }
 }
 
@@ -425,7 +436,7 @@ pub fn Ctx.ratio_w(c: Ctx, b: u32, h: f32) -> f32 {
     let l = c.st(b)
     let box = l.border_box && !l.aspect_auto
     let size = if box { h } else { fmax(h - c.bp_y(b),0.0) }
-    let w = (sane(size * l.aspect) * 64.0).floor() / 64.0
+    let w = in_units(sane(size * l.aspect))
     if box { fmax(w,c.bp_x(b)) } else { w + c.bp_x(b) }
 }
 
@@ -592,12 +603,12 @@ pub fn Ctx.replaced_size(mut c: Ctx, b: u32, cw: f32, ch: f32, avail: f32, own: 
         // A frame or a video of no known size has a ratio only if it is given one, and then takes the width there is.
         if ratio > 0.0 && n.ratio <= 0.0 && !c.has(b, W_FIELD) && (c.has(b, W_IMAGE) || !avail.is_nan()) { nw = 0.0; nh = 0.0 }
         if ratio > 0.0 {
-            if nw > 0.0 { nh = nw / ratio } else if nh > 0.0 { nw = nh * ratio } else {
+            if nw > 0.0 { nh = in_units(nw / ratio) } else if nh > 0.0 { nw = in_units(nh * ratio) } else {
                 // A viewBox alone is a ratio, not a 300px contribution to
                 // shrink-to-fit ancestors. A cyclic percentage still uses the
                 // default object size for its max-content contribution.
                 nw = if avail.is_nan() { if c.ls[i].width is .Auto { 0.0 } else { 300.0 } } else { fmax(avail - bx, 0.0) }
-                nh = nw / ratio
+                nh = in_units(nw / ratio)
             }
         }
         // Shrink or grow within the limits, keeping the ratio where both sides allow it.
@@ -608,28 +619,28 @@ pub fn Ctx.replaced_size(mut c: Ctx, b: u32, cw: f32, ch: f32, avail: f32, own: 
         if ratio > 0.0 && nw > 0.0 && nh > 0.0 {
             if cl != w && hh == h {
                 w = cl
-                h = within((cl - bx) / ratio + by, lim)
+                h = within(in_units((cl - bx) / ratio) + by, lim)
             } else if cl == w && hh != h {
                 h = hh
-                w = c.clamp_w(b, (hh - by) * ratio + bx, cw, avail)
+                w = c.clamp_w(b, in_units((hh - by) * ratio) + bx, cw, avail)
             } else if cl != w {
                 let kw = (cl - bx) / nw
                 let kh = (hh - by) / nh
                 if cl < w && hh < h {
                     if kw <= kh {
                         w = cl
-                        h = fmax(lim.0, (cl - bx) / ratio + by)
+                        h = fmax(lim.0, in_units((cl - bx) / ratio) + by)
                     } else {
                         h = hh
-                        w = fmax(c.clamp_w(b, 0.0, cw, avail), (hh - by) * ratio + bx)
+                        w = fmax(c.clamp_w(b, 0.0, cw, avail), in_units((hh - by) * ratio) + bx)
                     }
                 } else if cl > w && hh > h {
                     if kw <= kh {
                         h = hh
-                        w = fmin(c.clamp_w(b, 1.0e8, cw, avail), (hh - by) * ratio + bx)
+                        w = fmin(c.clamp_w(b, 1.0e8, cw, avail), in_units((hh - by) * ratio) + bx)
                     } else {
                         w = cl
-                        h = fmin(lim.1, (cl - bx) / ratio + by)
+                        h = fmin(lim.1, in_units((cl - bx) / ratio) + by)
                     }
                 } else {
                     w = cl
@@ -645,11 +656,11 @@ pub fn Ctx.replaced_size(mut c: Ctx, b: u32, cw: f32, ch: f32, avail: f32, own: 
     if auto_h {
         w = c.clamp_w(b, w, cw, avail)
         // A ratio of the page's own is that of the border box where `box-sizing` says so.
-        h = if shaped { c.ratio_h(b,w) } else if ratio > 0.0 { (((w - bx) / ratio) * 64.0).floor() / 64.0 + by } else { n.h + by }
+        h = if shaped { c.ratio_h(b,w) } else if ratio > 0.0 { in_units((w - bx) / ratio) + by } else { n.h + by }
         return (w, within(h, lim))
     }
     h = within(h, lim)
-    if auto_w { w = if shaped { c.ratio_w(b,h) } else if ratio > 0.0 { ((h - by) * ratio * 64.0).floor() / 64.0 + bx } else { n.w + bx } }
+    if auto_w { w = if shaped { c.ratio_w(b,h) } else if ratio > 0.0 { in_units((h - by) * ratio) + bx } else { n.w + bx } }
     (c.clamp_w(b, w, cw, avail), h)
 }
 

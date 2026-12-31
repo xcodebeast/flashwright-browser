@@ -85,10 +85,14 @@ priv fn shape_uncached(mut db:FontDb,text:str,f:FaceId,o:ShapeOptions,ok:bool) -
         run.synth_bold = db.faces[i].synth_bold
         run.synth_italic = db.faces[i].synth_italic
         // Flashwright: advances depend on how the font is rendered.
-        let widths = db.widths(f, o.size)
+        let size = unit_size(o.size)
+        let widths = db.widths(f, size)
         shape_text(db.files[file].data, mut db.faces[i], mut db.buf, b, o, widths, mut run.glyphs)
-        db.hinted_widths(f, o.size, widths, mut run.glyphs)
-        db.strike_widths(f, o.size, widths, mut run.glyphs)
+        db.hinted_widths(f, size, widths, mut run.glyphs)
+        db.strike_widths(f, size, widths, mut run.glyphs)
+        if !db.buf.hung.is_empty() { hang_again(mut db.buf, o.rtl, mut run.glyphs) }
+        // Flashwright: Blink rounds the offsets too when letters stand on whole pixels.
+        if widths.whole { for g in mut run.glyphs { g.dx = g.dx.round(); g.dy = g.dy.round() } }
     } else {
         let i: u64 = 0
         while i < b.len() {
@@ -103,6 +107,32 @@ priv fn shape_uncached(mut db:FontDb,text:str,f:FaceId,o:ShapeOptions,ok:bool) -
     run.width = w
     if o.rtl { run.glyphs.reverse() }
     run
+}
+
+priv fn note_hung(mut b: Buf, from: u64, design: f32) {
+    for i in 0..b.places.len() {
+        let back = b.places[i].back.to_u64()
+        if back == 0 { continue }
+        let gap: f32 = 0.0
+        for k in i - back..i { gap += b.places[if b.rtl { k + 1 } else { k }].adv }
+        b.hung.push(Hung { at: from + i, base: from + i - back, gap: gap * design })
+    }
+}
+
+/// Flashwright: marks keep their distance to the letter they hang on when hinting changes the advances between, as in HarfBuzz.
+priv fn hang_again(mut b: Buf, rtl: bool, mut out: Vec<Glyph>) {
+    for i in 0..b.hung.len() {
+        let h = b.hung[i]
+        if h.at >= out.len() { break }
+        let gap: f32 = 0.0
+        for k in h.base..h.at { gap += out[if rtl { k + 1 } else { k }].advance }
+        let more = if rtl { gap - h.gap } else { h.gap - gap }
+        // What the letter itself moved, if it's a mark too.
+        for j in 0..i { if b.hung[j].at == h.base { more += b.hung[j].gap } }
+        out[h.at].dx += more
+        b.hung[i].gap = more
+    }
+    b.hung.clear()
 }
 
 /// Letter spacing goes after each cluster, word spacing on each space.
@@ -135,6 +165,7 @@ priv fn shape_text(d: [u8], mut face: Face, mut buf: Buf, text: [u8], o: ShapeOp
         face.font.classes = read_classes(d, face.font)
         face.font.shapeable = true
     }
+    // Flashwright: HarfBuzz works with the size itself; only FreeType cuts it (HarfBuzzFace::GetScaledFont).
     let design = o.size * face.size_adjust / face.font.upem.to_f32()
     let lang = lang_tag(o.lang)
     let opts = opts_hash(o)
@@ -158,6 +189,7 @@ priv fn shape_text(d: [u8], mut face: Face, mut buf: Buf, text: [u8], o: ShapeOp
         let (to, script) = script_run(text, from)
         let p = plan_for(d, mut face, script, lang, o, opts)
         shape_run(d, face.font, face.plans[p], mut buf, text, from, to)
+        if buf.has_chain { note_hung(mut buf, out.len(), design) }
         for i in 0..buf.items.len() {
             let g = buf.items[i]
             let q = buf.places[i]
@@ -837,7 +869,8 @@ priv fn recompose(d: [u8], f: Font, p: Plan, mut b: Buf) {
         let g = b.items[i]
         let c = mark_order(g.word)
         if w_mark(g.word) != 0 && (starter + 1 == w || mark_order(b.items[w - 1].word) < c) && !splits(p, b.items[starter].ch, g.ch) {
-            let made = compose(b.items[starter].ch, g.ch)
+            // Flashwright: Bengali YYA doesn't compose in Unicode, but HarfBuzz joins it where the font has it.
+            let made = if b.items[starter].ch == 0x9AF && g.ch == 0x9BC && p.shaper == .Indic { 0x9DF } else { compose(b.items[starter].ch, g.ch) }
             if made != 0 {
                 let id = glyph_for(d, f, made)
                 if id != 0 {

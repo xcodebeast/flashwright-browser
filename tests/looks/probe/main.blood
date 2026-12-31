@@ -1,8 +1,8 @@
 /// probe LIST [WWW]: each line of the file LIST is a page, tab separated: HTML file, PNG file, width, height, scale, and `mobile`, `dark` or nothing.
 /// probe outlines FONT SIZE...: the heights of every glyph's points in 64ths of a pixel, fitted; `sideways` instead their places across, and `full-` before either fits them as web fonts. fit.py compares them with FreeType's.
 /// probe advances FAMILY SIZE TEXT [FILE]: each glyph's place in the text, its number and its width.
-/// probe boxes HTML WIDTH HEIGHT SCALE: where every element is.
-/// Styles come from `<style>` elements only. Pictures are left out, web fonts are files below WWW, as freeze.mjs writes them.
+/// probe boxes HTML WIDTH HEIGHT SCALE [WWW]: where every element is, and every letter in its line.
+/// Styles come from `<style>` elements and attributes. Of pictures only the SVG in a background's own data: address is drawn, web fonts are files below WWW, as freeze.mjs writes them.
 namespace looks.probe
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
@@ -13,6 +13,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     if args[0] == "boxes" {
         let db = installed()
         let bytes = std.sys.Fs.read(args[1]) catch { _ => return 4 }
+        if args.len() > 5 { let _ = web_faces(mut db,html.parse(bytes,html.Options { charset: "utf-8" }),args[5]) }
         let _ = draw(mut db,bytes,number(args[2]),number(args[3]),number(args[4]),false,false,true)
         return 0
     }
@@ -90,7 +91,12 @@ priv fn outlines(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let db = fonts.FontDb.new()
     let bytes = std.sys.Fs.read(args[1]) catch { _ => return 4 }
     if !db.add_web(fonts.WebFace { family: "Probe" },move bytes) { return 1 }
-    let id = db.select(fonts.Query { families: ["Probe"] },32)
+    // A font of icons may have no space, and then another font would be asked.
+    let id = fonts.NO_FACE
+    for c in [0xF101u32,0xE900,0xF0167,32] {
+        id = db.select(fonts.Query { families: ["Probe"] },c)
+        if db.glyph(id,c) != 0 { break }
+    }
     let fitter = fonts.new_fitter()
     for i in 2..args.len() {
         let size = number(args[i])
@@ -107,6 +113,26 @@ priv fn outlines(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     0
 }
 
+priv fn unescaped(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let b = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == 37 && i+2 < b.len() { out.push(digit(b[i+1])*16+digit(b[i+2])); i += 3 } else { out.push(b[i]); i += 1 }
+    }
+    move out
+}
+
+/// A drawing written out in a `data:` address.
+priv fn add_drawing(mut images: paint.Images, url: str) {
+    if !url.starts_with("data:image/svg+xml") || images.find(url).is_some() { return }
+    let comma = url.find(",") ?? return
+    if url[0..comma].contains("base64") { return }
+    let _ = images.add(url,.Vector(html.parse(unescaped(url[comma+1..]),html.Options { charset: "utf-8" })))
+}
+
+priv fn digit(c: u8) -> u8 { if c < 58 { c-48 } else { (c|32)-87 } }
+
 priv fn number(s: str) -> f32 { (std.num.parse_f64(s) ?? 0.0).to_f32() }
 
 priv fn draw(mut db: fonts.FontDb, bytes: [u8], w: f32, h: f32, scale: f32, mobile: bool, dark: bool, list: bool = false) -> raster.Bitmap needs { std.sys.Fs, std.sys.Stdio } {
@@ -121,6 +147,23 @@ priv fn draw(mut db: fonts.FontDb, bytes: [u8], w: f32, h: f32, scale: f32, mobi
     db.set_device_scale(scale)
     let cache = paint.Cache.new()
     let images = paint.Images.new()
+    // A title of `12.04` or `2 silent` on a video or sound: it's loaded, and how long it is.
+    for i in 0..doc.nodes.len() {
+        let n = base.NodeId { ix: i.to_u32() }
+        let video = doc.nodes[i].name == base.atom.VIDEO
+        if !video && doc.nodes[i].name != base.atom.AUDIO { continue }
+        let t = if doc.attr(n,base.atom.TITLE) is .Some(x) { x.to_owned() } else { continue }
+        let end = std.num.parse_f64(t.split(" ")[0]) ?? 0.0
+        images.players.insert(n.ix,paint.Player { video, source: true, sound: !t.contains("silent"), muted: doc.has_attr(n,base.atom.MUTED), end, loaded: end })
+    }
+    for s in styles.pool {
+        for l in s.bg_layers {
+            if l.image is .Url(u) { add_drawing(mut images,u) }
+        }
+    }
+    for s in styles.resolved {
+        if s.props.get_view(css.prop.BORDER_IMAGE_SOURCE) is .Some(.Url(u)) { add_drawing(mut images,u) }
+    }
     let options = paint.Options { clip: base.Rect { x: 0.0,y: 0.0,w,h }, scale, lcd: db.striped(), mobile, dark }
     let out = raster.Bitmap { w: 0, h: 0, px: [] }
     for _ in 0..6 {
@@ -153,6 +196,13 @@ priv fn print_boxes(tree: layout.Tree, doc: dom.Document) needs { std.sys.Stdio 
         if tree.of_node[i] == layout.NONE || !(doc.at(n).kind is .Element) { continue }
         let r = tree.page_rect(tree.of_node[i])
         out.push("${doc.atoms.text(doc.at(n).name)}.${doc.attr(n,base.atom.CLASS) ?? ""} ${r.x} ${r.y} ${r.w} ${r.h}\n")
+    }
+    for f in tree.frags {
+        if f.run == layout.NONE { continue }
+        out.push("'${std.text.from_utf8_lossy(tree.text.view_of()[f.text_from.to_u64()..f.text_to.to_u64()])}' ${f.x} ${f.w} size ${tree.runs[f.run].size}:")
+        let x: f32 = 0.0
+        for g in tree.runs[f.run].glyphs { out.push(if g.dy == 0.0 { " ${x + g.dx}" } else { " ${x + g.dx}^${g.dy}" }); x += g.advance }
+        out.push("\n")
     }
     std.sys.Stdio.write_out(out) catch { _ => {} }
 }
