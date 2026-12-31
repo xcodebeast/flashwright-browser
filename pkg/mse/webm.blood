@@ -1,0 +1,245 @@
+/// WebM, whole or as it's being recorded, where segments and clusters have no size.
+namespace mse
+
+priv const EBML: u32 = 0x1A45DFA3
+priv const SEGMENT: u32 = 0x18538067
+priv const INFO: u32 = 0x1549A966
+priv const TRACKS: u32 = 0x1654AE6B
+priv const CLUSTER: u32 = 0x1F43B675
+priv const CUES: u32 = 0x1C53BB6B
+priv const TIMECODE: u32 = 0xE7
+priv const SIMPLE_BLOCK: u32 = 0xA3
+priv const BLOCK_GROUP: u32 = 0xA0
+/// Until a track has shown better, a block without a duration lasts this long.
+priv const SOUND_BLOCK: i64 = 23_000
+priv const PICTURE_BLOCK: i64 = 63_000
+
+struct WebmTrack {
+    info: Track
+    /// `DefaultDuration`, 0 without one.
+    usual: i64 = 0
+    guess: i64 = 0
+    /// The block that waits to learn how long it lasts.
+    held: Option<Packet> = .None
+}
+pub struct Webm {
+    priv tracks: Vec<WebmTrack> = []
+    /// Nanoseconds in a tick.
+    priv scale: u64 = 1_000_000
+    priv duration: f64 = 0.0
+    priv inside: bool = false
+    /// What is left of the cluster, nothing when it doesn't say.
+    priv left: Option<u64> = .None
+    priv time: Option<i64> = .None
+    priv last: i64 = -1
+}
+pub fn Webm.reset(mut w: Webm) {
+    w.inside = false
+    w.time = .None
+    w.last = 0 - 1
+    for t in mut w.tracks { t.held = .None }
+}
+
+@derive(Copy)
+struct Element { id: u32, head: u64, size: Option<u64> }
+/// The element that begins here, or nothing while its head isn't whole.
+priv fn element(b: [u8]) -> Option<Element> fails { Bad } {
+    if b.is_empty() { return .None }
+    let wide = b[0].leading_zeros().to_u64() + 1
+    if wide > 4 { fail Bad {} }
+    if b.len() <= wide { return .None }
+    let c = Cut { b }
+    let id = c.num(wide).to_u32()
+    if id == 0xFF { fail Bad { why: "Unexpected element ID 0x1fffffff" } }
+    let long = b[wide].leading_zeros().to_u64() + 1
+    if long > 8 { fail Bad {} }
+    if b.len() < wide + long { return .None }
+    let most = (1u64 << (7 * long)) - 1
+    let size = c.num(long) & most
+    .Some(Element { id, head: wide + long, size: if size == most { .None } else { .Some(size) } })
+}
+priv fn elements(b: [u8]) -> Vec<(u32, u64, u64)> fails { Bad } {
+    let out: Vec<(u32, u64, u64)> = []
+    let at: u64 = 0
+    while at < b.len() {
+        let .Some(e) = element(b[at..])? else { fail Bad {} }
+        let size = e.size ?? fail Bad {}
+        if size > b.len() - at - e.head { fail Bad {} }
+        out.push((e.id, at + e.head, at + e.head + size))
+        at += e.head + size
+    }
+    move out
+}
+priv fn whole(b: [u8]) -> u64 { let c = Cut { b }; c.num(std.num.min(b.len(), 8)) }
+priv fn float(b: [u8]) -> f64 { if b.len() == 4 { std.f32.from_bits(whole(b).to_u32()).to_f64() } else if b.len() == 8 { std.f64.from_bits(whole(b)) } else { 0.0 } }
+priv fn top_level(id: u32) -> bool { id == CLUSTER || id == CUES || id == INFO || id == TRACKS || id == SEGMENT || id == EBML || id == 0x114D9B74 || id == 0x1254C367 || id == 0x1043A770 || id == 0x1941A469 }
+
+fn Webm.step(mut w: Webm, b: [u8], mut out: Vec<Found>) -> u64 fails { Bad } {
+    if w.inside && w.left == .Some(0) { w.close(mut out); w.inside = false }
+    let .Some(e) = element(b)? else { return 0 }
+    if w.inside && w.left is .None && top_level(e.id) { w.close(mut out); w.inside = false }
+    if w.inside {
+        let size = e.size ?? fail Bad {}
+        let end = e.head + size
+        if w.left is .Some(n) && end > n { fail Bad {} }
+        if e.id == SIMPLE_BLOCK || e.id == BLOCK_GROUP || e.id == TIMECODE {
+            if b.len() < end { return 0 }
+            let body = b[e.head..end]
+            if e.id == TIMECODE { w.time = .Some(whole(body).to_i64()) }
+            else if e.id == SIMPLE_BLOCK { w.block(body, 0 - 1, .None, mut out)? }
+            else { w.group(body, mut out)? }
+        }
+        if w.left is .Some(n) { w.left = .Some(n - end) }
+        return end
+    }
+    if e.id == SEGMENT { return e.head }
+    if e.id == CLUSTER {
+        if w.tracks.is_empty() { fail Bad {} }
+        w.inside = true
+        w.left = e.size
+        w.time = .None
+        w.last = 0 - 1
+        return e.head
+    }
+    if !top_level(e.id) && e.id != 0xEC && e.id != 0xBF { fail Bad { why: "Unexpected element ID 0x${hex(e.id)}" } }
+    let end = e.head + (e.size ?? fail Bad {})
+    if e.id == INFO || e.id == TRACKS {
+        if b.len() < end { return 0 }
+        let body = b[e.head..end]
+        if e.id == INFO { w.facts(body)? } else { w.start(body, mut out)? }
+    }
+    end
+}
+
+fn Webm.facts(mut w: Webm, b: [u8]) fails { Bad } {
+    w.scale = 1_000_000
+    w.duration = 0.0
+    for e in elements(b)? {
+        if e.0 == 0x2AD7B1 { w.scale = std.num.max(whole(b[e.1..e.2]), 1) }
+        if e.0 == 0x4489 { w.duration = float(b[e.1..e.2]) }
+    }
+}
+fn Webm.start(mut w: Webm, b: [u8], mut out: Vec<Found>) fails { Bad } {
+    let tracks: Vec<WebmTrack> = []
+    for e in elements(b)? { if e.0 == 0xAE { if webm_track(b[e.1..e.2])? is .Some(t) { tracks.push(move t) } } }
+    let infos: Vec<Track> = []
+    for t in tracks { infos.push(t.info.clone()) }
+    w.tracks = move tracks
+    let us = w.duration * w.scale.to_f64() / 1000.0
+    out.push(.Init { tracks: move infos, duration: if us > 0.0 { .Some(us.to_i64()) } else { .None } })
+}
+priv fn webm_track(b: [u8]) -> Option<WebmTrack> fails { Bad } {
+    let t = Track { codec: .Vp8 }
+    let kind: u64 = 0
+    let usual: u64 = 0
+    let (shown_w, shown_h, unit) = (0u64, 0u64, 0u64)
+    let name = ""
+    for e in elements(b)? {
+        let body = b[e.1..e.2]
+        match e.0 {
+            0xD7 => t.id = whole(body).to_u32()
+            0x83 => kind = whole(body)
+            0x86 => name = std.text.from_utf8_lossy(body)
+            0x63A2 => t.extra = body.to_vec()
+            0x23E383 => usual = whole(body)
+            0xE0 => for v in elements(body)? {
+                let n = whole(body[v.1..v.2])
+                match v.0 { 0xB0 => t.width = n.to_u32(), 0xBA => t.height = n.to_u32(), 0x54B0 => shown_w = n, 0x54BA => shown_h = n, 0x54B2 => unit = n, _ => {} }
+            }
+            0xE1 => for v in elements(body)? {
+                match v.0 { 0xB5 => t.hz = float(body[v.1..v.2]).to_u32(), 0x9F => t.channels = whole(body[v.1..v.2]).to_u32(), _ => {} }
+            }
+            _ => {}
+        }
+    }
+    if kind != 1 && kind != 2 { return .None }
+    t.codec = match name {
+        "V_VP8" => .Vp8, "V_VP9" => .Vp9, "V_AV1" => .Av1, "A_OPUS" => .Opus, "A_VORBIS" => .Vorbis
+        _ => fail Bad { why: "Unsupported ${if kind == 1 { "video" } else { "audio" }} codec_id $name" }
+    }
+    if t.codec.is_video() != (kind == 1) { fail Bad {} }
+    if shown_w > 0 && shown_h > 0 {
+        // Pixels, or a shape for the pixels there are.
+        if unit == 0 { t.width = shown_w.to_u32(); t.height = shown_h.to_u32() }
+        else if unit == 3 { t.width = (t.height.to_u64() * shown_w / shown_h).to_u32() }
+    }
+    if t.codec is .Vp8 | .Vp9 { t.extra = [] }
+    if kind == 2 { if t.hz == 0 { t.hz = 8000 }; if t.channels == 0 { t.channels = 1 } }
+    .Some(WebmTrack { info: move t, usual: (usual / 1000).to_i64() })
+}
+
+fn Webm.group(mut w: Webm, b: [u8], mut out: Vec<Found>) fails { Bad } {
+    let list = elements(b)?
+    let key = true
+    let long: i64 = 0 - 1
+    for e in list {
+        if e.0 == 0xFB { key = false }
+        if e.0 == 0x9B { long = whole(b[e.1..e.2]).to_i64() }
+    }
+    for e in list { if e.0 == 0xA1 { w.block(b[e.1..e.2], long, .Some(key), mut out)? } }
+}
+fn Webm.block(mut w: Webm, b: [u8], long: i64, key: Option<bool>, mut out: Vec<Found>) fails { Bad } {
+    if b.is_empty() || b[0].leading_zeros() >= 4 { fail Bad { why: "TrackNumber over 127 not supported" } }
+    let wide = b[0].leading_zeros().to_u64() + 1
+    let c = Cut { b }
+    let id = (c.num(wide) & ((1u64 << (7 * wide)) - 1)).to_u32()
+    let raw = c.num(2).to_i64()
+    let flags = c.num(1)
+    if c.bad { fail Bad {} }
+    if flags & 6 != 0 { fail Bad { why: "Lacing 0x${hex((flags >> 1 & 3).to_u32())} is not supported yet." } }
+    let base = w.time ?? fail Bad { why: "Got a block before cluster timecode." }
+    let tick = base + if raw >= 0x8000 { raw - 0x1_0000 } else { raw }
+    if tick < 0 { fail Bad { why: "Got a block with negative timecode offset $tick" } }
+    if tick < w.last { fail Bad { why: "Got a block with a timecode before the previous block." } }
+    w.last = tick
+    let .Some(k) = w.tracks.find_index({ t => t.info.id == id }) else { return }
+    let scale = w.scale.to_i64()
+    let at = tick * scale / 1000
+    let data = b[c.at..]
+    let codec = w.tracks[k].info.codec
+    // What an Opus packet says itself is better than what the file says about it.
+    let heard: i64 = if codec is .Opus { opus_duration(data) } else { 0 }
+    let dur = if heard > 0 { heard } else if long >= 0 { long * scale / 1000 } else { w.tracks[k].usual }
+    let p = Packet { track: id, pts: at, dts: at, dur, key: !codec.is_video() || (key ?? flags & 0x80 != 0), data: data.to_vec() }
+    let ready: Vec<Packet> = []
+    if std.mem.replace(mut w.tracks[k].held, .None) is .Some(before) {
+        let was = before.clone()
+        was.dur = std.num.max(at - was.dts, 0)
+        w.tracks[k].learn(was.dur)
+        ready.push(move was)
+    }
+    if dur > 0 { w.tracks[k].learn(dur); ready.push(move p) } else { w.tracks[k].held = .Some(move p) }
+    if !ready.is_empty() { add_packets(mut out, move ready) }
+}
+/// Pictures are guessed to last as long as the longest so far, sound as the shortest.
+fn WebmTrack.learn(mut t: WebmTrack, dur: i64) {
+    if dur <= 0 { return }
+    t.guess = if t.guess == 0 { dur } else if t.info.codec.is_video() { std.num.max(t.guess, dur) } else { std.num.min(t.guess, dur) }
+}
+/// The cluster is over: blocks that still wait get a guess.
+fn Webm.close(mut w: Webm, mut out: Vec<Found>) {
+    let ready: Vec<Packet> = []
+    for t in mut w.tracks {
+        let guess = if t.guess > 0 { t.guess } else if t.info.codec.is_video() { PICTURE_BLOCK } else { SOUND_BLOCK }
+        let held = std.mem.replace(mut t.held, .None)
+        if move held is .Some(p) { p.dur = guess; ready.push(move p) }
+    }
+    if !ready.is_empty() { add_packets(mut out, move ready) }
+}
+priv fn add_packets(mut out: Vec<Found>, move more: Vec<Packet>) {
+    let n = out.len()
+    if n > 0 && out[n - 1] is .Packets(_) {
+        let last = out.pop() catch { NotFound {} => return }
+        if move last is .Packets(list) { list.append_move(move more); out.push(.Packets(move list)) }
+        return
+    }
+    out.push(.Packets(move more))
+}
+/// RFC 6716, 3.1: how much sound a packet holds.
+pub fn opus_duration(b: [u8]) -> i64 {
+    if b.is_empty() { return 0 }
+    let config = b[0] >> 3
+    let one: i64 = if config < 12 { [10_000i64, 20_000, 40_000, 60_000][config & 3] } else if config < 16 { [10_000i64, 20_000][config & 1] } else { [2_500i64, 5_000, 10_000, 20_000][config & 3] }
+    let n: i64 = match b[0] & 3 { 0 => 1, 3 => if b.len() > 1 { (b[1] & 63).to_i64() } else { 0 }, _ => 2 }
+    one * n
+}

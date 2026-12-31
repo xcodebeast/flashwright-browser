@@ -8,10 +8,14 @@ priv enum WireMedia {
     Bitmap(ImageBitmap)
     /// Flashwright: `placeholder` is the element that shows it, in the document it came from.
     Surface { w:u64, h:u64, placeholder:Option<u64> }
+    // Flashwright: those of WebCodecs.
+    Frame(VideoFrame)
+    Sound(AudioData)
+    Packet { video:bool, key:bool, ts:i64, lasts:Option<u64>, data:Vec<u8> }
 }
 
 priv fn media_class(cls:u16) -> bool {
-    cls is CLS_FILE_LIST | CLS_IMAGE_DATA | CLS_IMAGE_BITMAP | CLS_OFFSCREEN_CANVAS
+    cls is CLS_FILE_LIST | CLS_IMAGE_DATA | CLS_IMAGE_BITMAP | CLS_OFFSCREEN_CANVAS | CLS_VIDEO_FRAME | CLS_AUDIO_DATA | CLS_ENCODED_VIDEO_CHUNK | CLS_ENCODED_AUDIO_CHUNK
 }
 
 priv fn transferable_media(mut rt:js.Runtime, r:Ref) fails { js.Throw } {
@@ -43,6 +47,36 @@ priv fn pack_media(mut rt:js.Runtime, mut graph:WireGraph, r:Ref, ix:u32, depth:
             if graph.canvases.contains(ix) { .Bitmap(ImageBitmap {}) }
             else { .Bitmap(rt.host.slots.image_bitmap.at[r.ix].clone()) }
         }
+        CLS_VIDEO_FRAME => {
+            if !rt.host.slots.video_frame.at[r.ix].open { fail closed_clone(mut rt,r.cls) }
+            if graph.canvases.contains(ix) { .Frame(VideoFrame {}) }
+            else {
+                graph.bytes += rt.host.slots.video_frame.at[r.ix].data.len()
+                if graph.bytes > 67108864 { fail clone_error(mut rt) }
+                .Frame(rt.host.slots.video_frame.at[r.ix].clone())
+            }
+        }
+        CLS_AUDIO_DATA => {
+            if !rt.host.slots.audio_data.at[r.ix].open { fail closed_clone(mut rt,r.cls) }
+            if graph.canvases.contains(ix) { .Sound(AudioData {}) }
+            else {
+                graph.bytes += rt.host.slots.audio_data.at[r.ix].data.len()
+                if graph.bytes > 67108864 { fail clone_error(mut rt) }
+                .Sound(rt.host.slots.audio_data.at[r.ix].clone())
+            }
+        }
+        CLS_ENCODED_VIDEO_CHUNK => {
+            let c = rt.host.slots.encoded_video_chunk.at[r.ix].clone()
+            graph.bytes += c.data.len()
+            if graph.bytes > 67108864 { fail clone_error(mut rt) }
+            .Packet { video:true, key:c.key, ts:c.ts, lasts:c.lasts, data:move c.data }
+        }
+        CLS_ENCODED_AUDIO_CHUNK => {
+            let c = rt.host.slots.encoded_audio_chunk.at[r.ix].clone()
+            graph.bytes += c.data.len()
+            if graph.bytes > 67108864 { fail clone_error(mut rt) }
+            .Packet { video:false, key:c.key, ts:c.ts, lasts:c.lasts, data:move c.data }
+        }
         CLS_OFFSCREEN_CANVAS => {
             if !graph.canvases.contains(ix) { fail clone_error(mut rt) }
             .Surface { w:0, h:0, placeholder:.None }
@@ -60,6 +94,10 @@ priv fn pack_media(mut rt:js.Runtime, mut graph:WireGraph, r:Ref, ix:u32, depth:
 priv fn move_media(mut rt:js.Runtime, mut graph:WireGraph, r:Ref, ix:u32) {
     let item: WireMedia = if r.cls == CLS_IMAGE_BITMAP {
         .Bitmap(std.mem.replace(mut rt.host.slots.image_bitmap.at[r.ix],ImageBitmap {}))
+    } else if r.cls == CLS_VIDEO_FRAME {
+        .Frame(frame_taken(mut rt,r.ix))
+    } else if r.cls == CLS_AUDIO_DATA {
+        .Sound(sound_taken(mut rt,r.ix))
     } else {
         let c = std.mem.replace(mut rt.host.slots.offscreen_canvas.at[r.ix],OffscreenCanvas { detached:true })
         .Surface { w:c.w, h:c.h, placeholder:c.placeholder }
@@ -86,6 +124,24 @@ priv fn unpack_media(mut rt:js.Runtime, mut item:WireMedia, values:Vec<js.Value>
             rt.charge(image.bm.px.len())
             let h = add_image_bitmap(mut rt,move image)
             wrap_image_bitmap(mut rt,h)
+        }
+        .Frame(f) => {
+            let h = new_frame(mut rt,move f)
+            wrap_video_frame(mut rt,h)
+        }
+        .Sound(a) => {
+            let h = new_audio_data(mut rt,move a)
+            wrap_audio_data(mut rt,h)
+        }
+        .Packet { video, key, ts, lasts, data } => {
+            rt.charge(data.len())
+            if video {
+                let h = add_encoded_video_chunk(mut rt,EncodedVideoChunk { key,ts,lasts,data:move data })
+                wrap_encoded_video_chunk(mut rt,h)
+            } else {
+                let h = add_encoded_audio_chunk(mut rt,EncodedAudioChunk { key,ts,lasts,data:move data })
+                wrap_encoded_audio_chunk(mut rt,h)
+            }
         }
         .Surface { w,h,placeholder } => {
             let slot = add_offscreen_canvas(mut rt,OffscreenCanvas { w,h,placeholder })

@@ -1,0 +1,271 @@
+/// The controls of `<video>` and `<audio>`: what a person does to them. `pkg/paint/media_controls.blood`
+/// knows where the parts are and draws them.
+///
+/// In Chromium they are elements of a closed tree that keep their events to themselves: of a click on the
+/// play button the page hears nothing but what capturing listeners catch. A knob goes where it's pressed
+/// and doesn't follow the pointer from there.
+namespace web
+
+/// Which of an element's parts has the pointer, and when a person last stirred it.
+priv struct PlayerBar {
+    hover: paint.PlayerPart = .Nothing
+    stirred: u64 = 0
+    /// Until when another click on the picture is a second one, and whether the first stopped what plays on then.
+    second: u64 = 0
+    resumes: bool = false
+}
+
+/// How long the controls of a playing video stay after the pointer rests, and how long they take to fade.
+priv const BAR_REST: f64 = 2.5
+/// A click on the picture waits this long for a second one before it plays.
+priv const SECOND_CLICK: u64 = 300_000_000
+
+priv fn shows_controls(h: Host, n: base.NodeId) -> bool {
+    n.is_some() && is_media(h.doc, n) && (h.doc.has_attr(n, base.atom.CONTROLS) || h.doc.is_element(n, base.atom.VIDEO) && fullscreen_of(h, h.doc.root) == n)
+}
+
+priv fn player_of(h: Host, n: base.NodeId) -> paint.Player {
+    let p = paint.Player { video: h.doc.is_element(n, base.atom.VIDEO), full: fullscreen_of(h, h.doc.root) == n }
+    let part = if input_focused(h) == n { h.html_api.part } else { paint.PlayerPart.Nothing }
+    if h.html_api.part_ring { p.ring = part }
+    let .Some(i) = media_known(h, n) else { return p }
+    let m: view HtmlMedia = h.html_api.media[i]
+    p.source = m.network != EMPTY && m.network != NO_SOURCE
+    p.sound = m.sound
+    p.paused = m.paused
+    p.muted = m.muted
+    p.volume = m.volume.to_f32()
+    p.now = media_time(h, i)
+    p.end = m.duration
+    p.hover = m.bar.hover
+    p.open = p.source && p.sound && (p.hover is .Mute | .Volume || part is .Mute | .Volume)
+    for r in buffered_ranges(h, i) { if r.0 <= p.now + 0.1 && r.1 >= p.now { p.loaded = r.1 } }
+    if p.video && m.since != 0 && p.hover is .Nothing {
+        let rest = h.page_now().saturating_sub(std.num.max(m.bar.stirred, m.ran)).to_f64() / 1.0e9 - BAR_REST
+        if rest > 0.0 { p.shown = (1.0 - css.ease_named("ease").at(std.f64.min(rest, 1.0), false)).to_f32() }
+    }
+    p
+}
+
+/// The fonts of the times it shows, which nothing else in the page may have asked for.
+priv fn player_fonts(mut h: Host, p: paint.Player) {
+    h.fonts_ready()
+    let _ = paint.player_places(mut h.db, p, 1000.0, 1000.0)
+    let _ = h.load_missing_fonts()
+}
+
+/// For a screenshot, with the pictures of the videos.
+priv fn player_pictures(mut h: Host) {
+    for i in 0u32..h.html_api.media.len().to_u32() {
+        let n = h.html_api.media[i].node
+        if h.html_api.media[i].doc != h.at || !shows_controls(h, n) || h.box_of(n).is_none() { continue }
+        let p = player_of(h, n)
+        player_fonts(mut h, p)
+        h.pictures.players.insert(n.ix, move p)
+    }
+}
+
+/// The parts in the content box, and where in it the pointer is.
+priv fn player_layout(mut h: Host, n: base.NodeId) -> Option<(paint.PlayerPlaces, base.Point)> {
+    let b = fresh_box(mut h, n)
+    if b == layout.NONE { return .None }
+    let back = turned_back(box_matrix(h, b, layout.NONE))?
+    let at = back.apply(h.events.input.point.x, h.events.input.point.y)
+    let box: view layout.LBox = h.view.tree.boxes[b]
+    let left = box.border.l + box.padding.l
+    let top = box.border.t + box.padding.t
+    let w = box.w - left - box.border.r - box.padding.r
+    let tall = box.h - top - box.border.b - box.padding.b
+    let p = player_of(h, n)
+    player_fonts(mut h, p)
+    let places = paint.player_places(mut h.db, p, w, tall)
+    .Some((move places, base.Point { x: at.x - left, y: at.y - top }))
+}
+priv fn player_spot(mut h: Host, n: base.NodeId) -> paint.PlayerPart {
+    if player_layout(mut h, n) is .Some((places, at)) { places.at(at.x, at.y) } else { .Nothing }
+}
+
+/// Whether the controls keep this event of the pointer to themselves.
+priv fn player_keeps(mut h: Host, n: base.NodeId, name: str) -> bool {
+    if name == "pointerdown" || name == "mousedown" { h.events.input.part_down = .Nothing }
+    if !shows_controls(h, n) || !(name is "pointerdown" | "pointerup" | "mousedown" | "mouseup" | "click" | "dblclick") { return false }
+    let part = player_spot(mut h, n)
+    if name == "pointerdown" || name == "mousedown" { h.events.input.part_down = part }
+    !(part is .Nothing) && !(name is "click" | "dblclick" && h.events.input.part_down is .Nothing)
+}
+
+/// What an event of the pointer does once the page has heard it. `go`: nobody prevented it.
+priv fn player_mouse(mut rt: js.Runtime, n: base.NodeId, name: str, kept: bool, go: bool) {
+    if !shows_controls(rt.host, n) { return }
+    let known = media_known(rt.host, n)
+    if known is .Some(i) {
+        if name == "pointermove" {
+            let part = player_spot(mut rt.host, n)
+            let now = rt.host.page_now()
+            rt.host.html_api.media[i].bar.hover = part
+            rt.host.html_api.media[i].bar.stirred = now
+        } else if name == "pointerleave" { rt.host.html_api.media[i].bar.hover = .Nothing }
+    }
+    if !go { return }
+    if name == "mousedown" && kept && rt.host.events.input.button == 0 {
+        if rt.host.events.input.part_down is .Timeline | .Volume { player_slide(mut rt, n) }
+    } else if name == "click" && kept {
+        let part = player_spot(mut rt.host, n)
+        if part == rt.host.events.input.part_down { player_press(mut rt, n, part) }
+    } else if name == "click" && !kept && rt.host.doc.is_element(n, base.atom.VIDEO) {
+        let .Some(i) = known else { return }
+        rt.host.cancel_callback(.Media, i | MEDIA_CLICK)
+        let now = rt.host.page_now()
+        if now < rt.host.html_api.media[i].bar.second {
+            rt.host.html_api.media[i].bar.second = 0
+            player_press(mut rt, n, .Full)
+            if rt.host.html_api.media[i].bar.resumes { media_play(mut rt.host, i) }
+            return
+        }
+        let plays = !rt.host.html_api.media[i].paused
+        let (doc, at) = (rt.host.at, now + SECOND_CLICK)
+        rt.host.html_api.media[i].bar.second = at
+        rt.host.html_api.media[i].bar.resumes = plays
+        if plays { player_press(mut rt, n, .Play); return }
+        rt.host.scheduler.alarms.push(Alarm { doc, kind: .Media, handle: i | MEDIA_CLICK, at, interval: 0 })
+    }
+}
+/// No second click came.
+priv fn player_due(mut rt: js.Runtime, i: u32) {
+    if i >= rt.host.html_api.media.len() || !rt.host.html_api.media[i].paused { return }
+    let n = rt.host.html_api.media[i].node
+    if shows_controls(rt.host, n) { player_press(mut rt, n, .Play) }
+}
+
+/// A button is pressed, by whatever means.
+priv fn player_press(mut rt: js.Runtime, n: base.NodeId, part: paint.PlayerPart) {
+    let .Some(i) = media_known(rt.host, n) else { return }
+    if !paint.player_works(player_of(rt.host, n), part) { return }
+    match part {
+        .Play => if rt.host.html_api.media[i].paused { media_play(mut rt.host, i) } else { HTMLMediaElement_pause(mut rt, n) }
+        .Mute => { let muted = rt.host.html_api.media[i].muted; HTMLMediaElement_set_muted(mut rt, n, !muted) }
+        .Full => { let on = fullscreen_of(rt.host, rt.host.doc.root) == n; screen_ask(mut rt, n, .None, false, !on) }
+        // The menu with the speeds and the download isn't there.
+        _ => {}
+    }
+}
+
+/// Take a slider's knob to the pointer.
+priv fn player_slide(mut rt: js.Runtime, n: base.NodeId) {
+    let part = rt.host.events.input.part_down
+    let .Some((places, at)) = player_layout(mut rt.host, n) else { return }
+    let .Some(r) = places.of(part) else { return }
+    let rail = paint.player_rail(part, r, rt.host.doc.is_element(n, base.atom.VIDEO))
+    let t = std.num.clamp(((at.x - rail.x - 6.0) / std.f32.max(rail.w - 12.0, 1.0)).to_f64(), 0.0, 1.0)
+    let .Some(i) = media_known(rt.host, n) else { return }
+    if part is .Timeline && !rt.host.html_api.media[i].paused {
+        // It stands while the button is down.
+        rt.host.events.input.part_resume = n
+        HTMLMediaElement_pause(mut rt, n)
+    }
+    let whole: f64 = if part is .Timeline { rt.host.html_api.media[i].duration } else { 1.0 }
+    player_set(mut rt, n, part, t * whole)
+}
+/// The button of the pointer is up, wherever it is.
+priv fn player_release(mut rt: js.Runtime) {
+    let n = rt.host.events.input.part_resume
+    if n.is_none() { return }
+    rt.host.events.input.part_resume = base.NO_NODE
+    if media_known(rt.host, n) is .Some(i) { media_play(mut rt.host, i) }
+}
+
+priv fn player_set(mut rt: js.Runtime, n: base.NodeId, part: paint.PlayerPart, value: f64) {
+    let p = player_of(rt.host, n)
+    if value == (if part is .Timeline { p.now } else { HTMLMediaElement_volume(mut rt, n) }) { return }
+    if !value.is_finite() || !paint.player_works(p, part) { return }
+    let target = node_target(rt.host.doc, n)
+    let _ = fire_event(mut rt, target, "input", true, false, true)
+    if part is .Timeline { HTMLMediaElement_set_current_time(mut rt, n, value); return }
+    let _ = try HTMLMediaElement_set_volume(mut rt, n, value)
+    if value > 0.0 { HTMLMediaElement_set_muted(mut rt, n, false) }
+}
+
+/// One key on a slider: arrows go a hundredth of its length, pages a tenth.
+priv fn player_step(mut rt: js.Runtime, n: base.NodeId, part: paint.PlayerPart, key: str) {
+    let p = player_of(rt.host, n)
+    let from = if part is .Timeline { p.now } else { HTMLMediaElement_volume(mut rt, n) }
+    let whole: f64 = if part is .Timeline { p.end } else { 1.0 }
+    let steps: f64 = match key {
+        "ArrowRight" | "ArrowUp" => 1.0, "ArrowLeft" | "ArrowDown" => -1.0, "PageUp" => 10.0, "PageDown" => -10.0, "Home" => -200.0, "End" => 200.0, _ => return
+    }
+    let to = std.num.clamp(from + steps * whole / 100.0, 0.0, whole)
+    // Hundredths add up without a rest.
+    if part is .Volume { to = (to * 1.0e6).round() / 1.0e6 }
+    player_set(mut rt, n, part, to)
+}
+
+/// A key of the element with the focus, before the page hears of it: the element's own listeners come
+/// first. True when one of the parts has the focus and keeps it.
+priv fn player_key(mut rt: js.Runtime, n: base.NodeId, name: str, k: KeyStroke) -> bool {
+    if !shows_controls(rt.host, n) || input_focused(rt.host) != n { return false }
+    if !(rt.host.html_api.part is .Nothing) { return true }
+    if k.alt || k.meta { return false }
+    if name == "keydown" {
+        match k.key {
+            " " => player_press(mut rt, n, .Play)
+            "ArrowLeft" | "ArrowRight" | "Home" | "End" => player_step(mut rt, n, .Timeline, k.key)
+            "ArrowUp" | "ArrowDown" => { for _ in 0..5 { player_step(mut rt, n, .Volume, k.key) } }
+            _ => {}
+        }
+    } else if name == "keypress" && k.key == "Enter" { player_press(mut rt, n, .Play) }
+    false
+}
+/// A key of the part with the focus, unless a listener prevented it.
+priv fn player_key_done(mut rt: js.Runtime, n: base.NodeId, name: str, k: KeyStroke) {
+    let part = rt.host.html_api.part
+    if part is .Timeline | .Volume { if name == "keydown" { player_step(mut rt, n, part, k.key) } }
+    else if name == "keypress" && k.key == "Enter" || name == "keyup" && k.key == " " { player_press(mut rt, n, part) }
+}
+
+/// The parts that Tab stops at, in order.
+priv fn player_stops(mut h: Host, n: base.NodeId) -> Vec<paint.PlayerPart> {
+    let out: Vec<paint.PlayerPart> = []
+    if !shows_controls(h, n) { return out }
+    let .Some((places, _)) = player_layout(mut h, n) else { return out }
+    let p = player_of(h, n)
+    let order: [paint.PlayerPart; 6] = if p.video { [.Play, .Volume, .Mute, .Full, .More, .Timeline] } else { [.Play, .Timeline, .Volume, .Mute, .Full, .More] }
+    for part in order {
+        // The slider comes out when it gets the focus.
+        let there = places.of(if part is .Volume { paint.PlayerPart.Mute } else { part }).is_some()
+        if there && paint.player_works(p, part) { out.push(part) }
+    }
+    out
+}
+/// Tab among the parts of `n`. False when it goes on to another element.
+priv fn player_tab(mut rt: js.Runtime, n: base.NodeId, reverse: bool) -> bool {
+    if n.is_none() || !is_media(rt.host.doc, n) { return false }
+    let stops = player_stops(mut rt.host, n)
+    let now = rt.host.html_api.part
+    let at = stops.find_index({ x => x == now })
+    let to: paint.PlayerPart = if reverse {
+        let k = at ?? return false
+        if k == 0 { .Nothing } else { stops[k - 1] }
+    } else {
+        let k = if at is .Some(k) { k + 1 } else { 0 }
+        if k >= stops.len() { return false }
+        stops[k]
+    }
+    rt.host.html_api.part = to
+    rt.host.html_api.part_ring = true
+    true
+}
+/// Shift+Tab comes in at the end.
+priv fn player_last(mut h: Host, n: base.NodeId) {
+    let stops = player_stops(mut h, n)
+    if stops.is_empty() { return }
+    h.html_api.part = stops[stops.len() - 1]
+    h.html_api.part_ring = true
+}
+/// The press that gave the element the focus gave it to a part.
+priv fn player_focus(mut h: Host, n: base.NodeId) {
+    if !shows_controls(h, n) || input_focused(h) != n { return }
+    let part = h.events.input.part_down
+    let works = paint.player_works(player_of(h, n), part)
+    h.html_api.part = if works { part } else { .Nothing }
+    h.html_api.part_ring = false
+}
