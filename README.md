@@ -29,7 +29,8 @@ On other systems, Flashwright uses Chromium.
 ## What to know
 
 - It's young software and nobody has audited its security. Its worker processes [aren't a sandbox](SECURITY.md). Use it for pages you trust, such as your own app under test.
-- It isn't Chromium. There's no window to look at, and pages can behave differently than they do in Chrome. [Conformance](docs/CONFORMANCE.md) has the measured results, and `channel: 'chromium-headless-shell'` runs a Flashwright project on Chromium.
+- It isn't Chromium. Pages can behave differently than they do in Chrome. [Conformance](docs/CONFORMANCE.md) has the measured results, and `channel: 'chromium-headless-shell'` runs a Flashwright project on Chromium.
+- It shows [windows on the desktop](docs/HEADED.md) on Linux so far.
 
 ## Build it
 
