@@ -133,6 +133,7 @@ priv fn peer_proxy(mut rt: js.Runtime, r: PeerRef) -> js.Value fails { js.Throw 
     // mutable global Proxy or exposing the private handler to page code.
     let p = rt.new_object_with(js.NULL, js.CLASS_PROXY, 3)
     rt.set_hidden(p, 0, target)
+    rt.far_mod = .Some(js.FarMod { f: far_answer })
     rt.set_hidden(p, 2, js.Value.raw((ix.to_u64() << js.PROXY_BITS) | (if r.ctor { 2u64 } else if r.callable { 1 } else { 0 }) | js.PROXY_FAR))
     let held = rt.root(p)
     rt.host.html_api.bridge.import_roots.insert(key, held)
@@ -178,14 +179,14 @@ priv fn peer_dispatch(mut rt: js.Runtime, id: u32, base: u32, argc: u32) -> bool
     true
 }
 
-/// The operations of a stand-in, for `js.lib_proxy`.
+/// The operations of a stand-in, for `js.lib_proxy`, which reaches `far_answer` through `js.FarMod`.
 pub const FAR_GET: u32 = 0
 pub const FAR_SET: u32 = 1
 pub const FAR_HAS: u32 = 2
 pub const FAR_DELETE: u32 = 3
 pub const FAR_PROTO: u32 = 4
-priv const FAR_OWN: u32 = 5
-priv const FAR_KEYS: u32 = 6
+pub const FAR_OWN: u32 = 5
+pub const FAR_KEYS: u32 = 6
 pub const FAR_CALL: u32 = 7
 pub const FAR_CONSTRUCT: u32 = 8
 pub const FAR_PREVENT: u32 = 9
@@ -193,23 +194,39 @@ pub const FAR_SET_PROTO: u32 = 10
 pub const FAR_DEFINE: u32 = 11
 pub const FAR_EXTENSIBLE: u32 = 12
 
+priv fn far_answer(mut rt: js.Runtime, id: u32, o: u32, prop: js.Value, value: js.Value, list: [js.Value]) -> bool {
+    let v = far_operation(mut rt, id, o, prop, value, list) catch { js.Throw { v } => return rt.threw(v) }
+    rt.ret = v
+    true
+}
+
 /// The object that the proxy at `o` stands for does operation `id` where it lives. `prop` is the property, the prototype to set
 /// or the `this` of a call, `value` what a property gets or its descriptor, `list` the arguments of a call.
-pub fn far_operation(mut rt: js.Runtime, o: u32, id: u32, prop: js.Value, value: js.Value, list: [js.Value]) -> js.Value fails { js.Throw } {
+priv fn far_operation(mut rt: js.Runtime, id: u32, o: u32, prop: js.Value, value: js.Value, list: [js.Value]) -> js.Value fails { js.Throw } {
+    if id == FAR_OWN {
+        let .Some(d) = far_own(mut rt, o, prop)? else { return js.UNDEFINED }
+        rt.desc = d
+        return js.TRUE
+    }
+    if id == FAR_KEYS {
+        let keys = far_keys(mut rt, o)?
+        rt.keys = move keys
+        return js.TRUE
+    }
     peer_op(mut rt, id, far_index(rt, o), prop, value, list)?
 }
 
 priv fn far_index(rt: js.Runtime, o: u32) -> u32 { (rt.hidden(js.Value.object(o), 2).bits >> js.PROXY_BITS).to_u32() }
 
 /// Its own property, if scripts here may ask it: what `peer_op` says for other windows is an object made here.
-pub fn far_own(mut rt: js.Runtime, o: u32, prop: js.Value) -> Option<js.Desc> fails { js.Throw } {
+priv fn far_own(mut rt: js.Runtime, o: u32, prop: js.Value) -> Option<js.Desc> fails { js.Throw } {
     let index = far_index(rt, o)
     if far_target(rt, index) is .Some(x) { return peer_own(mut rt, x.0, x.1, prop)? }
     let v = peer_op(mut rt, FAR_OWN, index, prop, js.UNDEFINED, [])?
     if v.is_undefined() { .None } else { .Some(rt.to_descriptor(v)?) }
 }
 
-pub fn far_keys(mut rt: js.Runtime, o: u32) -> Vec<js.Key> fails { js.Throw } {
+priv fn far_keys(mut rt: js.Runtime, o: u32) -> Vec<js.Key> fails { js.Throw } {
     let index = far_index(rt, o)
     let out: Vec<js.Key> = []
     if far_target(rt, index) is .Some(x) {
