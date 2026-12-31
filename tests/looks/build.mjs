@@ -15,6 +15,7 @@ cpSync(join(here, 'pages'), www, { recursive: true });
 cpSync(join(flashwright, 'tests/assets'), join(www, 'assets'), { recursive: true });
 cpSync(join(flashwright, 'bench/apps/todomvc/assets'), join(www, 'todomvc'), { recursive: true });
 cpSync(join(flashwright, 'bench/apps/svgomg/assets'), join(www, 'svgomg'), { recursive: true });
+cpSync(join(flashwright, 'packages/playwright-core/lib/vite/traceViewer'), join(www, 'trace'), { recursive: true });
 execFileSync('bun', ['site/build.ts', join(www, 'site')], { cwd: flashwright, stdio: 'ignore' });
 const assets = { 'photo.jpg': join(here, '../corpus/assets/photo1.jpg'), 'pptr.png': join(www, 'assets/pptr.png'), 'digits': join(www, 'assets/digits'), 'logo.webp': join(flashwright, 'site/logo.webp'),
   'chart.js': join(mods, 'chart.js/dist/chart.umd.js'), 'bootstrap.css': join(mods, 'bootstrap/dist/css/bootstrap.min.css'), 'radix.css': join(mods, '@radix-ui/themes/styles.css'),
