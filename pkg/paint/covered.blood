@@ -1,0 +1,72 @@
+/// Flashwright: pictures and gradients behind something opaque aren't drawn. The trace viewer has a chequered ground under every
+/// page it shows, and filling that took half of the time of a picture.
+namespace paint
+
+/// Below this many device pixels looking for a cover isn't worth it.
+priv const FEW_PIXELS: f32 = 10000.0
+priv const LOOK_AT: u32 = 16
+
+/// The largest opaque box inside `b`, which is painted over its background. Only looks at the first few boxes.
+priv fn opaque_inside(v: View, b: u32) -> base.Rect {
+    let best = EMPTY
+    let todo: Vec<(u32, base.Rect)> = [(b, snap(border_box(v,b),v.scale))]
+    let seen: u32 = 0
+    while (try todo.pop()).ok() is .Some(t) {
+        let (at, limit) = t
+        if style(v,at).column_count > 1 || !(style(v,at).column_width is .Auto) { continue }
+        if clips(v,at) {
+            let hole = overflow_box(v,at)
+            if is_round(hole) { continue }
+            limit = limit.intersect(hole.r)
+        }
+        let x = v.tree.boxes[at].first
+        while x != NONE && seen < LOOK_AT {
+            seen += 1
+            let box = v.tree.boxes[x]
+            if box.kind is .Block | .Flex | .Grid | .Replaced && box.node.is_some() && painted_as_is(v,x) {
+                let s = style(v,x)
+                let r = snap(border_box(v,x),v.scale).intersect(limit)
+                let last_clip: css.BoxArea = if s.bg_layers.is_empty() { .BorderBox } else { s.bg_layers[s.bg_layers.len() - 1].clip }
+                if s.background.a == 255 && last_clip is .BorderBox && x != v.scene.canvas_bg && visible(text_style(v,x)) && !native_frame(v,x)
+                    && r.w * r.h > best.w * best.h && !is_round(radii(v.css,s,border_box(v,x),r)) { best = r }
+                if box.first != NONE { todo.push((x, limit)) }
+            }
+            x = box.next
+        }
+    }
+    best
+}
+
+/// Whether nothing but its own boxes decides where `x` shows, and it isn't under its parent's background.
+priv fn painted_as_is(v: View, x: u32) -> bool {
+    let s = style(v,x)
+    if s.position is .Fixed | .Sticky || s.opacity < 1.0 || s.blend != 0 || !s.transform.is_empty() || !s.filters.is_empty() { return false }
+    if !s.clip_path.is_empty() || s.perspective || s.will_change_stacking || s.contain != 0 || has_mask(s) { return false }
+    if s.z_index is .Some(z) { if z < 0 { return false } }
+    v.css.position_clip(v.tree.boxes[x].style,v.tree.boxes[x].w,v.tree.boxes[x].h).is_none()
+}
+
+/// The device pixels of `b`'s background, in `r`, that aren't worth drawing. Nothing if that's hardly any.
+priv fn covered_part(p: Painter, v: View, s: css.ComputedStyle, b: u32, r: base.Rect) -> base.Rect {
+    if b == NONE || p.c.record || p.text_mask || p.m.b != 0.0 || p.m.c != 0.0 || !(p.m.a > 0.0) || !(p.m.d > 0.0) { return EMPTY }
+    if r.w * p.m.a * r.h * p.m.d < FEW_PIXELS || !s.bg_layers.any({ l => !(l.image is .None) }) { return EMPTY }
+    let far = map_rect(p.m,opaque_inside(v,b))
+    // Pixels it only touches still show what's below.
+    let whole = ltrb(std.f32.ceil(far.x),std.f32.ceil(far.y),std.f32.floor(far.right()),std.f32.floor(far.bottom()))
+    if whole.w > 0.0 && whole.h > 0.0 && whole.w * whole.h > FEW_PIXELS { whole } else { EMPTY }
+}
+
+/// `paint_background` around the part that something else covers.
+priv fn paint_around(mut p: Painter, mut db: fonts.FontDb, v: View, s: css.ComputedStyle, box: BgBox, hole: base.Rect) {
+    let all = grow(map_rect(p.m,box.r),2.0)
+    let sides: [base.Rect; 4] = [
+        ltrb(all.x,all.y,all.right(),hole.y), ltrb(all.x,hole.bottom(),all.right(),all.bottom())
+        ltrb(all.x,hole.y,hole.x,hole.bottom()), ltrb(hole.right(),hole.y,all.right(),hole.bottom())
+    ]
+    for side in sides {
+        save(mut p)
+        clip_rect(mut p,from_device(p,side.x,side.y,side.right(),side.bottom()))
+        if sees(p,box.r) { paint_background(mut p,mut db,v,s,box) }
+        restore(mut p)
+    }
+}
