@@ -3,7 +3,7 @@
 
 unit_tests.py plan OUT_DIR [--only FILE...]  writes tests.json, all tests or those of some files, and prints the groups
 unit_tests.py run GROUP DIR [--minutes N]    runs a group and writes DIR/GROUP.json
-unit_tests.py count DIR                      compares the reports in DIR, and list.json if it's there, with tests.json
+unit_tests.py count DIR                      compares the reports in DIR with tests.json
 
 A test of the web engine or of the app compiles the whole engine, however few tests are run: about ten minutes and most of a
 runner's memory. All other packages together take a few minutes. So those two have jobs of their own, split by file.
@@ -18,8 +18,17 @@ import sys
 
 # Groups by path, and the number of jobs for each. What no other group takes goes to "rest".
 GROUPS = {"web": ("pkg/engine/web/", 2), "app": ("pkg/app/", 1)}
+# A workspace of its own, for a tool that is run by hand.
+NOT_OURS = "tools/idl/"
 # More tests than this in one job are worth another one.
 WORTH_A_JOB = 100
+
+
+def written():
+    """How many tests each file declares, as its text says: the plan must not depend on the compiler's answer alone."""
+    lines = subprocess.run(["git", "grep", "-cE", '^test "', "--", "*.blood"], stdout=subprocess.PIPE, text=True, check=True).stdout.splitlines()
+    counts = Counter({file: int(number) for file, number in (line.rsplit(":", 1) for line in lines)})
+    return Counter({file: number for file, number in counts.items() if not file.startswith(NOT_OURS)})
 
 
 def split(rows, count):
@@ -78,7 +87,7 @@ def difference(expected, actual):
     return [f"{word} {len(names)}: {', '.join(names[:10])}" for word, names in (("missing", missing), ("too many", extra)) if names]
 
 
-def count(tests, reports, listed):
+def count(tests, reports):
     """Problems with the reports of all groups together: none if every test of the plan ran once and passed."""
     problems, ran, left_out = [], [], []
     for name in plan(tests):
@@ -92,10 +101,6 @@ def count(tests, reports, listed):
         except ValueError as error:
             problems.append(f"{name}: {error}")
     problems += difference([row["name"] for row in tests], ran + left_out)
-    if listed is not None:
-        # What a run of everything would have picked, asked in another way than the plan was.
-        everything = [row["name"] for row in listed["choices"] + listed["exclusions"]]
-        problems += [f"compared with a run of all tests: {text}" for text in difference(everything, [row["name"] for row in tests])]
     return problems, len(ran), len(left_out)
 
 
@@ -139,7 +144,7 @@ def main():
     command = commands.add_parser("run")
     command.add_argument("group")
     command.add_argument("directory", type=Path)
-    command.add_argument("--minutes", type=int, default=35)
+    command.add_argument("--minutes", type=int, default=30)
     command = commands.add_parser("count")
     command.add_argument("directory", type=Path)
     args = parser.parse_args()
@@ -148,6 +153,10 @@ def main():
     if args.command == "plan":
         answer = subprocess.run(["blood", "map", "--kind", "test", "--all", "--limit", "100000", "--json"], stdout=subprocess.PIPE, check=True)
         rows = [{"name": row["name"], "file": row["file"]} for row in json.loads(answer.stdout)]
+        problems = difference(written().elements(), [row["file"] for row in rows])
+        if problems:
+            print("The compiler's list of tests differs from the sources, by file:", *problems, sep="\n", file=sys.stderr)
+            return 1
         if args.only is not None:
             rows = [row for row in rows if row["file"] in args.only]
         args.directory.mkdir(parents=True, exist_ok=True)
@@ -158,7 +167,7 @@ def main():
         print(json.dumps(list(groups)))
         return 0
     read = {path.stem: json.loads(path.read_text()) for path in args.directory.glob("*.json")}
-    problems, ran, left_out = count(read.pop("tests"), read, read.pop("list", None))
+    problems, ran, left_out = count(read.pop("tests"), read)
     print("\n".join(problems) or f"All {ran} tests ran once and passed. {left_out} are for other systems.")
     return 1 if problems else 0
 

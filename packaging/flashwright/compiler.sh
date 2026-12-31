@@ -7,7 +7,9 @@
 # It also keeps function pointers on the thread they are on. They are addresses of code, and a script's heap is full of them,
 # so with the patch they may go to another thread, as a worker's heap does (pkg/engine/web/worker_desk.blood). Closures may not.
 #
-# compiler.memory.patch saves memory: with every function of a program the compiler kept all types that the function's types reach.
+# Two patches change nothing in the program that comes out:
+# - compiler.memory.patch: with every function of a program the compiler kept all types that the function's types reach.
+# - compiler.time.patch: for every function it looked through those types for borrowed values, again for each way to a type.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 version=$(sed -n 's/.*toolchain: "\([0-9.]*\)".*/\1/p' "$root/workspace.blood")
