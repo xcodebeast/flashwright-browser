@@ -1,0 +1,122 @@
+/// Flashwright: the page keeps the memory that its scripts share: js/shared.blood. Heaps have it on loan, also those whose
+/// scripts run on another thread, so a block goes when no heap has it and no message is on its way that may bring it to one.
+namespace web
+
+priv struct SharedBlock { id: u64, bytes: Vec<u8>, loans: u32 }
+
+/// `Callback.Platform`: look for waits that are over.
+priv const WAIT_TASK: u32 = 0x7ffffffd
+
+/// Keep a block that the heap here has already.
+pub fn keep_block(mut h: Host, move bytes: Vec<u8>) -> u64 {
+    h.platform.next_block += 1
+    let id = h.platform.next_block
+    h.platform.blocks.push(SharedBlock { id, bytes: move bytes, loans: 1 })
+    id
+}
+
+pub fn lend_block(mut h: Host, id: u64) -> Option<Vec<u8>> {
+    for b in mut h.platform.blocks {
+        if b.id != id { continue }
+        b.loans += 1
+        return .Some(std.sync.block_lend(b.bytes))
+    }
+    .None
+}
+
+/// Heaps are done with these.
+priv fn return_blocks(mut h: Host, ids: Vec<u64>) {
+    for id in ids { for b in mut h.platform.blocks { if b.id == id && b.loans > 0 { b.loans -= 1 } } }
+    if h.platform.mail.is_empty() && h.html_api.bridge.mail.is_empty() { h.platform.blocks.retain { b => b.loans != 0 } }
+}
+
+/// After each task of a heap.
+priv fn account_blocks(mut rt: js.Runtime) {
+    if rt.host.platform.blocks.is_empty() { return }
+    let ids = std.mem.take(mut rt.shared.done)
+    return_blocks(mut rt.host, ids)
+}
+
+/// Heap `realm` ends.
+priv fn end_blocks(mut p: Page, realm: u32) {
+    if p.host.platform.blocks.is_empty() { return }
+    js.return_buffers(mut p.runtimes[realm])
+    let ids = std.mem.take(mut p.runtimes[realm].shared.done)
+    return_blocks(mut p.host, ids)
+}
+
+/// A worker is to stop, which may be waiting.
+priv fn rouse_waits(h: Host) {
+    for b in h.platform.blocks {
+        let lent = std.sync.block_lend(b.bytes)
+        std.sync.block_rouse(lent)
+        std.sync.block_return(mut lent)
+    }
+}
+
+/// Wait on a worker's own thread, without the page's state.
+pub fn desk_wait(h: Host, bytes: Vec<u8>, at: u64, width: u64, expected: u64, ns: u64) -> std.sync.BlockWait {
+    std.sync.block_wait(bytes, at, width, expected, ns, h.desk[0].stop)
+}
+
+/// The current document waits for memory to change, for `ms` at most.
+pub fn expect_wait(mut h: Host, ms: Option<f64>) {
+    if !h.platform.waiting.contains(h.at) { h.platform.waiting.push(h.at) }
+    if ms is .Some(t) { h.schedule(.Platform, WAIT_TASK, std.f64.min(t.ceil(), 2.0e9).to_u32(), false) }
+}
+
+/// A wait is over whose script doesn't sleep. Each document that has one looks whether it's its own.
+pub fn tell_waits(mut h: Host) {
+    let back = h.at
+    for doc in h.platform.waiting.clone() {
+        if doc >= h.documents() { continue }
+        h.enter(doc)
+        if !h.view.gone { h.schedule(.Platform, WAIT_TASK, 0, false) }
+    }
+    h.enter(back)
+}
+
+/// The constructor is only there for scripts that may send what it makes.
+priv fn gate_memory(mut rt: js.Runtime) {
+    if !shares_memory(rt.host) { drop_constructor(mut rt) }
+}
+priv fn drop_constructor(mut rt: js.Runtime) {
+    let key = rt.key("SharedArrayBuffer")
+    let g = rt.global()
+    let _ = try rt.delete(g, key)
+}
+
+priv fn not_isolated(mut rt: js.Runtime) -> js.Throw { dom_error(mut rt, "DataCloneError", "SharedArrayBuffer transfer requires self.crossOriginIsolated.") }
+
+/// Whether scripts of the current document may share memory with other threads: its headers keep it away from other sites.
+priv fn shares_memory(h: Host) -> bool {
+    // Scripts alone, without a page.
+    if !h.o.scripts { return true }
+    let doc = h.at
+    let ix = h.platform.realm.worker_ix
+    // A worker is as isolated as who made it. One that several pages share is on its own.
+    while ix < h.platform.workers.len() {
+        if h.platform.workers[ix].shared || h.platform.workers[ix].service != NO_SLOT { return false }
+        doc = h.platform.workers[ix].owner
+        ix = NO_SLOT
+        for i in 0..h.platform.workers.len() { if h.platform.workers[i].doc == doc { ix = i.to_u32() } }
+    }
+    doc < h.documents() && isolated_document(h, doc)
+}
+
+priv fn isolated_document(h: Host, doc: u32) -> bool {
+    let at = doc
+    loop {
+        let v = frame_view(h, at)
+        if embedder_policy(v.head) == "" { return false }
+        if v.parent == NO_SLOT { return opener_policy(v.head) == "same-origin" }
+        at = v.parent
+    }
+}
+
+priv fn opener_policy(head: Option<net.Head>) -> str {
+    let .Some(x) = head else { return "" }
+    if !trusted_address(x.url) { return "" }
+    let value = header(x, "cross-origin-opener-policy")
+    value[..value.find(";") ?? value.len()].trim().ascii_lower_str()
+}

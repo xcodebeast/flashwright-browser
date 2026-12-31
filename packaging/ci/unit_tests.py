@@ -18,8 +18,8 @@ import sys
 
 # Groups by path, and the number of jobs for each. What no other group takes goes to "rest".
 GROUPS = {"web": ("pkg/engine/web/", 2), "app": ("pkg/app/", 1)}
-# A workspace of its own, for a tool that is run by hand.
-NOT_OURS = "tools/idl/"
+# A workspace of its own, for a tool that is run by hand, and what compiler.sh adds to the library and tests there.
+NOT_OURS = ("tools/idl/", "packaging/flashwright/std/")
 # More tests than this in one job are worth another one.
 WORTH_A_JOB = 100
 

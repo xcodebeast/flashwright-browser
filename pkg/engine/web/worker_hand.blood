@@ -2,27 +2,28 @@
 namespace web
 
 /// Where threads come from: this package can't make any. For each empty message on `call` whoever listens starts
-/// `run_worker_thread(seats)`. A page without one runs its workers itself, in turns with its own scripts.
+/// a thread for the next of `seats`: `take_post`. A page without one runs its workers itself, in turns with its own scripts.
 pub linear struct ThreadOffice {
-    pub seats: std.sync.Sink<Seat>
+    pub seats: std.sync.Sink<Post>
     pub call: std.sync.Sink<Vec<u8>>
     /// Wakes the page's thread when it waits for more than its events.
     pub bell: net.Bell
 }
 
 /// Where a page gets its threads from.
-pub fn ThreadOffice.new(move seats: std.sync.Sink<Seat>, move call: std.sync.Sink<Vec<u8>>, move bell: net.Bell) -> ThreadOffice {
+pub fn ThreadOffice.new(move seats: std.sync.Sink<Post>, move call: std.sync.Sink<Vec<u8>>, move bell: net.Bell) -> ThreadOffice {
     ThreadOffice { seats: move seats, call: move call, bell: move bell }
 }
 
-priv fn close_offices(move list: Vec<ThreadOffice>) {
-    list.drain_with { move o =>
-        let ThreadOffice { seats, call, bell } = move o
-        seats.release()
-        call.release()
-        bell.release()
-    }
+fn ThreadOffice.share(o: ThreadOffice) -> ThreadOffice { ThreadOffice.new(o.seats.share(), o.call.share(), o.bell.share()) }
+fn ThreadOffice.close(move o: ThreadOffice) {
+    let ThreadOffice { seats, call, bell } = move o
+    seats.release()
+    call.release()
+    bell.release()
 }
+
+priv fn close_offices(move list: Vec<ThreadOffice>) { list.drain_with { move o => o.close() } }
 
 /// A worker with a thread.
 priv linear struct Hand {
@@ -31,14 +32,15 @@ priv linear struct Hand {
     doc: u32
     tasks: std.sync.Sink<Errand>
     back: std.sync.Channel<Errand>
-    loans: std.sync.Sink<Vec<Host>>
+    patience: Patience = Patience {}
+    loans: std.sync.Sink<Vec<std.Kept<Host>>>
     wants: std.sync.Shared<std.sync.Atomic<u32>>
     stop: std.sync.Shared<std.sync.Atomic<u32>>
     /// An empty heap, for `Page.runtimes` while the thread has the real one.
-    spare: Vec<js.Runtime>
+    spare: Vec<std.Kept<js.Runtime>>
     /// The thread runs a script and the page goes on without it. This is what its state goes there in.
     away: bool = false
-    carrier: Vec<Host> = Vec.new_linear<Host>()
+    carrier: Vec<std.Kept<Host>> = Vec.new_linear<std.Kept<Host>>()
     /// The request that the script waits for, if it does, and how long.
     wait: u64 = 0
     until: u64 = 0
@@ -53,8 +55,8 @@ priv fn close_hand(move x: Hand) {
     loans.release()
     wants.release_atomic()
     stop.release_atomic()
-    spare.drain_with { move rt => rt.close() }
-    carrier.drain_with { move h => h.close() }
+    spare.drain_with { move rt => std.Kept.open(move rt).close() }
+    carrier.drain_with { move h => std.Kept.open(move h).close() }
 }
 
 priv fn hand_at(p: Page, heap: u32) -> u32 {
@@ -86,36 +88,32 @@ priv fn hand_for(mut p: Page, ix: u32) -> u32 {
     let known = hand_at(p, ix)
     if known != NO_SLOT { return known }
     if p.hands.len_linear() >= MAX_HANDS { return NO_SLOT }
-    let spare = Vec.new_linear<js.Runtime>()
+    let spare = Vec.new_linear<std.Kept<js.Runtime>>()
     match move (try js.Runtime.vacant()) {
-        .Ok(rt) => spare.push_linear(move rt)
-        .Err(_) => { spare.drain_with { move rt => rt.close() }; return NO_SLOT }
+        .Ok(rt) => spare.push_linear(std.Kept.new(move rt))
+        .Err(_) => { spare.drain_with { move rt => std.Kept.open(move rt).close() }; return NO_SLOT }
     }
-    let carrier = Vec.new_linear<Host>()
+    let carrier = Vec.new_linear<std.Kept<Host>>()
     match move (try Host.offline()) {
-        .Ok(h) => carrier.push_linear(move h)
+        .Ok(h) => carrier.push_linear(std.Kept.new(move h))
         .Err(_) => {
-            spare.drain_with { move rt => rt.close() }
-            carrier.drain_with { move h => h.close() }
+            spare.drain_with { move rt => std.Kept.open(move rt).close() }
+            carrier.drain_with { move h => std.Kept.open(move h).close() }
             return NO_SLOT
         }
     }
     let tasks: std.sync.Channel<Errand> = std.sync.Channel.new(1)
     let back: std.sync.Channel<Errand> = std.sync.Channel.new(1)
-    let loans: std.sync.Channel<Vec<Host>> = std.sync.Channel.new(1)
+    let loans: std.sync.Channel<Vec<std.Kept<Host>>> = std.sync.Channel.new(1)
     let wants = std.sync.Shared.new_atomic(0u32)
     let stop = std.sync.Shared.new_atomic(0u32)
     p.hands.push_linear(Hand { heap: ix, doc: p.host.at, tasks: tasks.sink(), back: move back, loans: loans.sink(), wants: wants.share(), stop: stop.share(), spare: move spare })
     let n = p.hands.len_linear() - 1
     p.runtimes[ix].host.desk.push_linear(Desk {
-        loans: move loans, back: p.hands[n].back.sink(), events: p.host.io.rx.sink(), bell: p.offices[0].bell.share()
+        loans: move loans, back: p.hands[n].back.sink(), events: p.host.io.rx.sink(), office: p.offices[0].share()
         wants: move wants, stop: move stop, carrier: move carrier
     })
-    match move p.offices[0].seats.send(Seat { tasks: move tasks, back: p.hands[n].back.sink() }) {
-        .Ok(_) => {}
-        .Err(e) => match move e { .Full { item } => item.close(), .Closed { item } => item.close() }
-    }
-    let _ = p.offices[0].call.send([])
+    send_post(p.offices[0], .Worker(Seat { tasks: move tasks, back: p.hands[n].back.sink() }))
     n.to_u32()
 }
 
@@ -134,17 +132,23 @@ priv fn keep_for_later(mut p: Page, hand: u32, move task: Task) -> Option<Task> 
 priv fn hand_task(mut p: Page, hand: u32, fresh: bool) -> bool {
     let ix = p.hands[hand].heap
     if p.host.tools.zone is .Some(zone) { p.runtimes[ix].date_zone = zone.clone() }
+    far_canvas_lend(mut p, ix)
+    let frame = p.host.task is .Frame { .. }
     lend_host(mut p.runtimes[ix].host, mut p.host)
-    let heap = Vec.new_linear<js.Runtime>()
+    let heap = Vec.new_linear<std.Kept<js.Runtime>>()
     frame_exchange(mut heap, mut p.hands[hand].spare)
     frame_exchange(mut heap[0], mut p.runtimes[ix])
     send_errand(p.hands[hand].tasks, Errand { heap: move heap, ok: fresh })
-    await_hand(mut p, hand)
+    await_hand(mut p, hand, frame)
 }
 
-priv fn await_hand(mut p: Page, hand: u32) -> bool {
+/// `frame`: the script draws one, or has had the time of one.
+priv fn await_hand(mut p: Page, hand: u32, frame: bool) -> bool {
     // It answers before it ends, and it ends when `Hand.close` says so.
-    let e = match move (try p.hands[hand].back.recv()) { .Ok(e) => move e, .Err(_) => { assert false; return false } }
+    let patience = p.hands[hand].patience
+    let next = next_errand(mut patience, p.hands[hand].back)
+    p.hands[hand].patience = patience
+    let e = match move next { .Some(e) => move e, .None => { assert false; return false } }
     let Errand { heap, state, ok, wait, until } = move e
     if heap.is_empty_linear() {
         lend_host(mut p.host, mut state[0])
@@ -159,12 +163,13 @@ priv fn await_hand(mut p: Page, hand: u32) -> bool {
         frame_exchange(mut heap[0], mut p.runtimes[ix])
         frame_exchange(mut heap, mut p.hands[hand].spare)
         lend_host(mut p.runtimes[ix].host, mut p.host)
+        far_canvas_commit(mut p.host.canvases, mut p.runtimes[ix].host.slots, p.hands[hand].doc, frame)
         p.hands[hand].away = false
         p.hands[hand].wait = 0
         release_held(mut p.host, p.hands[hand].doc)
     }
-    heap.drain_with { move rt => rt.close() }
-    state.drain_with { move h => h.close() }
+    heap.drain_with { move rt => std.Kept.open(move rt).close() }
+    state.drain_with { move h => std.Kept.open(move h).close() }
     ok
 }
 
@@ -179,17 +184,17 @@ priv fn lend_now(mut p: Page, hand: u32) {
     let back = p.host.at
     p.host.enter(p.hands[hand].doc)
     p.hands[hand].wants.with { a => a.store(0, .SeqCst) }
-    let state = Vec.new_linear<Host>()
+    let state = Vec.new_linear<std.Kept<Host>>()
     frame_exchange(mut state, mut p.hands[hand].carrier)
     lend_host(mut state[0], mut p.host)
     match move p.hands[hand].loans.send(move state) {
         .Ok(_) => {}
         .Err(e) => match move e {
-            .Full { item } => item.drain_with { move h => h.close() }
-            .Closed { item } => item.drain_with { move h => h.close() }
+            .Full { item } => item.drain_with { move h => std.Kept.open(move h).close() }
+            .Closed { item } => item.drain_with { move h => std.Kept.open(move h).close() }
         }
     }
-    let _ = await_hand(mut p, hand)
+    let _ = await_hand(mut p, hand, true)
     p.host.enter(back)
 }
 
@@ -210,7 +215,10 @@ priv fn serve_hands(mut p: Page) -> bool {
         i += 1
         if p.hands[hand].away {
             let over = hand_dismissed(p, hand)
-            if over { p.hands[hand].stop.with { a => a.store(1, .Relaxed) } }
+            if over {
+                p.hands[hand].stop.with { a => a.store(1, .SeqCst) }
+                rouse_waits(p.host)
+            }
             let id = p.hands[hand].wait
             if hand_wants(p, hand) || id != 0 && (over || now() >= p.hands[hand].until || p.host.platform.answers.any({ e => event_id(e) == id })) {
                 lend_to(mut p, hand)
@@ -256,7 +264,8 @@ priv fn free_hand(mut p: Page, ix: u32) {
 
 /// End every worker, before the page or its documents go. A script that computes hears of it at its next step.
 priv fn dismiss_hands(mut p: Page) {
-    for i in 0..p.hands.len_linear() { p.hands[i].stop.with { a => a.store(1, .Relaxed) } }
+    for i in 0..p.hands.len_linear() { p.hands[i].stop.with { a => a.store(1, .SeqCst) } }
+    rouse_waits(p.host)
     for i in 0..p.hands.len_linear() { while p.hands[i].away { lend_now(mut p, i.to_u32()) } }
     while move (try p.hands.pop_linear()) is .Ok(x) { close_hand(move x) }
 }

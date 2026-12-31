@@ -1,7 +1,7 @@
 namespace app
 
 /// A page whose workers have threads. `body` gets it with one worker that runs `source`, as `w`.
-priv fn with_worker(source: str, body: (mut web.Page) -> bool) -> bool needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn with_worker(source: str, body: (mut web.Page) -> bool) -> bool needs { std.sys.Host, std.tasks.Tasks, loops.Native } fails { std.sys.IoError } {
     let poller = std.sys.Poll.open()?
     let waker = match move (try poller.waker(std.sys.Token { raw: 1 })) {
         .Ok(w) => move w
@@ -11,8 +11,11 @@ priv fn with_worker(source: str, body: (mut web.Page) -> bool) -> bool needs { s
         .Ok(h) => move h
         .Err(e) => { waker.release(); let _ = try std.sys.Poll.close(mut poller); fail e }
     }
+    // As if there were a network, whose answers the test gives or not.
+    let none = std.mem.replace(mut io.waker, .Some(waker.share()))
+    if move none is .Some(w) { w.release() }
     let out: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
-    let seats: std.sync.Channel<web.Seat> = std.sync.Channel.unbounded()
+    let seats: std.sync.Channel<web.Post> = std.sync.Channel.unbounded()
     let p = web.Page.open(move io, web.PageOptions { scripts: true, visuals: false })
     p.offices.push_linear(web.ThreadOffice.new(seats.sink(), out.sink(), net.Bell.new(move waker)))
     let ok = false
@@ -24,16 +27,16 @@ priv fn with_worker(source: str, body: (mut web.Page) -> bool) -> bool needs { s
         p.close()
         std.tasks.Task.join_ok(move threads)
     }
-    std.sync.Channel.close_drain(move seats, { move s => s.close() })
+    std.sync.Channel.close_drain(move seats, { move s => web.close_post(move s) })
     out.release()
     let _ = try std.sys.Poll.close(mut poller)
     ok
 }
 
-priv fn start_workers(out: std.sync.Channel<Vec<u8>>, seats: std.sync.Channel<web.Seat>) needs { std.tasks.Tasks } {
+priv fn start_workers(out: std.sync.Channel<Vec<u8>>, seats: std.sync.Channel<web.Post>) needs { std.tasks.Tasks, loops.Native } {
     scope {
         let threads = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        while (try out.recv()) is .Ok(_) { threads.push_linear(fork { web.run_worker_thread(seats) }) }
+        while (try out.recv()) is .Ok(_) { threads.push_linear(fork { web.take_post(seats, { move s => s.serve() }) }) }
         threads.drain_with { move t => std.tasks.Task.join_ok(move t) }
     }
 }
@@ -43,7 +46,7 @@ priv fn comes_true(mut p: web.Page, condition: str) -> bool { (try p.wait(.Funct
 priv fn says(mut p: web.Page, source: str) -> str { p.evaluate(source) ?? "failed" }
 
 test "a worker that never returns leaves the page free, and ends with terminate() and with the page" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, loops.Native } {
         assert with_worker("postMessage('on'); for(;;);", { mut p =>
             let free = comes_true(mut p, "said.length==1") && says(mut p, "var ticks=0; setInterval(()=>ticks++,1); 6*7") == "42" && comes_true(mut p, "ticks>5")
             free && says(mut p, "w.terminate(); w=new Worker(URL.createObjectURL(new Blob(['postMessage(2); for(;;) performance.now();']))); w.onmessage=e=>said.push(e.data); 1") == "1" &&
@@ -54,7 +57,7 @@ test "a worker that never returns leaves the page free, and ends with terminate(
 }
 
 test "a worker that computes gets its messages afterwards, in order, and keeps its state" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, loops.Native } {
         let source = "let n=0; onmessage=e=>{ const end=performance.now()+30; let x=0; while(performance.now()<end) x++; n+=e.data; postMessage(n+':'+(x>0)+':'+new URL('b','https://a.test/').href) }"
         assert with_worker(source, { mut p =>
             says(mut p, "w.postMessage(1); w.postMessage(2); w.postMessage(3); 1") == "1" && comes_true(mut p, "said.length==3") &&
@@ -64,7 +67,7 @@ test "a worker that computes gets its messages afterwards, in order, and keeps i
 }
 
 test "natives of the page called from a computing worker's callbacks see the page again" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, loops.Native } {
         // sort() is a native of the language: its callback runs long enough to give the page's state back in between.
         let source = "const spin=()=>{ const end=Date.now()+4; while(Date.now()<end); }; const list=[3,1,2].sort((a,b)=>{ spin(); return new Blob(['x'.repeat(a)]).size-b }); postMessage(list.join(''))"
         assert with_worker(source, { mut p => comes_true(mut p, "said.length==1") && says(mut p, "said[0]") == "\"123\"" })?
@@ -72,13 +75,13 @@ test "natives of the page called from a computing worker's callbacks see the pag
 }
 
 test "what a worker says after close() still arrives" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, loops.Native } {
         assert with_worker("postMessage('a'); close(); postMessage('b')", { mut p => comes_true(mut p, "said.join('')=='ab'") })?
     }
 }
 
 test "a whole response that a client gives a worker's synchronous request at once arrives in order" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, loops.Native } {
         let source = "const x=new XMLHttpRequest; x.open('GET','https://page.test/a',false); x.send(); postMessage(x.status+x.responseText)"
         assert with_worker(source, { mut p =>
             // The page has the request once the script waits for it.
@@ -90,6 +93,40 @@ test "a whole response that a client gives a worker's synchronous request at onc
             p.host.backlog.push(.Head { id, head: net.Head { status: 200, status_text: "OK", url: "https://page.test/a", redirected: false, headers: [], protocol: "h2" } })
             p.host.backlog.push(.Done { id, bytes: std.bytes.of_str("whole") })
             comes_true(mut p, "said.length==1") && says(mut p, "said[0]") == "\"200whole\""
+        })?
+    }
+}
+
+test "a page can be left at once while its worker waits in importScripts" {
+    provide { std.sys.Host, std.tasks.PoolTasks, loops.Native } {
+        assert with_worker("importScripts('https://page.test/never.js')", { mut p =>
+            for _ in 0..2000 {
+                if !p.host.loads.is_empty() { break }
+                let _ = p.pump(std.perf.now_ns() + 10_000_000)
+            }
+            let waits = !p.host.loads.is_empty()
+            let from = std.perf.now_ns()
+            p.fresh_document("about:blank")
+            let _ = p.set_content("<title>next</title>", "about:blank")
+            // The script itself may take minutes.
+            waits && says(mut p, "document.title") == "\"next\"" && std.perf.now_ns() - from < 3_000_000_000
+        })?
+    }
+}
+
+test "a worker's loop over what its message says runs as machine code, on a thread of the worker's own" {
+    provide { std.sys.Host, std.tasks.PoolTasks, loops.Native } {
+        // The second loop has a field that isn't a number, and an array.
+        let source = "onmessage=e=>{ let x=0; for(let i=0;i<e.data;i++) x=(x+i*7)%1000003; const a=[1,2,3]; let y=0; for(let i=0;i<300000;i++) y+=a[i%3]+(e.origin===''?1:0); postMessage([x,y]) }"
+        assert with_worker(source, { mut p =>
+            let n = 3000000u64
+            let x = 0u64
+            for i in 0u64..n { x = (x + i * 7) % 1000003 }
+            let right = says(mut p, "w.postMessage($n); 1") == "1" && comes_true(mut p, "said.length==1") && says(mut p, "said[0].join()") == "\"$x,900000\""
+            let ran = false
+            for i in 0..p.runtimes.len_linear() { if p.runtimes[i].compiled_loops() > 0 { ran = true } }
+            // One that ends in the middle of such a loop.
+            right && ran && says(mut p, "w.postMessage(1e15); setTimeout(()=>w.terminate(),50); 1") == "1" && says(mut p, "6*7") == "42"
         })?
     }
 }

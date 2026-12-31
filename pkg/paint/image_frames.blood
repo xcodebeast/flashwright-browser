@@ -348,3 +348,60 @@ test "frames of a GIF: how long, how often, and what they leave behind" {
     let second = f.picture(b, 1, true) ?? raster.Bitmap.new(0, 0)
     assert second.px == [255, 0, 0, 255, 0, 0, 255, 255]
 }
+
+/// A JPEG as it's stored: brightness, and the two colours at full size or at half.
+pub struct JpegPlanes { pub w: u32, pub h: u32, pub half: bool, pub data: Vec<u8> }
+
+/// Nothing for a JPEG that is stored in another way or has a colour profile.
+pub fn jpeg_planes(b: [u8]) -> Option<JpegPlanes> {
+    if b.len() < 4 || b[0] != 0xff || b[1] != 0xd8 || !jpeg_icc(b).is_empty() { return .None }
+    // The decoder gives the planes as they are when the file says that they are red, green and blue.
+    let raw = b"\xff\xd8\xff\xee\x00\x0eAdobe\x00\x64\x00\x00\x00\x00\x00".to_vec()
+    let half: Option<bool> = .None
+    let at: u64 = 2
+    loop {
+        if at + 4 > b.len() || b[at] != 0xff { return .None }
+        let mark = b[at + 1]
+        if mark == 0xff { at += 1; continue }
+        if mark == 0xda { break }
+        let end = at + 2 + std.bytes.load_u16_be(b, at + 2).to_u64()
+        if end > b.len() || end < at + 4 { return .None }
+        if mark == 0xee && end >= at + 16 && b[at + 4..at + 9].eq(b"Adobe") && b[at + 15] == 0 { return .None }
+        if mark >= 0xc0 && mark <= 0xc2 {
+            if end < at + 19 || b[at + 4] != 8 || b[at + 9] != 3 || b[at + 10] == 'R' && b[at + 13] == 'G' && b[at + 16] == 'B' { return .None }
+            if b[at + 14] != 0x11 || b[at + 17] != 0x11 || b[at + 11] != 0x11 && b[at + 11] != 0x22 { return .None }
+            half = .Some(b[at + 11] == 0x22)
+        }
+        if mark < 0xe0 || mark > 0xef { raw.push_bytes(b[at..end]) }
+        at = end
+    }
+    let .Some(small) = half else { return .None }
+    raw.push_bytes(b[at..])
+    let .Some(full) = (try image.jpeg_decode_with(raw, IMAGE_CAPS, image.JpegOptions { scale: 8 })).ok() else { return .None }
+    let (w, h) = (full.w, full.h)
+    let data: Vec<u8> = Vec.with_capacity(full.pixels.len() / 4 * 3)
+    jpeg_plane(mut data, full.pixels, 0)
+    if small {
+        // At half the size the smaller planes come out whole.
+        let .Some(less) = (try image.jpeg_decode_with(raw, IMAGE_CAPS, image.JpegOptions { scale: 4 })).ok() else { return .None }
+        if less.w != (w + 1) / 2 || less.h != (h + 1) / 2 { return .None }
+        for k in 1u64..3 { jpeg_plane(mut data, less.pixels, k) }
+    } else { for k in 1u64..3 { jpeg_plane(mut data, full.pixels, k) } }
+    .Some(JpegPlanes { w, h, half: small, data: move data })
+}
+priv fn jpeg_plane(mut to: Vec<u8>, px: [u8], from: u64) {
+    let k = from
+    while k < px.len() { to.push(px[k]); k += 4 }
+}
+
+test "the planes of a JPEG come out as they are stored" {
+    let px: Vec<u8> = []
+    for _ in 0u64..561 { px.push_bytes([255, 0, 0, 255]) }
+    let p = jpeg_planes(image.jpeg_encode_420(image.Image { w: 33, h: 17, pixels: move px }, 95)?) ?? JpegPlanes { w: 0, h: 0, half: false, data: [] }
+    assert p.w == 33 && p.h == 17 && p.half && p.data.len() == 867
+    for x in [(0u64, 76i32), (561u64, 85i32), (714u64, 255i32)] {
+        let off = p.data[x.0].to_i32() - x.1
+        assert off >= -2 && off <= 2
+    }
+    assert jpeg_planes(b"\xff\xd8\xff\xd9").is_none()
+}
