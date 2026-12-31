@@ -12,6 +12,8 @@ pub struct FrameBridge {
     pub solo: bool = false
     pub positions: Vec<u32> = []
     pub depth: u32 = 0
+    /// Documents that a script of another has left with microtasks to run: `frame_checkpoint`.
+    pub owed: Vec<u32> = []
     pub exported: Map<u64, js.Root> = Map.new()
     pub imports: Map<(u32, u64), js.Value> = Map.new()
     /// Flashwright: what keeps each stand-in there.
@@ -152,11 +154,32 @@ priv fn peer_enter(mut rt: js.Runtime, target: u32) -> ReturnTo fails { js.Throw
 priv fn peer_leave(mut rt: js.Runtime, back: ReturnTo) {
     ask_frame(mut rt)
     rt.no_gc -= 1
-    // Promises settled there go on in a task of that document: this one that does nothing else.
-    if rt.next_job < rt.jobs.len() && rt.host.html_api.bridge.depth == 1 { frame_jobs_later(mut rt.host) }
+    // Promises settled there go on when this task ends: `frame_checkpoint`. A task of that document does what else belongs to it.
+    if rt.next_job < rt.jobs.len() {
+        let doc = rt.host.at
+        if !rt.host.html_api.bridge.owed.contains(doc) { rt.host.html_api.bridge.owed.push(doc) }
+        if rt.host.html_api.bridge.depth == 1 { frame_jobs_later(mut rt.host) }
+    }
     rt.depth = back.depth
     peer_switch(mut rt, back.doc, back.pos)
     rt.host.html_api.bridge.depth -= 1
+}
+
+/// Flashwright: documents that reach each other share their microtasks, so `js.Runtime.run_jobs` runs those that a script left
+/// in others before it goes on with its own. Only where no script runs.
+pub fn frame_checkpoint(mut rt: js.Runtime) {
+    if rt.host.html_api.bridge.depth != 0 { return }
+    let docs = std.mem.take(mut rt.host.html_api.bridge.owed)
+    for doc in docs {
+        if rt.terminated || doc == rt.host.at { continue }
+        let back = peer_enter(mut rt, doc) catch { js.Throw { .. } => continue }
+        // Nothing out here holds an object of that heap.
+        rt.no_gc -= 1
+        rt.run_jobs() catch { js.Throw { v } => { if !rt.terminated { report_event_error(mut rt, v) } } }
+        rt.no_gc += 1
+        if rt.terminated { rt.jobs.clear(); rt.next_job = 0 }
+        peer_leave(mut rt, back)
+    }
 }
 
 /// Flashwright: once for all crossings until then. A script that reads a frame's tree leaves it thousands of times.
