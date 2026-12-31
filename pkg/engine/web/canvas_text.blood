@@ -358,43 +358,76 @@ priv fn cv_typeset(mut rt: js.Runtime, r: Ref, value: str, bitmaps: bool, use: T
     out
 }
 
-/// Flashwright: a text shaped before, by `cv_text_key`, and the fonts of that time. Empty while it's being drawn.
+/// Flashwright: a text shaped before, and the fonts of that time. Empty while it's being drawn.
 priv struct KnownText { held: bool = false, version: u64 = 0, doc: u32 = 0, runs: Vec<(fonts.Run,f32)> = [], metrics: TextMetrics = TextMetrics {}, x: f32 = 0.0 }
 
-/// Flashwright: everything that decides what a text looks like, but the fonts.
-priv fn cv_text_key(rt: js.Runtime, r: Ref, env: TypeEnv, text: str, use: TextUse) -> str {
-    let t: view CanvasType = cv(rt,r).state.text
-    let more = ""
-    if !(t.kern is .Auto && t.caps is .Normal && t.stretch is .Normal && t.rendering is .Auto) {
-        more.push("${t.kern.text()} ${t.caps.text()} ${t.stretch.text()} ${t.rendering.text()}")
-    }
-    if t.letter != "0px" || t.word != "0px" {
-        let v = rt.host.view.size
-        more.push("${t.letter} ${t.word} ${env.root} ${v.w} ${v.h}")
-    }
-    let (kind,way,lang) = (if use is .Measure { "m" } else { "d" },if env.rtl { "r" } else { "l" },if t.lang != "inherit" { t.lang.clone() } else { "" })
-    "$kind$way${t.align.text()}${t.baseline.text()}${t.direction.text()}$more\n$lang\n${t.font}\n$text"
+/// Flashwright: everything that decides what a text looks like, but the fonts, and the texts drawn or measured with it, by their
+/// place in `shaped`.
+priv struct TextLook {
+    use: TextUse
+    rtl: bool
+    root: f32
+    view: base.Size
+    align: CanvasTextAlign
+    baseline: CanvasTextBaseline
+    direction: CanvasDirection
+    kern: CanvasFontKerning
+    caps: CanvasFontVariantCaps
+    stretch: CanvasFontStretch
+    rendering: CanvasTextRendering
+    lang: str
+    font: str
+    letter: str
+    word: str
+    texts: Map<str, u32> = Map.new()
 }
+priv fn TextLook.is(l: TextLook, t: CanvasType, env: TypeEnv, view_: base.Size, use: TextUse) -> bool {
+    l.use == use && l.rtl == env.rtl && l.align == t.align && l.baseline == t.baseline && l.direction == t.direction && l.kern == t.kern && l.caps == t.caps
+        && l.stretch == t.stretch && l.rendering == t.rendering && l.font == t.font && l.lang == t.lang && l.letter == t.letter && l.word == t.word
+        && (l.letter == "0px" && l.word == "0px" || l.root == env.root && l.view == view_)
+}
+/// Flashwright: the look of the context now, which most calls have in common with the one before.
+priv fn cv_look(mut rt: js.Runtime, r: Ref, env: TypeEnv, use: TextUse) -> u64 {
+    let size = rt.host.view.size
+    let last = rt.host.canvases.look[if use is .Measure { 1u64 } else { 0u64 }]
+    let n = rt.host.canvases.looks.len()
+    let at = n
+    if last < n && rt.host.canvases.looks[last].is(cv(rt,r).state.text,env,size,use) { return last }
+    for i in 0..n { if rt.host.canvases.looks[i].is(cv(rt,r).state.text,env,size,use) { at = i; break } }
+    if at == n {
+        if n >= 64 { cv_forget_texts(mut rt.host); at = 0 }
+        let t: view CanvasType = cv(rt,r).state.text
+        let look = TextLook {
+            use, rtl: env.rtl, root: env.root, view: size, align: t.align, baseline: t.baseline, direction: t.direction, kern: t.kern, caps: t.caps, stretch: t.stretch, rendering: t.rendering
+            lang: t.lang.clone(), font: t.font.clone(), letter: t.letter.clone(), word: t.word.clone()
+        }
+        rt.host.canvases.looks.push(move look)
+    }
+    rt.host.canvases.look[if use is .Measure { 1u64 } else { 0u64 }] = at
+    at
+}
+priv fn cv_forget_texts(mut h: Host) { h.canvases.looks.clear(); h.canvases.shaped.clear() }
 
 /// Flashwright: `cv_typeset` for text that may have been shaped before. `cv_put_back` wants the result again.
 priv fn cv_known(mut rt: js.Runtime, r: Ref, value: str, use: TextUse) -> (u32, KnownText) {
     let env = cv_env(mut rt,r)
     rt.host.fonts_ready()
     register_faces(mut rt.host)
-    let key = if value.len() <= 256 { cv_text_key(rt,r,env,value,use) } else { "" }
+    let kept = value.len() <= 256
+    let look = if kept { cv_look(mut rt,r,env,use) } else { 0 }
     let doc = rt.host.at
     let slot = NO_TEXT
-    if !key.is_empty() && rt.host.canvases.texts.lookup(key) is .Some(i) {
+    if kept && rt.host.canvases.looks[look].texts.get_view(value) is .Some(i) {
         slot = i
         let k = std.mem.replace(mut rt.host.canvases.shaped[i],KnownText {})
         if k.version == rt.host.db.version && k.doc == doc && k.held { return (i,move k) }
     }
     let s = cv_typeset(mut rt,r,value,use is .Measure,use)
-    if slot == NO_TEXT && !key.is_empty() {
-        if rt.host.canvases.shaped.len() >= 4096 { rt.host.canvases.texts.clear(); rt.host.canvases.shaped.clear() }
+    if slot == NO_TEXT && kept {
+        if rt.host.canvases.shaped.len() >= 4096 { cv_forget_texts(mut rt.host); look = cv_look(mut rt,r,env,use) }
         slot = rt.host.canvases.shaped.len().to_u32()
         rt.host.canvases.shaped.push(KnownText {})
-        rt.host.canvases.texts.insert(move key,slot)
+        rt.host.canvases.looks[look].texts.insert(base.own(value),slot)
     }
     (slot,KnownText { held: true, version: rt.host.db.version, doc, runs: move s.runs, metrics: s.metrics, x: s.x })
 }
