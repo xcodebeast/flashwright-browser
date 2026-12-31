@@ -72,4 +72,10 @@ for (const n of ['bulma', 'pico', 'foundation', 'daisyui', 'semantic', 'long-tab
 for (const n of ['pico', 'daisyui']) add('css', `${n}-dark`, `/${n}.html?dark`, { full: true, dark: true });
 for (const n of ['antd.html?view=kit', 'mantine.html?view=form', 'vuetify.html?view=form', 'landing.html', 'daisyui.html']) add('new-scale', n.split(/\W/)[0] + '-phone', '/' + n, { ...phone, device: true, wait: 400 });
 for (const n of ['antd.html?view=dashboard', 'chakra.html?view=form', 'bulma.html', 'widgets.html?view=markdown']) add('new-scale', n.split(/\W/)[0] + '@2', '/' + n, { dsf: 2, device: true, wait: 400 });
+// A second set, written after the first one passed.
+for (const n of ['uikit', 'materialize', 'milligram', 'water', 'spectre', 'primer', 'blueprint', 'purecss', 'shoelace']) page('second', n, { full: true, wait: 400 });
+for (const n of ['water', 'primer', 'blueprint', 'shoelace']) add('second', `${n}-dark`, `/${n}.html?dark`, { full: true, dark: true, wait: 400 });
+for (const [n, l] of [['quasar', ['kit', 'form', 'table', 'form-dark']], ['naive', ['kit', 'form', 'table', 'kit-dark']], ['carbon', ['kit', 'form', 'data', 'kit-dark']]]) for (const v of l) { const [view, dark] = v.split('-'); add('second', `${n}-${v}`, `/${n}.html?view=${view}${dark ? '&dark' : ''}`, { wait: 500, dark: !!dark }); }
+for (const n of ['uikit.html', 'spectre.html', 'quasar.html?view=form', 'carbon.html?view=kit']) add('second', n.split(/\W/)[0] + '-phone', '/' + n, { ...phone, device: true, wait: 400 });
+for (const n of ['primer.html', 'shoelace.html', 'naive.html?view=form']) add('second', n.split(/\W/)[0] + '@2', '/' + n, { dsf: 2, device: true, wait: 400 });
 export default cases;
