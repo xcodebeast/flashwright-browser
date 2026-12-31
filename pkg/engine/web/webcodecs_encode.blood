@@ -1,4 +1,4 @@
-/// Flashwright: the encoders of WebCodecs: VP8 for pictures and Opus for sound.
+/// Flashwright: the encoders of WebCodecs: VP8 and VP9 for pictures, Opus for sound.
 namespace web
 
 priv fn check_encoder(mut rt: js.Runtime, c: VideoEncoderConfig) -> str fails { js.Throw } {
@@ -9,10 +9,25 @@ priv fn check_encoder(mut rt: js.Runtime, c: VideoEncoderConfig) -> str fails { 
     if c.bitrate == .Some(0) { fail rt.type_error("Bitrate must be greater than zero.") }
     name
 }
-priv fn can_encode(name: str, c: VideoEncoderConfig) -> bool {
-    name == "vp8" && c.width <= 16383 && c.height <= 16383 && c.alpha is .Discard && !(c.hardware_acceleration is .PreferHardware) && !(c.bitrate_mode is .Quantizer) &&
-        (c.framerate ?? 30.0) > 0.0 && (c.scalability_mode is .None || c.scalability_mode == .Some("L1T1"))
+/// What we have an encoder for. Chromium has AV1, H.264 and VP9 with ten bits besides.
+priv fn picture_coder(name: str) -> Option<CodecId> {
+    if name == "vp8" { return .Some(.Vp8) }
+    if name.starts_with("vp09.00.") && video_codec(name) is .Some(.Vp9) { return .Some(.Vp9) }
+    .None
 }
+/// How many layers of time a mode has. Nothing for the modes with layers of size.
+priv fn time_layers(mode: Option<str>) -> Option<u8> {
+    let .Some(m) = mode else { return .Some(1) }
+    match m { "L1T1" => .Some(1), "L1T2" => .Some(2), "L1T3" => .Some(3), _ => .None }
+}
+priv fn can_encode(name: str, c: VideoEncoderConfig) -> bool {
+    let .Some(codec) = picture_coder(name) else { return false }
+    let (side, area) = largest(codec)
+    c.width <= side && c.height <= side && c.width.to_u64() * c.height.to_u64() <= area && c.alpha is .Discard && !(c.hardware_acceleration is .PreferHardware) &&
+        !(c.bitrate_mode is .Quantizer && codec is .Vp8) && (c.framerate ?? 30.0) > 0.0 && time_layers(c.scalability_mode) is .Some(_)
+}
+/// The longest side, and about the area where Chromium runs out of memory for one.
+priv fn largest(c: CodecId) -> (u32, u64) { if c is .Vp8 { (16383, 90_000_000) } else { (32767, 45_000_000) } }
 pub fn VideoEncoder_is_config_supported(mut rt: js.Runtime, config: VideoEncoderConfig) -> js.Value fails { js.Throw } {
     let name = check_encoder(mut rt, config)?
     let o = rt.new_object()
@@ -47,8 +62,11 @@ pub fn VideoEncoder_configure(mut rt: js.Runtime, this: Handle, config: VideoEnc
     configured(mut rt, this)
     let (w, h) = (config.width, config.height)
     if !can_encode(name, config) {
-        let why = if name != "vp8" { "Unsupported codec type." } else if w > 16383 { "Invalid width; expected range from 1 to 16383, received $w." }
-            else if h > 16383 { "Invalid height; expected range from 1 to 16383, received $h." } else { NO_ENCODER }
+        let codec = picture_coder(name)
+        let (most, _) = largest(codec ?? .Vp9)
+        let why = if codec is .None { "Unsupported codec type." } else if w > most { "Invalid width; expected range from 1 to $most, received $w." }
+            else if h > most { "Invalid height; expected range from 1 to $most, received $h." }
+            else if !(config.alpha is .Discard) { "Alpha encoding is not currently supported." } else { NO_ENCODER }
         fail_later(mut rt, this, "NotSupportedError", why)
         return
     }
@@ -57,8 +75,11 @@ pub fn VideoEncoder_configure(mut rt: js.Runtime, this: Handle, config: VideoEnc
     // A tenth of a bit for a pixel, when the script leaves it to us.
     let bits = config.bitrate ?? std.num.max(100_000, (w.to_f64() * h.to_f64() * std.f64.min(config.framerate ?? 30.0, 240.0) / 10.0).to_u64())
     let show: Option<(u32, u32)> = if config.display_width is .Some(x) { .Some((x, config.display_height ?? 1)) } else { .None }
-    let setup = CoderSetup { codec: name, w, h, show, hardware: config.hardware_acceleration, layers: config.scalability_mode.is_some() }
-    coder_open(mut rt, this, CoderOpen { kind: 2, a: w, b: h, bits: std.num.min(bits, 400_000_000).to_u32() }, move setup)
+    let quantizer = config.bitrate_mode is .Quantizer
+    let flags: u8 = (if config.latency_mode is .Realtime { 1u8 } else { 0 }) | (if quantizer { 32u8 } else if config.bitrate_mode is .Variable { 4 } else { 0 })
+    let pace = std.f64.min(std.f64.max(1_000_000.0 / (config.framerate ?? 30.0), 1000.0), 1_000_000.0).to_u32()
+    let open = CoderOpen { kind: 2, codec: picture_coder(name) ?? .Vp8, a: w, b: h, flags, effort: time_layers(config.scalability_mode) ?? 1, bits: std.num.min(bits, 400_000_000).to_u32(), size: pace }
+    coder_open(mut rt, this, open, CoderSetup { codec: name, w, h, show, hardware: config.hardware_acceleration, layers: config.scalability_mode.is_some() })
 }
 priv const NO_ENCODER: str = "Unsupported configuration. Check isConfigSupported() prior to calling configure()."
 
@@ -67,23 +88,29 @@ pub fn VideoEncoder_encode(mut rt: js.Runtime, this: Handle, frame: Handle, opti
     if !rt.host.slots.video_frame.at[frame.ix].open { fail rt.type_error("Cannot encode closed input.") }
     let b = wire_begin(TO_CODER_DATA, coder_wire(mut rt, this))
     let (w, h) = (rt.host.slots.video_decoder.at[this.ix].w, rt.host.slots.video_decoder.at[this.ix].h)
-    let color = push_picture(mut b, rt.host.slots.video_frame.at[frame.ix], options.key_frame ?? false, w, h)
+    let quantizer: u8 = if options.vp9 is .Some(o) && o.quantizer is .Some(q) { vp9_step(q.to_u32() & 255) } else { NO_QUANTIZER }
+    let color = push_picture(mut b, rt.host.slots.video_frame.at[frame.ix], options.key_frame ?? false, quantizer, w, h)
     // The C side may not have come to this setup yet.
     let ahead = rt.host.slots.video_decoder.at[this.ix].coming.len()
     if ahead > 0 { rt.host.slots.video_decoder.at[this.ix].coming[ahead - 1].color = .Some(color) } else { rt.host.slots.video_decoder.at[this.ix].now.color = .Some(color) }
     rt.host.slots.video_decoder.at[this.ix].queue += 1
     coder_send(mut rt, this, move b)
 }
+priv const NO_QUANTIZER: u8 = 255
+/// Of the 64 steps libvpx takes, the first that is as coarse as VP9's own 0 to 255.
+priv fn vp9_step(q: u32) -> u8 { if q > 249 { 63 } else if q > 244 { 62 } else { ((q + 3) / 4).to_u8() } }
 /// The picture as the encoder takes it, and what its numbers mean.
-priv fn push_picture(mut b: std.bytes.Bytes, f: VideoFrame, key: bool, w: u32, h: u32) -> FrameColor {
+priv fn push_picture(mut b: std.bytes.Bytes, f: VideoFrame, key: bool, quantizer: u8, w: u32, h: u32) -> FrameColor {
     b.push_u64_le(f.ts.to_u64())
     b.push_u64_le(if f.lasts is .Some(d) { d + 1 } else { 0 })
     b.push_byte(if key { 1 } else { 0 })
     // Pictures that are as the encoder wants them already keep their numbers.
     let plain = f.format is .I420 && f.turn == 0 && !f.flip && f.w == w && f.h == h && f.seen.w == w && f.seen.h == h
     b.push_byte(if plain { 1 } else { 0 })
+    let color = if plain { f.color } else { FrameColor { primaries: .Some(.Bt709), transfer: .Some(.Iec6196621), matrix: .Some(.Bt709), full: .Some(true) } }
+    b.push_byte(quantizer)
     if plain { b.push_bytes(f.data) } else { b.push_bytes(scaled_rgba(f, w, h)) }
-    if plain { f.color } else { FrameColor { primaries: .Some(.Bt709), transfer: .Some(.Iec6196621), matrix: .Some(.Bt709), full: .Some(true) } }
+    color
 }
 priv fn scaled_rgba(f: VideoFrame, w: u32, h: u32) -> Vec<u8> {
     let bm = frame_bitmap(f)
@@ -100,6 +127,7 @@ priv fn coder_chunk(mut rt: js.Runtime, c: Handle, mut w: WireIn) {
     let ts = w.u64().to_i64()
     let long = w.u64()
     let key = w.u8() != 0
+    let layer = w.u8()
     let first = w.u8() != 0
     let head = w.blob()
     let data = w.rest()
@@ -124,7 +152,7 @@ priv fn coder_chunk(mut rt: js.Runtime, c: Handle, mut w: WireIn) {
     if picture && rt.host.slots.video_decoder.at[c.ix].now.layers {
         let svc = rt.new_object()
         win_put(mut rt, meta, "svc", svc)
-        put_num(mut rt, svc, "temporalLayerId", 0.0)
+        put_num(mut rt, svc, "temporalLayerId", layer.to_f64())
     }
     let f = rt.host.slots.video_decoder.at[c.ix].output
     let _ = rt.call(f, js.UNDEFINED, [v, meta]) catch { js.Throw { v: e } => { report_script_error(mut rt, e, NO_SLOT); js.UNDEFINED } }
