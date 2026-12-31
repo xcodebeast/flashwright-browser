@@ -6,6 +6,9 @@ const page = (kind, name, o) => add(kind, name, `/${name}.html`, o);
 for (const n of ['text-latin', 'text-article', 'text-styles', 'text-colors', 'text-scripts', 'text-rtl', 'text-cjk', 'text-indic', 'text-emoji', 'webfonts']) page('text', n, { full: true });
 for (const n of ['borders', 'rounded', 'shadows', 'gradients', 'images', 'svg', 'transforms', 'effects', 'canvas', 'chart']) page('shapes', n, { full: true });
 for (const n of ['forms', 'forms-styled', 'table', 'layout', 'scroll']) page('native', n, { full: true });
+// The controls of loaded players show the time, so they need their files.
+const loaded = p => p.waitForFunction(() => [...document.querySelectorAll('audio[src], video[src]')].every(m => m.readyState === 4 && m.networkState === 1));
+for (const [s, o] of [['', {}], ['-dark', { dark: true }]]) page('native', 'players', { name: 'players' + s, full: true, wait: 3000, do: loaded, ...o });
 for (const [n, dsf] of [['text-article', 1.5], ['text-article', 2], ['text-latin', 1.5], ['text-latin', 2], ['text-latin', 3], ['text-styles', 2], ['webfonts', 2], ['borders', 1.5], ['borders', 2], ['rounded', 2], ['shadows', 2], ['gradients', 2], ['images', 2], ['svg', 3], ['forms', 2], ['forms-styled', 1.5], ['forms-styled', 3], ['table', 1.5], ['layout', 2], ['layout', 1.5]])
   add('scale', `${n}@${dsf}`, `/${n}.html`, { dsf, device: true });
 for (const n of ['text-article', 'forms-styled', 'layout', 'table']) add('scale', `${n}@2css`, `/${n}.html`, { dsf: 2 });
