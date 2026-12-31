@@ -8,7 +8,7 @@ priv struct TextLayers {
     /// By item and by scrolled box, whether their text is grey. Empty when everything is in the page's own layer.
     items: Vec<bool> = []
     ports: Map<u32,bool> = Map.new()
-    /// By box, for those painted after the caret in another layer than their item.
+    /// By box, for those painted after the caret, a video or a canvas in another layer than their item.
     late: Map<u32,bool> = Map.new()
 }
 
@@ -37,6 +37,7 @@ priv struct LayerPlan {
     dots: f32
     rolls: bool
     caret: Option<Blinking>
+    moving: Map<u32,base.Rect>
     late: Vec<u32> = []
     last: Stretch = Stretch {}
 }
@@ -45,7 +46,8 @@ priv struct LayerPlan {
 priv fn plan_text_layers(mut db: fonts.FontDb, v: View, dense: bool, bare: bool, focus: Option<Caret>) -> TextLayers {
     let caret: Option<Blinking> = if focus is .Some(c) { blinking(mut db,v,c) } else { .None }
     let rolls = v.tree.page.h > v.tree.viewport.h + 0.5 || v.tree.page.w > v.tree.viewport.w + 0.5
-    let any = bare || caret.is_some()
+    let moving = moving_pictures(v)
+    let any = bare || caret.is_some() || !moving.is_empty()
     for i in 1..v.scene.items.len() { if any { break }; any = moves_alone(v,i.to_u32(),rolls) }
     let ports = false
     for b in v.scene.order { if any && ports { break }; if port_of(v,b,dense) { ports = true; any = true } }
@@ -53,7 +55,7 @@ priv fn plan_text_layers(mut db: fonts.FontDb, v: View, dense: bool, bare: bool,
     let everything = rect(0.0-FAR,0.0-FAR,2.0*FAR,2.0*FAR)
     let plan = LayerPlan {
         layers: [PageLayer { area: everything, solid: if bare { EMPTY } else { everything }, group: 0 }]
-        boxes: [[] for _ in 0..v.scene.items.len()], of: Vec.filled(v.tree.boxes.len(),0), dense, dots: v.dots, rolls, caret
+        boxes: [[] for _ in 0..v.scene.items.len()], of: Vec.filled(v.tree.boxes.len(),0), dense, dots: v.dots, rolls, caret, moving
     }
     for b in v.scene.order { if v.scene.layer[b] != NONE { plan.boxes[v.scene.layer[b]].push(b) } }
     plan_item(mut plan,mut db,v,0,0,0)
@@ -101,7 +103,8 @@ priv fn plan_item(mut plan: LayerPlan, mut db: fonts.FontDb, v: View, ix: u32, u
         plan.of[b] = at.to_u32()
     }
     // On dense screens nothing is kept apart for its text.
-    let whole = plan.dense || plan.caret is .Some(c) && v.scene.layer[c.box] == ix
+    let own = plan.caret is .Some(c) && v.scene.layer[c.box] == ix || plan.moving.keys_view().any({ m => v.scene.layer[m] == ix })
+    let whole = plan.dense || own
     for i in 0..count {
         let k = plan.boxes[ix][i]
         let up = v.tree.boxes[k].parent
@@ -115,7 +118,7 @@ priv fn plan_item(mut plan: LayerPlan, mut db: fonts.FontDb, v: View, ix: u32, u
         if (below == 0 || k != b) && (whole || into != at) { note_solid(mut plan.layers[into],v,k) }
     }
     if whole {
-        plan_after_caret(mut plan,v,ix,at)
+        if own { plan_after_own(mut plan,v,ix,at) }
         for i in 0..count { note_text(mut plan,mut db,v,plan.boxes[ix][i]) }
     } else { plan_chunks(mut plan,mut db,v,ix,at) }
     for i in below..kids.len() {

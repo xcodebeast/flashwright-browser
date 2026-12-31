@@ -1,6 +1,7 @@
-/// Flashwright: what the focus does to the letters of a page. In Chromium the caret blinks in a layer of its own. What is
-/// painted after it and reaches over it goes to another layer above, as the ring around a field always does, and what
-/// follows nearby goes there too. That layer has no background it could know to be opaque, so its text is grey.
+/// Flashwright: what the focus, a video and a canvas do to the letters of a page. In Chromium the caret blinks in a layer of
+/// its own, and moving pictures have one too. What is painted after it and reaches over it goes to another layer above, as the
+/// ring around a field always does, and what follows nearby goes there too. That layer has no background it could know to be
+/// opaque, so its text is grey.
 namespace paint
 
 /// The field or the edited element with the caret, and where that is.
@@ -31,46 +32,86 @@ priv fn blinking(mut db: fonts.FontDb, v: View, c: Caret) -> Option<Blinking> {
     .Some(Blinking { box: b, at })
 }
 
-/// Gives what item `ix` paints after the caret, in layer `under`, the layers it gets because of it.
-priv fn plan_after_caret(mut plan: LayerPlan, v: View, ix: u32, under: u64) {
-    let .Some(caret) = plan.caret else { return }
-    let f = caret.box
-    if v.scene.layer[f] != ix { return }
-    plan.layers.push(PageLayer { area: caret.at, pinned: plan.layers[under].pinned, group: plan.layers.len() })
-    let ring = EMPTY
-    if has_outline(style(v,f)) && visible(text_style(v,f)) {
-        ring = grow(border_box(v,f),max2(style(v,f).outline.width + style(v,f).outline_offset,0.0))
+/// The videos and canvases that show something, by box, and where.
+priv fn moving_pictures(v: View) -> Map<u32,base.Rect> {
+    let out: Map<u32,base.Rect> = Map.new()
+    for n in v.images.by_node.keys_view() {
+        if n.to_u64() >= v.tree.of_node.len() || !v.doc.is_element(base.NodeId { ix: n },base.atom.VIDEO) && !v.doc.is_element(base.NodeId { ix: n },base.atom.CANVAS) { continue }
+        let b = v.tree.of_node[n]
+        // A poster is painted with the page.
+        let .Some(i) = v.images.by_node.lookup(n) else { continue }
+        if i >= v.images.items.len() || !(v.images.items[i] is .Pixels(_)) { continue }
+        if b == 0 || b >= v.tree.boxes.len() || v.tree.boxes[b].style == NONE || v.scene.layer[b] == NONE || !visible(text_style(v,b)) { continue }
+        out.insert(b,snap(content_box(v,b),v.scale))
     }
-    // The outline of a block comes last, that of a box in a line with it.
-    let at_once = v.scene.items[ix].box == f || !(painted_after(v,f,NONE) is .Letters)
-    let reach = if at_once { ring } else { EMPTY }
+    out
+}
+
+/// Gives what item `ix` paints after the caret or a moving picture, in layer `under`, the layers it gets because of it.
+priv fn plan_after_own(mut plan: LayerPlan, v: View, ix: u32, under: u64) {
     let letters = letter_boxes(v,ix)
     let chunk: Vec<u32> = []
     let fields: Vec<u32> = []
-    let seen = false
+    let reach = EMPTY
+    // The outline of a block comes last, that of a box in a line with it.
+    let last = EMPTY
+    // The one before, the layer that has it, and what clips the boxes of the chunk.
+    let f = NONE
+    let below = under
+    let port = NONE
     for i in 0..plan.boxes[ix].len() {
         let k = plan.boxes[ix][i]
-        if k == f { seen = true; continue }
-        if !seen || v.tree.boxes[k].style == NONE || inside(v,k,f) { continue }
-        let how = painted_after(v,k,f)
-        if how is .No { continue }
-        if letters.lookup(k) is .Some(r) {
-            if visible(text_style(v,k)) { reach = join(reach,r); chunk.push(k) }
-            if v.tree.boxes[k].kind is .Text { continue }
+        if f != NONE && v.tree.boxes[k].style != NONE && !inside(v,k,f) {
+            // What a box clips or scrolls is painted apart from what's around it.
+            let clip = clipped_by(v,ix,k)
+            if clip != port || plan.of[k].to_u64() != below {
+                place_chunk(mut plan,v,below,mut reach,mut chunk)
+                port = clip
+                below = plan.of[k].to_u64()
+            }
+            let how = painted_after(v,k,f)
+            if !(how is .No) {
+                if letters.lookup(k) is .Some(r) && visible(text_style(v,k)) { reach = join(reach,r); chunk.push(k) }
+                if !(v.tree.boxes[k].kind is .Text | .Inline | .Break) {
+                    if how is .All && visible(text_style(v,k)) { reach = join(reach,own_ink(style(v,k),border_box(v,k))); chunk.push(k) }
+                    if types_text(v,k) { fields.push(k); place_chunk(mut plan,v,below,mut reach,mut chunk) }
+                }
+            }
         }
-        if v.tree.boxes[k].kind is .Text | .Inline | .Break { continue }
-        if how is .All && visible(text_style(v,k)) { reach = join(reach,own_ink(style(v,k),border_box(v,k))); chunk.push(k) }
-        // What a box clips is painted apart from what's around it.
-        let writes = types_text(v,k)
-        if writes { fields.push(k) }
-        if writes || clips(v,k) { place_chunk(mut plan,v,under,mut reach,mut chunk) }
+        let own = plan.moving.lookup(k)
+        let caret = plan.caret is .Some(c) && c.box == k
+        if own.is_none() && !caret { continue }
+        place_chunk(mut plan,v,below,mut reach,mut chunk)
+        f = k
+        below = plan.of[k].to_u64()
+        port = clipped_by(v,ix,k)
+        let area = own ?? EMPTY
+        if plan.caret is .Some(c) && caret {
+            area = c.at
+            if has_outline(style(v,k)) && visible(text_style(v,k)) {
+                let ring = grow(border_box(v,k),max2(style(v,k).outline.width + style(v,k).outline_offset,0.0))
+                if v.scene.items[ix].box == k || !(painted_after(v,k,NONE) is .Letters) { reach = ring } else { last = ring }
+            }
+        }
+        plan.layers.push(PageLayer { area, pinned: plan.layers[below].pinned, group: plan.layers.len() })
     }
-    if !at_once { reach = join(reach,ring) }
-    place_chunk(mut plan,v,under,mut reach,mut chunk)
+    if f == NONE { return }
+    reach = join(reach,last)
+    place_chunk(mut plan,v,below,mut reach,mut chunk)
     for k in fields {
         let into = plan.of[k].to_u64()
         if into > under && !within(content_box(v,k),grow(plan.layers[into].solid,0.01)) { plan.layers[into].grey = true }
     }
+}
+
+/// The nearest box around `k` in its item that clips it.
+priv fn clipped_by(v: View, ix: u32, k: u32) -> u32 {
+    let at = v.tree.boxes[k].parent
+    while at != NONE && v.scene.layer[at] == ix {
+        if clips(v,at) { return at }
+        at = v.tree.boxes[at].parent
+    }
+    NONE
 }
 
 priv fn place_chunk(mut plan: LayerPlan, v: View, under: u64, mut reach: base.Rect, mut chunk: Vec<u32>) {
