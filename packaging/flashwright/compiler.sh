@@ -2,7 +2,10 @@
 # compiler.sh [CACHE_DIR]: puts our build of the Blood compiler in ~/.blood. It is the pinned release with compiler.patch.
 #
 # The released compiler refuses every closure over a value behind which it counts more than 4,096 types, and a page's state has
-# reached that: https://github.com/anomalyco/blood/issues/12246. Remove this once the pinned release has it fixed.
+# reached that: https://github.com/anomalyco/blood/issues/12246. Remove that part once the pinned release has it fixed.
+#
+# It also keeps function pointers on the thread they are on. They are addresses of code, and a script's heap is full of them,
+# so with the patch they may go to another thread, as a worker's heap does (pkg/engine/web/worker_desk.blood). Closures may not.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 version=$(sed -n 's/.*toolchain: "\([0-9.]*\)".*/\1/p' "$root/workspace.blood")

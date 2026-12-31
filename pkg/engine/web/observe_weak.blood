@@ -1,0 +1,86 @@
+/// Flashwright: how long observers live. One lives while a script can reach it, while anything it watches does, or
+/// while it has something to tell. It doesn't keep what it watches: with nothing else holding them, both go.
+namespace web
+
+/// The object of an observer in `Host.cssom.watchers`.
+priv fn watcher_object(h: Host, w: Watcher) -> u32 {
+    if w.kind is .Resize { h.slots.resize_observer.obj[w.handle.ix] } else { h.slots.intersection_observer.obj[w.handle.ix] }
+}
+
+priv fn Alive.holds(mut a: Alive, d: dom.Document, n: base.NodeId) -> bool {
+    if n.ix >= d.nodes.len() { return false }
+    let root = a.root(d, n)
+    a.roots.contains(root)
+}
+
+/// Mark the observers that live because of what lives by now. True when that reached something new.
+priv fn keep_observers(mut rt: js.Runtime, mut alive: Alive) -> bool {
+    let found: Vec<u32> = []
+    for w in rt.host.cssom.watchers {
+        if w.doc != rt.host.at { continue }
+        let o = watcher_object(rt.host, w)
+        if o == NO_OBJ || rt.reached(o) { continue }
+        let keeps = false
+        if w.kind is .Resize {
+            for t in rt.host.slots.resize_observer.at[w.handle.ix].targets { if alive.holds(rt.host.doc, t.node) { keeps = true; break } }
+        } else {
+            let x: view IntersectionObserver = rt.host.slots.intersection_observer.at[w.handle.ix]
+            keeps = !x.queue.is_empty()
+            for t in x.targets { if keeps { break }; keeps = alive.holds(rt.host.doc, t.node) }
+        }
+        if keeps { found.push(o) }
+    }
+    for w in rt.host.dom.watched {
+        let o = rt.host.slots.mutation_observer.obj[w.observer.ix]
+        if o != NO_OBJ && !rt.reached(o) && alive.holds(rt.host.doc, w.on) { found.push(o) }
+    }
+    for q in rt.host.dom.notify {
+        let o = rt.host.slots.mutation_observer.obj[q.ix]
+        if o != NO_OBJ && !rt.reached(o) { found.push(o) }
+    }
+    for o in found { rt.mark_cell(o) }
+    !found.is_empty()
+}
+
+/// Whether a script can still get to a node that was given to an observer: it had a wrapper then.
+priv fn wrapped(rt: js.Runtime, n: base.NodeId) -> bool {
+    if n == dom.PAGE || n == rt.host.doc.root { return true }
+    for w in 0..rt.host.bindings.parked.len() + 1 {
+        if n.ix < table(rt, w).len() && table(rt, w)[n.ix] != NO_OBJ { return true }
+    }
+    false
+}
+
+/// A watch on a removed subtree lasts until the microtask, whether or not a script has seen its node.
+priv fn still_watches(rt: js.Runtime, w: Watch) -> bool {
+    let o = rt.host.slots.mutation_observer.obj[w.observer.ix]
+    o != NO_OBJ && rt.reached(o) && (w.source.is_some() || wrapped(rt, w.on))
+}
+
+/// Forget the observers and targets that go with this collection. After `drop_wrappers` has done its own part.
+priv fn forget_observed(mut rt: js.Runtime) {
+    let i: u64 = 0
+    while i < rt.host.cssom.watchers.len() {
+        let w = rt.host.cssom.watchers[i]
+        if w.doc != rt.host.at { i += 1; continue }
+        let o = watcher_object(rt.host, w)
+        let keep = o != NO_OBJ && rt.reached(o)
+        if keep && w.kind is .Resize {
+            let all = std.mem.take(mut rt.host.slots.resize_observer.at[w.handle.ix].targets)
+            all.retain { t => wrapped(rt, t.node) }
+            keep = !all.is_empty()
+            rt.host.slots.resize_observer.at[w.handle.ix].targets = move all
+        } else if keep {
+            let all = std.mem.take(mut rt.host.slots.intersection_observer.at[w.handle.ix].targets)
+            all.retain { t => wrapped(rt, t.node) }
+            keep = !all.is_empty() || !rt.host.slots.intersection_observer.at[w.handle.ix].queue.is_empty()
+            rt.host.slots.intersection_observer.at[w.handle.ix].targets = move all
+        }
+        if keep { i += 1 } else { let _ = try rt.host.cssom.watchers.remove(i) }
+    }
+    if rt.host.dom.watched.is_empty() { return }
+    let all = std.mem.take(mut rt.host.dom.watched)
+    all.retain { w => still_watches(rt, w) }
+    if all.is_empty() { rt.host.view.scripts.watch_parser = false }
+    rt.host.dom.watched = move all
+}

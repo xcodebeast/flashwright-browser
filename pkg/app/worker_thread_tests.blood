@@ -1,0 +1,95 @@
+namespace app
+
+/// A page whose workers have threads. `body` gets it with one worker that runs `source`, as `w`.
+priv fn with_worker(source: str, body: (mut web.Page) -> bool) -> bool needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    let waker = match move (try poller.waker(std.sys.Token { raw: 1 })) {
+        .Ok(w) => move w
+        .Err(e) => { let _ = try std.sys.Poll.close(mut poller); fail e }
+    }
+    let io = match move (try net.Handle.offline()) {
+        .Ok(h) => move h
+        .Err(e) => { waker.release(); let _ = try std.sys.Poll.close(mut poller); fail e }
+    }
+    let out: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let seats: std.sync.Channel<web.Seat> = std.sync.Channel.unbounded()
+    let p = web.Page.open(move io, web.PageOptions { scripts: true, visuals: false })
+    p.offices.push_linear(web.ThreadOffice.new(seats.sink(), out.sink(), net.Bell.new(move waker)))
+    let ok = false
+    scope {
+        let threads = fork { start_workers(out, seats) }
+        let _ = p.set_content("<p>x", "https://page.test/")
+        let made = says(mut p, "var said=[], w=new Worker(URL.createObjectURL(new Blob([`$source`]))); w.onmessage=e=>said.push(e.data); 1")
+        ok = made == "1" && body(mut p)
+        p.close()
+        std.tasks.Task.join_ok(move threads)
+    }
+    std.sync.Channel.close_drain(move seats, { move s => s.close() })
+    out.release()
+    let _ = try std.sys.Poll.close(mut poller)
+    ok
+}
+
+priv fn start_workers(out: std.sync.Channel<Vec<u8>>, seats: std.sync.Channel<web.Seat>) needs { std.tasks.Tasks } {
+    scope {
+        let threads = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while (try out.recv()) is .Ok(_) { threads.push_linear(fork { web.run_worker_thread(seats) }) }
+        threads.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+}
+
+priv fn comes_true(mut p: web.Page, condition: str) -> bool { (try p.wait(.Function(condition.clone()), 20_000)) is .Ok(_) }
+
+priv fn says(mut p: web.Page, source: str) -> str { p.evaluate(source) ?? "failed" }
+
+test "a worker that never returns leaves the page free, and ends with terminate() and with the page" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert with_worker("postMessage('on'); for(;;);", { mut p =>
+            let free = comes_true(mut p, "said.length==1") && says(mut p, "var ticks=0; setInterval(()=>ticks++,1); 6*7") == "42" && comes_true(mut p, "ticks>5")
+            free && says(mut p, "w.terminate(); w=new Worker(URL.createObjectURL(new Blob(['postMessage(2); for(;;) performance.now();']))); w.onmessage=e=>said.push(e.data); 1") == "1" &&
+                // This one asks the page for something all the time.
+                comes_true(mut p, "said.length==2") && says(mut p, "ticks=0; 1") == "1" && comes_true(mut p, "ticks>5")
+        })?
+    }
+}
+
+test "a worker that computes gets its messages afterwards, in order, and keeps its state" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let source = "let n=0; onmessage=e=>{ const end=performance.now()+30; let x=0; while(performance.now()<end) x++; n+=e.data; postMessage(n+':'+(x>0)+':'+new URL('b','https://a.test/').href) }"
+        assert with_worker(source, { mut p =>
+            says(mut p, "w.postMessage(1); w.postMessage(2); w.postMessage(3); 1") == "1" && comes_true(mut p, "said.length==3") &&
+                says(mut p, "said.join(' ')") == "\"1:true:https://a.test/b 3:true:https://a.test/b 6:true:https://a.test/b\""
+        })?
+    }
+}
+
+test "natives of the page called from a computing worker's callbacks see the page again" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // sort() is a native of the language: its callback runs long enough to give the page's state back in between.
+        let source = "const spin=()=>{ const end=Date.now()+4; while(Date.now()<end); }; const list=[3,1,2].sort((a,b)=>{ spin(); return new Blob(['x'.repeat(a)]).size-b }); postMessage(list.join(''))"
+        assert with_worker(source, { mut p => comes_true(mut p, "said.length==1") && says(mut p, "said[0]") == "\"123\"" })?
+    }
+}
+
+test "what a worker says after close() still arrives" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert with_worker("postMessage('a'); close(); postMessage('b')", { mut p => comes_true(mut p, "said.join('')=='ab'") })?
+    }
+}
+
+test "a whole response that a client gives a worker's synchronous request at once arrives in order" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let source = "const x=new XMLHttpRequest; x.open('GET','https://page.test/a',false); x.send(); postMessage(x.status+x.responseText)"
+        assert with_worker(source, { mut p =>
+            // The page has the request once the script waits for it.
+            for _ in 0..2000 {
+                if p.host.active != 0 { break }
+                let _ = p.pump(std.perf.now_ns() + 10_000_000)
+            }
+            let id = net.ReqId { raw: p.host.io.next_id }
+            p.host.backlog.push(.Head { id, head: net.Head { status: 200, status_text: "OK", url: "https://page.test/a", redirected: false, headers: [], protocol: "h2" } })
+            p.host.backlog.push(.Done { id, bytes: std.bytes.of_str("whole") })
+            comes_true(mut p, "said.length==1") && says(mut p, "said[0]") == "\"200whole\""
+        })?
+    }
+}
