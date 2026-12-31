@@ -39,6 +39,15 @@ priv fn cut_size(st:css.Styles,c:Cut,span:f32,unit:f32,auto:f32) -> f32 {
     clamp3(st.resolve(c.len,span)+unit*c.factor,0.0,FAR)
 }
 
+/// How far `border-image-outset` takes the border of a box.
+priv fn image_ink(st:css.Styles,id:u32,s:css.ComputedStyle,r:base.Rect) -> base.Rect {
+    if !has_border(s) || !(resolved(st,id,css.prop.BORDER_IMAGE_SOURCE) is .Some(.Url(_)) | .Some(.Fn { .. })) { return r }
+    let outset = cuts(st,id,css.prop.BORDER_IMAGE_OUTSET,Cut {})
+    let most:f32 = 0.0
+    for i in 0u64..4 { most = max2(most,cut_size(st,outset.items[i],0.0,s.border[i].width,0.0)) }
+    if most > 0.0 { grow(r,most+1.0) } else { r }
+}
+
 @derive(Copy)
 priv struct Strip { start:f32 = 0.0, size:f32, step:f32 = 0.0, count:u32 = 1 }
 
@@ -67,11 +76,24 @@ priv fn border_piece(mut p:Painter,mut db:fonts.FontDb,v:View,img:css.Image,pic:
     if dst.is_empty() || part.is_empty() || !sees(p,dst) || x.count*y.count > 4096 { return }
     save(mut p)
     clip_rect(mut p,dst)
+    // Flashwright: what's drawn and not decoded becomes one tile with the gap after it, in whole device pixels, that repeats.
+    if (x.step > 0.0 || y.step > 0.0) && (pic == NONE || v.images.items[pic] is .Vector(_)) {
+        let gap_x = max2(x.step-x.size,0.0)
+        let gap_y = max2(y.step-y.size,0.0)
+        // Chromium adds a gap measured on the page to a gradient's tile measured in the picture, so it's scaled too.
+        if pic == NONE { gap_x *= x.size/(part.w*whole.w); gap_y *= y.size/(part.h*whole.h) }
+        let t = Tiling {
+            tile: rect(dst.x+x.start,dst.y+y.start,x.size,y.size), own: whole
+            step_x: x.size+gap_x, step_y: y.size+gap_y
+            repeat_x: x.step > 0.0, repeat_y: y.step > 0.0, dest: dst, pattern: true, part
+        }
+        if tile_block(mut p,mut db,v,img,pic,t,t.tile) { restore(mut p); return }
+    }
     for j in 0..y.count {
         for i in 0..x.count {
             let r = rect(dst.x+x.start+i.to_f32()*x.step,dst.y+y.start+j.to_f32()*y.step,x.size,y.size)
             if !sees(p,r) { continue }
-            if pic != NONE { paint_picture(mut p,mut db,v.images,pic,r,part,.Smooth,1.0) }
+            if pic != NONE { paint_picture(mut p,mut db,v.images,pic,r,part,.Picture,1.0) }
             else {
                 // A gradient has no intrinsic dimensions. Its coordinate
                 // system covers the unsliced image, not just this patch:
@@ -81,7 +103,7 @@ priv fn border_piece(mut p:Painter,mut db:fonts.FontDb,v:View,img:css.Image,pic:
                 save(mut p)
                 clip_rect(mut p,r)
                 concat(mut p,translate(r.x-kx*part.x*whole.w,r.y-ky*part.y*whole.h).mul(scaling(kx,ky)))
-                paint_tile(mut p,mut db,v,img,NONE,rect(0.0,0.0,whole.w,whole.h))
+                paint_tile(mut p,mut db,v,img,NONE,rect(0.0,0.0,whole.w,whole.h),base.Size { w: whole.w,h: whole.h })
                 restore(mut p)
             }
         }

@@ -40,7 +40,7 @@ priv fn editor_rows(text: str, run: fonts.Run, width: f32) -> Vec<u64> {
 
 priv fn editor_line_height(db: fonts.FontDb, ts: css.TextStyle, m: fonts.Metrics) -> f32 {
     max2(1.0, match ts.line_height {
-        .Normal => fonts.whole(m.ascent) + fonts.whole(m.descent) + fonts.whole(m.line_gap), .Px(v) => v, .Number(v) => v*ts.size
+        .Normal => fonts.whole(m.ascent) + fonts.whole(m.descent) + fonts.whole(m.line_gap), .Px(v) => v, .Number(v) => v*(ts.size*64.0).round()/64.0
     })
 }
 
@@ -210,24 +210,29 @@ priv fn end_segment(mut run: fonts.Run, from: u64, last: u64) {
     run.width += more
 }
 
-/// Elide the middle, keeping the suffix visible. Try lengths by binary
-/// search, and only cut at grapheme boundaries.
+/// Flashwright: a file input's label cut in the middle where it's too long, as Chromium's `LineTruncator` does: half of what
+/// the ellipsis leaves for the start, at least one letter, and the rest for the end. Cuts are only between shaped clusters.
 priv fn file_label(mut db: fonts.FontDb, ts: css.TextStyle, label: str, width: f32) -> str {
-    if width <= 0.0 { return "" }
-    if shape_line(mut db,ts,label).width <= width { return base.own(label) }
-    let cuts = fonts.grapheme_breaks(label)
-    let lo: u64 = 0
-    let hi = cuts.len()-1
-    let best = "…"
-    while lo+1 < hi {
-        let n = (lo+hi)/2
-        let a = cuts[(n+1)/2]
-        let b = cuts[cuts.len()-1-n/2]
-        let text = "${label[..a]}…${label[b..]}"
-        if shape_line(mut db,ts,text).width <= width {
-            best = move text
-            lo = n
-        } else { hi = n }
+    let run = shape_line(mut db,ts,label)
+    let room = width-up64(shape_line(mut db,ts,"…").width)
+    if up64(run.width) <= width || room <= 0.0 { return base.own(label) }
+    let half = half_64ths(room)
+    let head: u64 = 0
+    let used: f32 = 0.0
+    let at: f32 = 0.0
+    for g in run.glyphs {
+        let cut = g.cluster.to_u64()
+        if cut > head && (at <= half || head == 0) { head = cut; used = at }
+        at += g.advance
     }
-    move best
+    let from = run.width-(half+half-up64(used))
+    let tail = label.len()
+    at = run.width
+    for k in 0..run.glyphs.len() {
+        let g = run.glyphs[run.glyphs.len()-1-k]
+        at -= g.advance
+        if at < from { break }
+        tail = g.cluster.to_u64()
+    }
+    "${label[..head]}…${label[std.num.max(head,tail)..]}"
 }

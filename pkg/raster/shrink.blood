@@ -1,0 +1,74 @@
+/// Flashwright: how Chromium shrinks the pictures of a page. Its image cache keeps a copy a half, a quarter, … as
+/// large, and the page is drawn from the smallest one that isn't smaller than needed (cc/tiles/mipmap_util.cc and
+/// software_image_decode_cache_utils.cc). A canvas has Skia's own rule: `mip_level`.
+namespace raster
+
+/// The size of the copy `level` halvings down. It rounds up, as JPEG decoders do.
+priv fn copy_side(n: u32, level: u32) -> u32 { std.num.max(1, ((n.to_u64() + (1u64 << level) - 1) >> level).to_u32()) }
+
+/// The copy of a picture of `w` by `h` pixels to draw it from at `want_w` by `want_h`.
+pub fn picture_copy(w: u32, h: u32, want_w: f32, want_h: f32) -> (u32, u32) {
+    let tw = std.num.max(1, (want_w + 0.5).floor().to_u32())
+    let th = std.num.max(1, (want_h + 0.5).floor().to_u32())
+    let at = (w, h)
+    for level in 1u32..32 {
+        let next = (copy_side(w, level), copy_side(h, level))
+        if next.0 < tw || next.1 < th || next == at { break }
+        at = next
+    }
+    at
+}
+
+/// The copy itself: Skia's mipmap nearest in size, then stretched by the pixel that the rounding makes.
+pub fn Bitmap.shrunk(b: Bitmap, w: u32, h: u32) -> Bitmap {
+    if !b.is_sane() || w == 0 || h == 0 || (w == b.w && h == b.h) { return b.clone() }
+    let shrink = (b.w.to_f32() / w.to_f32()) * (b.h.to_f32() / h.to_f32())
+    let level = (max32(0.5 * shrink.log2() - 0.5, 0.0) + 0.5).floor().to_u32()
+    if level == 0 { return resized(b, w, h) }
+    let small = halve(b)
+    for _ in 1..level { small = halve(small) }
+    if small.w == w && small.h == h { small } else { resized(small, w, h) }
+}
+
+/// Between which two pixels of `n` a pixel's centre falls, and how far, from -1 to 1 in 15 bits.
+@inline
+@overflow(wrap)
+priv fn between(at: u32, scale: f32, n: u32) -> (u64, u64, i32) {
+    let q = to_px((65536.0 * ((at.to_f32() + 0.5) * scale) + 0.5).floor()) - 32768
+    let s = q >> 16
+    let last = n.to_i32() - 1
+    (imin(imax(s, 0), last).to_u64(), imin(imax(s + 1, 0), last).to_u64(), (q & 0xFFFF) - 32768)
+}
+
+@inline
+@overflow(wrap)
+priv fn scaled(a: i32, b: i32) -> i32 { (a * b + 0x4000) >> 15 }
+
+/// Skia's `bilerp_clamp_8888`, with its rounding.
+@overflow(wrap)
+priv fn resized(b: Bitmap, w: u32, h: u32) -> Bitmap {
+    let out = Bitmap.new(w, h)
+    if out.w == 0 { return out }
+    let sx = b.w.to_f32() / w.to_f32()
+    let sy = b.h.to_f32() / h.to_f32()
+    let columns: Vec<(u64, u64, i32)> = []
+    for x in 0..w { columns.push(between(x, sx, b.w)) }
+    let stride = b.w.to_u64() * 4
+    let at: u64 = 0
+    for y in 0..h {
+        let (y0, y1, ty) = between(y, sy, b.h)
+        for c in columns {
+            for i in 0u64..4 {
+                let a = b.px[y0 * stride + c.0 * 4 + i].to_i32()
+                let d = b.px[y0 * stride + c.1 * 4 + i].to_i32()
+                let e = b.px[y1 * stride + c.0 * 4 + i].to_i32()
+                let f = b.px[y1 * stride + c.1 * 4 + i].to_i32()
+                let top = (scaled(c.2, (d - a) << 7) + ((d + a) << 7) + 1) >> 1
+                let bottom = (scaled(c.2, (f - e) << 7) + ((f + e) << 7) + 1) >> 1
+                out.px[at + i] = ((scaled(ty, bottom - top) + bottom + top + 0x80) >> 8).to_u8()
+            }
+            at += 4
+        }
+    }
+    out
+}

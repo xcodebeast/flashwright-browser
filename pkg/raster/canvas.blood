@@ -34,6 +34,9 @@ pub struct Canvas {
     priv scan: Scan
     priv line: Vec<u8>
     priv corners: Vec<CornerPatch> = []
+    priv small: Vec<SmallShadow> = []
+    /// Flashwright: the bottom layer is as large as the canvas, so pixels on it may be edited in place too.
+    priv grounded: bool = false
     priv up: Upright = Upright {}
 }
 
@@ -242,7 +245,7 @@ fn Canvas.window(mut c: Canvas, p: Path, m: base.Affine, rule: FillRule) -> bool
     if x1 <= x0 || y1 <= y0 { return false }
     c.scan.begin(x0, y0, (x1 - x0).to_u32(), (y1 - y0).to_u32())
     // Flashwright: outlines of strokes are many short lines already.
-    if c.scan.fine { c.scan.path(p, m, FLAT) } else { c.scan.snapped(p, m, rule) }
+    c.scan.snapped(p, m, rule)
 }
 
 /// The box around a path's points after `m`. `None` when empty or not finite.
@@ -345,7 +348,7 @@ pub fn Canvas.solid_float16(mut c: Canvas, p: Path, rule: FillRule, stroke: Opti
 fn Canvas.fill_ink(mut c: Canvas, p: Path, m: base.Affine, rule: FillRule, ink: Ink, img: Bitmap) {
     if ink.sh.kind is .Nothing { return }
     if path_box(p) is .Some(r) && upright(m, r) is .Some(b) {
-        c.box_ink(b, ink, img)
+        c.box_ink(if p.free { c.path_edges(b) } else { b }, ink, img)
         return
     }
     if !c.window(p, m, rule) || !c.afford(c.scan.w, c.scan.h, if ink.sh.kind is .Image { 100 } else { 1 }) { return }
@@ -361,6 +364,16 @@ fn Canvas.fill_ink(mut c: Canvas, p: Path, m: base.Affine, rule: FillRule, ink: 
         clip_runs(mut c.scan, c.clip, c.masks, y)
         paint_runs(mut c.bm, mut c.half, c.ox, c.oy, c.scan, y, ink, img, mut c.line)
     }
+}
+
+/// Flashwright: Skia (AAAFillPath) fills a small rectangle of a path like any other, unless a soft clip or fewer than three
+/// pixels are in the way. The rest start and end on a quarter of a row.
+fn Canvas.path_edges(c: Canvas, b: Box) -> Box {
+    let w = b.x1.ceil() - b.x0.floor()
+    let h = b.y1.ceil() - b.y0.floor()
+    let shown = min32(b.x1, c.clip.x1.to_f32()).ceil() - max32(b.x0, c.clip.x0.to_f32()).floor()
+    if w <= 32.0 && (w / 4.0).ceil() * 4.0 * h <= 1024.0 && shown >= 3.0 && c.clip.mask == NO_MASK && !c.clip.soft { return b }
+    Box { x0: b.x0, y0: quarter_row(b.y0), x1: b.x1, y1: quarter_row(b.y1) }
 }
 
 fn Canvas.need_line(mut c: Canvas, w: u32) {
@@ -491,13 +504,21 @@ fn Canvas.fill_texture(mut c: Canvas, p: Path, rule: FillRule, img: Bitmap, mut 
     if (a == 0 && blend is .SrcOver) || c.clip.is_empty() { return }
     let whole = c.m.mul(m)
     let whole_level = q is .Level
+    let copy = (0u32, 0u32)
+    if q is .Picture {
+        let w = src.w.ceil().to_u32()
+        let h = src.h.ceil().to_u32()
+        copy = picture_copy(w, h, src.w * std.f32.hypot(whole.a, whole.b), src.h * std.f32.hypot(whole.c, whole.d))
+        if copy.0 == w && copy.1 == h { copy = (0, 0) }
+    }
+    let q = if q is .Picture { Sampling.Linear } else { q }
     let lod = if q is .Smooth | .Cubic | .Level { mip_level(whole, src.w.ceil().to_u32(), src.h.ceil().to_u32()) } else { 0.0 }
     let q = if q is .Level { Sampling.Smooth } else { q }
     if whole_level { lod = (lod + 0.5).floor() }
     let level = lod.to_u32()
     let fraction = ((lod - level.to_f32()) * 256.0 + 0.5).to_u32()
     // Crop before building mip levels: no bleeding across a sprite sheet.
-    if lod > 0.0 && (src.x > 0.0 || src.y > 0.0 || src.w < img.w.to_f32() || src.h < img.h.to_f32()) {
+    if (lod > 0.0 || copy.0 > 0) && (src.x > 0.0 || src.y > 0.0 || src.w < img.w.to_f32() || src.h < img.h.to_f32()) {
         let x = src.x.floor().to_u32()
         let y = src.y.floor().to_u32()
         let w = std.num.min(img.w, src.right().ceil().to_u32()) - x
@@ -512,7 +533,16 @@ fn Canvas.fill_texture(mut c: Canvas, p: Path, rule: FillRule, img: Bitmap, mut 
         let shift = base.Affine { e: x.to_f32(), f: y.to_f32(), ..base.IDENTITY }
         let all = base.Rect { x: 0.0, y: 0.0, w: w.to_f32(), h: h.to_f32() }
         let own: Vec<Bitmap> = []
-        c.fill_texture(p, rule, cropped, mut own, m.mul(shift), all, step_x, step_y, clamp, q, alpha, blend)
+        c.fill_texture(p, rule, cropped, mut own, m.mul(shift), all, step_x, step_y, clamp, if copy.0 > 0 { Sampling.Picture } else { q }, alpha, blend)
+        return
+    }
+    if copy.0 > 0 {
+        let small = img.shrunk(copy.0, copy.1)
+        let kx = small.w.to_f32() / img.w.to_f32()
+        let ky = small.h.to_f32() / img.h.to_f32()
+        let all = base.Rect { x: 0.0, y: 0.0, w: small.w.to_f32(), h: small.h.to_f32() }
+        let own: Vec<Bitmap> = []
+        c.fill_texture(p, rule, small, mut own, m.mul(base.Affine { a: 1.0 / kx, b: 0.0, c: 0.0, d: 1.0 / ky, e: 0.0, f: 0.0 }), all, step_x * kx, step_y * ky, clamp, .Linear, alpha, blend)
         return
     }
     let levels = level.to_u64() + (if fraction == 0 { 0u64 } else { 1u64 })
@@ -636,6 +666,13 @@ pub fn Canvas.push_layer(mut c: Canvas, alpha: f32, blend: Blend, move filters: 
     c.drawn = Clip { x0: 0, y0: 0, x1: 0, y1: 0 }
 }
 
+/// Flashwright: a layer for all that follows. Letters on opaque parts of it keep their subpixels.
+pub fn Canvas.push_ground(mut c: Canvas) {
+    let first = c.layers.is_empty()
+    c.push_layer(1.0, .SrcOver, [])
+    c.grounded = first && c.ox == 0 && c.oy == 0 && c.bm.w == c.w && c.bm.h == c.h
+}
+
 /// Whether a layer leaves alone what's below the parts of it where nothing was drawn.
 priv fn leaves_rest(b: Blend) -> bool { !(b is .SrcIn | .SrcOut | .DstIn | .DstAtop | .Copy) }
 
@@ -653,6 +690,7 @@ pub fn Canvas.pop_layer(mut c: Canvas) { c.pop_tinted_layer(.None) }
 /// only when applying the operator across the destination clip.
 pub fn Canvas.pop_tinted_layer(mut c: Canvas, tint: Option<[f32;4]>) {
     let .Some(l) = c.layers.try_pop() else { return }
+    if c.layers.is_empty() { c.grounded = false }
     while c.states.len() > l.states { c.pop_state() }
     c.pop_state()
     let Layer { bm, half, ox, oy, drawn, alpha, blend, filters, .. } = move l

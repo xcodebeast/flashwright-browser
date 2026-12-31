@@ -19,7 +19,7 @@ priv struct TextWalk {
 }
 
 /// A shaped piece on its line. `x` counts from its chunk's start until the chunk is anchored.
-priv struct TextRun { run: fonts.Run, part: u32, from: u32, to: u32, x: f32, y: f32, first: u32, scale:f32 = 1.0, spacing:f32 = 0.0 }
+priv struct TextRun { run: fonts.Run, part: u32, from: u32, to: u32, x: f32, y: f32, first: u32, ascent: f32, scale:f32 = 1.0, spacing:f32 = 0.0 }
 
 priv struct TextChunk { first: u64, last: u64, part: u32, width: f32 }
 
@@ -114,6 +114,50 @@ priv fn baseline_drop(g: Svg, n: base.NodeId, m: fonts.Metrics) -> f32 {
     }
 }
 
+/// Flashwright: letters are chosen and spaced for the size they're seen at inside the picture, then scaled back, as in
+/// Blink's `ComputeNewScaledFontForStyle`. Transforms around the picture don't count.
+priv fn font_scale(seen: base.Affine, a: Pen) -> f32 {
+    let .Some(host) = a.host else { return 1.0 }
+    let .Some(back) = invert(host) else { return 1.0 }
+    let m = back.mul(seen)
+    let k = std.f32.sqrt((m.a*m.a+m.b*m.b+m.c*m.c+m.d*m.d)/2.0)
+    if !(k > 0.0 && k.is_finite()) || abs1(k-1.0) < 1.0e-5 { 1.0 } else { k }
+}
+
+/// Cut to 64ths towards 0. Scaling back and forth leaves noise, which isn't cut.
+priv fn cut_scaled(v: f32) -> f32 {
+    let near = std.f32.round(v*64.0)
+    (if abs1(v*64.0-near) < 0.01 { near } else { std.f32.trunc(v*64.0) })/64.0
+}
+
+/// Flashwright: Blink keeps where a stretch of letters starts, and the top of its line, in 64ths of a pixel, cut towards 0.
+priv fn cut_starts(mut runs: Vec<TextRun>, w: TextWalk, zoom: f32) {
+    let i: u64 = 0
+    while i < runs.len() {
+        let r: view TextRun = runs[i]
+        let first = r.first
+        let curved = w.parts[r.part].path.is_some()
+        let x = cut_scaled(r.x*zoom)/zoom-r.x
+        let top = r.y*zoom-r.ascent
+        let y = (cut_scaled(top)+r.ascent)/zoom-r.y
+        while i < runs.len() && runs[i].first == first {
+            if !curved { runs[i].x += x; runs[i].y += y }
+            i += 1
+        }
+    }
+}
+
+priv fn shrink_run(mut run: fonts.Run, k: f32) {
+    if k == 1.0 { return }
+    for g in mut run.glyphs {
+        g.advance /= k
+        g.dx /= k
+        g.dy /= k
+    }
+    run.size /= k
+    run.width /= k
+}
+
 priv fn svg_text(mut p: Painter,mut db: fonts.FontDb,g: Svg,n: base.NodeId,a: Pen,depth: u32,mut budget: u32) {
     if !(a.em > 0.0 && a.em < 20000.0) { return }
     let w = TextWalk {}
@@ -123,6 +167,7 @@ priv fn svg_text(mut p: Painter,mut db: fonts.FontDb,g: Svg,n: base.NodeId,a: Pe
         w.text = base.own(w.text[..w.text.len()-1])
     }
     if w.cells.is_empty() { return }
+    let zoom = font_scale(p.m,a)
     let runs: Vec<TextRun> = []
     let chunks: Vec<TextChunk> = []
     let drops: Vec<f32> = []
@@ -156,26 +201,37 @@ priv fn svg_text(mut p: Painter,mut db: fonts.FontDb,g: Svg,n: base.NodeId,a: Pe
         let to = if j < w.cells.len() { w.cells[j].at.to_u64() } else { w.text.len() }
         let family = prop(g.d,part.node,"font-family")
         let query = fonts.Query { families: [if family.is_empty() { "serif" } else { base.own(family) }] }
-        let opts = fonts.ShapeOptions { size: part.pen.em }
+        let size = layout.face_size(part.pen.em*zoom)
+        let opts = fonts.ShapeOptions { size }
         let owner = part.node
         if svg_text_field(g,owner,css.prop.FONT_FAMILY) is .Some(ts) { query.families = ts.families.clone() }
         if svg_text_field(g,owner,css.prop.FONT_WEIGHT) is .Some(ts) { query.weight = ts.weight }
         if svg_text_field(g,owner,css.prop.FONT_STYLE) is .Some(ts) { query.slant = ts.slant }
         if svg_text_field(g,owner,css.prop.FONT_STRETCH) is .Some(ts) { query.stretch = ts.stretch }
         if svg_text_field(g,owner,css.prop.DIRECTION) is .Some(ts) { opts.rtl = ts.direction is .Rtl }
-        if svg_text_field(g,owner,css.prop.LETTER_SPACING) is .Some(ts) { opts.letter_spacing = ts.letter_spacing }
-        if svg_text_field(g,owner,css.prop.WORD_SPACING) is .Some(ts) { opts.word_spacing = ts.word_spacing }
-        if text_of(g,owner) is .Some(ts) { opts.lang = ts.lang.clone() }
+        if svg_text_field(g,owner,css.prop.LETTER_SPACING) is .Some(ts) { opts.letter_spacing = ts.letter_spacing*zoom }
+        if svg_text_field(g,owner,css.prop.WORD_SPACING) is .Some(ts) { opts.word_spacing = ts.word_spacing*zoom }
+        if text_of(g,owner) is .Some(ts) {
+            let asked = layout.shape_options(ts,opts.size,1.0,opts.rtl)
+            asked.letter_spacing = opts.letter_spacing
+            asked.word_spacing = opts.word_spacing
+            opts = move asked
+        }
         let face = db.select_language(query,32,opts.lang)
-        let drop = baseline_drop(g,part.node,db.metrics(face,part.pen.em))
+        let line = db.metrics(face,size)
+        let drop = baseline_drop(g,part.node,line)/zoom
         let piece = base.own(w.text[from..to])
+        let left = x
         for span in db.label_spans(query,opts.lang,piece,opts.rtl) {
             opts.rtl = span.rtl
             let run = db.shape(piece[span.start..span.end],span.face,opts)
+            shrink_run(mut run,zoom)
             let width = run.width
-            runs.push(TextRun { run: move run, part: c.part, from: (from+span.start).to_u32(), to: (from+span.end).to_u32(), x, y: y+drop, first: i.to_u32() })
+            runs.push(TextRun { run: move run, part: c.part, from: (from+span.start).to_u32(), to: (from+span.end).to_u32(), x, y: y+drop, first: i.to_u32(), ascent: fonts.whole(line.ascent) })
             x += width
         }
+        // Flashwright: a stretch of letters takes whole 64ths of a pixel, rounded up, as everywhere in Blink.
+        x = left+std.f32.ceil((x-left)*zoom*64.0-0.01)/64.0/zoom
         chunks[chunks.len()-1].last = runs.len()
         i = j
     }
@@ -214,6 +270,7 @@ priv fn svg_text(mut p: Painter,mut db: fonts.FontDb,g: Svg,n: base.NodeId,a: Pe
         }
         for k in c.first..c.last { runs[k].x -= shift }
     }
+    cut_starts(mut runs,w,zoom)
     let chosen: Option<(u64,u64)> = if g.external { .None } else { svg_selected(g.d,n,p.cache.selection) }
     // Gradients span the whole text's box.
     let bounds = rect(0.0,0.0,0.0,0.0)
@@ -277,8 +334,14 @@ priv fn paint_text_run(mut p: Painter, mut db: fonts.FontDb, g: Svg, top: base.N
     // Use the same outlines for shadow and ink. Keep labels in recorded
     // output so the text is still searchable.
     let stroked = (a.stroke.a > 0 || a.paint_stroke.is_some()) && a.width > 0.0
-    if a.paint_fill.is_none() && !stroked && (!shadowed || p.c.record) {
+    let plain = a.paint_fill.is_none() && (!shadowed || p.c.record)
+    if plain && !stroked {
         draw_label(mut p,mut db,r.run,w.text[r.from..r.to],r.x,r.y,with_alpha(a.fill,a.fill_alpha))
+    } else if plain && a.paint_stroke.is_none() && !p.c.record && !fixed_stroke(g,part.node) {
+        for step in svg_order(g,part.node) {
+            if step == 0 { draw_run(mut p,mut db,r.run,r.x,r.y,with_alpha(a.fill,a.fill_alpha)) }
+            if step == 1 { draw_run(mut p,mut db,r.run,r.x,r.y,with_alpha(a.stroke,a.stroke_alpha),.Some(svg_nib(g,part.node,a))) }
+        }
     } else {
         let q = raster.Path.new()
         run_path(mut db,r.run,r.x,r.y,mut q)
