@@ -29,7 +29,8 @@ async function shoot(browser, c) {
     const p = await context.newPage();
     p.setDefaultTimeout(10000);
     const [, app, path] = /^(?:(\w+):)?(\/.*)$/.exec(c.url);
-    await p.goto(bases[app ?? ''] + path);
+    const got = await p.goto(bases[app ?? ''] + path);
+    if (!got.ok()) throw new Error(`${got.status()} for ${c.url}: run build.mjs again`);
     await p.evaluate(() => document.fonts.ready.then(() => {}));
     if (c.do) await c.do(p);
     await p.waitForTimeout(c.wait ?? (c.kind === 'mui' ? 400 : 100)); // MUI measures its tabs again 166 ms after a font loads
