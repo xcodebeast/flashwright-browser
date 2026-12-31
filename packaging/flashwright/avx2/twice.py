@@ -17,6 +17,7 @@ NAME = r'@([\w$.]+|"[^"]+")'
 WIDE = re.compile(r'<(\d+) x (i\d+|half|float|double|ptr)>')
 BITS = {'half': 16, 'float': 32, 'double': 64, 'ptr': 64}
 CALL = re.compile(r'\bcall\b[^@"]*' + NAME + r'\(')
+SMALL = 150 # Lines of a function that the compiler may put in place of a call.
 OLD_CPU = '"target-cpu"="x86-64"'
 PROBE = '''
 @__fw_avx2 = linkonce_odr hidden global i8 0, comdat, align 1
@@ -128,6 +129,12 @@ def calls(body):
             yield None, wide(line)
 
 
+def aligned(body, types):
+    """A vector of 32 bytes that crosses two cache lines takes twice as long, and the stack is only aligned to 16 bytes."""
+    slot = re.compile(r'( = alloca (?:\[2 x <\d+ x \w+>\]|\[32 x i8\]|\[16 x i16\]|\[8 x (?:i32|float)\]|(%[\w.]+))), align (?:1|2|4|8|16)$')
+    return [slot.sub(lambda m: m[1] + ', align 32' if not m[2] or m[2] in types else m[0], l) for l in body]
+
+
 def shuffles(body):
     """Without SSSE3 Blood looks up bytes with 16 comparisons (emit_lane_swizzle). LLVM doesn't see what they are for."""
     text = '\n'.join(body)
@@ -156,13 +163,11 @@ def twice(text, listed):
             start = None
     groups = dict(re.findall(r'^attributes (#\d+) = \{(.*)\}$', text, re.M))
     wanted = [f for f in functions.values() if listed.fullmatch(plain_name(f.symbol) or '')]
-    chosen, helpers, elsewhere = {}, {}, []
-    for f in wanted:
-        if 'available_externally' in f.linkage:
-            elsewhere.append(f)
-            continue
-        # With it all functions here that it gives such a vector to.
-        found, todo, why = {}, [f], 'it takes or gives a vector of 32 bytes' if f.signature_is_wide else None
+    chosen, elsewhere, copies = {}, {}, {}
+
+    def along(f, why=None):
+        """The function with all functions here that it gives a vector of 32 bytes to, or why it can't be there twice."""
+        found, todo = {}, [f]
         while todo and not why:
             g = todo.pop()
             if g.symbol in found:
@@ -176,33 +181,46 @@ def twice(text, listed):
                     todo.append(functions[symbol])
                 elif vector:
                     why = f'it passes a vector of 32 bytes to {symbol or "a pointer"}'
+        return found, why
+
+    for f in wanted:
+        if 'available_externally' in f.linkage:
+            elsewhere[f.symbol] = f
+            continue
+        found, why = along(f, 'it takes or gives a vector of 32 bytes' if f.signature_is_wide else None)
         if why:
             print(f'twice.py: {plain_name(f.symbol)} stays as it is: {why}', file=sys.stderr)
             continue
-        del found[f.symbol]
         chosen[f.symbol] = f
-        helpers.update(found)
+        copies.update(found)
     if not chosen and not elsewhere:
         return None
-    copies = {**helpers, **chosen}
-    used = set()
+    # The small functions they call come along, so that the compiler can put them in place as it does in a program that is only for AVX2.
+    todo = list(copies.values())
+    while todo:
+        for symbol, _ in calls(todo.pop().body):
+            g = functions.get(symbol)
+            if g and symbol not in copies and (symbol in elsewhere or len(g.body) <= SMALL and not re.search(r'\b(cold|noinline)\b', g.traits)):
+                found, why = along(g)
+                if not why:
+                    todo += [h for s, h in found.items() if s not in copies]
+                    copies.update(found)
+    types = set(re.findall(r'^(%[\w.]+) = type .*\[2 x <\d+ x', text, re.M))
+    free, used = max(int(g[1:]) for g in groups) + 1, {}
 
     def copy(f):
         """The function for AVX2. It calls the others for AVX2 without asking again."""
-        body = [CALL.sub(lambda m: m[0].replace(m[1], copies[m[1]].renamed('.avx2')) if m[1] in copies else m[0], l) for l in shuffles(f.body)]
+        body = [CALL.sub(lambda m: m[0].replace(m[1], copies[m[1]].renamed('.avx2')) if m[1] in copies else m[0], l) for l in aligned(shuffles(f.body), types)]
         group = re.search(r'#(\d+)', f.traits)[1]
-        used.add(group)
-        traits = f.traits.replace('#' + group, f'#{group}2')
+        traits = re.sub(r'#\d+', f'#{used.setdefault(group, free + len(used))}', f.traits)
         traits = re.sub(r' ?\bcomdat\b(\([^)]*\))?', '', traits)
-        if f.symbol in chosen:
-            traits = re.sub(r'\b(alwaysinline|inlinehint)\b', '', traits)
         return '\n'.join([f'define internal {f.gives}@{f.renamed(".avx2")}({f.takes}) {traits} {{', *body, '}'])
 
     out, at = [], 0
-    for f in sorted([*chosen.values(), *elsewhere], key=lambda f: f.start):
+    for f in sorted([*chosen.values(), *elsewhere.values()], key=lambda f: f.start):
         out += lines[at:f.start]
         at = f.end + 1
-        if f in elsewhere:
+        if f.symbol in elsewhere:
             # The copy from another file is only there to be inlined, which would bring back the slow one.
             traits = re.sub(r'\bcomdat\b|\balwaysinline\b', '', f.traits)
             out.append(f'declare {f.linkage.replace("available_externally ", "")}{f.gives}@{f.symbol}({f.takes}) {traits}')
@@ -220,8 +238,8 @@ def twice(text, listed):
     text = '\n'.join(out)
     if chosen:
         text += '\n' + '\n'.join(copy(f) for f in copies.values()) + PROBE
-        for group in sorted(used):
-            text += f'attributes #{group}2 = {{{groups["#" + group].replace(OLD_CPU, OLD_CPU[:-1] + "-v3" + chr(34))}}}\n'
+        for group, new in used.items():
+            text += f'attributes #{new} = {{{groups["#" + group].replace(OLD_CPU, OLD_CPU[:-1] + "-v3" + chr(34))}}}\n'
         for ask, kind in [('@llvm.x86.ssse3.pshuf.b.128', '<16 x i8>'), ('@llvm.x86.avx2.pshuf.b', '<32 x i8>'), ('@llvm.uadd.sat.v16i8', '<16 x i8>'), ('@llvm.uadd.sat.v32i8', '<32 x i8>')]:
             if ask + '(' in text and not re.search('^declare .*' + re.escape(ask) + r'\(', text, re.M):
                 text += f'declare {kind} {ask}({kind}, {kind})\n'
