@@ -556,13 +556,14 @@ priv fn paint_words(mut p:Painter,mut db:fonts.FontDb,v:View,f:u32,l:u32,block:u
             if span.0 == 0.0 && span.1 == fr.w { color = fg }
         }
     }
+    let said = said_at(v, fr)
     if ts.shadows.len() > 0 { text_shadows(mut p, mut db, v, ts, run, deco, x, y, fr) }
     for i in 0..deco.len() {
         let d = deco[deco.len() - 1 - i]
-        if (d.d.lines & 1) != 0 { underline(mut p, mut db, v, run, d, x, y, fr.w, d.d.color, ts.skip_ink) }
+        if (d.d.lines & 1) != 0 { underline(mut p, mut db, v, run, v.tree.text.view_of()[said.0..said.1], d, x, y, fr.w, d.d.color, ts.skip_ink) }
         if (d.d.lines & 2) != 0 {
             let t = deco_thickness(v, d)
-            deco_line(mut p, v, d, x, y - fr.ascent - line_height_px(t, v.scale), fr.w, t, d.d.color, 0.0 - 1.0)
+            gapped_line(mut p, mut db, v, run, v.tree.text.view_of()[said.0..said.1], d, x, y, fr.w, 0.0 - fr.ascent - line_height_px(t, v.scale), t, d.d.color, ts.skip_ink, 0.0 - 1.0)
         }
     }
     if ts.stroke_width > 0.0 && ts.stroke_order == 0 { stroke_text(mut p,mut db,run,x,y,ts) }
@@ -628,16 +629,25 @@ priv fn underline_gap(v: View, d: DecoLine, t: f32) -> f32 {
     }
 }
 
-priv fn underline(mut p: Painter, mut db: fonts.FontDb, v: View, run: fonts.Run, d: DecoLine, x: f32, y: f32, w: f32, color: base.Color, skip: bool) {
+/// Where the page's text has what a piece of a line says.
+priv fn said_at(v: View, fr: layout.Frag) -> (u32, u32) {
+    if fr.text_from <= fr.text_to && fr.text_to <= v.tree.text.len() { (fr.text_from, fr.text_to) } else { (0, 0) }
+}
+
+priv fn underline(mut p: Painter, mut db: fonts.FontDb, v: View, run: fonts.Run, text: [u8], d: DecoLine, x: f32, y: f32, w: f32, color: base.Color, skip: css.SkipInk) {
     let t = deco_thickness(v, d)
-    let gap = underline_gap(v, d, t)
-    let top = y + d.drop + gap
+    gapped_line(mut p, mut db, v, run, text, d, x, y, w, d.drop + underline_gap(v, d, t), t, color, skip, 1.0)
+}
+
+/// Flashwright: a line `off` below the baseline `y`, or above it, with room for the glyphs that cross it. See `deco_line` for `side`.
+priv fn gapped_line(mut p: Painter, mut db: fonts.FontDb, v: View, run: fonts.Run, text: [u8], d: DecoLine, x: f32, y: f32, w: f32, off: f32, t: f32, color: base.Color, skip: css.SkipInk, side: f32) {
+    let top = y + off
     if color.a == 0 { return }
-    // Flashwright: what the gaps are measured on is the line itself, before it goes to whole pixels.
+    // What the gaps are measured on is the line itself, before it goes to whole pixels.
     let px = t * v.scale
-    let band = ((d.drop + gap) * v.scale, (d.drop + gap) * v.scale + px)
+    let band = (off * v.scale, off * v.scale + px)
     match d.d.style {
-        .Double => band.1 += px + 1.0
+        .Double => if side < 0.0 { band.0 -= px + 1.0 } else { band.1 += px + 1.0 }
         .Dotted | .Dashed => {
             let (at, whole) = dash_middle(top * v.scale,px)
             let mid = std.f32.floor(at) - y * v.scale
@@ -645,23 +655,23 @@ priv fn underline(mut p: Painter, mut db: fonts.FontDb, v: View, run: fonts.Run,
         }
         .Wavy => {
             let swing = (0.5 + std.f32.floor(3.0 * px + 1.0)) * 0.288675 + px / 2.0
-            let line = band.0 + px + 1.0
+            let line = band.0 + side * (px + 1.0)
             band = (line + std.f32.floor(0.5 - swing), line + std.f32.ceil(0.5 + swing))
         }
         .Solid => {}
     }
-    let gaps: Vec<(f32, f32)> = if skip { ink_gaps(mut p.cache.glyphs, mut db, run, x * v.scale, band.0, band.1, px, v.scale, v.dots) } else { [] }
-    if gaps.len() == 0 { deco_line(mut p, v, d, x, top, w, t, color, 1.0); return }
+    let gaps: Vec<(f32, f32)> = if !(skip is .None) { ink_gaps(mut p.cache.glyphs, mut db, run, text, skip is .All, x * v.scale, band.0, band.1, px, v.scale, v.dots) } else { [] }
+    if gaps.len() == 0 { deco_line(mut p, v, d, x, top, w, t, color, side); return }
     // Paint the pieces between descenders. Patterned lines keep their phase, so clip those instead.
     let reach = max2(band.1 - band.0, px) / v.scale
     let at = x
     for i in 0..gaps.len() + 1 {
         let to = if i < gaps.len() { min2(gaps[i].0 / v.scale, x + w) } else { x + w }
         if to > at + 0.01 {
-            if d.d.style is .Solid | .Double { deco_line(mut p, v, d, at, top, to - at, t, color, 1.0) } else {
+            if d.d.style is .Solid | .Double { deco_line(mut p, v, d, at, top, to - at, t, color, side) } else {
                 save(mut p)
-                clip_rect(mut p, rect(at, top - reach - 2.0, to - at, reach * 3.0 + 4.0))
-                deco_line(mut p, v, d, x, top, w, t, color, 1.0)
+                clip_rect(mut p, rect(at, top - reach * 2.0 - 2.0, to - at, reach * 4.0 + 4.0))
+                deco_line(mut p, v, d, x, top, w, t, color, side)
                 restore(mut p)
             }
         }
@@ -773,6 +783,7 @@ priv fn wave_tiles(mut p: Painter, area: base.Rect, from: f32, wave: f32, cp: f3
 
 /// The first shadow is on top, so they go down in reverse.
 priv fn text_shadows(mut p: Painter, mut db: fonts.FontDb, v: View, ts: css.TextStyle, run: fonts.Run, deco: Vec<DecoLine>, x: f32, y: f32, fr: layout.Frag) {
+    let said = said_at(v, fr)
     let i = ts.shadows.len()
     while i > 0 {
         i -= 1
@@ -780,7 +791,7 @@ priv fn text_shadows(mut p: Painter, mut db: fonts.FontDb, v: View, ts: css.Text
         if sh.color.a == 0 { continue }
         if sh.blur <= 0.0 {
             draw_run(mut p, mut db, run, x + sh.dx, y + sh.dy, sh.color)
-            for d in deco { if (d.d.lines & 1) != 0 { underline(mut p, mut db, v, run, d, x + sh.dx, y + sh.dy, fr.w, sh.color, ts.skip_ink) } }
+            for d in deco { if (d.d.lines & 1) != 0 { underline(mut p, mut db, v, run, v.tree.text.view_of()[said.0..said.1], d, x + sh.dx, y + sh.dy, fr.w, sh.color, ts.skip_ink) } }
             continue
         }
         soft_run(mut p, mut db, run, x + sh.dx, y + sh.dy, sh)
