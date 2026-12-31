@@ -14,7 +14,7 @@ static void program(uint64_t s, uint32_t serial, int kind) { /* 0 colour, 1 colo
     n = 0; w(serial);
     w(0); w(33); for (int k = 0; k < 33; k++) f(k == 1); w(8); for (uint32_t k = 0; k < 4; k++) ins(MOV, 2 + k, 21 + k, 0, 0); for (uint32_t k = 0; k < 4; k++) ins(MOV, 29 + k, 25 + k, 0, 0); w(0); w(0);
     w(0); w(30); for (int k = 0; k < 30; k++) f(k == 1 ? 1 : k == 29 ? .5f : 0); w(kind ? 7 : 4); for (uint32_t k = 0; k < 4; k++) ins(MOV, 25 + k, 21 + k, 0, 0); if (kind) { ins(LT, 20, 24, 29, 0); ins(MAX, 10, 10, 20, 0); ins(STOP, 0, 10, 0, 0); } w(0); w(0);
-    w(25); w(5126); w(2); w(0); w(21); w(4); w(1); w(0); w(1); w(25); w(4); w(1); w(0); w(1); w(29); w(21); w(4); w(0); w(0); w(0);
+    w(25); w(5126); for (int k = 1; k < 6; k++) { w(2); w(0); } w(2); w(0); w(21); w(4); w(1); w(0); w(1); w(25); w(4); w(1); w(0); w(1); w(29); w(21); w(4); w(0); w(0); w(0);
     printf("program %u: %u\n", serial, fwgl_program(s, W, n));
 }
 typedef struct { float p[4], c[4]; } V;
@@ -23,8 +23,8 @@ static void data(uint32_t many) { w(1); w(many); }
 static void state(int W_, int H_, uint32_t flags, uint32_t func, uint32_t src, uint32_t dst) { data(39); state_at = (uint32_t)n; size_t e = n + 39; w(flags); w(0); w(0); w((uint32_t)W_); w((uint32_t)H_); for (int k = 0; k < 4; k++) w(0); f(0); f(1); w(func); w(src); w(dst); w(src); w(dst); w(32774); w(32774); for (int k = 0; k < 4; k++) f(0); w(1029); f(0); f(0); for (int k = 0; k < 2; k++) { w(519); w(0); w(255); w(255); w(7680); w(7680); w(7680); } if (n != e) abort(); }
 static void attrs(void) { data(208); attrs_at = (uint32_t)n; for (int k = 0; k < 16; k++) { w(k < 2 ? 5 : 0); w(4); w(5126); w(0); w(0); w(32); w((uint32_t)k * 16); w(0); w(k < 2); for (int c = 0; c < 4; c++) f(c == 3); } data(0); units_at = (uint32_t)n; }
 static void draw(uint32_t serial, uint32_t mode, uint32_t first, uint32_t count) { w(4); w(14); w(serial); w(state_at); w(attrs_at); w(units_at); w(0); w(0); w(mode); w(first); w(count); w(0); w(0); w(1); w(0); w(1); }
-static void target(void) { w(2); w(13); w(1); w(0); w(0); w(0); w(1); w(0); w(0); w(0); w(1); w(0); w(0); w(0); w(1); }
-static void clear(int W_, int H_) { w(3); w(13); w(0); w(0); w((uint32_t)W_); w((uint32_t)H_); w(7); w(15); f(0); f(0); f(0); f(0); f(1); w(0); w(255); }
+static void target(void) { w(2); w(33); w(1); w(0); w(0); w(0); w(1); w(0); w(0); w(0); w(1); w(0); w(0); w(0); w(1); for (int k = 0; k < 20; k++) w(0); }
+static void clear(int W_, int H_) { w(3); w(14); w(0); w(0); w((uint32_t)W_); w((uint32_t)H_); w(7); w(15); f(0); f(0); f(0); f(0); f(1); w(0); w(255); w(1); }
 int main(int argc, char **argv) {
     int bad = 0; enum { X = 333, Y = 211 }; static uint8_t rgba[2][X * Y * 4], st[X * Y]; static float dep[2][X * Y]; uint64_t s[2] = {fwgl_open(1), fwgl_open(4)};
     for (int k = 0; k < 2; k++) { program(s[k], 1, 0); program(s[k], 2, 1); }
@@ -59,7 +59,7 @@ int main(int argc, char **argv) {
     }
     printf("%d cases, %d wrong\n", cases, bad);
     if (argc > 2) { /* Speed: a full screen of the mesh. */
-        enum { BX = 1024, BY = 768 }; uint8_t *c = aligned_alloc(64, BX * BY * 4); float *d = aligned_alloc(64, BX * BY * 4); static V v[60000]; int m = 0; for (int k = 0; k < 20000; k++) { float x = rf(-1, 1), y = rf(-1, 1), z = rf(-1, 1); for (int q = 0; q < 3; q++) v[m++] = (V){{x + rf(-.05f, .05f), y + rf(-.05f, .05f), z, 1}, {rf(0, 1), rf(0, 1), rf(0, 1), 1}}; }
+        enum { BX = 1024, BY = 768 }; uint8_t *c = aligned_new(64, BX * BY * 4); float *d = aligned_new(64, BX * BY * 4); static V v[60000]; int m = 0; for (int k = 0; k < 20000; k++) { float x = rf(-1, 1), y = rf(-1, 1), z = rf(-1, 1); for (int q = 0; q < 3; q++) v[m++] = (V){{x + rf(-.05f, .05f), y + rf(-.05f, .05f), z, 1}, {rf(0, 1), rf(0, 1), rf(0, 1), 1}}; }
         for (int k = 0; k < 2; k++) { double t0 = ms(), c0 = (double)clock(); for (int q = 0; q < 20; q++) { n = 0; target(); clear(BX, BY); state(BX, BY, 2 | 4 | 32 | 15 << 9, 513, 1, 0); attrs(); draw(1, 4, 0, 60000); uint32_t info[8] = {BX, BY, 1, 0, 4, 0, 5126, 24}, counts[1]; fwgl_begin(s[k]); fwgl_buffer(s[k], 5, (uint8_t *)v, sizeof v); fwgl_surface(s[k], 1, 0, info, 8, c, BX * BY * 4, NULL, 0, d, BX * BY, NULL, 0); fwgl_run(s[k], W, n, 0, 5000000000ull, counts, 1); if (!q) printf("%u samples ", counts[0]); } printf("20000 triangles: %.2f ms, %.2f ms of processor\n", (ms() - t0) / 20, ((double)clock() - c0) / 20 / CLOCKS_PER_SEC * 1e3); }
     }
     fwgl_close(s[0]); fwgl_close(s[1]); return bad != 0;

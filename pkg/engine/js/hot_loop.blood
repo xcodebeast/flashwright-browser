@@ -1,0 +1,883 @@
+/// Flashwright: loops that take long and only calculate with numbers, typed arrays and arrays of numbers run as machine code.
+///
+/// A loop that polled a few times is translated once, with the types its values have right now, to the words of `pkg/loops/c/loops.h`.
+/// Whatever doesn't fit (a call, a string, an index outside, a sum that isn't an int32 any more) is an exit: everything so far is put
+/// back where the interpreter keeps it, and it goes on at that very instruction. No script runs and nothing is allocated meanwhile, so
+/// what properties and outer variables hold can't change, except by the loop's own assignments.
+namespace js
+
+/// Types of variables while translating. `H_INPUT` and up: the value of that input.
+priv const H_NONE: u16 = 0
+priv const H_INT: u16 = 1
+priv const H_DBL: u16 = 2
+priv const H_BOOL: u16 = 3
+priv const H_BOX: u16 = 4
+priv const H_INPUT: u16 = 8
+
+/// What an input is; the first three as above.
+priv const K_INT: u8 = 1
+priv const K_DBL: u8 = 2
+priv const K_BOOL: u8 = 3
+priv const K_OTHER: u8 = 4
+priv const K_OBJECT: u8 = 5
+priv const K_ARRAY: u8 = 6
+priv const K_FROZEN: u8 = 7
+/// Of a variable, not an input: any value.
+priv const K_BOX: u8 = 8
+priv const K_TYPED: u8 = 16
+priv const K_NATIVE: u8 = 64
+
+priv const IN_REG: u8 = 0
+priv const IN_CONST: u8 = 1
+/// undefined, null and the markers.
+priv const IN_SPECIAL: u8 = 2
+priv const IN_SCOPED: u8 = 3
+priv const IN_TOP: u8 = 4
+/// Property of input `a` that site `b` finds.
+priv const IN_PROP: u8 = 5
+
+priv const O_MOV_I: u32 = 0
+priv const O_MOV_D: u32 = 1
+priv const O_I2D: u32 = 2
+priv const O_U2D: u32 = 3
+priv const O_D2I: u32 = 4
+priv const O_D2I_X: u32 = 5
+priv const O_BOX_I: u32 = 6
+priv const O_BOX_B: u32 = 7
+priv const O_BOX_D: u32 = 8
+priv const O_UNBOX_D: u32 = 9
+priv const O_UNBOX_I: u32 = 10
+priv const O_ADD_I: u32 = 11
+priv const O_MOD_I: u32 = 14
+priv const O_NEG_I: u32 = 15
+priv const O_NONNEG: u32 = 16
+priv const O_AND_I: u32 = 17
+priv const O_OR_I: u32 = 18
+priv const O_XOR_I: u32 = 19
+priv const O_SHL_I: u32 = 20
+priv const O_SAR_I: u32 = 21
+priv const O_SHR_I: u32 = 22
+priv const O_IMUL_I: u32 = 23
+priv const O_NOT_I: u32 = 24
+priv const O_ADD_D: u32 = 25
+priv const O_MIN_D: u32 = 29
+priv const O_MAX_D: u32 = 30
+priv const O_MOD_D: u32 = 31
+priv const O_NEG_D: u32 = 32
+priv const O_ABS_D: u32 = 33
+priv const O_SQRT_D: u32 = 34
+priv const O_FLOOR_D: u32 = 35
+priv const O_CEIL_D: u32 = 36
+priv const O_TRUNC_D: u32 = 37
+priv const O_ROUND_D: u32 = 38
+priv const O_JMP: u32 = 39
+priv const O_J_I: u32 = 40
+priv const O_J_D: u32 = 41
+priv const O_SET_I: u32 = 42
+priv const O_SET_D: u32 = 43
+priv const O_LOAD: u32 = 44
+priv const O_STORE: u32 = 45
+priv const O_TURN: u32 = 46
+priv const O_EXIT: u32 = 47
+priv const R_LT: u32 = 0
+priv const R_EQ: u32 = 4
+priv const R_NE: u32 = 5
+priv const R_TRUTHY: u32 = 6
+priv const R_NOT: u32 = 8
+priv const E_FLOAT32: u32 = 10
+priv const E_BOXED: u32 = 12
+priv const E_CLAMPED_D: u32 = 18
+
+/// Polls of 256 turns each before it's worth a translation; turns it may take before the clock is looked at.
+priv const HOT_POLLS: u32 = 6
+priv const HOT_TURNS: u64 = 1048576
+priv const HOT_WORDS: u32 = 4096
+priv const HOT_KEPT: u64 = 256
+
+@derive(Copy, Eq)
+priv struct Source { from: u8, a: u32, b: u32 }
+@derive(Copy)
+priv struct LoopInput { of: Source, kind: u8, slot: u32 = NIL, raw: u32 = NIL }
+@derive(Copy)
+priv struct LoopExit { pc: u32, first: u32, count: u32, widen: bool }
+@derive(Copy)
+priv struct LoopSave { loc: u32, kind: u16, slot: u32 }
+priv struct LoopPlan {
+    code: u32 = 0
+    words: Vec<u32> = []
+    frame: Vec<u64> = []
+    inputs: Vec<LoopInput> = []
+    exits: Vec<LoopExit> = []
+    saves: Vec<LoopSave> = []
+    /// Variables by number: registers, then those of outer scopes.
+    regs: u32 = 0
+    outer: Vec<Source> = []
+    from: u32 = 0
+    text: Vec<u32> = []
+}
+priv struct HotLoop {
+    polls: u32 = 0
+    tries: u32 = 0
+    /// Runs that weren't worth the way, less those that were.
+    poor: u32 = 0
+    off: bool = false
+    /// Instructions whose result isn't an int32, and inputs that aren't always one.
+    wide: Vec<u32> = []
+    loose: Vec<Source> = []
+    plan: LoopPlan = LoopPlan {}
+}
+pub struct HotLoops { list: Vec<HotLoop> = [], places: Map<u64, u32> = Map.new() }
+
+@derive(Copy)
+priv struct Val { kind: u8, slot: u32, input: u32 = NIL }
+priv struct Leader { pc: u32, known: bool = false, types: Vec<u16> = [], label: u32 = NIL }
+
+/// A loop on its way to a plan.
+priv struct Draft {
+    unit: u32
+    first_site: u32
+    lo: u32
+    hi: u32
+    regs: u32
+    outer: Vec<Source> = []
+    inputs: Vec<LoopInput> = []
+    values: Vec<Value> = []
+    kinds: Vec<u32> = []
+    frame: Vec<u64> = []
+    places: Map<u64, u32> = Map.new()
+    numbers: Map<i32, u32> = Map.new()
+    types: Vec<u16> = []
+    leaders: Vec<Leader> = []
+    out: Vec<u32> = []
+    fixes: Vec<(u32,u32)> = []
+    exits: Vec<LoopExit> = []
+    saves: Vec<LoopSave> = []
+    wide: Vec<u32> = []
+    loose: Vec<Source> = []
+    changed: bool = false
+    failed: bool = false
+}
+
+/// How many loops have machine code now.
+pub fn Runtime.compiled_loops(rt: Runtime) -> u64 {
+    let n: u64 = 0
+    for h in rt.loops.list { if h.plan.code != 0 { n += 1 } }
+    n
+}
+
+/// Runs the loop from here if it's worth it. The jump at `at` goes to `to`, if `compare` only when its variable is still on this side of the
+/// limit. Returns where to go on, or NIL when nothing happened.
+/// Takes the number of the frame: `dispatch` runs once per level of a recursion, so it has no room for a copy.
+@inline(never)
+priv fn warm(mut rt: Runtime, fi: u64, at: u32, to: u32, compare: bool) -> u32 {
+    if rt.host.gl_pool.is_none() || rt.gc_stress { return NIL }
+    let key = (at.to_u64() << 1) | (if compare { 1u64 } else { 0u64 })
+    if rt.loops.places.lookup(key) is .None {
+        if rt.loops.list.len() >= HOT_KEPT { rt.loops = HotLoops {} }
+        rt.loops.places.insert(key, rt.loops.list.len().to_u32())
+        rt.loops.list.push(HotLoop {})
+    }
+    let i = rt.loops.places.lookup(key) ?? return NIL
+    if rt.loops.list[i].off { return NIL }
+    if rt.loops.list[i].polls < HOT_POLLS { rt.loops.list[i].polls += 1; return NIL }
+    // Out of its place while it's used: running it needs the whole runtime.
+    let h = std.mem.replace(mut rt.loops.list[i], HotLoop { off: true })
+    let next = hot_run(mut rt, mut h, rt.frames[fi], at, to, compare)
+    rt.loops.list[i] = move h
+    next
+}
+
+priv fn hot_run(mut rt: Runtime, mut h: HotLoop, frame: Frame, at: u32, to: u32, compare: bool) -> u32 {
+    let values: Vec<Value> = []
+    if !hot_fits(mut rt, h, frame, mut values) {
+        for j in 0..values.len() {
+            if values[j].is_double() && h.plan.inputs[j].kind == K_INT { h.loose.push(h.plan.inputs[j].of) }
+        }
+        h.tries += 1
+        if h.tries > 24 { h.off = true; h.plan = LoopPlan {}; return NIL }
+        let d = hot_draft(mut rt, h, frame, at, to, compare)
+        if d.failed || d.out.is_empty() { h.off = true; h.plan = LoopPlan {}; return NIL }
+        h.plan = hot_plan(rt, move d)
+        values.clear()
+        if !hot_fits(mut rt, h, frame, mut values) { return NIL }
+    }
+    let job = loops.Job { words: std.mem.take(mut h.plan.words), code: h.plan.code, frame: h.plan.frame.clone() }
+    let turns = job.frame.len() - 1
+    job.frame[turns] = HOT_TURNS
+    // Two views may have one buffer.
+    let taken: Vec<u32> = []
+    let heap = false
+    for j in 0..values.len() {
+        let x = h.plan.inputs[j]
+        let v = values[j]
+        if x.raw != NIL { job.frame[x.raw] = v.bits }
+        if x.slot == NIL { continue }
+        if x.kind == K_DBL { job.frame[x.slot] = v.as_num().to_bits() }
+        else if x.kind == K_INT { job.frame[x.slot] = v.ix().to_u64() }
+        else if x.kind == K_BOOL { job.frame[x.slot] = if v == TRUE { 1 } else { 0 } }
+        else if x.kind == K_ARRAY || x.kind == K_FROZEN {
+            let list = rt.heap[v.ix() + 1].to_u32()
+            job.frame[x.slot + 1] = rt.heap[list].to_u32().to_u64()
+            job.places.push((x.slot, list.to_u64() + 1))
+            heap = true
+        } else {
+            let o = v.ix()
+            let place = rt.hidden(rt.val(o + 2), 0).ix()
+            let from = rt.val(o + 3).ix().to_u64()
+            let bytes = rt.val(o + 4).ix().to_u64()
+            let of = NIL
+            for t in 0..taken.len() { if taken[t] == place { of = t.to_u32() } }
+            if of == NIL { of = taken.len().to_u32(); taken.push(place) }
+            job.frame[x.slot + 1] = bytes >> TYPED_SHIFTS[(x.kind - K_TYPED).to_u32()]
+            job.lent.push(loops.Lent { slot: x.slot, from, to: from + bytes, of })
+        }
+    }
+    for t in taken { job.buffers.push(std.mem.take(mut rt.buffers[t])) }
+    if heap { job.heap = std.mem.take(mut rt.heap) }
+    if rt.host.gl_pool is .Some(p) {
+        if p.asks() { rt.host.io.send(.Drawing) }
+        job = p.loops.run(move job)
+    }
+    if heap { rt.heap = std.mem.take(mut job.heap) }
+    for t in 0..taken.len() { rt.buffers[taken[t]] = std.mem.take(mut job.buffers[t]) }
+    h.plan.code = job.code
+    if job.exit == loops.GONE {
+        // The thread drops what wasn't used for long.
+        if job.code == 0 { h.off = true }
+        h.plan = LoopPlan {}
+        return NIL
+    }
+    let exit = h.plan.exits[job.exit]
+    if exit.widen && !h.wide.contains(exit.pc) { h.wide.push(exit.pc); h.plan.text = [] }
+    let used = HOT_TURNS - job.frame[turns]
+    if used >= 1000 { h.poor = h.poor.saturating_sub(4) } else { h.poor += 1; if h.poor > 40 { h.off = true } }
+    for s in exit.first..exit.first + exit.count {
+        let save = h.plan.saves[s]
+        let v = if save.kind >= H_INPUT { values[save.kind - H_INPUT] } else {
+            let bits = job.frame[save.slot]
+            match save.kind {
+                H_INT => Value.int(bits.to_i32())
+                H_DBL => Value.num(std.f64.from_bits(bits))
+                H_BOOL => Value.bool(bits != 0)
+                _ => Value { bits }
+            }
+        }
+        if save.loc < h.plan.regs { rt.stack[frame.base + save.loc] = v }
+        else {
+            let slot = outer_slot(rt, frame, h.plan.outer[save.loc - h.plan.regs])
+            if slot != 0 { rt.heap[slot] = v.bits }
+        }
+    }
+    exit.pc
+}
+
+/// Whether the plan is for this code and values like these, which are its inputs then.
+priv fn hot_fits(mut rt: Runtime, h: HotLoop, frame: Frame, mut values: Vec<Value>) -> bool {
+    let p: view LoopPlan = h.plan
+    if p.text.is_empty() || p.from.to_u64() + p.text.len() > rt.code.len() { return false }
+    for i in 0..p.text.len() { if rt.code[p.from.to_u64() + i] != p.text[i] { return false } }
+    for x in p.inputs {
+        let v = source_value(mut rt, frame, x.of, values) ?? return false
+        values.push(v)
+        let k = kind_of_value(rt, v)
+        if k != x.kind && !(k == K_INT && x.kind == K_DBL) { return false }
+    }
+    true
+}
+
+priv fn outer_slot(rt: Runtime, frame: Frame, s: Source) -> u32 {
+    let env = rt.stack[frame.base + 1]
+    if s.from == IN_SCOPED { env_slot(rt, scope_out(rt, env, s.a), s.b) } else { top_slot(rt, rt.funcs[frame.func].unit, env, s.a, s.b) }
+}
+priv fn source_value(mut rt: Runtime, frame: Frame, s: Source, values: Vec<Value>) -> Option<Value> {
+    let v = match s.from {
+        IN_REG => rt.stack[frame.base + s.a]
+        IN_CONST => rt.consts[s.a]
+        IN_SPECIAL => Value { bits: UNDEFINED.bits | s.a.to_u64() }
+        IN_PROP => {
+            let o = values[s.a]
+            let slot = cached_slot(mut rt, s.b, o, true)
+            if slot == NIL { if rt.sites[s.b].key == js.sym.LENGTH { typed_length_quick(rt, s.b, o) } else { EMPTY } }
+            else if slot != 0 { rt.val(slot) }
+            else if o.is_string() && rt.sites[s.b].key == js.sym.LENGTH { Value.uint(rt.str_len(o).to_u64()) }
+            else { EMPTY }
+        }
+        _ => {
+            let slot = outer_slot(rt, frame, s)
+            if slot == 0 || s.from == IN_TOP && rt.units[rt.funcs[frame.func].unit].bindings[s.a].accessor { return .None }
+            rt.val(slot)
+        }
+    }
+    if v.is_empty() && !(s.from is IN_REG | IN_SPECIAL) { .None } else { .Some(v) }
+}
+priv fn kind_of_value(rt: Runtime, v: Value) -> u8 {
+    if v.is_int() { return K_INT }
+    if v.is_double() { return K_DBL }
+    if v.is_bool() { return K_BOOL }
+    if !v.is_object() { return K_OTHER }
+    let o = v.ix()
+    match (rt.heap[o] >> 32).to_u8() {
+        CLASS_ARRAY => if rt.heap[o] & HF_FROZEN_ELEMS == 0 { K_ARRAY } else { K_FROZEN }
+        CLASS_NATIVE => K_NATIVE + quick_number(rt, v)
+        CLASS_TYPED_ARRAY => {
+            let buffer = rt.val(o + 2)
+            let place = rt.hidden(buffer, 0)
+            let off = rt.val(o + 3)
+            let size = rt.val(o + 4)
+            let kind = rt.val(o + 5).ix()
+            if !off.is_int() || !size.is_int() || !place.is_int() || place.as_int() < 0 || kind is 7 | 8 | 9 || immutable_buffer(rt, buffer) ||
+                off.ix().to_u64() + size.ix().to_u64() > rt.buffers[place.ix()].len() { K_OBJECT } else { K_TYPED + kind.to_u8() }
+        }
+        CLASS_HOST_ALL => K_OTHER
+        _ => K_OBJECT
+    }
+}
+
+/// Length of the instruction at `pc`, tables included.
+priv fn words_at(rt: Runtime, pc: u32) -> u32 {
+    let ins = rt.code[pc]
+    if ins & 128 == 0 { return 1 }
+    if ins & 127 == RARE && (ins >> 8) & 255 == SWITCH { return 4 + (rt.code[pc + 3] + 1) * 2 }
+    4
+}
+/// Where a jump goes, or NIL.
+priv fn jump_at(rt: Runtime, pc: u32) -> u32 {
+    let ins = rt.code[pc]
+    let op = ins & 127
+    let b = if ins & 128 != 0 { rt.code[pc + 2] } else { (ins >> 16) & 255 }
+    if op is JMP | JF | JT | JNULL | JDEF | JEMPTY | JFCMP | LOOP_LT || op == RARE && (ins >> 8) & 255 == LOOP_GT { b } else { NIL }
+}
+
+priv fn hot_draft(mut rt: Runtime, h: HotLoop, frame: Frame, at: u32, to: u32, compare: bool) -> Draft {
+    let f = rt.funcs[frame.func]
+    // The outermost loop around it: all jumps back whose way contains what we have.
+    let backs: Vec<(u32,u32)> = []
+    let pc = f.start
+    while pc < f.end {
+        let len = words_at(rt, pc)
+        let target = jump_at(rt, pc)
+        if target != NIL && target <= pc { backs.push((target, pc + len)) }
+        pc += len
+    }
+    let lo = to
+    let hi = at + words_at(rt, at)
+    let grown = true
+    while grown {
+        grown = false
+        for b in backs { if b.0 <= at && b.1 > at && (b.0 < lo || b.1 > hi) && b.1 - b.0 <= HOT_WORDS { lo = std.num.min(lo, b.0); hi = std.num.max(hi, b.1); grown = true } }
+    }
+    let d = Draft { unit: f.unit, first_site: frame.first_site, lo, hi, regs: f.regs, wide: h.wide.clone(), loose: h.loose.clone() }
+    if hi - lo > HOT_WORDS || f.regs > 1000 { d.failed = true; return d }
+    let starts: Vec<u32> = [to]
+    if compare { starts.push(at + words_at(rt, at)) }
+    pc = lo
+    while pc < hi {
+        let target = jump_at(rt, pc)
+        if target != NIL { starts.push(target) }
+        pc += words_at(rt, pc)
+    }
+    starts.sort()
+    for s in starts { if s >= lo && s < hi && (d.leaders.is_empty() || d.leaders[d.leaders.len() - 1].pc != s) { d.leaders.push(Leader { pc: s }) } }
+    // Constants and the places for one instruction: two whole numbers, two doubles.
+    for k in 0u32..4 { let _ = new_slot(mut d, k / 2, 0) }
+    for _ in 0..40 {
+        d.changed = false
+        d.out.clear()
+        d.fixes.clear()
+        d.exits.clear()
+        d.saves.clear()
+        d.types = Vec.filled(d.regs.to_u64() + d.outer.len(), H_NONE)
+        if compare {
+            let c = if rt.code[at] & 128 != 0 { rt.code[at + 3] } else { rt.code[at] >> 24 }
+            let a = if rt.code[at] & 128 != 0 { rt.code[at + 1] } else { (rt.code[at] >> 8) & 255 }
+            let x = read_loc(mut rt, mut d, frame, a)
+            let y = operand_of(mut rt, mut d, frame, c)
+            if !(x.kind is K_INT | K_DBL) || !(y.kind is K_INT | K_DBL) || !compared(mut rt, mut d, frame, if rt.code[at] & 127 == LOOP_LT { 16 } else { 18 }, x, y, to, true, 0) { d.failed = true; return d }
+            go_to(mut rt, mut d, frame, at + words_at(rt, at), 0)
+        } else { go_to(mut rt, mut d, frame, to, 0) }
+        for i in 0..d.leaders.len() {
+            if !d.leaders[i].known { continue }
+            d.leaders[i].label = d.out.len().to_u32() / 5
+            d.types = d.leaders[i].types.clone()
+            while d.types.len() < d.regs.to_u64() + d.outer.len() { d.types.push(H_NONE) }
+            translate(mut rt, mut d, frame, d.leaders[i].pc, if i + 1 < d.leaders.len() { d.leaders[i + 1].pc } else { hi })
+            if d.failed { return d }
+        }
+        if d.failed || !d.changed { break }
+    }
+    if d.changed || d.kinds.len() > 3000 || d.out.len() > 60000 { d.failed = true; return d }
+    for x in d.fixes { d.out[x.0 * 5 + 4] = d.leaders[x.1].label }
+    d
+}
+priv fn hot_plan(rt: Runtime, move d: Draft) -> LoopPlan {
+    let words: Vec<u32> = [d.kinds.len().to_u32(), d.out.len().to_u32() / 5]
+    for i in 0..d.kinds.len() { words.push(d.kinds[i]); words.push(d.frame[i].to_u32()); words.push((d.frame[i] >> 32).to_u32()) }
+    for x in d.out { words.push(x) }
+    let frame = d.frame.clone()
+    frame.push(0)
+    LoopPlan { words, frame, inputs: d.inputs.clone(), exits: d.exits.clone(), saves: d.saves.clone(), regs: d.regs, outer: d.outer.clone(), from: d.lo, text: rt.code.slice(d.lo.to_u64(), d.hi.to_u64()) }
+}
+
+priv fn new_slot(mut d: Draft, kind: u32, bits: u64) -> u32 { d.kinds.push(kind); d.frame.push(bits); d.kinds.len().to_u32() - 1 }
+/// The slot of variable `loc` as a whole number or truth value, a double or a boxed value.
+priv fn loc_slot(mut d: Draft, loc: u32, kind: u16) -> u32 {
+    let which: u32 = match kind { H_DBL => 1, H_BOX => 2, _ => 0 }
+    let key = loc.to_u64() * 4 + which.to_u64()
+    if d.places.lookup(key) is .Some(s) { return s }
+    let s = new_slot(mut d, if which == 1 { 1 } else { 0 }, 0)
+    d.places.insert(key, s)
+    s
+}
+priv fn number_slot(mut d: Draft, n: i32) -> u32 {
+    if d.numbers.lookup(n) is .Some(s) { return s }
+    let s = new_slot(mut d, 2, n.to_u32().to_u64())
+    d.numbers.insert(n, s)
+    s
+}
+priv fn double_slot(mut d: Draft, x: f64) -> u32 {
+    for i in 0u32..d.kinds.len().to_u32() { if d.kinds[i] == 3 && d.frame[i] == x.to_bits() { return i } }
+    new_slot(mut d, 3, x.to_bits())
+}
+priv fn put_op(mut d: Draft, op: u32, kind: u32, to: u32, a: u32, b: u32, x: u32) { for w in [op | (kind << 8), to, a, b, x] { d.out.push(w) } }
+
+/// Number of the input that comes from there, or NIL when its value can't be had.
+priv fn input_of(mut rt: Runtime, mut d: Draft, frame: Frame, of: Source) -> u32 {
+    for i in 0u32..d.inputs.len().to_u32() { if d.inputs[i].of == of { return i } }
+    let v = source_value(mut rt, frame, of, d.values) ?? return NIL
+    let kind = kind_of_value(rt, v)
+    if kind == K_INT && d.loose.contains(of) { kind = K_DBL }
+    let x = LoopInput { of, kind }
+    if kind is K_INT | K_BOOL { x.slot = new_slot(mut d, 0, 0) }
+    else if kind == K_DBL { x.slot = new_slot(mut d, 1, 0) }
+    else if kind is K_ARRAY | K_FROZEN || kind >= K_TYPED && kind < K_NATIVE { x.slot = new_slot(mut d, 0, 0); let _ = new_slot(mut d, 0, 0) }
+    d.inputs.push(x)
+    d.values.push(v)
+    d.inputs.len().to_u32() - 1
+}
+priv fn raw_slot(mut d: Draft, i: u32) -> u32 {
+    if d.inputs[i].raw == NIL { let s = new_slot(mut d, 0, 0); d.inputs[i].raw = s }
+    d.inputs[i].raw
+}
+priv fn source_of(d: Draft, loc: u32) -> Source { if loc < d.regs { Source { from: IN_REG, a: loc, b: 0 } } else { d.outer[loc - d.regs] } }
+/// The type of `loc`, which is an input where nothing was assigned yet.
+priv fn type_of_loc(mut rt: Runtime, mut d: Draft, frame: Frame, loc: u32) -> u16 {
+    let t = d.types[loc]
+    if t != H_NONE { t } else { own_type(mut rt, mut d, frame, loc) }
+}
+/// What `loc` was at the start.
+priv fn own_type(mut rt: Runtime, mut d: Draft, frame: Frame, loc: u32) -> u16 {
+    let i = input_of(mut rt, mut d, frame, source_of(d, loc))
+    if i == NIL || i > 60000 { d.failed = true; return H_BOX }
+    H_INPUT + i.to_u16()
+}
+priv fn val_of(mut d: Draft, loc: u32, t: u16) -> Val {
+    if t >= H_INPUT { let i = (t - H_INPUT).to_u32(); return Val { kind: d.inputs[i].kind, slot: d.inputs[i].slot, input: i } }
+    Val { kind: if t == H_BOX { K_BOX } else { t.to_u8() }, slot: loc_slot(mut d, loc, t) }
+}
+priv fn read_loc(mut rt: Runtime, mut d: Draft, frame: Frame, loc: u32) -> Val {
+    let t = type_of_loc(mut rt, mut d, frame, loc)
+    val_of(mut d, loc, t)
+}
+priv fn operand_of(mut rt: Runtime, mut d: Draft, frame: Frame, c: u32) -> Val {
+    if c < 128 { return read_loc(mut rt, mut d, frame, c) }
+    if c < RHS_CONST { return Val { kind: K_INT, slot: number_slot(mut d, (c - 128).to_i32()) } }
+    if c >= 0x8000_0000 { return read_loc(mut rt, mut d, frame, c & 0x7FFF_FFFF) }
+    let i = input_of(mut rt, mut d, frame, Source { from: IN_CONST, a: c & ~RHS_CONST, b: 0 })
+    if i == NIL { d.failed = true; return Val { kind: K_OTHER, slot: NIL } }
+    Val { kind: d.inputs[i].kind, slot: d.inputs[i].slot, input: i }
+}
+
+/// An exit that goes on at `pc` with everything as it is now.
+priv fn exit_at(mut d: Draft, pc: u32, widen: bool = false) -> u32 {
+    let first = d.saves.len().to_u32()
+    for loc in 0u32..d.types.len().to_u32() {
+        let t = d.types[loc]
+        if t == H_NONE { continue }
+        if t >= H_INPUT { if d.inputs[t - H_INPUT].of == source_of(d, loc) { continue }; d.saves.push(LoopSave { loc, kind: t, slot: NIL }) }
+        else { let slot = loc_slot(mut d, loc, t); d.saves.push(LoopSave { loc, kind: t, slot }) }
+    }
+    d.exits.push(LoopExit { pc, first, count: d.saves.len().to_u32() - first, widen })
+    d.exits.len().to_u32() - 1
+}
+
+priv fn plain_type(d: Draft, t: u16) -> u16 {
+    if t < H_INPUT { return t }
+    let k = d.inputs[t - H_INPUT].kind
+    if k <= K_BOOL { k.to_u16() } else { H_BOX }
+}
+/// Goes to `to`, in the loop or out of it, with the variables as that place wants them.
+priv fn go_to(mut rt: Runtime, mut d: Draft, frame: Frame, to: u32, from: u32) {
+    let at = NIL
+    for i in 0u32..d.leaders.len().to_u32() { if d.leaders[i].pc == to { at = i } }
+    if at == NIL { let x = exit_at(mut d, to); put_op(mut d, O_EXIT, 0, 0, 0, 0, x); return }
+    if !d.leaders[at].known { d.leaders[at].known = true; d.leaders[at].types = d.types.clone(); d.changed = true }
+    while d.leaders[at].types.len() < d.types.len() { d.leaders[at].types.push(H_NONE) }
+    for loc in 0u32..d.types.len().to_u32() {
+        let have = d.types[loc]
+        let want = d.leaders[at].types[loc]
+        if have == want { continue }
+        if have == H_NONE { have = own_type(mut rt, mut d, frame, loc) }
+        if want == H_NONE { want = own_type(mut rt, mut d, frame, loc) }
+        if have == want { continue }
+        let (a, b) = (plain_type(d, have), plain_type(d, want))
+        let joined = if a == b { a } else if a <= H_DBL && b <= H_DBL { H_DBL } else { H_BOX }
+        if joined != d.leaders[at].types[loc] { d.leaders[at].types[loc] = joined; d.changed = true }
+        let s = loc_slot(mut d, loc, joined)
+        if have >= H_INPUT {
+            let i = (have - H_INPUT).to_u32()
+            if joined == H_BOX { let raw = raw_slot(mut d, i); put_op(mut d, O_MOV_I, 0, s, raw, 0, 0) }
+            else { put_op(mut d, if joined != H_DBL { O_MOV_I } else if a == H_DBL { O_MOV_D } else { O_I2D }, 0, s, d.inputs[i].slot, 0, 0) }
+        } else if a != joined {
+            let was = loc_slot(mut d, loc, a)
+            put_op(mut d, if joined == H_DBL { O_I2D } else if a == H_INT { O_BOX_I } else if a == H_DBL { O_BOX_D } else { O_BOX_B }, 0, s, was, 0, 0)
+        }
+    }
+    let back = to <= from
+    let x: u32 = 0
+    if back {
+        let mine = std.mem.replace(mut d.types, d.leaders[at].types.clone())
+        x = exit_at(mut d, to)
+        d.types = move mine
+    }
+    d.fixes.push((d.out.len().to_u32() / 5, at))
+    put_op(mut d, if back { O_TURN } else { O_JMP }, 0, 0, x, 0, 0)
+}
+/// Goes to `to` if the comparison says so.
+priv fn go_if(mut rt: Runtime, mut d: Draft, frame: Frame, op: u32, relation: u32, a: u32, b: u32, to: u32, from: u32) {
+    let j = d.out.len().to_u32() / 5
+    put_op(mut d, op, relation, 0, a, b, 0)
+    go_to(mut rt, mut d, frame, to, from)
+    let n = d.out.len().to_u32() / 5
+    if n == j + 2 && d.out[(j + 1) * 5] == O_JMP {
+        d.out.truncate((j.to_u64() + 1) * 5)
+        let last = d.fixes.len() - 1
+        d.fixes[last].0 = j
+    } else {
+        d.out[j * 5] = op | ((relation ^ R_NOT) << 8)
+        d.out[j * 5 + 4] = n
+    }
+}
+
+/// As a double, in place `which` of the two there are if it isn't one. NIL when it isn't a number.
+priv fn as_double(mut d: Draft, v: Val, which: u32, pc: u32) -> u32 {
+    match v.kind {
+        K_DBL => v.slot
+        K_INT | K_BOOL => {
+            if d.kinds[v.slot] == 2 { return double_slot(mut d, d.frame[v.slot].to_i32().to_f64()) }
+            put_op(mut d, O_I2D, 0, 2 + which, v.slot, 0, 0)
+            2 + which
+        }
+        K_BOX => { let x = exit_at(mut d, pc); put_op(mut d, O_UNBOX_D, 0, 2 + which, v.slot, 0, x); 2 + which }
+        _ => NIL
+    }
+}
+priv fn as_int32(mut d: Draft, v: Val, which: u32, pc: u32) -> u32 {
+    if v.kind is K_INT | K_BOOL { return v.slot }
+    let s = as_double(mut d, v, which, pc)
+    if s == NIL { return NIL }
+    put_op(mut d, O_D2I, 0, which, s, 0, 0)
+    which
+}
+priv fn as_index(mut d: Draft, v: Val, pc: u32) -> u32 {
+    if v.kind == K_INT { return v.slot }
+    if v.kind == K_BOOL { return NIL }
+    let s = as_double(mut d, v, 0, pc)
+    if s == NIL { return NIL }
+    let x = exit_at(mut d, pc)
+    put_op(mut d, O_D2I_X, 0, 0, s, 0, x)
+    0
+}
+/// Where the result of `loc` goes. Exits come before this.
+priv fn assign(mut d: Draft, loc: u32, t: u16) -> u32 {
+    if loc == 1 { d.failed = true }
+    d.types[loc] = t
+    loc_slot(mut d, loc, t)
+}
+priv fn copy_loc(mut rt: Runtime, mut d: Draft, frame: Frame, to: u32, from: u32) {
+    if to == from { return }
+    if to == 1 { d.failed = true; return }
+    let t = type_of_loc(mut rt, mut d, frame, from)
+    if t >= H_INPUT { d.types[to] = t; return }
+    let a = loc_slot(mut d, from, t)
+    let s = assign(mut d, to, t)
+    put_op(mut d, if t == H_DBL { O_MOV_D } else { O_MOV_I }, 0, s, a, 0, 0)
+}
+
+priv fn relation_of(k: u32) -> u32 { if k >= 16 { k - 16 } else { R_EQ + (k & 1) } }
+/// Goes to `to` if `x k y` is `when`. False when that can't be said here.
+priv fn compared(mut rt: Runtime, mut d: Draft, frame: Frame, k: u32, x: Val, y: Val, to: u32, when: bool, pc: u32) -> bool {
+    let relation = relation_of(k) | (if when { 0 } else { R_NOT })
+    let whole = x.kind is K_INT | K_BOOL && y.kind is K_INT | K_BOOL
+    if k < 16 && (x.kind == K_BOOL) != (y.kind == K_BOOL) { return false }
+    if whole { go_if(mut rt, mut d, frame, O_J_I, relation, x.slot, y.slot, to, pc); return true }
+    let a = as_double(mut d, x, 0, pc)
+    let b = as_double(mut d, y, 1, pc)
+    if a == NIL || b == NIL { return false }
+    go_if(mut rt, mut d, frame, O_J_D, relation, a, b, to, pc)
+    true
+}
+/// Result of operator `k` in `to`.
+priv fn calculated(mut d: Draft, k: u32, x: Val, y: Val, to: u32, pc: u32) -> bool {
+    let whole = x.kind is K_INT | K_BOOL && y.kind is K_INT | K_BOOL
+    if k >= 12 && k < 20 {
+        if k < 16 && (x.kind == K_BOOL) != (y.kind == K_BOOL) { return false }
+        let (a, b) = if whole { (x.slot, y.slot) } else { (as_double(mut d, x, 0, pc), as_double(mut d, y, 1, pc)) }
+        if a == NIL || b == NIL { return false }
+        let s = assign(mut d, to, H_BOOL)
+        put_op(mut d, if whole { O_SET_I } else { O_SET_D }, relation_of(k), s, a, b, 0)
+        return true
+    }
+    if k >= 6 && k < 12 {
+        let a = as_int32(mut d, x, 0, pc)
+        let b = as_int32(mut d, y, 1, pc)
+        if a == NIL || b == NIL { return false }
+        if k == 8 {
+            // What was shifted by nothing may still be over 2^31.
+            put_op(mut d, O_SHR_I, 0, 0, a, b, 0)
+            if d.wide.contains(pc) { let s = assign(mut d, to, H_DBL); put_op(mut d, O_U2D, 0, s, 0, 0, 0); return true }
+            let out = exit_at(mut d, pc, true)
+            put_op(mut d, O_NONNEG, 0, 0, 0, 0, out)
+            let s = assign(mut d, to, H_INT)
+            put_op(mut d, O_MOV_I, 0, s, 0, 0, 0)
+            return true
+        }
+        let s = assign(mut d, to, H_INT)
+        put_op(mut d, match k { 6 => O_SHL_I, 7 => O_SAR_I, 9 => O_AND_I, 10 => O_OR_I, _ => O_XOR_I }, 0, s, a, b, 0)
+        return true
+    }
+    if k > 4 { return false }
+    if whole && k != 3 && !d.wide.contains(pc) {
+        let out = exit_at(mut d, pc, true)
+        let s = assign(mut d, to, H_INT)
+        put_op(mut d, if k == 4 { O_MOD_I } else { O_ADD_I + k }, 0, s, x.slot, y.slot, out)
+        return true
+    }
+    let a = as_double(mut d, x, 0, pc)
+    let b = as_double(mut d, y, 1, pc)
+    if a == NIL || b == NIL { return false }
+    let s = assign(mut d, to, H_DBL)
+    put_op(mut d, if k == 4 { O_MOD_D } else { O_ADD_D + k }, 0, s, a, b, 0)
+    true
+}
+priv fn called(mut d: Draft, f: Val, x: Val, y: Val, argc: u32, to: u32, pc: u32) -> bool {
+    if f.kind < K_NATIVE { return false }
+    let q = f.kind - K_NATIVE
+    let two = q is Q_MIN | Q_MAX | Q_IMUL
+    if argc != (if two { 2 } else { 1 }) { return false }
+    if q == Q_IMUL {
+        let a = as_int32(mut d, x, 0, pc)
+        let b = as_int32(mut d, y, 1, pc)
+        if a == NIL || b == NIL { return false }
+        let s = assign(mut d, to, H_INT)
+        put_op(mut d, O_IMUL_I, 0, s, a, b, 0)
+        return true
+    }
+    let op = match q { Q_SQRT => O_SQRT_D, Q_FLOOR => O_FLOOR_D, Q_CEIL => O_CEIL_D, Q_ABS => O_ABS_D, Q_MIN => O_MIN_D, Q_MAX => O_MAX_D, Q_ROUND => O_ROUND_D, Q_TRUNC => O_TRUNC_D, _ => return false }
+    if x.kind == K_INT && q is Q_FLOOR | Q_CEIL | Q_ROUND | Q_TRUNC {
+        let s = assign(mut d, to, H_INT)
+        put_op(mut d, O_MOV_I, 0, s, x.slot, 0, 0)
+        return true
+    }
+    let a = as_double(mut d, x, 0, pc)
+    let b = if two { as_double(mut d, y, 1, pc) } else { 0 }
+    if a == NIL || b == NIL { return false }
+    let s = assign(mut d, to, H_DBL)
+    put_op(mut d, op, 0, s, a, b, 0)
+    true
+}
+priv fn hot_element(mut rt: Runtime, mut d: Draft, frame: Frame, store: bool, a: u32, b: u32, c: u32, pc: u32) -> bool {
+    let o = read_loc(mut rt, mut d, frame, b)
+    let list = o.kind == K_ARRAY || o.kind == K_FROZEN && !store
+    if !list && !(o.kind >= K_TYPED && o.kind < K_NATIVE) { return false }
+    let kind = if list { E_BOXED } else { (o.kind - K_TYPED).to_u32() }
+    let key = read_loc(mut rt, mut d, frame, c)
+    let whole = kind <= 6
+    if store {
+        let v = read_loc(mut rt, mut d, frame, a)
+        // The value first, the second place is for it: the index may need the first.
+        let from: u32 = NIL
+        if whole {
+            if kind == 2 && v.kind == K_DBL { from = v.slot; kind = E_CLAMPED_D }
+            else if v.kind == K_BOX { return false }
+            else { from = as_int32(mut d, v, 1, pc) }
+        } else if list {
+            if v.kind == K_INT { put_op(mut d, O_BOX_I, 0, 1, v.slot, 0, 0); from = 1 }
+            else if v.kind == K_DBL { put_op(mut d, O_BOX_D, 0, 1, v.slot, 0, 0); from = 1 }
+            else if v.kind == K_BOX { from = v.slot }
+        } else { from = as_double(mut d, v, 1, pc) }
+        let x = as_index(mut d, key, pc)
+        if from == NIL || x == NIL { return false }
+        let out = exit_at(mut d, pc)
+        put_op(mut d, O_STORE, kind, from, o.slot, x, out)
+        return true
+    }
+    let x = as_index(mut d, key, pc)
+    if x == NIL { return false }
+    let out = exit_at(mut d, pc)
+    if list || kind == 6 {
+        // An int32 until one isn't.
+        put_op(mut d, O_LOAD, kind, 1, o.slot, x, out)
+        let wide = d.wide.contains(pc)
+        let other = if wide && !list { 0 } else { exit_at(mut d, pc, !wide) }
+        if !list && !wide { put_op(mut d, O_NONNEG, 0, 0, 1, 0, other) }
+        let s = assign(mut d, a, if wide { H_DBL } else { H_INT })
+        put_op(mut d, if list { if wide { O_UNBOX_D } else { O_UNBOX_I } } else if wide { O_U2D } else { O_MOV_I }, 0, s, 1, 0, other)
+        return true
+    }
+    let s = assign(mut d, a, if whole { H_INT } else { H_DBL })
+    put_op(mut d, O_LOAD, kind, s, o.slot, x, out)
+    true
+}
+priv fn outer_loc(mut d: Draft, s: Source) -> u32 {
+    for i in 0u32..d.outer.len().to_u32() { if d.outer[i] == s { return d.regs + i } }
+    d.outer.push(s)
+    d.types.push(H_NONE)
+    d.regs + d.outer.len().to_u32() - 1
+}
+
+/// The instructions from `pc` until something else is jumped to at `end`, or they jump away themselves.
+priv fn translate(mut rt: Runtime, mut d: Draft, frame: Frame, from: u32, end: u32) {
+    let pc = from
+    loop {
+        if pc >= end { go_to(mut rt, mut d, frame, pc, pc - 1); return }
+        let ins = rt.code[pc]
+        let next = pc + words_at(rt, pc)
+        let op = ins & 127
+        let a = (ins >> 8) & 255
+        let b = (ins >> 16) & 255
+        let c = ins >> 24
+        if ins & 128 != 0 { a = rt.code[pc + 1]; b = rt.code[pc + 2]; c = rt.code[pc + 3] }
+        let count = op == LOOP_LT || op == RARE && (ins >> 8) & 255 == LOOP_GT
+        let done = if op >= BIN && op < UN {
+            let x = read_loc(mut rt, mut d, frame, b)
+            let y = operand_of(mut rt, mut d, frame, c)
+            calculated(mut d, op - BIN, x, y, a, pc)
+        } else if op is STEP_LOCAL | UPDATE || count {
+            let x = read_loc(mut rt, mut d, frame, if op == UPDATE { b } else { a })
+            let down = if op == RARE { true } else { op != LOOP_LT && c != 0 }
+            let one = Val { kind: K_INT, slot: number_slot(mut d, 1) }
+            let limit = if count { operand_of(mut rt, mut d, frame, c) } else { one }
+            // Once it counted, comparing can't be given back.
+            if !(limit.kind is K_INT | K_DBL) || !(x.kind is K_INT | K_DBL) { false }
+            else if !calculated(mut d, if down { 1 } else { 0 }, x, one, a, pc) { false }
+            else if count {
+                let now = read_loc(mut rt, mut d, frame, a)
+                if c < 128 { limit = read_loc(mut rt, mut d, frame, c) }
+                compared(mut rt, mut d, frame, if down { 18 } else { 16 }, now, limit, b, true, pc)
+            } else { true }
+        } else { match op {
+            JFCMP => {
+                let k = ins >> 24
+                let x = read_loc(mut rt, mut d, frame, a)
+                if c == NIL {
+                    // Compared with null.
+                    if x.kind is K_OTHER | K_BOX { false } else if k & 1 == 0 { go_to(mut rt, mut d, frame, b, pc); return } else { true }
+                } else {
+                    let y = operand_of(mut rt, mut d, frame, c)
+                    compared(mut rt, mut d, frame, k, x, y, b, false, pc)
+                }
+            }
+            JMP => { go_to(mut rt, mut d, frame, b, pc); return }
+            JF | JT => {
+                let x = read_loc(mut rt, mut d, frame, a)
+                let when = if op == JT { 0u32 } else { R_NOT }
+                if x.kind is K_INT | K_BOOL { let zero = number_slot(mut d, 0); go_if(mut rt, mut d, frame, O_J_I, R_NE | when, x.slot, zero, b, pc); true }
+                else if x.kind == K_DBL { let zero = double_slot(mut d, 0.0); go_if(mut rt, mut d, frame, O_J_D, R_TRUTHY | when, x.slot, zero, b, pc); true }
+                else { false }
+            }
+            JNULL | JEMPTY | JDEF => {
+                let x = read_loc(mut rt, mut d, frame, a)
+                if x.kind is K_OTHER | K_BOX { false } else if op == JDEF { go_to(mut rt, mut d, frame, b, pc); return } else { true }
+            }
+            MOV => { copy_loc(mut rt, mut d, frame, a, b); true }
+            LOAD => {
+                let i = input_of(mut rt, mut d, frame, Source { from: IN_CONST, a: b | (c << 8), b: 0 })
+                if i == NIL || a == 1 { false } else { d.types[a] = H_INPUT + i.to_u16(); true }
+            }
+            CLEAR => {
+                let i = input_of(mut rt, mut d, frame, Source { from: IN_SPECIAL, a: if c == 0 { 0 } else { EMPTY.bits.to_u32() }, b: 0 })
+                if i == NIL { false } else { for r in a..a + b { d.types[r] = H_INPUT + i.to_u16() }; true }
+            }
+            UN => {
+                let x = read_loc(mut rt, mut d, frame, b)
+                match c {
+                    0 => {
+                        if x.kind == K_INT && !d.wide.contains(pc) { let out = exit_at(mut d, pc, true); let s = assign(mut d, a, H_INT); put_op(mut d, O_NEG_I, 0, s, x.slot, 0, out); true }
+                        else {
+                            let v = as_double(mut d, x, 0, pc)
+                            if v == NIL { false } else { let s = assign(mut d, a, H_DBL); put_op(mut d, O_NEG_D, 0, s, v, 0, 0); true }
+                        }
+                    }
+                    1 => if x.kind is K_INT | K_DBL { copy_loc(mut rt, mut d, frame, a, b); true } else { false }
+                    2 => {
+                        if x.kind is K_INT | K_BOOL { let zero = number_slot(mut d, 0); let s = assign(mut d, a, H_BOOL); put_op(mut d, O_SET_I, R_EQ, s, x.slot, zero, 0); true }
+                        else if x.kind == K_DBL {
+                            let zero = double_slot(mut d, 0.0)
+                            let none = number_slot(mut d, 1)
+                            let s = assign(mut d, a, H_BOOL)
+                            put_op(mut d, O_SET_D, R_TRUTHY, s, x.slot, zero, 0)
+                            put_op(mut d, O_XOR_I, 0, s, s, none, 0)
+                            true
+                        } else { false }
+                    }
+                    3 => {
+                        let v = as_int32(mut d, x, 0, pc)
+                        if v == NIL { false } else { let s = assign(mut d, a, H_INT); put_op(mut d, O_NOT_I, 0, s, v, 0, 0); true }
+                    }
+                    _ => false
+                }
+            }
+            AS_NUM => { let x = read_loc(mut rt, mut d, frame, b); if x.kind is K_INT | K_DBL { copy_loc(mut rt, mut d, frame, a, b); true } else { false } }
+            TO_KEY => { let x = read_loc(mut rt, mut d, frame, b); if x.kind == K_INT { copy_loc(mut rt, mut d, frame, a, b); true } else { false } }
+            SCOPED | TOP => {
+                let loc = outer_loc(mut d, Source { from: if op == TOP { IN_TOP } else { IN_SCOPED }, a: b, b: c })
+                if d.types[loc] == H_NONE && input_of(mut rt, mut d, frame, source_of(d, loc)) == NIL { false } else { copy_loc(mut rt, mut d, frame, a, loc); true }
+            }
+            SET_SCOPED | SET_TOP => {
+                let s = Source { from: if op == SET_TOP { IN_TOP } else { IN_SCOPED }, a: if op == SET_TOP { b } else { b >> 1 }, b: c }
+                if op == SET_TOP && !rt.units[d.unit].bindings[b].writable || input_of(mut rt, mut d, frame, s) == NIL { false }
+                else { let loc = outer_loc(mut d, s); copy_loc(mut rt, mut d, frame, loc, a); true }
+            }
+            INDEX | SETINDEX => hot_element(mut rt, mut d, frame, op == SETINDEX, a, b, c, pc)
+            GET => {
+                let i = known_prop(mut rt, mut d, frame, b, c)
+                if i == NIL || a == 1 { false } else { d.types[a] = H_INPUT + i.to_u16(); true }
+            }
+            INVOKE => {
+                let i = known_prop(mut rt, mut d, frame, b, c)
+                let site = c + d.first_site
+                let param = rt.sites[site].parameter.to_u32()
+                let at = rt.sites[site].scratch.to_u32()
+                if i == NIL || param == 0 || d.inputs[i].kind < K_NATIVE { false } else {
+                    let x = read_loc(mut rt, mut d, frame, param - 1)
+                    if !(x.kind is K_INT | K_DBL) || !called_known(d.inputs[i].kind, 1) { false } else {
+                        copy_loc(mut rt, mut d, frame, at + 2, param - 1)
+                        copy_loc(mut rt, mut d, frame, at + 1, b)
+                        d.types[at] = H_INPUT + i.to_u16()
+                        called(mut d, val_of(mut d, at, H_INPUT + i.to_u16()), x, x, 1, a, pc)
+                    }
+                }
+            }
+            CALL => {
+                let f = read_loc(mut rt, mut d, frame, b)
+                if f.kind < K_NATIVE || !(c is 1 | 2) { false } else {
+                    let x = read_loc(mut rt, mut d, frame, b + 2)
+                    let y = if c == 2 { read_loc(mut rt, mut d, frame, b + 3) } else { x }
+                    called(mut d, f, x, y, c, a, pc)
+                }
+            }
+            RARE => (ins >> 8) & 255 == LOOP_ENV
+            _ => false
+        } }
+        if d.failed { return }
+        if !done { let x = exit_at(mut d, pc); put_op(mut d, O_EXIT, 0, 0, 0, 0, x); return }
+        pc = next
+    }
+}
+priv fn called_known(kind: u8, argc: u32) -> bool { let q = kind - K_NATIVE; if argc == 1 { q is Q_SQRT | Q_FLOOR | Q_CEIL | Q_ABS | Q_ROUND | Q_TRUNC } else { q is Q_MIN | Q_MAX | Q_IMUL } }
+/// Input for the property of what is in register `b`, or NIL.
+priv fn known_prop(mut rt: Runtime, mut d: Draft, frame: Frame, b: u32, c: u32) -> u32 {
+    let o = read_loc(mut rt, mut d, frame, b)
+    if o.input == NIL || o.kind is K_INT | K_DBL | K_BOOL { return NIL }
+    input_of(mut rt, mut d, frame, Source { from: IN_PROP, a: o.input, b: c + d.first_site })
+}

@@ -34,6 +34,7 @@ pub struct Canvas {
     priv scan: Scan
     priv line: Vec<u8>
     priv corners: Vec<CornerPatch> = []
+    priv up: Upright = Upright {}
 }
 
 @derive(Copy)
@@ -117,6 +118,8 @@ pub fn Canvas.backing(c: Canvas) -> view Bitmap {
     if c.layers.is_empty() { return c.bm }
     c.layers[0].bm
 }
+/// Flashwright: lends the pixels of a canvas without open layers, or takes them back.
+pub fn Canvas.swap_pixels(mut c: Canvas, mut bm: Bitmap) { std.mem.swap(mut c.bm, mut bm) }
 /// Direct pixel writes (Canvas 2D putImageData) bypass the transform and clip.
 pub fn Canvas.edit_pixels(mut c: Canvas, f: (mut [u8]) -> ()) {
     c.touch(c.ox, c.oy, c.ox + c.bm.w.to_i32(), c.oy + c.bm.h.to_i32())
@@ -347,6 +350,7 @@ fn Canvas.fill_ink(mut c: Canvas, p: Path, m: base.Affine, rule: FillRule, ink: 
     }
     if !c.window(p, m, rule) || !c.afford(c.scan.w, c.scan.h, if ink.sh.kind is .Image { 100 } else { 1 }) { return }
     c.touch(c.scan.x, c.scan.y, c.scan.x + c.scan.w.to_i32(), c.scan.y + c.scan.h.to_i32())
+    if c.paint_convex(ink) { return }
     c.scan.sort_bands()
     c.scan.need_row()
     c.need_line(c.scan.w)
@@ -377,6 +381,7 @@ fn Canvas.box_ink(mut c: Canvas, b: Box, ink: Ink, img: Bitmap) {
     c.scan.begin(x0, y0, (x1 - x0).to_u32(), (y1 - y0).to_u32())
     c.scan.need_row()
     c.need_line(c.scan.w)
+    if c.lay_upright(b, ink, img) { return }
     for row in 0..c.scan.h {
         let y = c.scan.y + row.to_i32()
         c.scan.runs.clear()
@@ -436,6 +441,13 @@ priv fn alpha_byte(a: f32) -> u32 { (clamp32(a, 0.0, 1.0) * 255.0 + 0.5).to_u32(
 
 /// Draws the part `src` of a bitmap, in its pixels, over `dst`. Samples never read outside `src`.
 pub fn Canvas.image(mut c: Canvas, img: Bitmap, src: base.Rect, dst: base.Rect, q: Sampling, alpha: f32, blend: Blend) {
+    let mips: Vec<Bitmap> = []
+    c.image_again(img, mut mips, src, dst, q, alpha, blend)
+}
+
+/// Flashwright: `image`, for a picture that is drawn more than once. `mips` holds its smaller copies, from half the size on, and gets those
+/// that this needs; it starts out empty.
+pub fn Canvas.image_again(mut c: Canvas, img: Bitmap, mut mips: Vec<Bitmap>, src: base.Rect, dst: base.Rect, q: Sampling, alpha: f32, blend: Blend) {
     if !(src.w > 0.0 && src.h > 0.0) || !img.is_sane() { return }
     let bounds = base.Rect { x: 0.0, y: 0.0, w: img.w.to_f32(), h: img.h.to_f32() }
     let cut = src.intersect(bounds)
@@ -447,7 +459,7 @@ pub fn Canvas.image(mut c: Canvas, img: Bitmap, src: base.Rect, dst: base.Rect, 
     let p = Path.new()
     let origin = m.apply(cut.x, cut.y)
     p.rect(if cut == src { dst } else { base.Rect { x: origin.x, y: origin.y, w: cut.w * m.a, h: cut.h * m.d } })
-    c.fill_texture(p, .NonZero, img, m, cut, 0.0, 0.0, true, q, alpha, blend)
+    c.fill_texture(p, .NonZero, img, mut mips, m, cut, 0.0, 0.0, true, q, alpha, blend)
 }
 
 /// Fills `area` with copies of a whole bitmap for CSS backgrounds: one drawn at `tile`, and more
@@ -460,7 +472,8 @@ pub fn Canvas.tile(mut c: Canvas, img: Bitmap, area: base.Rect, tile: base.Rect,
     let p = Path.new()
     p.rect(area)
     let all = base.Rect { x: 0.0, y: 0.0, w: img.w.to_f32(), h: img.h.to_f32() }
-    c.fill_texture(p, .NonZero, img, m, all, all.w + gap.w / sx, all.h + gap.h / sy, true, q, alpha, blend)
+    let mips: Vec<Bitmap> = []
+    c.fill_texture(p, .NonZero, img, mut mips, m, all, all.w + gap.w / sx, all.h + gap.h / sy, true, q, alpha, blend)
 }
 
 /// Fills a path with a bitmap as a pattern (canvas `createPattern`, SVG `<pattern>`). `m` maps
@@ -468,11 +481,12 @@ pub fn Canvas.tile(mut c: Canvas, img: Bitmap, area: base.Rect, tile: base.Rect,
 pub fn Canvas.fill_pattern(mut c: Canvas, p: Path, rule: FillRule, img: Bitmap, m: base.Affine, repeat_x: bool, repeat_y: bool, q: Sampling, alpha: f32, blend: Blend) {
     if !img.is_sane() { return }
     let all = base.Rect { x: 0.0, y: 0.0, w: img.w.to_f32(), h: img.h.to_f32() }
-    c.fill_texture(p, rule, img, m, all, if repeat_x { all.w } else { 0.0 }, if repeat_y { all.h } else { 0.0 }, false, q, alpha, blend)
+    let mips: Vec<Bitmap> = []
+    c.fill_texture(p, rule, img, mut mips, m, all, if repeat_x { all.w } else { 0.0 }, if repeat_y { all.h } else { 0.0 }, false, q, alpha, blend)
 }
 
 /// `step_*` are in bitmap pixels, 0 for no repeating.
-fn Canvas.fill_texture(mut c: Canvas, p: Path, rule: FillRule, img: Bitmap, m: base.Affine, src: base.Rect, step_x: f32, step_y: f32, clamp: bool, q: Sampling, alpha: f32, blend: Blend) {
+fn Canvas.fill_texture(mut c: Canvas, p: Path, rule: FillRule, img: Bitmap, mut mips: Vec<Bitmap>, m: base.Affine, src: base.Rect, step_x: f32, step_y: f32, clamp: bool, q: Sampling, alpha: f32, blend: Blend) {
     let a = alpha_byte(alpha)
     if (a == 0 && blend is .SrcOver) || c.clip.is_empty() { return }
     let whole = c.m.mul(m)
@@ -482,7 +496,6 @@ fn Canvas.fill_texture(mut c: Canvas, p: Path, rule: FillRule, img: Bitmap, m: b
     if whole_level { lod = (lod + 0.5).floor() }
     let level = lod.to_u32()
     let fraction = ((lod - level.to_f32()) * 256.0 + 0.5).to_u32()
-    let smaller = no_image()
     // Crop before building mip levels: no bleeding across a sprite sheet.
     if lod > 0.0 && (src.x > 0.0 || src.y > 0.0 || src.w < img.w.to_f32() || src.h < img.h.to_f32()) {
         let x = src.x.floor().to_u32()
@@ -498,11 +511,21 @@ fn Canvas.fill_texture(mut c: Canvas, p: Path, rule: FillRule, img: Bitmap, m: b
         }
         let shift = base.Affine { e: x.to_f32(), f: y.to_f32(), ..base.IDENTITY }
         let all = base.Rect { x: 0.0, y: 0.0, w: w.to_f32(), h: h.to_f32() }
-        c.fill_texture(p, rule, cropped, m.mul(shift), all, step_x, step_y, clamp, q, alpha, blend)
+        let own: Vec<Bitmap> = []
+        c.fill_texture(p, rule, cropped, mut own, m.mul(shift), all, step_x, step_y, clamp, q, alpha, blend)
         return
     }
-    for i in 0..level { smaller = if i == 0 { halve(img) } else { halve(smaller) } }
-    let mip = if fraction == 0 { no_image() } else if level == 0 { halve(img) } else { halve(smaller) }
+    let levels = level.to_u64() + (if fraction == 0 { 0u64 } else { 1u64 })
+    while mips.len() < levels { mips.push(if mips.is_empty() { halve(img) } else { halve(mips[mips.len() - 1]) }) }
+    // The two in use are lent to the draw.
+    let smaller = if level == 0 { no_image() } else { std.mem.replace(mut mips[level.to_u64() - 1], no_image()) }
+    let mip = if fraction == 0 { no_image() } else { std.mem.replace(mut mips[level.to_u64()], no_image()) }
+    c.fill_mip(p, rule, img, smaller, mut mip, level, fraction, whole, src, step_x, step_y, clamp, q, a, blend)
+    if fraction != 0 { mips[level.to_u64()] = move mip }
+    if level != 0 { mips[level.to_u64() - 1] = move smaller }
+}
+
+fn Canvas.fill_mip(mut c: Canvas, p: Path, rule: FillRule, img: Bitmap, smaller: Bitmap, mut mip: Bitmap, level: u32, fraction: u32, whole: base.Affine, src: base.Rect, step_x: f32, step_y: f32, clamp: bool, q: Sampling, a: u32, blend: Blend) {
     let bw = if level == 0 { img.w } else { smaller.w }
     let bh = if level == 0 { img.h } else { smaller.h }
     // Bitmap pixels to pixels of the smaller copy.
@@ -510,7 +533,7 @@ fn Canvas.fill_texture(mut c: Canvas, p: Path, rule: FillRule, img: Bitmap, m: b
     let ky = bh.to_f32() / img.h.to_f32()
     let unscale = base.Affine { a: 1.0 / kx, b: 0.0, c: 0.0, d: 1.0 / ky, e: 0.0, f: 0.0 }
     let .Some(inv) = invert(whole.mul(unscale)) else { return }
-    let q = if (q is .Cubic && lod > 0.0) || (q is .Linear && (inv.b != 0.0 || inv.c != 0.0)) {
+    let q = if (q is .Cubic && (level != 0 || fraction != 0)) || (q is .Linear && (inv.b != 0.0 || inv.c != 0.0)) {
         Sampling.Smooth
     } else { q }
     let t = Texture {
@@ -521,8 +544,9 @@ fn Canvas.fill_texture(mut c: Canvas, p: Path, rule: FillRule, img: Bitmap, m: b
         q, clamp, step_x: step_x * kx, step_y: step_y * ky
     }
     if t.x1 <= t.x0 || t.y1 <= t.y0 { return }
-    let ink = Ink { sh: Shader { kind: .Image, inv }, tex: t, alpha: a, blend, mip: move mip, fraction }
+    let ink = Ink { sh: Shader { kind: .Image, inv }, tex: t, alpha: a, blend, mip: std.mem.replace(mut mip, no_image()), fraction }
     if level == 0 { c.fill_ink(p, c.m, rule, ink, img) } else { c.fill_ink(p, c.m, rule, ink, smaller) }
+    std.mem.swap(mut mip, mut ink.mip)
 }
 
 /// Draws coverage in one colour at device pixel (`x`, `y`) plus the mask's own offset.
@@ -540,6 +564,9 @@ fn Canvas.cover(mut c: Canvas, m: Mask, x: i32, y: i32, px: u32, table: u64) {
     let n = (x1 - x0).to_u64()
     if table < 264 && c.scan.cov.len() < n { c.scan.cov = Vec.filled(n, 0) }
     if c.half.is_empty() && c.clip.mask == NO_MASK && !c.clip.soft {
+        let pitch = c.bm.w.to_u64() * 4
+        let first = (y0 - c.oy).to_u64() * pitch + (x0 - c.ox).to_u64() * 4
+        if table >= 264 && glyph_rows(mut c.bm.px, first, pitch, m.a, (y0 - t).to_u64() * m.w.to_u64() + from, m.w.to_u64(), n, (y1 - y0).to_u64(), px) { return }
         for y in 0..(y1 - y0).to_u32() {
             let dy = y0 + y.to_i32()
             let at = (dy - t).to_u64() * m.w.to_u64() + from

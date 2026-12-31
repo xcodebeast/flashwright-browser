@@ -8,12 +8,18 @@ pub const SYNC: u32 = 15
 pub const FEEDBACK: u32 = 16
 
 @derive(Copy)
-priv struct Query { target: u32 = 0, count: u32 = 0, ready: bool = false }
+priv struct Query { target: u32 = 0, count: u32 = 0, ready: bool = false, task: u64 = 0 }
 priv struct Counters {
     queries: Vec<Query> = [Query {}]
     occlusion: u32 = 0
     primitives: u32 = 0
-    fences: u32 = 0
+    /// Flashwright: the task in which each was made: like queries they answer in the next.
+    fences: Vec<u64> = []
+}
+priv fn signaled(g: Context, id: u32) -> bool {
+    if id == 0 || id > g.counters.fences.len() { return true }
+    let made = g.counters.fences[id-1]
+    made == 0 || made != g.task
 }
 priv fn query_call(mut g: Context, name: str, a: Args) -> Reply {
     let k = a.u[0]
@@ -25,13 +31,15 @@ priv fn query_call(mut g: Context, name: str, a: Args) -> Reply {
     if name == "fenceSync" {
         if k != 0x9117 { return error(mut g,1280) }
         if a.u[1] != 0 { return error(mut g,1281) }
-        if g.counters.fences >= 8192 { return error(mut g,1285) }
-        g.counters.fences += 1
-        return .New(SYNC,g.counters.fences)
+        if g.counters.fences.len() >= 1048576 { return error(mut g,1285) }
+        g.counters.fences.push(g.task)
+        return .New(SYNC,g.counters.fences.len().to_u32())
     }
     if name == "clientWaitSync" {
         if a.u[1] > 1 { let _ = error(mut g,1281); return .Int(0x911d) }
-        return .Int(0x911a)
+        // Flashwright: Chromium never lets a page wait.
+        if a.u[2] != 0 { let _ = error(mut g,1282); return .Int(0x911d) }
+        return .Int(if signaled(g,a.id[0]) { 0x911a } else { 0x911b })
     }
     if name == "waitSync" {
         if a.u[1] != 0 || a.u[2] != 0xffffffff { return error(mut g,1281) }
@@ -41,7 +49,7 @@ priv fn query_call(mut g: Context, name: str, a: Args) -> Reply {
         return match a.u[1] {
             0x9112 => .Int(0x9116)
             0x9113 => .Int(0x9117)
-            0x9114 => .Int(0x9119)
+            0x9114 => .Int(if signaled(g,a.id[0]) { 0x9119 } else { 0x9118 })
             0x9115 => .Int(0)
             _ => error(mut g,1280)
         }
@@ -56,16 +64,17 @@ priv fn query_call(mut g: Context, name: str, a: Args) -> Reply {
         }
         let q = g.counters.queries[i]
         if q.target == 0 || !q.ready { return error(mut g,1282) }
-        if a.u[1] == 0x8867 { return .Bool(true) }
+        let there = q.task == 0 || q.task != g.task
+        if a.u[1] == 0x8867 { return .Bool(there) }
         if a.u[1] != 0x8866 { return error(mut g,1280) }
-        return if q.target == 0x8c88 { .UInt(q.count) } else { .Bool(q.count != 0) }
+        return .UInt(if !there { 0 } else if q.target == 0x8c88 { q.count } else { on(q.count != 0) })
     }
     let tf = k == 0x8c88
     if !tf && k != 0x8c2f && k != 0x8d6a { return error(mut g,1280) }
     let current = if tf { g.counters.primitives } else { g.counters.occlusion }
     if name == "getQuery" {
         if a.u[1] != 0x8865 { return error(mut g,1280) }
-        return .Bound(QUERY,current)
+        return .Bound(QUERY,if g.counters.queries[current].target == k { current } else { 0 })
     }
     if name == "beginQuery" {
         let i = a.id[1]
@@ -77,6 +86,7 @@ priv fn query_call(mut g: Context, name: str, a: Args) -> Reply {
     } else {
         if current == 0 || g.counters.queries[current].target != k { return error(mut g,1282) }
         g.counters.queries[current].ready = true
+        g.counters.queries[current].task = g.task
         if tf { g.counters.primitives = 0 } else { g.counters.occlusion = 0 }
     }
     .Void
