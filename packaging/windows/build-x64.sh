@@ -40,7 +40,7 @@ version=$(sed -n 's/^pub const VERSION: str = "\([0-9]*\.[0-9]*\.[0-9]*\)"$/\1/p
 IFS=. read -r major minor patch <<<"$version"
 "$trip-windres" -DMAJOR="${major:?no VERSION in pkg/app/main.blood}" -DMINOR="$minor" -DPATCH="$patch" \
   -O res "$root/packaging/windows/version.rc" "$obj/version.res"
-"$CC" --target=x86_64-w64-windows-gnu -fuse-ld=lld -O3 -Wl,--stack,8388608 -Wl,-Xlink=-force:multipleres -static -o "$out" \
+"$CC" --target=x86_64-w64-windows-gnu -fuse-ld=lld -O3 -s -Wl,--stack,8388608 -Wl,-Xlink=-force:multipleres -static -o "$out" \
   "$obj"/*.o "$obj/version.res" blood0.res -L"$gcc_dir" -L"$syslib" \
   "$root/pkg/media/vendor/lib/libfwmedia.a" -lwinpthread -lwinmm -liphlpapi \
   -lmingw32 -lgcc -lmingwex -lsynchronization -lbcrypt -lws2_32 -lcrypt32 -lucrt -lmsvcrt -lkernel32
