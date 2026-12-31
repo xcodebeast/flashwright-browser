@@ -282,7 +282,7 @@ static void name_window(Port *p, Win *w, Msg *m) {
 }
 static void take_letters(Port *p, Win *w) { w->ic = XCreateIC(p->im, "inputStyle", 0x0008L | 0x0400L, "clientWindow", w->x, "focusWindow", w->x, NULL); }
 // Accents typed with dead keys. Not a server of input methods: waiting for one that hangs would hang the windows. It takes
-// longer than all the rest of the start, so the first picture or key comes before.
+// longer than all the rest of the start, so it waits for a quiet moment or the first key.
 static void learn_letters(Port *p) {
     if (p->lettered) return;
     p->lettered = true;
@@ -672,12 +672,13 @@ int32_t fww_serve(void) {
         drop_pages(&p);
         XFlush(p.d);
         if (XPending(p.d)) continue; // came while drawing
-        if (!p.lettered && p.wins && p.wins->image) { learn_letters(&p); continue; }
         struct pollfd on[4 + MOST_PAGES] = { { door, POLLIN, 0 }, { browser, POLLIN, 0 }, { XConnectionNumber(p.d), POLLIN, 0 }, { p.asking ? p.answer : -1, POLLIN, 0 } };
         Page *of[MOST_PAGES];
         int n = 0;
         for (Page *g = p.pages; g; g = g->next, n++) { of[n] = g; on[4 + n] = (struct pollfd){ g->fd, g->out.first ? POLLIN | POLLOUT : POLLIN, 0 }; }
-        if (poll(on, 4 + n, -1) < 0) continue;
+        int ready = poll(on, 4 + n, p.lettered || !p.wins ? -1 : 500);
+        if (!ready) learn_letters(&p);
+        if (ready <= 0) continue;
         if (on[1].revents) break;
         if (p.asking && on[3].revents) on_answer(&p);
         for (int i = 0; i < n; i++) {
