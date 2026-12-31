@@ -42,6 +42,7 @@ enum { KeyPress = 2, KeyRelease, ButtonPress, ButtonRelease, MotionNotify, Enter
     F(Display *, XOpenDisplay, (const char *)) \
     F(int, XCloseDisplay, (Display *)) \
     F(int, XConnectionNumber, (Display *)) \
+    F(char *, XResourceManagerString, (Display *)) \
     F(int, XPending, (Display *)) \
     F(int, XNextEvent, (Display *, XEvent *)) \
     F(int, XPeekEvent, (Display *, XEvent *)) \

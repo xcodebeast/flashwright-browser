@@ -443,6 +443,17 @@ static const char *open_display(Display **d) {
     // Flashwright and Playwright look for these words.
     return (*d = XOpenDisplay(NULL)) ? NULL : "Missing X server or $DISPLAY";
 }
+// How much larger than usual this desktop shows things, in thousandths. Desktops say it in the resource Xft.dpi, those that show X11
+// programs through XWayland in GDK_SCALE. Some do both, which means the same.
+static int scale_of(Display *d) {
+    double k = 1;
+    for (const char *s = XResourceManagerString(d); s && *s; s = strchr(s, '\n'), s = s ? s + 1 : NULL)
+        if (!strncmp(s, "Xft.dpi:", 8)) k = strtod(s + 8, NULL) / 96;
+    const char *gdk = getenv("GDK_SCALE");
+    double whole = gdk ? strtod(gdk, NULL) : 1;
+    if (whole > k) k = whole;
+    return k > 1 ? (int)((k < 4 ? k : 4) * 1000 + .5) : 1000;
+}
 static const char *connect_to(Port *p) {
     const char *why = open_display(&p->d);
     if (why) return why;
@@ -514,15 +525,18 @@ static void *run(void *arg) {
     return NULL;
 }
 
+static int desktop_scale = 1000;
 int64_t fww_missing(uint8_t *into, size_t cap) {
     Display *d = NULL;
     const char *why = open_display(&d);
-    if (d) XCloseDisplay(d);
+    if (d) { desktop_scale = scale_of(d); XCloseDisplay(d); }
     size_t n = why ? strlen(why) : 0;
     if (n > cap) n = cap;
     if (n) memcpy(into, why, n);
     return (int64_t)n;
 }
+
+int32_t fww_scale(void) { return desktop_scale; }
 
 // What the page's side calls, always from the same thread.
 uint64_t fww_open(void) {

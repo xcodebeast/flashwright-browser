@@ -10,6 +10,8 @@ priv struct WindowSettings {
     x: i32 = ANYWHERE
     y: i32 = ANYWHERE
     state: str = "normal"
+    /// Everything is as large as the desktop shows other programs. No argument gives another scale.
+    follow: bool = true
 }
 
 priv struct Shown {
@@ -56,8 +58,13 @@ priv const LONGEST_NS: u64 = 100_000_000
 /// How far a step of a mouse wheel scrolls, as in Chromium.
 priv const WHEEL_STEP: f64 = 120.0
 
-/// Pixels of the window for one of the page.
+/// Pixels of the window for one of the page. A client may give the page another `devicePixelRatio`; its window stays as large.
 priv fn window_scale(c: Cdp) -> f32 { c.config.switches.scale.to_f32() }
+
+/// Places are told and asked for in the pixels of pages, as in Chromium.
+priv fn to_desktop(v: i32, k: f32) -> i32 { if v == ANYWHERE { v } else { (v.to_f32() * k).round().to_i32() } }
+
+priv fn from_desktop(v: i32, k: f32) -> i32 { (v.to_f32() / k).round().to_i32() }
 
 priv fn to_window(p: web.Page, move b: std.bytes.Bytes) { p.host.io.send(.Window { bytes: std.bytes.Bytes.into_vec(move b) }) }
 
@@ -79,8 +86,8 @@ priv fn open_window(mut c: Cdp, mut p: web.Page) {
     let id = c.win + 1
     let b = window_message(TO_OPEN, id)
     // A window the page opened goes where the desktop puts it.
-    put_number(mut b, if c.lead { c.config.window.x } else { ANYWHERE })
-    put_number(mut b, if c.lead { c.config.window.y } else { ANYWHERE })
+    put_number(mut b, if c.lead { to_desktop(c.config.window.x, k) } else { ANYWHERE })
+    put_number(mut b, if c.lead { to_desktop(c.config.window.y, k) } else { ANYWHERE })
     put_number(mut b, (size.w * k).to_i32())
     put_number(mut b, (size.h * k).to_i32())
     b.push_byte(if c.lead { state_number(c.config.window.state) } else { 0 })
@@ -198,13 +205,14 @@ priv fn window_says(c: Cdp, p: web.Page, v: std.json.Value) {
     let .Some(s) = c.shown else { return }
     let kind = match j_str(v, "op") { "raise" => TO_RAISE, "contents" => TO_SIZE, _ => TO_PLACE }
     let b = window_message(kind, s.id)
-    if kind == TO_PLACE { put_given(mut b, v, "left"); put_given(mut b, v, "top") }
-    if kind != TO_RAISE { put_given(mut b, v, "width"); put_given(mut b, v, "height") }
+    let k = window_scale(c)
+    if kind == TO_PLACE { put_given(mut b, v, "left", k); put_given(mut b, v, "top", k) }
+    if kind != TO_RAISE { put_given(mut b, v, "width", k); put_given(mut b, v, "height", k) }
     if kind == TO_PLACE { b.push_byte(state_number(j_str(v, "windowState"))) }
     to_window(p, move b)
 }
 
-priv fn put_given(mut b: std.bytes.Bytes, v: std.json.Value, key: str) { put_number(mut b, if j_has(v, key) { j_num(v, key, 0.0).to_i32() } else { ANYWHERE }) }
+priv fn put_given(mut b: std.bytes.Bytes, v: std.json.Value, key: str, k: f32) { put_number(mut b, if j_has(v, key) { to_desktop(j_num(v, key, 0.0).to_i32(), k) } else { ANYWHERE }) }
 
 // ---- In the front process, which answers clients about windows
 
@@ -280,15 +288,16 @@ priv fn window_placed(mut c: Cdp, mut p: web.Page, mut s: Shown, mut r: Reading)
     s.placed = true
     s.state = v[6].to_u8()
     s.look = .None
-    p.host.tools.window_x = v[0]
-    p.host.tools.window_y = v[1]
+    p.host.tools.window_x = from_desktop(v[0], k)
+    p.host.tools.window_y = from_desktop(v[1], k)
     p.host.tools.outer_size = .Some(base.Size { w: v[2].to_f32() / k, h: v[3].to_f32() / k })
     c.actual_screen = .Some(base.Size { w: v[7].to_f32() / k, h: v[8].to_f32() / k })
     if !c.override_screen { let screen = c.actual_screen.clone(); set_desktop(mut c, mut p, screen) }
     // A minimized window keeps its size.
     if s.state != 3 {
-        c.config.width = (v[4].to_f32() / k).round().to_u32()
-        c.config.height = (v[5].to_f32() / k).round().to_u32()
+        // A page that is a part of a pixel too large leaves no gap.
+        c.config.width = (v[4].to_f32() / k - 0.01).ceil().to_u32()
+        c.config.height = (v[5].to_f32() / k - 0.01).ceil().to_u32()
         if !c.override_size {
             let scale = p.host.o.scale
             resize(mut c, mut p, c.config.width.to_f32(), c.config.height.to_f32(), scale)
@@ -296,7 +305,7 @@ priv fn window_placed(mut c: Cdp, mut p: web.Page, mut s: Shown, mut r: Reading)
     }
     let forced = p.host.tools.force_focus
     set_visibility(mut p, s.state == 3, forced)
-    c.tell_front("{\"op\":\"placed\",\"left\":${v[0]},\"top\":${v[1]},\"width\":${v[2]},\"height\":${v[3]},\"windowState\":\"${WINDOW_STATES[std.num.min(s.state, 3).to_u64()]}\",\"screenWidth\":${v[7]},\"screenHeight\":${v[8]}}")
+    c.tell_front("{\"op\":\"placed\",\"left\":${from_desktop(v[0], k)},\"top\":${from_desktop(v[1], k)},\"width\":${from_desktop(v[2], k)},\"height\":${from_desktop(v[3], k)},\"windowState\":\"${WINDOW_STATES[std.num.min(s.state, 3).to_u64()]}\",\"screenWidth\":${from_desktop(v[7], k)},\"screenHeight\":${from_desktop(v[8], k)}}")
 }
 
 /// What runs from now on is a person's doing, which may open lists and copy to the desktop.

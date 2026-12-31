@@ -9,6 +9,7 @@ int64_t fww_missing(uint8_t *into, size_t cap) {
     memcpy(into, text, n);
     return (int64_t)n;
 }
+int32_t fww_scale(void) { return 1000; }
 uint64_t fww_open(void) { return 0; }
 int32_t fww_descriptor(uint64_t port) { (void)port; return -1; }
 void fww_send(uint64_t port, const uint8_t *data, size_t len) { (void)port; (void)data; (void)len; }
