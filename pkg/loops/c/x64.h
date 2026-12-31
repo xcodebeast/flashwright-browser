@@ -149,8 +149,9 @@ static void one(J *j, int k) {
                 el(b, 0, kind == BOXED, kind < INT32, op[kind], d, base, x, sh); put(b, D, d); break;
             }
             if (i->kind == CLAMPED_D) {
+                in(b, 0xf2, 0, 1, 0x2d, RAX, D); alu(b, 7, RAX, (P){IMM, 0, 255}); size_t fits_ = hop(b, C_BE); /* Most do. */
                 getd(b, X14, D); in(b, 0, 0, 1, 0x57, X15, r_(X15)); in(b, 0xf2, 0, 1, 0x5f, X14, r_(X15)); imm64(b, RAX, 0x406fe00000000000ull); in(b, 0x66, 1, 1, 0x6e, X15, r_(RAX));
-                in(b, 0xf2, 0, 1, 0x5d, X14, r_(X15)); in(b, 0xf2, 0, 1, 0x2d, RAX, r_(X14)); el(b, 0, 0, 0, 0x88, RAX, base, x, 0); break;
+                in(b, 0xf2, 0, 1, 0x5d, X14, r_(X15)); in(b, 0xf2, 0, 1, 0x2d, RAX, r_(X14)); land(b, fits_); el(b, 0, 0, 0, 0x88, RAX, base, x, 0); break;
             }
             if (kind == FLOAT32) { in(b, 0, 0, 1, 0x57, X15, r_(X15)); in(b, 0xf2, 0, 1, 0x5a, X15, D); el(b, 0xf3, 0, 1, 0x11, X15, base, x, sh); break; }
             if (kind == FLOAT64) { el(b, 0xf2, 0, 1, 0x11, holdd(b, D, X15), base, x, sh); break; }
