@@ -57,6 +57,7 @@ priv fn display_json(d:Display, extended:bool) -> str {
 
 priv fn primary_display(f:Front) -> Display {
     let k = f.cfg.page.switches.scale
+    if f.screen is .Some(s) { return Display { id: "0", width: s.0, height: s.1, scale: k } }
     Display { id:"0",width:std.num.max((f.cfg.page.width.to_f64()/k).to_u32(),1),height:std.num.max((f.cfg.page.height.to_f64()/k).to_u32(),1),scale:k }
 }
 
@@ -71,6 +72,8 @@ priv fn display_at(f:Front, home:u64, win:ClientWindow) -> Display {
 
 priv fn placed(win:ClientWindow, d:Display) -> ClientWindow {
     let actual = win.clone()
+    // The desktop told where a real window is.
+    if win.real { return actual }
     if win.state == "fullscreen" || win.state == "maximized" {
         actual.x = d.x
         actual.y = d.y
@@ -89,7 +92,7 @@ priv fn placed(win:ClientWindow, d:Display) -> ClientWindow {
 priv fn parse_bounds(v:std.json.Value, old:ClientWindow) -> ClientWindow fails { CdpError } {
     let state = if j_has(v,"windowState") { j_str(v,"windowState") } else { "normal" }
     if !(state is "normal" | "fullscreen" | "maximized" | "minimized") { fail cdp_params("Invalid window state") }
-    ClientWindow { t:old.t,state,x:coord(v,"left",old.x)?,y:coord(v,"top",old.y)?,
+    ClientWindow { t:old.t,real:old.real,state,x:coord(v,"left",old.x)?,y:coord(v,"top",old.y)?,
                    width:extent(v,"width",old.width)?,height:extent(v,"height",old.height)? }
 }
 
@@ -109,7 +112,7 @@ priv fn tab_data(f:Front,t:u32) -> str {
 
 priv fn sync_window(mut f:Front,t:u32) needs { std.sys.Poll, Sys } {
     let target:view Target = f.targets[t]
-    if !target.live || target.background || target.desktop_window.t==0 { return }
+    if !target.live || target.background || target.desktop_window.t==0 || f.cfg.page.window.on { return }
     let home = find_context(f,target.display_owner) ?? return
     let d = display_at(f,home,target.desktop_window)
     let w = placed(target.desktop_window,d)
@@ -139,7 +142,7 @@ priv fn init_tab(mut f:Front,t:u32,home:str,win:ClientWindow,separate:bool,backg
     f.targets[t].display_owner = base.own(home)
     let desk = win.clone()
     desk.t = f.tab_serial
-    if !separate {
+    if !separate && !f.cfg.page.window.on {
         for i in 0..f.targets.len() {
             if i==t || !f.targets[i].live || !f.targets[i].active_tab || f.targets[i].ctx!=f.targets[t].ctx || f.targets[i].desktop_window.t==0 { continue }
             desk = f.targets[i].desktop_window.clone()
@@ -195,7 +198,11 @@ priv fn desktop_command(mut f:Front,s:u32,method:str,v:std.json.Value) -> str ne
         let i = f.targets.find_index({ target => target.live && target.desktop_window.t.to_f64()==id && sees(f,peer,target.ctx) }) ?? fail cdp_fail("Browser window not found")
         t = i.to_u32()
     }
-    if method=="Page.bringToFront" { activate_tab(mut f,t);return "{}" }
+    if method=="Page.bringToFront" {
+        activate_tab(mut f,t)
+        if f.cfg.page.window.on { control(mut f,t.to_u64(),"{\"op\":\"raise\"}") }
+        return "{}"
+    }
     let w = f.targets[t].desktop_window.clone()
     if w.t==0 { fail cdp_fail("Target has no window") }
     if method=="Browser.getWindowForTarget" || method=="Browser.getWindowBounds" {
@@ -205,6 +212,7 @@ priv fn desktop_command(mut f:Front,s:u32,method:str,v:std.json.Value) -> str ne
     }
     let bounds = if method=="Browser.setContentsSize" { v.clone() } else { j_at(v,"bounds") }
     let win = parse_bounds(bounds,w)?
+    if f.cfg.page.window.on { place_window(mut f,t,bounds,win,method=="Browser.setContentsSize"); return "{}" }
     for i in 0..f.targets.len() {
         if f.targets[i].live && f.targets[i].desktop_window.t==win.t && sees(f,peer,f.targets[i].ctx) {
             f.targets[i].desktop_window = win.clone()

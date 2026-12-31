@@ -6,7 +6,8 @@ priv enum WireMedia {
     Files(Vec<u32>)
     Pixels { w:u32, h:u32, format:ImageDataPixelFormat, space:PredefinedColorSpace, view_id:u32 }
     Bitmap(ImageBitmap)
-    Surface { w:u64, h:u64 }
+    /// Flashwright: `placeholder` is the element that shows it, in the document it came from.
+    Surface { w:u64, h:u64, placeholder:Option<u64> }
     // Flashwright: those of WebCodecs.
     Frame(VideoFrame)
     Sound(AudioData)
@@ -19,12 +20,7 @@ priv fn media_class(cls:u16) -> bool {
 }
 
 priv fn transferable_media(mut rt:js.Runtime, r:Ref) fails { js.Throw } {
-    cv_transferable(rt,r) catch { NotFound {} => fail clone_error(mut rt) }
-    // A placeholder is owned by a document's rendering state, not just
-    // by this canvas. Linking it across heaps isn't supported yet.
-    if r.cls == CLS_OFFSCREEN_CANVAS && rt.host.slots.offscreen_canvas.at[r.ix].placeholder.is_some() {
-        fail clone_error(mut rt)
-    }
+    cv_transferable(rt,r) catch { NotFound {} => fail not_transferred(mut rt,r) }
 }
 
 priv fn pack_media(mut rt:js.Runtime, mut graph:WireGraph, r:Ref, ix:u32, depth:u32) -> u32 fails { js.Throw } {
@@ -48,7 +44,7 @@ priv fn pack_media(mut rt:js.Runtime, mut graph:WireGraph, r:Ref, ix:u32, depth:
         CLS_IMAGE_BITMAP => {
             transferable_media(mut rt,r)?
             graph.bytes += rt.host.slots.image_bitmap.at[r.ix].bm.px.len()
-            if graph.bytes > 16777216 { fail clone_error(mut rt) }
+            if graph.bytes > WIRE_LIMIT { fail clone_error(mut rt) }
             if graph.canvases.contains(ix) { .Bitmap(ImageBitmap {}) }
             else { .Bitmap(rt.host.slots.image_bitmap.at[r.ix].clone()) }
         }
@@ -88,7 +84,7 @@ priv fn pack_media(mut rt:js.Runtime, mut graph:WireGraph, r:Ref, ix:u32, depth:
         }
         CLS_OFFSCREEN_CANVAS => {
             if !graph.canvases.contains(ix) { fail clone_error(mut rt) }
-            .Surface { w:0, h:0 }
+            .Surface { w:0, h:0, placeholder:.None }
         }
         _ => fail clone_error(mut rt)
     }
@@ -111,7 +107,7 @@ priv fn move_media(mut rt:js.Runtime, mut graph:WireGraph, r:Ref, ix:u32) {
         .Source(std.mem.replace(mut rt.host.slots.media_source_handle.at[r.ix].source,.None))
     } else {
         let c = std.mem.replace(mut rt.host.slots.offscreen_canvas.at[r.ix],OffscreenCanvas { detached:true })
-        .Surface { w:c.w, h:c.h }
+        .Surface { w:c.w, h:c.h, placeholder:c.placeholder }
     }
     if graph.seen.lookup(ix) is .Some(i) {
         let id = graph.nodes[i].length
@@ -158,9 +154,12 @@ priv fn unpack_media(mut rt:js.Runtime, mut item:WireMedia, values:Vec<js.Value>
                 wrap_encoded_audio_chunk(mut rt,h)
             }
         }
-        .Surface { w,h } => {
-            let slot = add_offscreen_canvas(mut rt,OffscreenCanvas { w,h })
-            wrap_offscreen_canvas(mut rt,slot)
+        .Surface { w,h,placeholder } => {
+            let slot = add_offscreen_canvas(mut rt,OffscreenCanvas { w,h,placeholder })
+            let v = wrap_offscreen_canvas(mut rt,slot)
+            // The element shows it also when its script has let go of it.
+            if placeholder.is_some() { let _ = rt.root(v) }
+            v
         }
     }
 }

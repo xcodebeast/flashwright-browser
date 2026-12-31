@@ -8,8 +8,8 @@ namespace web
 /// What goes between the two threads. A page sends a heap, with its own state inside, to have its `host.task` done. It
 /// comes back when that is over. A page's state without the heap comes back when the worker can do without.
 priv linear struct Errand {
-    heap: Vec<js.Runtime> = Vec.new_linear<js.Runtime>()
-    state: Vec<Host> = Vec.new_linear<Host>()
+    heap: Vec<std.Kept<js.Runtime>> = Vec.new_linear<std.Kept<js.Runtime>>()
+    state: Vec<std.Kept<Host>> = Vec.new_linear<std.Kept<Host>>()
     /// On the way there: the heap is new. On the way back: what the task came to.
     ok: bool = false
     /// The worker waits for an answer to this request, until then.
@@ -19,51 +19,82 @@ priv linear struct Errand {
 
 priv fn close_errand(move e: Errand) {
     let Errand { heap, state, .. } = move e
-    heap.drain_with { move rt => rt.close() }
-    state.drain_with { move h => h.close() }
+    heap.drain_with { move rt => std.Kept.open(move rt).close() }
+    state.drain_with { move h => std.Kept.open(move h).close() }
 }
 
-/// What a new thread gets: `run_worker_thread`.
-pub linear struct Seat { priv tasks: std.sync.Channel<Errand>, priv back: std.sync.Sink<Errand> }
+/// What a worker's new thread gets: `run_worker_thread`.
+pub linear struct Seat { priv tasks: std.sync.Channel<Errand>, priv back: std.sync.Sink<Errand>, priv patience: Patience = Patience {} }
 
 pub fn Seat.close(move s: Seat) {
-    let Seat { tasks, back } = move s
+    let Seat { tasks, back, .. } = move s
     std.sync.Channel.close_drain(move tasks, { move e => close_errand(move e) })
     back.release()
 }
 
 /// The worker's end of the lending. It stays with the heap, also while the page's thread runs that.
 pub linear struct Desk {
-    priv loans: std.sync.Channel<Vec<Host>>
+    priv loans: std.sync.Channel<Vec<std.Kept<Host>>>
     priv back: std.sync.Sink<Errand>
-    /// The page's events, to say that the worker wants its state, and what wakes the page if it waits for something else.
+    /// The page's events, to say that the worker wants its state.
     priv events: std.sync.Sink<net.Event>
-    priv bell: net.Bell
+    /// Its bell wakes the page if that waits for something else.
+    priv office: ThreadOffice
     priv wants: std.sync.Shared<std.sync.Atomic<u32>>
     priv stop: std.sync.Shared<std.sync.Atomic<u32>>
     /// Holds next to nothing. What the page has goes back in it.
-    priv carrier: Vec<Host> = Vec.new_linear<Host>()
+    priv carrier: Vec<std.Kept<Host>> = Vec.new_linear<std.Kept<Host>>()
     /// The heap's own thread runs it now.
     priv busy: bool = false
+    /// Who runs its compiled loops, at most one, and whether that has begun: worker_loops.blood.
+    priv loops: Vec<loops.Pool> = Vec.new_linear<loops.Pool>()
+    priv served: bool = false
 }
 
 priv fn close_desk(move desk: Vec<Desk>) {
     desk.drain_with { move d =>
-        let Desk { loans, back, events, bell, wants, stop, carrier, .. } = move d
-        std.sync.Channel.close_drain(move loans, { move list => list.drain_with { move h => h.close() } })
+        let Desk { loans, back, events, office, wants, stop, carrier, loops, .. } = move d
+        std.sync.Channel.close_drain(move loans, { move list => list.drain_with { move h => std.Kept.open(move h).close() } })
         back.release()
         events.release()
-        bell.release()
+        office.close()
+        loops.drain_with { move p => p.close() }
         wants.release_atomic()
         stop.release_atomic()
-        carrier.drain_with { move h => h.close() }
+        carrier.drain_with { move h => std.Kept.open(move h).close() }
     }
 }
 
+/// How often a thread looks for what it waits for before it sleeps: some 20 µs, or 80. To sleep and be woken takes longer than a short
+/// message, and a page and a worker that send each other such messages wait for just that.
+priv const LOOKS: u32 = 1000
+priv const LONG_LOOKS: u32 = 4000
+
+/// Whether it pays to look for long. It does as long as something comes meanwhile; if not, only every 16th wait finds out whether it
+/// would now, so that a worker that seldom has something to do, or a machine without a free core, loses next to nothing.
+@derive(Copy)
+priv struct Patience { long: bool = false, misses: u32 = 0 }
+
+priv fn looks_of(p: Patience) -> u32 { if p.long || p.misses % 16 == 15 { LONG_LOOKS } else { LOOKS } }
+
+/// Something came after so many looks.
+priv fn met_after(mut p: Patience, looks: u32) { if looks >= LOOKS { p.long = true; p.misses = 0 } }
+
+/// Nothing came. After one interruption it soon tries again.
+priv fn missed_one(mut p: Patience) {
+    p.misses = if p.long { 14 } else { p.misses.wrapping_add(1) }
+    p.long = false
+}
+
+priv fn next_errand(mut patience: Patience, from: std.sync.Channel<Errand>) -> Option<Errand> {
+    for i in 0..looks_of(patience) { match move from.try_recv() { .Ok(e) => { met_after(mut patience, i); return .Some(move e) }, .Err(_) => {} } }
+    missed_one(mut patience)
+    match move (try from.recv()) { .Ok(e) => .Some(move e), .Err(_) => .None }
+}
+
 /// The thread of one worker, until the page lets go of it.
-pub fn run_worker_thread(seats: std.sync.Channel<Seat>) {
-    let seat = match move (try seats.recv()) { .Ok(s) => move s, .Err(_) => return }
-    while move (try seat.tasks.recv()) is .Ok(e) {
+pub fn run_worker_thread(move seat: Seat) {
+    while move next_errand(mut seat.patience, seat.tasks) is .Some(e) {
         e.ok = perform(mut e.heap[0], e.ok)
         send_errand(seat.back, move e)
     }
@@ -79,7 +110,7 @@ priv fn send_errand(to: std.sync.Sink<Errand>, move e: Errand) {
 
 priv fn perform(mut rt: js.Runtime, fresh: bool) -> bool {
     rt.host.desk[0].busy = true
-    rt.begin_loan()
+    rt.begin_loan(rt.host.scheduler.task_start)
     let ok = execute_task(mut rt, fresh)
     rt.end_loan()
     rt.host.desk[0].busy = false
@@ -93,10 +124,11 @@ priv fn at_desk(h: Host) -> bool { !h.desk.is_empty_linear() && h.desk[0].busy }
 pub fn desk_stopped(h: Host) -> bool { at_desk(h) && h.desk[0].stop.with({ a => a.load(.Relaxed) }) != 0 }
 
 /// Give the page its state. `h` holds next to nothing from here until `borrow_page`.
-pub fn return_page(mut h: Host) { let _ = give_back(mut h, 0, 0) }
+pub fn return_page(mut h: std.Kept<Host>) { let _ = give_back(mut h, 0, 0) }
 
-priv fn give_back(mut h: Host, wait: u64, until: u64) {
-    let state = Vec.new_linear<Host>()
+priv fn give_back(mut h: std.Kept<Host>, wait: u64, until: u64) {
+    if !h.canvases.far.is_empty() { far_canvas_leave(mut h) }
+    let state = Vec.new_linear<std.Kept<Host>>()
     frame_exchange(mut state, mut h.desk[0].carrier)
     lend_host(mut state[0], mut h)
     keep_basics(mut h, state[0])
@@ -122,21 +154,21 @@ priv fn keep_basics(mut h: Host, page: Host) {
 }
 
 /// Ask the page for its state, and wait until it can do without.
-pub fn borrow_page(mut h: Host) {
+pub fn borrow_page(mut h: std.Kept<Host>) {
     h.desk[0].wants.with { a => a.store(1, .SeqCst) }
     // Only to wake it, so if there is no room, what's there will do. What counts is the mark, which goes away when the
     // page has seen it.
     let _ = h.desk[0].events.try_send(.WsMessage { id: net.LOAN, text: false, bytes: [] })
-    h.desk[0].bell.ring()
+    h.desk[0].office.bell.ring()
     receive_page(mut h)
 }
 
-priv fn receive_page(mut h: Host) {
+priv fn receive_page(mut h: std.Kept<Host>) {
     // The page keeps its end for as long as a worker is at work.
     let state = match move (try h.desk[0].loans.recv()) { .Ok(s) => move s, .Err(_) => { assert false; return } }
     lend_host(mut h, mut state[0])
     frame_exchange(mut state, mut h.desk[0].carrier)
-    state.drain_with { move x => x.close() }
+    state.drain_with { move x => std.Kept.open(move x).close() }
 }
 
 /// What a worker's script may wait for: far longer than a page that everybody waits for.
@@ -144,7 +176,7 @@ priv const DESK_WAIT_MS: u64 = 300_000
 priv fn sync_wait_ms(h: Host, usual: u64) -> u64 { if at_desk(h) { DESK_WAIT_MS } else { usual } }
 
 /// The next event of request `id`, as `xhr_next` gives it. Meanwhile the page has its state.
-priv fn desk_next(mut h: Host, id: u64, until: u64) -> Option<net.Event> {
+priv fn desk_next(mut h: std.Kept<Host>, id: u64, until: u64) -> Option<net.Event> {
     if !h.platform.waited.contains(id) {
         h.platform.waited.push(id)
         // The page's list of requests says whose they are.
@@ -157,10 +189,16 @@ priv fn desk_next(mut h: Host, id: u64, until: u64) -> Option<net.Event> {
         // What the page has seen of it came before what is still in its queue, as when a client answers with a whole
         // response at once.
         for i in 0..h.platform.answers.len() {
-            if event_id(h.platform.answers[i]) == id { return last_word(mut h, id, (try h.platform.answers.remove(i)).ok()) }
+            if event_id(h.platform.answers[i]) == id {
+                let ev = (try h.platform.answers.remove(i)).ok()
+                return last_word(mut h, id, move ev)
+            }
         }
         for i in 0..h.backlog.len() {
-            if event_id(h.backlog[i]) == id { return last_word(mut h, id, (try h.backlog.remove(i)).ok()) }
+            if event_id(h.backlog[i]) == id {
+                let ev = (try h.backlog.remove(i)).ok()
+                return last_word(mut h, id, move ev)
+            }
         }
         if desk_stopped(h) || now() >= until { return last_word(mut h, id, .None) }
         give_back(mut h, id, until)

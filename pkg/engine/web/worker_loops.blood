@@ -1,0 +1,54 @@
+/// Flashwright: who runs a heap's compiled loops (js/hot_loop.blood). The page's thread has one other thread for that, with
+/// the page's drawings (`Host.gl_pool`). A worker computes at the same time, so it gets one of its own, once it has a loop
+/// that is worth it.
+namespace web
+
+/// What a new thread is for.
+pub linear enum Post { Worker(Seat), Loops(loops.Server) }
+
+/// The thread that somebody asked for. `compute` runs loops, which this package can't.
+pub fn take_post(seats: std.sync.Channel<Post>, compute: (move loops.Server) -> ()) {
+    match move (try seats.recv()) {
+        .Ok(p) => match move p { .Worker(s) => run_worker_thread(move s), .Loops(s) => compute(move s) }
+        .Err(_) => {}
+    }
+}
+
+pub fn close_post(move p: Post) { match move p { .Worker(s) => s.close(), .Loops(s) => s.close() } }
+
+/// Whether this heap will never have anybody for its loops where it runs now.
+@inline
+pub fn no_loops(h: Host) -> bool { if h.desk.is_empty_linear() { h.gl_pool.is_none() } else { !h.desk[0].busy } }
+
+/// Whether there is somebody now. A worker asks for a thread the first time, and goes on without until that has begun.
+pub fn loops_ready(mut h: Host) -> bool {
+    if h.desk.is_empty_linear() { return h.gl_pool is .Some(_) }
+    if !h.desk[0].busy { return false }
+    if h.desk[0].served { return true }
+    if h.desk[0].loops.is_empty_linear() {
+        let (pool, server) = loops.pool()
+        h.desk[0].loops.push_linear(move pool)
+        send_post(h.desk[0].office, .Loops(move server))
+        return false
+    }
+    h.desk[0].served = h.desk[0].loops[0].begun()
+    h.desk[0].served
+}
+
+/// Only after `loops_ready`: until somebody answers, the heap is in the job.
+pub fn run_loop(mut h: Host, move job: loops.Job) -> loops.Job {
+    if !h.desk.is_empty_linear() { return h.desk[0].loops[0].run(move job) }
+    if h.gl_pool is .Some(p) {
+        if p.asks() { h.io.send(.Drawing) }
+        return p.loops.run(move job)
+    }
+    move job
+}
+
+priv fn send_post(o: ThreadOffice, move p: Post) {
+    match move o.seats.send(move p) {
+        .Ok(_) => {}
+        .Err(e) => match move e { .Full { item } => close_post(move item), .Closed { item } => close_post(move item) }
+    }
+    let _ = o.call.send([])
+}

@@ -34,6 +34,9 @@ Encoder *encoder_new(EncoderSetup set) {
     cfg.g_threads = area <= 640 * 360 ? 1 : area <= 1280 * 720 ? 2 : 4;
     cfg.g_error_resilient = set.layers > 1 ? VPX_ERROR_RESILIENT_DEFAULT : 0;
     cfg.rc_target_bitrate = set.bits / 1000 ? set.bits / 1000 : 1;
+    // As in Chromium: pictures at a constant rate come out as big as there, nearly always to the byte.
+    cfg.rc_buf_sz = 1000; cfg.rc_buf_initial_sz = cfg.rc_buf_optimal_sz = 600;
+    cfg.rc_undershoot_pct = cfg.rc_overshoot_pct = 50;
     cfg.rc_end_usage = set.mode == ENCODER_VARIABLE ? VPX_VBR : VPX_CBR;
     cfg.rc_min_quantizer = set.mode == ENCODER_QUANTIZER ? 0 : 2; cfg.rc_max_quantizer = set.mode == ENCODER_QUANTIZER ? 63 : 58;
     if (set.layers > 1) cfg.kf_mode = VPX_KF_DISABLED; // the pattern begins anew with each, so only where the script wants one
@@ -42,10 +45,11 @@ Encoder *encoder_new(EncoderSetup set) {
     if (set.nine) {
         int columns = 0;
         while (columns < 2 && 1u << columns < cfg.g_threads) columns++;
-        vpx_codec_control(&e->ctx, VP8E_SET_CPUUSED, set.live ? 7 : 5);
+        vpx_codec_control(&e->ctx, VP8E_SET_CPUUSED, 7);
         vpx_codec_control(&e->ctx, VP9E_SET_TILE_COLUMNS, columns);
-        if (set.mode == ENCODER_CONSTANT) vpx_codec_control(&e->ctx, VP9E_SET_AQ_MODE, 3);
-    } else vpx_codec_control(&e->ctx, VP8E_SET_CPUUSED, set.live ? -8 : -6);
+        if (set.mode != ENCODER_VARIABLE) vpx_codec_control(&e->ctx, VP9E_SET_AQ_MODE, 3);
+    } else vpx_codec_control(&e->ctx, VP8E_SET_CPUUSED, -6);
+    vpx_codec_control(&e->ctx, VP8E_SET_MAX_INTRA_BITRATE_PCT, 600);
     if (!vpx_img_alloc(&e->img, VPX_IMG_FMT_I420, set.w, set.h, 32)) { vpx_codec_destroy(&e->ctx); free(e); return NULL; }
     return e;
 }

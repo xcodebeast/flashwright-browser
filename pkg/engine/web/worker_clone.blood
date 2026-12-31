@@ -20,7 +20,7 @@ priv fn clone_part(mut rt: js.Runtime, v: js.Value, mut seen: Map<u32, js.Value>
     if v.is_symbol() { fail not_cloned(mut rt, v) }
     if !v.is_object() { return v }
     if seen.lookup(v.ix()) is .Some(copy) { return copy }
-    if depth >= 1000 || seen.len() >= 100000 { fail clone_error(mut rt) }
+    if depth >= 1000 || seen.len() >= WIRE_NODES { fail clone_error(mut rt) }
     if far_object(rt, v).is_some() {
         // `clone_tree` copies it and comes back. Not here: this function and the wire encoder are rings
         // of calls each, and joining the two keeps `blood check` busy for minutes.
@@ -34,6 +34,16 @@ priv fn clone_part(mut rt: js.Runtime, v: js.Value, mut seen: Map<u32, js.Value>
         js.CLASS_OBJECT | js.CLASS_ARRAY => {
             out = if c == js.CLASS_ARRAY { rt.new_array_sized(rt.array_len(v.ix())) } else { rt.new_object() }
             seen.insert(v.ix(), out)
+            // Flashwright: without a key for each item.
+            if c == js.CLASS_ARRAY && js.only_items(rt, v) && rt.elems(out.ix()) != 0 {
+                for j in 0u32..rt.array_len(out.ix()) {
+                    let x = js.item_of(rt, v, j)
+                    if x.is_empty() { continue }
+                    let copy = if x.is_object() || x.is_symbol() { clone_part(mut rt, x, mut seen, depth + 1)? } else { x }
+                    rt.list_set(rt.elems(out.ix()), j, copy)
+                }
+                return out
+            }
             let keys = rt.own_keys(v.ix())?
             for key in keys {
                 if key.is_symbol() { continue }
@@ -126,11 +136,17 @@ priv fn clone_part(mut rt: js.Runtime, v: js.Value, mut seen: Map<u32, js.Value>
             }
         }
         js.CLASS_ARRAY_BUFFER => {
+            if rt.hidden(v, 2) == js.TRUE {
+                if !shares_memory(rt.host) { fail not_isolated(mut rt) }
+                out = js.alias_buffer(mut rt, v)
+                seen.insert(v.ix(), out)
+                return out
+            }
             if js.platform_span(rt, v).is_none() { fail clone_error(mut rt) }
             out = js.platform_copy_buffer(mut rt, v)?
         }
         js.CLASS_DATA_VIEW | js.CLASS_TYPED_ARRAY => {
-            if js.platform_span(rt, v).is_none() { fail clone_error(mut rt) }
+            if rt.buffer_span(v).is_none() { fail clone_error(mut rt) }
             let buf = clone_part(mut rt, rt.hidden(v, 0), mut seen, depth + 1)?
             out = js.platform_copy_view(mut rt, v, buf)?
         }
@@ -146,7 +162,11 @@ priv fn clone_part(mut rt: js.Runtime, v: js.Value, mut seen: Map<u32, js.Value>
         js.CLASS_NUMBER | js.CLASS_BOOLEAN | js.CLASS_STRING | js.CLASS_BIGINT => {
             out = rt.to_object(rt.hidden(v, 0))?
         }
-        _ => fail not_cloned(mut rt, v)
+        _ => {
+            let .Some(m) = js.wasm.memory_shape(rt, v) else { fail not_cloned(mut rt, v) }
+            let buf = clone_part(mut rt, m.1, mut seen, depth + 1)?
+            out = js.wasm.memory_adopt(mut rt, m.0, buf)?
+        }
     }
     seen.insert(v.ix(), out)
     out
@@ -207,7 +227,7 @@ priv fn transfer_message(mut rt: js.Runtime, value: js.Value, transfer: [js.Valu
         if r.cls == CLS_MESSAGE_PORT {
             if rt.host.slots.message_port.at[r.ix].closed { fail clone_error(mut rt) }
         } else if movable_media(r.cls) {
-            cv_transferable(rt,r) catch { NotFound {} => fail clone_error(mut rt) }
+            cv_transferable(rt,r) catch { NotFound {} => fail not_transferred(mut rt,r) }
         } else if js.platform_span(rt, item).is_none() { fail clone_error(mut rt) }
     }
     commit_streams(mut rt,transfer,tickets)?

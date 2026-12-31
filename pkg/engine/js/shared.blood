@@ -1,0 +1,176 @@
+/// Flashwright: memory that scripts of several heaps have at once. A `SharedArrayBuffer`, or a memory that WebAssembly shares
+/// among threads, is a buffer like any other until it goes to another heap. From then on its bytes are in a block that the
+/// page keeps (web/shared_memory.blood), and each heap has a loan of that in `Runtime.buffers`, as long as the block has room
+/// for. How much of it is in use is in the block: `buffer_len`, not the length of the `Vec`.
+namespace js
+
+pub struct SharedBuffers {
+    priv lent: Vec<LentBuffer> = []
+    /// Blocks that this heap has done with, for the page to hear of.
+    pub done: Vec<u64> = []
+    priv waits: Vec<AsyncWait> = []
+}
+
+@derive(Copy)
+priv struct LentBuffer { index: u32, id: u64 }
+
+/// `Atomics.waitAsync`: its place in the block, and when it's over. The buffer stays for as long.
+@derive(Copy)
+priv struct AsyncWait { buffer: Root, promise: Root, index: u32, slot: u64, until: u64 }
+
+/// The block that buffer `index` is lent from, or 0.
+priv fn lent_from(rt: Runtime, index: u32) -> u64 {
+    for l in rt.shared.lent { if l.index == index { return l.id } }
+    0
+}
+
+/// How many bytes buffer `index` has.
+@inline
+pub fn Runtime.buffer_len(rt: Runtime, index: u32) -> u64 {
+    if rt.shared.lent.is_empty() || lent_from(rt, index) == 0 { rt.buffers[index].len() } else { std.sync.block_len(rt.buffers[index]) }
+}
+
+/// The block of shared buffer `b`. The bytes move there if they haven't yet.
+pub fn share_buffer(mut rt: Runtime, b: Value) -> u64 {
+    let index = rt.hidden(b, 0).ix()
+    let known = lent_from(rt, index)
+    if known != 0 { return known }
+    let len = rt.buffers[index].len()
+    let max = rt.hidden(shared_owner(rt, b), 1)
+    let room = if max.is_undefined() { js.wasm.memory_room(rt, index) ?? len } else { max.as_num().to_u64() }
+    let block = std.sync.block_new(len, std.num.max(len, room))
+    let lent = std.sync.block_lend(block)
+    lent.copy_from_slice(0, rt.buffers[index], 0, len)
+    rt.buffers[index] = move lent
+    rt.buffer_bytes -= std.num.min(rt.buffer_bytes, len)
+    let id = web.keep_block(mut rt.host, move block)
+    rt.shared.lent.push(LentBuffer { index, id })
+    id
+}
+
+/// A `SharedArrayBuffer` of this heap for block `id`. `max` is undefined unless it can grow.
+pub fn adopt_buffer(mut rt: Runtime, id: u64, max: Value) -> Option<Value> {
+    let bytes = web.lend_block(mut rt.host, id)?
+    let o = rt.new_object_with(rt.proto(P_SHARED_ARRAY_BUFFER), CLASS_ARRAY_BUFFER, 4)
+    let index = rt.free_buffers.pop() ?? rt.buffers.len().to_u32()
+    if index == rt.buffers.len() { rt.buffers.push([]) }
+    rt.buffers[index] = move bytes
+    rt.shared.lent.push(LentBuffer { index, id })
+    rt.set_hidden(o, 0, Value.int(index.to_i32()))
+    rt.set_hidden(o, 1, max)
+    rt.set_hidden(o, 2, TRUE)
+    rt.set_hidden(o, 3, UNDEFINED)
+    .Some(o)
+}
+
+/// Another object for the same shared bytes.
+pub fn alias_buffer(mut rt: Runtime, b: Value) -> Value {
+    // A raw (non-int) backing index makes this a non-owning alias to the GC. Slot 3 roots the owning buffer instead.
+    let owner = shared_owner(rt, b)
+    let alias = rt.new_object_with(rt.proto(P_SHARED_ARRAY_BUFFER), CLASS_ARRAY_BUFFER, 4)
+    rt.set_hidden(alias, 0, Value.raw(rt.hidden(owner, 0).ix().to_u64()))
+    rt.set_hidden(alias, 1, rt.hidden(owner, 1))
+    rt.set_hidden(alias, 2, TRUE)
+    rt.set_hidden(alias, 3, owner)
+    alias
+}
+
+/// Buffer `index` has no object any more. True when its bytes were lent.
+priv fn return_buffer(mut rt: Runtime, index: u32) -> bool {
+    for i in 0..rt.shared.lent.len() {
+        let l = rt.shared.lent[i]
+        if l.index != index { continue }
+        std.sync.block_return(mut rt.buffers[index])
+        let _ = try rt.shared.lent.swap_remove(i)
+        rt.shared.done.push(l.id)
+        return true
+    }
+    false
+}
+
+/// The heap ends.
+pub fn return_buffers(mut rt: Runtime) { while !rt.shared.lent.is_empty() { let i = rt.shared.lent[0].index; let _ = return_buffer(mut rt, i) } }
+
+/// Whether buffer `index` is one that other heaps have too.
+pub fn is_lent(rt: Runtime, index: u32) -> bool { lent_from(rt, index) != 0 }
+
+/// Use `size` bytes of a lent buffer instead of `old`. False when that's more than there is room for, or fewer than another
+/// heap uses by now.
+pub fn grow_lent(rt: Runtime, index: u32, old: u64, size: u64) -> bool { std.sync.block_grow(rt.buffers[index], old, size) }
+
+/// How a wait ended: `ok`, `not-equal` and `timed-out`, in the numbers of WebAssembly.
+priv const WAIT_NAMES: [str; 3] = ["ok", "not-equal", "timed-out"]
+/// Never.
+pub const NO_TIMEOUT: u64 = std.u64.MAX
+
+/// Hold this thread until another one notifies byte `at` of shared buffer `b`.
+pub fn wait_bytes(mut rt: Runtime, b: Value, at: u64, width: u64, expected: u64, ns: u64) -> u64 fails { Throw } {
+    if rt.loan == LOAN_NONE { fail rt.type_error("Atomics.wait cannot be called in this context") }
+    let index = rt.hidden(b, 0).ix()
+    if lent_from(rt, index) == 0 {
+        rt.at_home()
+        let _ = share_buffer(mut rt, b)
+    }
+    // The page may be the one to notify.
+    leave_home(mut rt)
+    match web.desk_wait(rt.host, rt.buffers[index], at, width, expected, ns) {
+        .Woken => 0
+        .Changed => 1
+        .Late => 2
+        .Full => fail rt.range_error("Too many threads wait for this memory")
+        .Stopped => {
+            rt.terminated = true
+            fail rt.range_error("Worker terminated")
+        }
+    }
+}
+
+/// Let `n` of those go on that wait for byte `at` of buffer `b`. Gives how many there were.
+pub fn notify_bytes(mut rt: Runtime, b: Value, at: u64, n: u64) -> u64 {
+    let index = rt.hidden(b, 0).ix()
+    // Whoever waits has shared it before.
+    if lent_from(rt, index) == 0 { return 0 }
+    let hit = std.sync.block_notify(rt.buffers[index], at, n)
+    if hit.1 {
+        rt.at_home()
+        web.tell_waits(mut rt.host)
+    }
+    hit.0
+}
+
+/// `Atomics.waitAsync`: the promise, or what became of it at once.
+priv fn wait_later(mut rt: Runtime, b: Value, at: u64, width: u64, expected: u64, ms: f64) -> Value fails { Throw } {
+    rt.at_home()
+    let _ = share_buffer(mut rt, b)
+    let index = rt.hidden(b, 0).ix()
+    let slot = std.sync.block_wait_async(rt.buffers[index], at, width, expected) catch { e => match e {
+        .Changed => return rt.str("not-equal")
+        _ => fail rt.range_error("Too many threads wait for this memory")
+    } }
+    if ms <= 0.0 {
+        let _ = std.sync.block_leave(rt.buffers[index], slot)
+        return rt.str("timed-out")
+    }
+    let promise = rt.new_promise()
+    let until = if ms < 1.0e12 { std.perf.now_ns() + (ms * 1.0e6).to_u64() } else { NO_TIMEOUT }
+    let held = rt.root(b)
+    let kept = rt.root(promise)
+    rt.shared.waits.push(AsyncWait { buffer: held, promise: kept, index, slot, until })
+    web.expect_wait(mut rt.host, if until == NO_TIMEOUT { .None } else { .Some(ms) })
+    promise
+}
+
+/// Settle what `Atomics.waitAsync` gave, as far as it's over.
+pub fn settle_waits(mut rt: Runtime) {
+    let i: u64 = 0
+    while i < rt.shared.waits.len() {
+        let w = rt.shared.waits[i]
+        if !std.sync.block_woken(rt.buffers[w.index], w.slot) && std.perf.now_ns() < w.until { i += 1; continue }
+        let _ = try rt.shared.waits.remove(i)
+        let text = rt.str(if std.sync.block_leave(rt.buffers[w.index], w.slot) { "ok" } else { "timed-out" })
+        let promise = rt.rooted(w.promise)
+        rt.resolve(promise, text)
+        rt.unroot(w.promise)
+        rt.unroot(w.buffer)
+    }
+}

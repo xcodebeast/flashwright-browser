@@ -54,6 +54,8 @@ pub fn Server.close(move s: Server) {
     jobs.release()
     back.release()
 }
+/// Whether the thread of `Server.serve` has begun. True once.
+pub fn Pool.begun(p: Pool) -> bool { p.back.try_recv() is .Ok(_) }
 /// The job as it is afterwards, or as it was when nobody takes it.
 pub fn Pool.run(p: Pool, move job: Job) -> Job {
     match move p.jobs.try_send(move job) {
@@ -73,6 +75,11 @@ pub fn serve_beside<R>(server: Server, body: () -> R) -> R needs { std.tasks.Tas
         std.tasks.Task.join_ok(move task)
         r
     }
+}
+/// Answers `Pool.run` on this thread until the pool is closed.
+pub fn Server.serve(move s: Server) needs { Native } {
+    if s.back.send(Job {}) is .Ok(_) { serve(s.jobs,s.back) }
+    s.close()
 }
 priv fn serve(jobs: std.sync.Channel<Job>, back: std.sync.Sink<Job>) needs { Native } {
     let session = Native.open()
@@ -105,5 +112,25 @@ test "a loop adds the bytes of a buffer" {
         pool.close()
         server.close()
         assert got == [0u64,300,900]
+    }
+}
+
+test "a pool of a thread's own says when that has begun, and ends it by closing" {
+    provide { std.tasks.PoolTasks, Native } {
+        let (pool,server) = pool()
+        let early = pool.begun()
+        let servers: std.sync.Channel<Server> = std.sync.Channel.new(1)
+        let to = servers.sink()
+        match move to.send(move server) { .Ok(_) => {}, .Err(e) => match move e { .Full { item } => item.close(), .Closed { item } => item.close() } }
+        to.release()
+        scope {
+            let task = fork { match move (try servers.recv()) { .Ok(s) => s.serve(), .Err(_) => {} } }
+            while !pool.begun() {}
+            let job = pool.run(Job { code:7,frame:[0,1],heap:[5] })
+            pool.close()
+            std.tasks.Task.join_ok(move task)
+            assert !early && job.exit == GONE && job.heap == [5]
+        }
+        std.sync.Channel.close_drain(move servers, { move s => s.close() })
     }
 }

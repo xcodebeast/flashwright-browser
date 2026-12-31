@@ -25,6 +25,7 @@ priv fn initialize_realm(mut rt: js.Runtime) {
     // that hoards: the syntax of a large site's own scripts can take 200 MB.
     let limit: u64 = if rt.host.tools.on { 2147483648 } else { 536870912 }
     rt.set_heap_limit(limit)
+    gate_memory(mut rt)
     tools_fresh(mut rt)
     rt.host.clock.add("bindings", (now() - creating) / 1000)
 }
@@ -96,7 +97,9 @@ priv fn execute_task(mut rt: js.Runtime, fresh: bool) -> bool {
     }
     // A blocking script can enqueue microtasks forever, before EOF or the
     // next network event can be processed. Limit this turn as well.
-    let cap = deadline_in(rt.host.o.settle_ms)
+    let began = std.mem.replace(mut rt.host.scheduler.task_start, 0)
+    if began == 0 { began = now() }
+    let cap = deadline_from(began, rt.host.o.settle_ms)
     let cutoff = if rt.host.unsettled || rt.host.settle_until == 0 { cap } else { std.num.min(cap, rt.host.settle_until) }
     let budget = std.num.min(cutoff, rt.host.deadline)
     // A script that was stopped doesn't take the page's later ones with it. What the caller asks for gets time of its
@@ -120,7 +123,8 @@ priv fn execute_task(mut rt: js.Runtime, fresh: bool) -> bool {
     rt.set_deadline(budget)
     // Flashwright: `gl_until` asks.
     rt.host.canvases.until = if rt.host.tools.on && !read && !capped && budget < rt.host.deadline { budget } else { 0 }
-    tick(mut rt.host, false)
+    let frozen_at = rt.host.scheduler.virtual_ns
+    tick_at(mut rt.host, if frozen_at == 0 { began } else { frozen_at }, false)
     // Styles follow single changes only while they are recorded.
     if !rt.host.doc.log_mutations { rt.host.doc.log_mutations = true; rt.host.doc.changes.clear() }
     rt.no_gc += 1
@@ -133,9 +137,10 @@ priv fn execute_task(mut rt: js.Runtime, fresh: bool) -> bool {
     rt.no_gc -= 1
     let activity = if rt.host.o.timings { task_source(rt.host.task) } else { "" }
     let script = rt.host.task is .Script(_) | .ScriptUrl(_) | .Callback { .. }
-    let began = now()
     defer {
-        let spent = now().saturating_sub(began)
+        let ended = now()
+        let spent = ended.saturating_sub(began)
+        rt.host.scheduler.task_end = ended
         rt.host.work.task_ns += spent
         if script { rt.host.work.script_ns += spent }
     }

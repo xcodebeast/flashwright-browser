@@ -12,13 +12,13 @@ pub const LOAN_AWAY: u8 = 2
 
 /// How long the page waits for a script that needs nothing of it.
 const LOAN_NS: u64 = 1_000_000
-/// The same for one that calls the page all the time. Giving its state back and forth takes most of a millisecond.
+/// The same for one that calls the page all the time. Every time it asks, two threads have to wake.
 priv const LONG_LOAN_NS: u64 = 4_000_000
 
-/// The heap's thread begins a task, with the page's state.
-pub fn Runtime.begin_loan(mut rt: Runtime) {
+/// The heap's thread begins a task, with the page's state. `at`: the time, or 0.
+pub fn Runtime.begin_loan(mut rt: Runtime, at: u64) {
     rt.loan = LOAN_HELD
-    rt.loan_until = std.perf.now_ns() + rt.loan_ns
+    rt.loan_until = (if at == 0 { std.perf.now_ns() } else { at }) + rt.loan_ns
 }
 
 /// The task is over: the page gets the heap back, and its state with it.
@@ -37,7 +37,7 @@ priv fn come_home(mut rt: Runtime) {
     rt.loan_ns = if std.perf.now_ns() - rt.loan_until < rt.loan_ns { std.num.min(rt.loan_ns * 2, LONG_LOAN_NS) } else { LOAN_NS }
     web.borrow_page(mut rt.host)
     exchange_mods(mut rt)
-    rt.begin_loan()
+    rt.begin_loan(0)
 }
 
 /// `poll` between two steps of a script. Nowhere else may the page's state go: a native that waits for a script finds
@@ -62,8 +62,13 @@ priv fn look_up(mut rt: Runtime) fails { Throw } {
         rt.terminated = true
         fail rt.range_error("Worker terminated")
     }
+    if std.perf.now_ns() >= rt.loan_until { leave_home(mut rt) }
+}
+
+/// Give the page its state back now.
+fn leave_home(mut rt: Runtime) {
     // Worlds are told apart with what the page has.
-    if rt.loan != LOAN_HELD || rt.worlds || std.perf.now_ns() < rt.loan_until { return }
+    if rt.loan != LOAN_HELD || rt.worlds { return }
     if rt.away_mods.len() != rt.mods.len() {
         rt.away_mods = rt.mods.clone()
         for i in rt.core_mods.to_u64()..rt.away_mods.len() { rt.away_mods[i].f = native_from_away }
