@@ -1,0 +1,79 @@
+/// The rows of a database's store as a journal has them. A site can have a million of them, and a page that opens it
+/// wants one: so they are one list, and their keys one text, with nothing made for a single row.
+namespace net
+
+@derive(Copy)
+priv struct RowPlace { end: u64, body: JournalSpan }
+
+/// Their keys as bytes, in the order of the bytes. What the file has are the same in hexadecimal.
+pub struct JournalRows {
+    priv keys: std.bytes.Bytes
+    priv places: Vec<RowPlace>
+    /// Whether each came behind the one before, and none was taken away.
+    priv ordered: bool = true
+}
+
+pub fn new_journal_rows() -> JournalRows { JournalRows { keys: std.bytes.Bytes.new(), places: [] } }
+
+pub fn JournalRows.len(t: JournalRows) -> u64 { t.places.len() }
+pub fn JournalRows.key(t: JournalRows, i: u64) -> [u8] from { t } { t.keys.view_range(if i == 0 { 0 } else { t.places[i - 1].end }, t.places[i].end) }
+pub fn JournalRows.body(t: JournalRows, i: u64) -> JournalSpan { t.places[i].body }
+
+/// How much room they take as text.
+pub fn JournalRows.bytes(t: JournalRows) -> u64 {
+    let size = t.keys.len() * 2
+    for p in t.places { size += p.body.size }
+    size
+}
+
+pub fn JournalRows.find(t: JournalRows, key: [u8]) -> Option<JournalSpan> {
+    let from: u64 = 0
+    let to = t.places.len()
+    while from < to {
+        let mid = (from + to) / 2
+        match std.slice.cmp(t.key(mid), key) {
+            .Less => from = mid + 1
+            .Greater => to = mid
+            .Equal => return .Some(t.places[mid].body)
+        }
+    }
+    .None
+}
+
+priv fn hex_digit(c: u8) -> u8 { if c >= 48 && c < 58 { c - 48 } else if c >= 97 && c < 103 { c - 87 } else { 255 } }
+
+/// Add a row with the key `hex`, or take it away again if it has no body. False if that isn't a key.
+priv fn put_row(mut t: JournalRows, hex: [u8], body: JournalSpan) -> bool {
+    if hex.is_empty() || hex.len() % 2 != 0 { return false }
+    let start = t.keys.len()
+    let wrong: u8 = 0
+    let i: u64 = 0
+    while i < hex.len() {
+        let high = hex_digit(hex[i])
+        let low = hex_digit(hex[i + 1])
+        wrong |= (high | low) & 0xf0
+        t.keys.push_byte(high << 4 | low & 15)
+        i += 2
+    }
+    if wrong != 0 { t.keys.truncate(start); return false }
+    t.places.push(RowPlace { end: t.keys.len(), body })
+    let last = t.places.len() - 1
+    if body.size == 0 || last > 0 && !(std.slice.cmp(t.key(last - 1), t.key(last)) is .Less) { t.ordered = false }
+    true
+}
+
+/// Leave the last of each key, in order. Before that, only `put_row` may be used.
+priv fn settle_rows(mut t: JournalRows) {
+    if t.ordered { return }
+    let order: Vec<u64> = []
+    for i in 0..t.places.len() { order.push(i) }
+    order.sort_by({ a, b => match std.slice.cmp(t.key(a), t.key(b)) { .Equal => a.cmp(b), other => other } })
+    let out = new_journal_rows()
+    for k in 0..order.len() {
+        let i = order[k]
+        if t.places[i].body.size == 0 || k + 1 < order.len() && t.key(i) == t.key(order[k + 1]) { continue }
+        out.keys.push_bytes(t.key(i))
+        out.places.push(RowPlace { end: out.keys.len(), body: t.places[i].body })
+    }
+    t = move out
+}

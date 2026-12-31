@@ -1,25 +1,34 @@
-/// A page of a context that is kept in a folder reads what a site stored when it first needs it, and from then
-/// on takes part in what the pages share: docs/PROFILES.md. The front process wrote it (kept_context.blood).
+/// A page of a context that is kept in a folder opens what a site stored when it first needs it, and from then on
+/// takes part in what the pages share: docs/PROFILES.md. The front process wrote it (kept_context.blood).
 namespace web
 
-/// What a page found in the file of a site, for the front process, which goes on with it.
+/// What a page found in a file of a site, for the front process, which goes on with it.
 pub struct SiteRead {
-    pub origin: str
+    pub file: str
     /// How long the file is, how much of it is whole, and how much of that still counts.
     pub size: u64
     pub good: u64
     pub live: u64
 }
 
-/// The name of the file for what an origin stored.
-pub fn site_file(origin: str) -> str {
+/// A body that a page has as another one sent it, or of which it only knows where it is.
+priv struct LateText { text: str = "", file: u32 = 0, span: net.JournalSpan = net.JournalSpan {} }
+priv fn late_length(t: LateText) -> u64 { t.text.len() + t.span.size }
+
+/// How much is read at once of what comes in small pieces, and how many such parts a page keeps.
+priv const BLOCK_BYTES: u64 = 262_144
+priv const BLOCKS: u64 = 256
+
+/// The name of the file for what an origin stored of one kind, which is how the keys of that begin. Each has its own,
+/// so that opening a page costs no more than looking for its workers.
+pub fn site_file(origin: str, kind: str) -> str {
     let name = ""
     for i in 0..origin.len() {
         let b = origin.byte(i)
         if b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '.' || b == '-' { name.push(origin[i..i + 1]) }
         else { name.push("%${std.enc.hex_str([b])}") }
     }
-    if name.len() > 200 { std.enc.hex_32(std.hash.blake3(origin)) } else { name }
+    if name.len() > 200 { "${std.enc.hex_32(std.hash.blake3(origin))}.$kind" } else { "$name.$kind" }
 }
 
 /// Whose a key of shared_state.blood is.
@@ -31,52 +40,52 @@ pub fn shared_origin(key: str) -> str {
     base.own(rest[..rest[..line].find(" ") ?? line])
 }
 
+/// The file that such a key is in.
+pub fn shared_file(key: str) -> str { site_file(shared_origin(key), key[..key.find("\n") ?? key.len()]) }
+
 /// Keep to a folder what the pages of this context share.
 pub fn Page.keep_in(mut p: Page, folder: str) { p.host.shared.folder = base.own(folder) }
 
-/// Whether a change that another page made is news here: number `number` of this origin's.
-pub fn Host.site_news(h: Host, origin: str, number: u64) -> bool {
+/// Whether a change that another page made is news here: number `number` of this file.
+pub fn Host.site_news(h: Host, file: str, number: u64) -> bool {
     if h.shared.folder.is_empty() { return true }
-    let .Some(seen) = h.shared.sites.lookup(origin) else { return false }
+    let .Some(seen) = h.shared.sites.lookup(file) else { return false }
     number > seen
 }
 
-/// Call before anything is done with what an origin has stored, apart from `localStorage`.
-pub fn Host.open_site(mut h: Host, origin: str) {
-    if h.shared.folder.is_empty() || h.shared.sites.contains(origin) || !origin.contains("://") || origin == "://" { return }
-    let data = read_site(mut h, site_file(origin))
-    let j = read_journal(data)
-    h.shared.sites.insert(base.own(origin), j.number)
-    if data.is_empty() { return }
-    h.shared.read.push(SiteRead { origin: base.own(origin), size: data.len(), good: j.good, live: j.live() })
+/// Call before anything is done with what an origin has stored of a kind, apart from `localStorage`.
+pub fn Host.open_site(mut h: Host, origin: str, kind: str) {
+    if h.shared.folder.is_empty() || !origin.contains("://") || origin == "://" { return }
+    let name = site_file(origin, kind)
+    if h.shared.sites.contains(name) { return }
+    let (file, j) = open_kept(mut h, name)
+    h.shared.sites.insert(name.clone(), j.number)
+    if j.size == 0 { return }
+    h.shared.read.push(SiteRead { file: move name, size: j.size, good: j.good, live: j.live() })
     h.tools.database_revision += 1
     let known = h.services.registrations.len()
     for key in j.items.keys() {
-        let at = j.items.lookup(key) ?? continue
-        h.receive_shared(key, std.text.from_utf8_lossy(data[at.at..at.at + at.size]))
+        if j.items.get_view(key) is .Some(text) { receive_shared(mut h, key, text.head, LateText { file, span: text.body }) }
     }
-    for key in j.rows.keys() {
-        let at = j.rows.lookup(key) ?? continue
-        h.receive_shared(key, std.text.from_utf8_lossy(data[at.at..at.at + at.size]))
+    for table in j.tables.keys() {
+        if move j.tables.remove(table) is .Some(rows) { receive_rows(mut h, table[3..], file, move rows) }
     }
     for i in known..h.services.registrations.len() { h.services.registrations[i].aged = true }
 }
 
-priv fn open_own_site(mut rt: js.Runtime) {
+priv fn open_own_site(mut rt: js.Runtime, kind: str) {
     if rt.host.shared.folder.is_empty() { return }
     let origin = WindowOrWorkerGlobalScope_origin(rt)
-    if origin != "null" && !rt.host.view.opaque_origin { rt.host.open_site(origin) }
+    if origin != "null" && !rt.host.view.opaque_origin { rt.host.open_site(origin, kind) }
 }
 
 /// The `localStorage` that a context kept of an origin.
 priv fn kept_local(mut h: Host, origin: str) -> StorageData {
-    let data = read_site(mut h, "${site_file(origin)}.local")
-    let j = read_journal(data)
+    let (_, j) = open_kept(mut h, site_file(origin, "local"))
     let out = StorageData { seen: j.number }
     for key in j.items.keys() {
-        let at = j.items.lookup(key) ?? continue
         let .Some(name) = local_name(key) else { continue }
-        let value = std.text.from_utf8_lossy(data[at.at + 1..at.at + at.size])
+        let value = if j.items.get_view(key) is .Some(text) && !text.head.is_empty() { base.own(text.head[1..]) } else { continue }
         out.bytes += storage_size(name) + storage_size(value)
         out.items.insert(move name, move value)
     }
@@ -90,50 +99,61 @@ pub fn local_key(name: Option<str>) -> str { if name is .Some(n) { "local\n$n" }
 pub fn local_name(key: str) -> Option<str> { if key.starts_with("local\n") { .Some(base.own(key[6..])) } else { .None } }
 pub fn local_text(value: str) -> str { "=$value" }
 
-priv fn read_site(mut h: Host, name: str) -> Vec<u8> {
-    if h.io.waker.is_none() { return [] }
+/// What a body in base64 stands for.
+priv fn late_bytes(mut h: Host, move late: LateText) -> Vec<u8> {
+    let LateText { text, file, span } = move late
+    if text.is_empty() { text = std.bytes.Bytes.from_vec(read_kept(mut h, file, span)).into_str_lossy() }
+    std.enc.base64_decode_vec(text, .Standard) ?? []
+}
+
+/// The row of a database. Whoever reads one often reads those around it too.
+priv fn kept_row(mut h: Host, file: u32, span: net.JournalSpan) -> str {
+    if span.size > BLOCK_BYTES { return std.bytes.Bytes.from_vec(read_kept(mut h, file, span)).into_str_lossy() }
+    let out = std.bytes.Bytes.with_capacity(span.size)
+    let at = span.at
+    let end = span.at + span.size
+    while at < end {
+        let block = at / BLOCK_BYTES
+        let key = file.to_u64() << 32 | block
+        if !h.shared.blocks.contains(key) {
+            if h.shared.blocks.len() >= BLOCKS { h.shared.blocks.clear() }
+            let data = read_kept(mut h, file, net.JournalSpan { at: block * BLOCK_BYTES, size: BLOCK_BYTES })
+            h.shared.blocks.insert(key, move data)
+        }
+        let next = at
+        if h.shared.blocks.get_view(key) is .Some(data) {
+            let from = at % BLOCK_BYTES
+            let to = std.num.min(data.len(), from + end - at)
+            if to > from { out.push_bytes(data[from..to]); next += to - from }
+        }
+        if next == at { break }
+        at = next
+    }
+    out.into_str_lossy()
+}
+
+/// Open a file of the folder: how the network thread knows it, and what counts in it.
+priv fn open_kept(mut h: Host, name: str) -> (u32, net.Journal) {
+    if h.io.waker.is_none() { return (0, net.Journal {}) }
     let id = h.io.local_id()
-    h.io.send(.ReadFile { id, path: "${h.shared.folder}/$name" })
+    h.io.send(.OpenKept { id, path: "${h.shared.folder}/$name" })
+    if move kept_answer(mut h, id) is .Some(.Kept { file, journal, .. }) { return (file, move journal) }
+    (0, net.Journal {})
+}
+
+priv fn read_kept(mut h: Host, file: u32, span: net.JournalSpan) -> Vec<u8> {
+    let id = h.io.local_id()
+    h.io.send(.ReadKept { id, file, span })
+    if move kept_answer(mut h, id) is .Some(.Done { bytes, .. }) { return bytes }
+    h.note("Stored data couldn't be read from the profile")
+    []
+}
+
+priv fn kept_answer(mut h: Host, id: net.ReqId) -> Option<net.Event> {
     let until = now() + 10_000_000_000
     loop {
-        let .Some(e) = h.io.next_until(until) else { return [] }
-        if event_id(e) != id.raw { h.backlog.push(move e); continue }
-        if move e is .Done { bytes, .. } { return bytes }
-        return []
+        let .Some(e) = h.io.next_until(until) else { return .None }
+        if event_id(e) == id.raw { return .Some(move e) }
+        h.backlog.push(move e)
     }
-}
-
-/// A worker that comes from the folder may have a newer script by now. Ask for it when the first page is the
-/// worker's, as Chromium does after every navigation.
-priv fn check_aged_worker(mut h: Host, reg: u32) {
-    if !h.services.registrations[reg].aged { return }
-    h.services.registrations[reg].aged = false
-    if h.services.registrations.len() >= 128 { return }
-    let old: view Registration = h.services.registrations[reg]
-    let next = Registration { url: old.url.clone(), scope: old.scope.clone(), origin: old.origin.clone(), owner: h.at, module: old.module, newer_than: reg }
-    h.services.registrations.push(move next)
-    service_ask(mut h, h.services.registrations.len().to_u32() - 1)
-}
-
-/// Whether what came for such a question ends it: the script is the same or can't be had, and nobody asked.
-priv fn aged_worker_stays(mut h: Host, reg: u32, ev: net.Event) -> bool {
-    let old = h.services.registrations[reg].newer_than
-    if old == NO_SLOT { return false }
-    let stays = match ev {
-        .Head { head, .. } => head.status < 200 || head.status >= 300 || head.redirected || head.opaque || !worker_javascript(mime_essence(header(head, "content-type")))
-        .Done { bytes, .. } => {
-            let all = h.services.registrations[reg].incoming.clone()
-            for b in bytes { all.push(b) }
-            h.services.registrations[old].removed || fetch_utf8(all) == h.services.registrations[old].source
-        }
-        .Failed { .. } => true
-        _ => false
-    }
-    if stays {
-        h.services.registrations[reg].phase = "redundant"
-        h.services.registrations[reg].removed = true
-        h.services.registrations[reg].incoming = []
-    }
-    if stays || ev is .Done { h.services.registrations[reg].newer_than = NO_SLOT }
-    stays
 }

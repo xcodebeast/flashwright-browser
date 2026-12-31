@@ -1,0 +1,123 @@
+/// A service worker keeps the scripts that it was installed with: those are what it runs from then on, in every page
+/// and after a restart. Whether there are newer ones is asked with `update()`, and when a page of a kept context
+/// opens the worker's scope for the first time, as Chromium does after every navigation.
+namespace web
+
+/// How long the HTTP cache may answer for imported scripts.
+priv const IMPORTS_AGE_MS: f64 = 86_400_000.0
+
+/// A script that a worker imported. `kind`: "classic", "module" or "json".
+@derive(std.Json)
+priv struct WorkerImport { url: str, kind: str, source: str, muted: bool }
+
+/// A script that a worker imports. An installed service worker can't have others than it has.
+priv fn worker_import(mut h: Host, address: str, kind: WorkerLoad, hook: Option<SyncHook>) -> Option<WorkerText> {
+    let reg = service_current(h)
+    if reg == NO_SLOT { return worker_source(mut h, address, kind, hook) }
+    let url = strip_fragment(address)
+    let name = match kind { .Json => "json", .Module => "module", _ => "classic" }
+    for x in h.services.registrations[reg].imports { if x.url == url && x.kind == name { return .Some(WorkerText { source: x.source.clone(), muted: x.muted }) } }
+    if !(h.services.registrations[reg].phase is "checking" | "installing") { return .None }
+    let text = worker_source(mut h, address, kind, hook)?
+    h.services.registrations[reg].imports.push(WorkerImport { url: move url, kind: base.own(name), source: text.source.clone(), muted: text.muted })
+    .Some(move text)
+}
+
+priv fn check_aged_worker(mut h: Host, reg: u32) {
+    if !h.services.registrations[reg].aged { return }
+    h.services.registrations[reg].aged = false
+    if h.services.registrations.len() >= 128 { return }
+    let old: view Registration = h.services.registrations[reg]
+    let next = Registration { url: old.url.clone(), scope: old.scope.clone(), origin: old.origin.clone(), owner: h.at, module: old.module, newer_than: reg }
+    let asks = add_version(mut h, move next)
+    service_ask(mut h, asks)
+}
+
+/// Take what comes for a registration that asks whether there is something newer than another one. False if that
+/// goes on as with a new worker.
+priv fn compare_worker(mut rt: js.Runtime, reg: u32, ev: net.Event) -> bool {
+    let old = rt.host.services.registrations[reg].newer_than
+    if old == NO_SLOT { return false }
+    let part = rt.host.services.registrations[reg].compared
+    match ev {
+        .Head { head, .. } => {
+            let good = head.status >= 200 && head.status < 300 && worker_javascript_or_json(rt.host, old, part, mime_essence(header(head, "content-type")))
+            if good && (part > 0 || !head.redirected && !head.opaque) { return part > 0 }
+        }
+        .Data { .. } => return false
+        .Done { bytes, .. } => {
+            let all = std.mem.take(mut rt.host.services.registrations[reg].incoming)
+            for b in bytes { all.push(b) }
+            let was: view Registration = rt.host.services.registrations[old]
+            if !was.removed && was.phase != "redundant" && rt.host.services.registrations[reg].valid && all.len() <= 8388608 {
+                let same = if part == 0 { fetch_utf8(all) == was.source } else { std.text.from_utf8_lossy(all) == was.imports[part - 1].source }
+                let more = part < was.imports.len()
+                if part == 0 { rt.host.services.registrations[reg].source = fetch_utf8(all) }
+                if !same {
+                    rt.host.services.registrations[reg].newer_than = NO_SLOT
+                    install_service(mut rt, reg)
+                    return true
+                }
+                if more && ask_import(mut rt.host, reg, old, part) { return true }
+            }
+            stay_as_it_is(mut rt, reg, old)
+            return true
+        }
+        .Failed { .. } => {}
+        _ => return false
+    }
+    // It can't be had. Only who asked hears of that.
+    if rt.host.services.registrations[reg].promises.is_empty() { stay_as_it_is(mut rt, reg, old); return true }
+    if part > 0 { service_reject(mut rt, reg, "Worker script unavailable"); return true }
+    false
+}
+
+priv fn worker_javascript_or_json(h: Host, old: u32, part: u64, mime: str) -> bool {
+    let json = part > 0 && h.services.registrations[old].imports[part - 1].kind == "json"
+    worker_mime(if json { .Json } else { .Classic }, mime)
+}
+
+priv fn ask_import(mut h: Host, reg: u32, old: u32, i: u64) -> bool {
+    let owner = h.services.registrations[reg].owner
+    if owner >= h.documents() { return false }
+    h.services.registrations[reg].compared = i + 1
+    let was: view Registration = h.services.registrations[old]
+    let classic = was.imports[i].kind == "classic"
+    let req = net.Request { url: was.imports[i].url.clone(), dest: .Script, mode: if classic { .NoCors } else { .Cors }, credentials: if classic { .Include } else { .SameOrigin }
+        cache: if h.io.now_ms() - was.installed_ms > IMPORTS_AGE_MS { .NoCache } else { .Default }, referrer: was.url.clone() }
+    let back = h.at
+    h.enter(owner)
+    let _ = h.fetch(move req, API_SERVICE, reg)
+    h.enter(back)
+    true
+}
+
+/// Nothing is newer than the worker `old`.
+priv fn stay_as_it_is(mut rt: js.Runtime, reg: u32, old: u32) {
+    let roots = std.mem.take(mut rt.host.services.registrations[reg].promises)
+    drop_question(mut rt.host.services.registrations[reg])
+    for root in roots {
+        let p = rt.rooted(root)
+        let known = service_wrapper(mut rt, old, false)
+        rt.resolve(p, known)
+        rt.unroot(root)
+    }
+}
+
+priv fn drop_question(mut r: Registration) {
+    r.phase = "redundant"
+    r.removed = true
+    r.source = ""
+    r.incoming = []
+    r.newer_than = NO_SLOT
+}
+
+/// The pages go, and with them the questions they asked. The next one asks again.
+priv fn forget_questions(mut state: ServiceState) {
+    for i in 0..state.registrations.len() {
+        let old = state.registrations[i].newer_than
+        if old == NO_SLOT { continue }
+        drop_question(mut state.registrations[i])
+        state.registrations[old].aged = true
+    }
+}

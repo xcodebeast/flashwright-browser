@@ -7,11 +7,11 @@ minutes=$1; shift
 if test "$(uname -s)" != Linux; then exec "$@"; fi
 group=/sys/fs/cgroup/compile
 sudo mkdir -p $group
-# Compressed swap needs up to 5 GB itself.
+# Compressed swap needs 3 to 5 GB itself.
 if grep -q zram /proc/swaps; then memory=10G; else memory=13G; fi
 echo $memory | sudo tee $group/memory.max >/dev/null
 echo $$ | sudo tee $group/cgroup.procs >/dev/null
-state() { echo "$1 after $((SECONDS / 60)) minutes: $(ps -eo pcpu,rss,args --sort=-pcpu --no-headers | head -1 | cut -c1-120)"; free -m; } >&2
+state() { echo "$1 after $((SECONDS / 60)) minutes: $(ps -eo pcpu,rss,args --sort=-pcpu --no-headers | head -1 | cut -c1-120)"; free -m; cat /proc/swaps; cat /sys/block/zram*/mm_stat 2>/dev/null || true; } >&2
 (while sleep 5m; do state "Still busy"; done) &
 trap 'kill $! 2>/dev/null || true' EXIT
 code=0
