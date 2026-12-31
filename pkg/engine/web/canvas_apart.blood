@@ -2,7 +2,8 @@
 /// The canvas is then without its pixels until something looks at them: `rt.at_home` gets them back, as it does the page of a worker.
 namespace web
 
-/// So much must have been drawn in the task before, in shapes of up to `APART_AREA` pixels. Sending pixels there and back takes as long.
+/// So much must have been drawn in the task before, by number or by area in `APART_AREA` pixels. Sending pixels there and back takes as
+/// long.
 priv const APART_FROM: u32 = 64
 priv const APART_AREA: f32 = 8192.0
 
@@ -15,6 +16,14 @@ pub struct CvApart {
     priv turn: u64 = 0
     priv drawn: u32 = 0
     priv from: u32 = APART_FROM
+    /// The same by area. A script that draws few big shapes mostly waits for them, which gains nothing. It even loses, as processors
+    /// lower their clock when two threads take turns.
+    priv area: u32 = 0
+    priv from_area: u32 = APART_FROM
+    /// When the pixels went, how long the script waited since, and whether they went because of the area.
+    priv since: u64 = 0
+    priv waited: u64 = 0
+    priv big: bool = false
 }
 
 /// Whether a native of the page never looks at the pixels of a canvas, or calls `cv_apart` or `at_home` before. The numbers are
@@ -39,6 +48,7 @@ priv fn leaves_canvas(id: u32) -> bool {
 priv fn cv_stay(mut rt: js.Runtime) {
     rt.at_home()
     rt.host.canvases.apart.drawn = 0
+    rt.host.canvases.apart.area = 0
 }
 
 /// Whether what is drawn next on `r` goes to the other thread, whose list is then ready for it. If not, the pixels are here.
@@ -53,11 +63,15 @@ priv fn cv_parts(mut rt: js.Runtime, r: Ref, area: f32) -> bool {
     if rt.host.canvases.apart.turn != turn {
         rt.host.canvases.apart.turn = turn
         rt.host.canvases.apart.drawn = 0
+        rt.host.canvases.apart.area = 0
         let from = rt.host.canvases.apart.from
         if from > APART_FROM { rt.host.canvases.apart.from = from / 2 }
     }
-    rt.host.canvases.apart.drawn = rt.host.canvases.apart.drawn.saturating_add(1 + std.num.min(area / APART_AREA, 1000.0).to_u32())
-    if rt.host.canvases.apart.drawn < rt.host.canvases.apart.from || !rt.may_part() { return false }
+    rt.host.canvases.apart.drawn = rt.host.canvases.apart.drawn.saturating_add(1)
+    rt.host.canvases.apart.area = rt.host.canvases.apart.area.saturating_add(std.num.min(area / APART_AREA, 1000.0).to_u32())
+    let many = rt.host.canvases.apart.drawn >= rt.host.canvases.apart.from
+    if !many && rt.host.canvases.apart.area < rt.host.canvases.apart.from_area || !rt.may_part() { return false }
+    rt.host.canvases.apart.big = !many
     cv_part_from(mut rt, r)
 }
 
@@ -81,6 +95,9 @@ priv fn cv_part_from(mut rt: js.Runtime, r: Ref) -> bool {
     }
     rt.host.canvases.apart.of = r
     rt.host.canvases.apart.drawn = 0
+    rt.host.canvases.apart.area = 0
+    rt.host.canvases.apart.since = std.perf.now_ns()
+    rt.host.canvases.apart.waited = 0
     rt.host.canvases.apart.sent.clear()
     rt.set_apart()
     true
@@ -90,20 +107,29 @@ priv fn cv_part_from(mut rt: js.Runtime, r: Ref) -> bool {
 priv fn cv_pass_on(mut h: Host) {
     h.canvases.apart.drawn = h.canvases.apart.drawn.saturating_add(1)
     if !h.canvases.apart.batch.is_full() { return }
+    // The thread may have too much to do already.
+    let from = std.perf.now_ns()
     if h.gl_pool is .Some(p) { p.apart.draw(mut h.canvases.apart.batch) }
+    h.canvases.apart.waited += std.perf.now_ns().saturating_sub(from)
 }
 
 /// The pixels are back, with everything drawn on them. For `Runtime.at_home`.
 pub fn canvas_home(mut h: Host) {
     let r = h.canvases.apart.of
     let bm = raster.Bitmap { w: 0, h: 0, px: [] }
+    let asked = std.perf.now_ns()
     if h.gl_pool is .Some(p) {
         if !h.canvases.apart.batch.is_empty() { p.apart.draw(mut h.canvases.apart.batch) }
         bm = p.apart.give()
     }
-    // It wasn't worthwhile, so the next time more has to be drawn first.
-    h.canvases.apart.from = if h.canvases.apart.drawn >= APART_FROM { APART_FROM / 4 } else { std.num.min(h.canvases.apart.from * 4, 1 << 20) }
+    // If it wasn't worthwhile, more has to be drawn first the next time.
+    let back = std.perf.now_ns()
+    let away = back.saturating_sub(h.canvases.apart.since)
+    let both = away.saturating_sub(back.saturating_sub(asked) + h.canvases.apart.waited) >= away / 4
+    if h.canvases.apart.big { h.canvases.apart.from_area = if both { APART_FROM } else { std.num.min(h.canvases.apart.from_area * 4, 1 << 20) } }
+    else { h.canvases.apart.from = if both && h.canvases.apart.drawn >= APART_FROM { APART_FROM / 4 } else { std.num.min(h.canvases.apart.from * 4, 1 << 20) } }
     h.canvases.apart.drawn = 0
+    h.canvases.apart.area = 0
     h.canvases.apart.of = NO_REF
     edit_cv(mut h.slots,r) { mut c =>
         // The browser is closing.
