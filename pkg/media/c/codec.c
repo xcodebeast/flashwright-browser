@@ -224,6 +224,21 @@ static double first_time(Lane *l, int a, int v) {
     }
     return from > 0 && from < INFINITY ? from : 0;
 }
+// When the last packet of an MP4 that begins late starts, which is where Chromium ends it: its duration doesn't count the wait.
+static double last_time(Lane *l, int a, int v) {
+    double to = 0;
+    for (int k = 0; k < 2; k++) {
+        int i = k ? v : a;
+        if (i < 0) continue;
+        AVStream *st = l->fmt->streams[i];
+        int first = 0, last = avformat_index_get_entries_count(st) - 1;
+        while (first < last && avformat_index_get_entry(st, first)->flags & AVINDEX_DISCARD_FRAME) first++;
+        if (last < 0 || st->start_time == AV_NOPTS_VALUE) continue;
+        double t = (st->start_time + avformat_index_get_entry(st, last)->timestamp - avformat_index_get_entry(st, first)->timestamp) * av_q2d(st->time_base) - origin(l);
+        if (t > to) to = t;
+    }
+    return to;
+}
 static double seconds(Lane *l, int64_t ts) {
     if (l->s->feed) return (ts - l->shift) / 1e6;
     return ts * av_q2d(l->fmt->streams[l->stream]->time_base) - origin(l);
@@ -582,7 +597,7 @@ static void do_info(Lane *l) {
         out_f64(&o, !p ? 0 : v < 0 || sound >= whole ? 1 : sound / whole);
         double from = first_time(l, a, v);
         out_f64(&o, from);
-        out_f64(&o, strncmp(l->fmt->iformat->name, "mov", 3) ? 0 : from); // its duration goes from the first to the last
+        out_f64(&o, from > 0 && !strncmp(l->fmt->iformat->name, "mov", 3) ? last_time(l, a, v) : 0);
     }
     out_send(l->s->owner->port, &o);
 }

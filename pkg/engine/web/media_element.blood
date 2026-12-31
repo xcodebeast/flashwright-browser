@@ -41,6 +41,9 @@ priv enum MediaTask {
     /// Look after the tracks, find the cues of now, tell of cues: media_tracks.blood.
     Tracks
     Timeline
+    /// What its first picture or sound changes, after what the page is still to hear.
+    Probed
+    Ends(f64)
     Cues(Vec<(js.Root, str)>)
     /// Into a window of its own or back: media_pip.blood.
     Pip { enter: bool, promise: Option<js.Root> }
@@ -130,7 +133,7 @@ pub struct HtmlMedia {
     priv start_at: f64 = 0.0
     /// Its first sound or picture: files that begin later than at 0 keep their times.
     priv begins: f64 = 0.0
-    /// What an MP4's duration leaves out: it doesn't count a late start.
+    /// Where an MP4 that begins late ends, once it has been read: its duration doesn't count the wait.
     priv late: f64 = 0.0
     priv played: Vec<(f64, f64)> = []
     priv plays: Vec<js.Root> = []
@@ -190,11 +193,13 @@ priv fn media_due(mut rt: js.Runtime, handle: u32) {
     let n = rt.host.html_api.media[i].node
     match move task {
         .Select => if current { media_select(mut rt.host, i) }
-        .Event(name) => if current { let _ = html_event(mut rt, n, name, false, false) }
-        .SourceError(source) => if current { let _ = html_event(mut rt, source, "error", false, false) }
+        .Event(name) => if current { let _ = html_event(mut rt, n, name, false, true) }
+        .SourceError(source) => if current { let _ = html_event(mut rt, source, "error", false, true) }
         .Left => if !rt.host.doc.is_connected(n) { media_pause(mut rt.host, i, "The play() request was interrupted because the media was removed from the document. https://goo.gl/LdLk22") }
         .Tracks => tracks_settle(mut rt, i)
         .Timeline => { cues_due(mut rt, i, false); media_clock(mut rt.host, i) }
+        .Probed => if current { probe_settle(mut rt.host, i) }
+        .Ends(t) => if current && rt.host.html_api.media[i].duration < t { learn_end(mut rt.host, i, t) }
         .Cues(told) => cues_tell(mut rt, move told)
         .Pip { enter, promise } => pip_turn(mut rt, i, enter, promise)
         .Settle { promises, name, message } => {
@@ -760,6 +765,9 @@ priv fn media_probe(mut h: Host, i: u32) {
 }
 priv fn probe_done(mut h: Host, i: u32) {
     h.html_api.media[i].probe = 0
+    if h.html_api.media[i].time < h.html_api.media[i].begins && !h.html_api.media[i].tasks.is_empty() { media_task(mut h, i, .Probed) } else { probe_settle(mut h, i) }
+}
+priv fn probe_settle(mut h: Host, i: u32) {
     if h.html_api.media[i].error != 0 { return }
     let (time, begins) = (h.html_api.media[i].time, h.html_api.media[i].begins)
     if time < begins {
@@ -776,7 +784,7 @@ priv fn probe_done(mut h: Host, i: u32) {
         mse_shape(mut h, i)
     }
     set_ready(mut h, i, std.num.max(buffered_state(h, i), h.html_api.media[i].ready))
-    if late > 0.0 { learn_end(mut h, i, h.html_api.media[i].duration + late) }
+    if late > 0.0 { media_task(mut h, i, .Ends(late)) }
 }
 
 /// Change the ready state and tell what follows from it.
