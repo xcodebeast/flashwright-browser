@@ -64,6 +64,7 @@ run('groupBy', (g) => () => Object.groupBy([1], g));
 run('Map', (g) => () => new Map([[1, 2]]).forEach(g));
 run('defineProperty', (g) => () => Object.defineProperty({}, { toString: () => g() }, {}));
 run('instanceof', (g) => () => 1 instanceof { [Symbol.hasInstance]: () => g() });
+</script><script>
 run('event', (g) => () => { var t = new EventTarget; t.addEventListener('x', () => g()); t.dispatchEvent(new Event('x')) });
 run('click', (g) => () => { var b = document.createElement('button'); b.onclick = () => g(); b.click() });
 run('attribute', (g) => { customElements.define('x-attr', class extends HTMLElement { static observedAttributes = ['a']; attributeChangedCallback() { window.N && N() } }); return () => { window.N = g; document.createElement('x-attr').setAttribute('a', 1) } });
@@ -78,6 +79,7 @@ run('frame event', (g) => () => { var t = new fr.contentWindow.EventTarget; t.ad
 run('frame constructor', (g) => { fr.contentWindow.back = g; fr.contentWindow.eval('class K{constructor(){back()}};window.K=K'); return () => new fr.contentWindow.K });
 run('frame proxy', (g) => { fr.contentWindow.back = g; fr.contentWindow.eval('var px=new Proxy({},{get:function(){return back()}})'); return () => fr.contentWindow.px.x });
 run('mixed', (g) => { var i = 0, w = [() => [2, 1].sort(g), () => '' + { toString: () => g() }, () => JSON.parse('[1]', () => g()), () => 'a'.replace(/a/, () => g()), () => ({ get a() { return g() } }).a, () => g.apply(1, [1])]; return () => w[i++ % w.length]() });
+</script><script>
 // Data as deep as a page likes, without a script in between.
 run('deep data', () => () => { var a = [], o = {}; for (var i = 0; i < 1e5; i++) { a = [a]; o = { o } } for (var h of [() => JSON.stringify(a), () => JSON.stringify(o), () => String(a), () => a.flat(Infinity), () => structuredClone(o), () => JSON.parse('['.repeat(1e5)), () => (0, eval)('('.repeat(1e5)), () => new RegExp('('.repeat(1e5)), () => new RegExp('('.repeat(5e4) + ')'.repeat(5e4)).test('a')]) try { h() } catch (e) {} });
 run('deep page', () => () => { var d = document.createElement('div'), t = d; for (var i = 0; i < 2e4; i++) { var c = document.createElement(i % 2 ? 'span' : 'div'); t.append(c); t = c } box.replaceChildren(d); box.offsetHeight; box.innerHTML.length; box.innerText; d.cloneNode(true); box.replaceChildren() });
@@ -102,21 +104,21 @@ export async function depth(bin, check, { stack = 6144 } = {}) {
   const free = () => new Promise((ok) => { const s = net.createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => ok(port)); }); });
   const json = async (url, body, method) => { const r = await fetch(url, { method: method || (body ? 'POST' : 'GET'), headers: { 'content-type': 'application/json' }, body: body && JSON.stringify(body), signal: AbortSignal.timeout(60000) }); return r.json().catch(() => ({})); };
   const mode = async (name, args, work) => {
-    if (process.platform === 'win32') return; // Windows preview has no process pool.
     const port = await free(), p = start(...args, '--port', String(port)); let end = null, log = ''; p.stderr.on('data', (d) => log += d); p.stdout.on('data', () => {}); p.on('exit', (c, s) => end = { c, s });
     let got; try { for (let i = 0; i < 100 && !end; i++) { try { await fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(500) }); break; } catch { await new Promise((r) => setTimeout(r, 50)); } } got = await work(`http://127.0.0.1:${port}`); } catch (e) { got = [String(e)]; }
     const alive = !end; p.kill('SIGKILL');
     const bad = got.filter(([, have, need]) => have !== need).map(([what, have]) => `${what}: ${String(have).slice(0, 300)}`);
     check(`depth: ${name}`, alive && got.length > 0 && !bad.length, bad.join('; ') + (alive ? '' : ` the process ended ${JSON.stringify(end)}`) + (bad.length || !alive ? ' ' + log.slice(-300) : ''));
   };
-  await Promise.all([
-    (async () => { const r = await once('eval', `${base}/deep`, '--script', EXPRESSION); let got = r.out.trim(); try { got = JSON.parse(got); } catch {} check('depth: command line', got === want, `${got.slice(0, 400)} exit ${r.code} ${r.sig ?? ''} ${r.err.slice(-300)}`); })(),
-    (async () => { const file = path.join(os.tmpdir(), `depth-${process.pid}.png`), r = await once('screenshot', `${base}/deep`, '-o', file); const size = fs.existsSync(file) ? fs.statSync(file).size : 0; fs.rmSync(file, { force: true }); check('depth: a picture', r.code === 0 && size > 0, `exit ${r.code} ${r.sig ?? ''} ${r.err.slice(-300)}`); })(),
-    mode('serve', ['serve', '--host', '127.0.0.1', '--allow-private-networks'], async (at) => {
+  // One after the other, and the page in three scripts: each has 5 s, and all at once take longer than that on a slow machine.
+  for (const work of [
+    async () => { const r = await once('eval', `${base}/deep`, '--script', EXPRESSION); let got = r.out.trim(); try { got = JSON.parse(got); } catch {} check('depth: command line', got === want, `${got.slice(0, 400)} exit ${r.code} ${r.sig ?? ''} ${r.err.slice(-300)}`); },
+    async () => { const file = path.join(os.tmpdir(), `depth-${process.pid}.png`), r = await once('screenshot', `${base}/deep`, '-o', file); const size = fs.existsSync(file) ? fs.statSync(file).size : 0; fs.rmSync(file, { force: true }); check('depth: a picture', r.code === 0 && size > 0, `exit ${r.code} ${r.sig ?? ''} ${r.err.slice(-300)}`); },
+    () => mode('serve', ['serve', '--host', '127.0.0.1', '--allow-private-networks'], async (at) => {
       const ask = async (url, script) => { const r = await json(`${at}/v1/evaluate`, { url, script, json: true }); return r.data ?? JSON.stringify(r); };
       return [['deep page', await ask(`${base}/deep`, EXPRESSION), want], ["a caller's script", await ask(`${base}/next`, OWN), 'RangeErrortrue'], ['the next page', await ask(`${base}/next`, 'document.title'), 'next']];
     }),
-    mode('serve --cdp', ['serve', '--cdp', '--host', '127.0.0.1'], async (at) => {
+    () => mode('serve --cdp', ['serve', '--cdp', '--host', '127.0.0.1'], async (at) => {
       const { webSocketDebuggerUrl } = await json(`${at}/json/version`), ws = new WebSocket(webSocketDebuggerUrl); await new Promise((ok, no) => { ws.onopen = ok; ws.onerror = () => no(Error('no connection')); });
       let id = 0; const wait = new Map(); ws.onmessage = (m) => {
         let d; try { d = JSON.parse(m.data); } catch { return; }
@@ -133,12 +135,12 @@ export async function depth(bin, check, { stack = 6144 } = {}) {
       const blank = await ask(await open('about:blank'), OWN), a = await open(`${base}/deep`); await ready(a, 'deep done'); const first = await ask(a, EXPRESSION), own = await ask(a, OWN), b = await open(`${base}/next`), next = await ready(b, 'next'); ws.close();
       return [['an empty page', blank, 'RangeErrortrue'], ['deep page', first, want], ["a client's script", own, 'RangeErrortrue'], ['the next page', next, 'next']];
     }),
-    mode('serve --webdriver', ['serve', '--webdriver', '--host', '127.0.0.1'], async (at) => {
+    () => mode('serve --webdriver', ['serve', '--webdriver', '--host', '127.0.0.1'], async (at) => {
       const s = `${at}/session/${(await json(`${at}/session`, { capabilities: {} })).value.sessionId}`, ask = async (script) => { const r = await json(`${s}/execute/sync`, { script: `return ${script}`, args: [] }); return typeof r.value === 'string' ? r.value : JSON.stringify(r); };
       await json(`${s}/url`, { url: `${base}/deep` }); const first = await ask(EXPRESSION), own = await ask(OWN); await json(`${s}/url`, { url: `${base}/next` });
       return [['deep page', first, want], ["a client's script", own, 'RangeErrortrue'], ['the next page', await ask('document.title'), 'next']];
     }),
-  ]);
+  ]) await work();
   server.close(); server.closeAllConnections?.();
 }
 

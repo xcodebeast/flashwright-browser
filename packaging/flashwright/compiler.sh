@@ -2,17 +2,24 @@
 # compiler.sh [CACHE_DIR]: puts our build of the Blood compiler in ~/.blood. It is the pinned release with compiler.patch.
 #
 # The released compiler refuses every closure over a value behind which it counts more than 4,096 types, and a page's state has
-# reached that: https://github.com/anomalyco/blood/issues/12246. Remove that part once the pinned release has it fixed.
+# reached that: https://github.com/anomalyco/blood/issues/12246. The patch also has two fixes for Intel Macs from after that release:
+# e83dea25 (trap sites the assembler takes) and d4c1d378 (`stat` with the layout the library reads). Remove those three parts once
+# the pinned release has them.
 #
-# It also keeps function pointers on the thread they are on. They are addresses of code, and a script's heap is full of them,
-# so with the patch they may go to another thread, as a worker's heap does (pkg/engine/web/worker_desk.blood). Closures may not.
+# It adds a function to the library, std.os.from_win32_socket, which gives a socket of C's a descriptor on Windows. And it lets
+# function pointers go to another thread. They are addresses of code, and a script's heap is full of them, so
+# with the patch a worker's heap can (pkg/engine/web/worker_desk.blood). Closures may not.
+#
+# Two patches change nothing in the program that comes out:
+# - compiler.memory.patch: with every function of a program the compiler kept all types that the function's types reach.
+# - compiler.time.patch: for every function it looked through those types for borrowed values, again for each way to a type.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 version=$(sed -n 's/.*toolchain: "\([0-9.]*\)".*/\1/p' "$root/workspace.blood")
 commit=37743b769c9addf5c6ed0357caede6d6e8979992 # The tag v0.0.21. Change it together with the toolchain.
 cache=${1:-$HOME/.blood/patched}
 sum() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi | cut -c1-16; }
-name=$cache/blood-$version-$(uname -s)-$(uname -m)-$(cat "$root/packaging/flashwright/compiler.patch" "$0" | sum)
+name=$cache/blood-$version-$(uname -s)-$(uname -m)-$(cat "$root"/packaging/flashwright/compiler*.patch "$0" | sum)
 (cd "$root" && ./install.sh toolchain)
 installed=$HOME/.blood/toolchains/v$version
 if ! test -x "$name/blood"; then
@@ -20,7 +27,7 @@ if ! test -x "$name/blood"; then
     git -C "$work" init -q src
     git -C "$work/src" fetch -q --depth 1 https://github.com/anomalyco/blood "$commit"
     git -C "$work/src" checkout -q FETCH_HEAD
-    git -C "$work/src" apply "$root/packaging/flashwright/compiler.patch"
+    git -C "$work/src" apply "$root"/packaging/flashwright/compiler*.patch
     (cd "$work/src" && sh tools/stage-bootstrap-ws.sh "$work/ws")
     (cd "$work/ws" && "$installed/blood" build blood.drive.main -o "$work/blood")
     strip "$work/blood" 2>/dev/null || true

@@ -142,7 +142,7 @@ check('js: a text page wraps its lines whatever policy came with it', (await run
 }
 // The agent and saved scripts have a loop of their own around the page.
 if (process.platform === 'win32') {
-  for (const command of ['agent', 'run', 'serve', 'mcp']) {
+  for (const command of ['agent', 'run', 'mcp']) {
     const r = await run(command);
     check(`Windows: ${command} reports the Windows limitation`, r.code === 2 && r.err.includes('not available'), r.err);
   }

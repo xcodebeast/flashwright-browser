@@ -7,7 +7,12 @@
 #include <math.h>
 #include <stdio.h>
 #include <time.h>
+#ifdef _WIN32
+#include <winsock2.h>
+#define gmtime_r(time, into) gmtime_s(into, time)
+#else
 #include <arpa/inet.h>
+#endif
 #include <libavcodec/avcodec.h>
 #include <mbedtls/ctr_drbg.h>
 #include <mbedtls/ecp.h>
