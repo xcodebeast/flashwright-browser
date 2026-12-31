@@ -1,0 +1,137 @@
+/// Flashwright: blend modes in 16-bit whole numbers, eight pixels at a time with two channels per half, rounded as Skia's fast raster
+/// pipeline does it: that's what Chrome's software canvas uses for them. Those that divide or need all channels stay in floats.
+namespace raster
+
+@inline(always)
+priv fn l16(v: u16) -> simd<u16, 16> { std.simd.u16x16.splat(v) }
+
+/// Skia's `div255` on x86: a 255th, rounded up for all but the smallest fractions.
+@inline(always)
+@overflow(wrap)
+priv fn part(v: simd<u16, 16>) -> simd<u16, 16> { (v + l16(255)) >> 8 }
+
+@inline(always)
+priv fn least(a: simd<u16, 16>, b: simd<u16, 16>) -> simd<u16, 16> { std.simd.u16x16.select(a < b, a, b) }
+
+@inline(always)
+priv fn most_of(a: simd<u16, 16>, b: simd<u16, 16>) -> simd<u16, 16> { std.simd.u16x16.select(a > b, a, b) }
+
+/// `lit` where twice `v` is above `most`, `dim` elsewhere.
+@inline(always)
+@overflow(wrap)
+priv fn lit_or_dim(s: simd<u16, 16>, d: simd<u16, 16>, sa: simd<u16, 16>, da: simd<u16, 16>, v: simd<u16, 16>, most: simd<u16, 16>) -> simd<u16, 16> {
+    let dim = l16(2) * s * d
+    let lit = sa * da - l16(2) * (sa - s) * (da - d)
+    s * (l16(255) - da) + d * (l16(255) - sa) + std.simd.u16x16.select(v + v > most, lit, dim)
+}
+
+/// Two channels of each pixel. In the half with the alpha, `chan16` gives that of the modes below only for Porter-Duff.
+@inline(always)
+@overflow(wrap)
+priv fn chan16(mode: Blend, s: simd<u16, 16>, d: simd<u16, 16>, sa: simd<u16, 16>, da: simd<u16, 16>) -> simd<u16, 16> {
+    let (is, id) = (l16(255) - sa, l16(255) - da)
+    match mode {
+        .SrcIn => part(s * da)
+        .SrcOut => part(s * id)
+        .SrcAtop => part(s * da + d * is)
+        .DstOver => d + part(s * id)
+        .DstIn => part(d * sa)
+        .DstOut => part(d * is)
+        .DstAtop => part(d * sa + s * id)
+        .Xor => part(s * id + d * is)
+        .Copy => s
+        .Lighter => least(s + d, l16(255))
+        .Multiply => part(s * id + d * is + s * d)
+        .Screen => s + d - part(s * d)
+        .Overlay => part(lit_or_dim(s, d, sa, da, d, da))
+        .HardLight => part(lit_or_dim(s, d, sa, da, s, sa))
+        .Darken => s + d - part(most_of(s * da, d * sa))
+        .Lighten => s + d - part(least(s * da, d * sa))
+        .Difference => s + d - l16(2) * part(least(s * da, d * sa))
+        .Exclusion => s + d - l16(2) * part(s * d)
+        _ => s + part(d * is)
+    }
+}
+
+/// These say themselves what becomes of the alpha; the others cover like source-over.
+@inline(always)
+priv fn own_alpha(mode: Blend) -> bool { mode is .SrcIn | .SrcOut | .SrcAtop | .DstOver | .DstIn | .DstOut | .DstAtop | .Xor | .Copy | .Lighter }
+
+@inline(always)
+@overflow(wrap)
+priv fn whole8(mode: Blend, s: simd<u16, 16>, d: simd<u16, 16>, k: simd<u16, 16>, all: bool) -> simd<u16, 16> {
+    let m = l16(255)
+    let (sa, da) = (alphas(s), alphas(d))
+    let (srb, sga, drb, dga) = (s & m, s >> 8, d & m, d >> 8)
+    let rb = chan16(mode, srb, drb, sa, da)
+    let ga = chan16(mode, sga, dga, sa, da)
+    if !own_alpha(mode) {
+        let high = u32_u16(std.simd.u32x8.splat(0xFFFF_0000))
+        ga = (ga & (high ^ l16(0xFFFF))) | ((sa + part(da * (m - sa))) & high)
+    }
+    if !all {
+        let left = m - k
+        rb = part(drb * left + rb * k)
+        ga = part(dga * left + ga * k)
+    }
+    rb | (ga << 8)
+}
+
+@inline(always)
+priv fn whole_rows(mode: Blend, mut d: [u8], s: [u8], cov: [u8], k: u32) {
+    let n = d.len() / 4
+    let i: u64 = 0
+    let even = cov.len() == 0
+    let kk = l16(k.to_u16())
+    if even && k >= 255 {
+        while i + 8 <= n {
+            std.simd.u16x16.store(whole8(mode, std.simd.u16x16.load(s, i * 4), std.simd.u16x16.load(d, i * 4), kk, true), mut d, i * 4)
+            i += 8
+        }
+    } else {
+        while i + 8 <= n {
+            let c = if even { kk } else { cov_u16(cov, i) }
+            std.simd.u16x16.store(whole8(mode, std.simd.u16x16.load(s, i * 4), std.simd.u16x16.load(d, i * 4), c, false), mut d, i * 4)
+            i += 8
+        }
+    }
+    if i < n {
+        let td: [u8; 32] = [0; 32]
+        let ts: [u8; 32] = [0; 32]
+        let tc: [u8; 8] = [0; 8]
+        for j in 0..(n - i) * 4 {
+            td[j] = d[i * 4 + j]
+            ts[j] = s[i * 4 + j]
+        }
+        for j in 0..n - i { tc[j] = if even { k.to_u8() } else { cov[i + j] } }
+        std.simd.u16x16.store(whole8(mode, std.simd.u16x16.load(ts, 0), std.simd.u16x16.load(td, 0), cov_u16(tc, 0), false), mut td, 0)
+        for j in 0..(n - i) * 4 { d[i * 4 + j] = td[j] }
+    }
+}
+
+/// `blend_row` for the modes that whole numbers are enough for, each with a loop of its own. False for the others.
+fn blend_whole(mut d: [u8], s: [u8], cov: [u8], k: u32, mode: Blend) -> bool {
+    match mode {
+        .SrcIn => whole_rows(.SrcIn, mut d, s, cov, k)
+        .SrcOut => whole_rows(.SrcOut, mut d, s, cov, k)
+        .SrcAtop => whole_rows(.SrcAtop, mut d, s, cov, k)
+        .DstOver => whole_rows(.DstOver, mut d, s, cov, k)
+        .DstIn => whole_rows(.DstIn, mut d, s, cov, k)
+        .DstOut => whole_rows(.DstOut, mut d, s, cov, k)
+        .DstAtop => whole_rows(.DstAtop, mut d, s, cov, k)
+        .Xor => whole_rows(.Xor, mut d, s, cov, k)
+        .Copy => whole_rows(.Copy, mut d, s, cov, k)
+        .Lighter => whole_rows(.Lighter, mut d, s, cov, k)
+        .Multiply => whole_rows(.Multiply, mut d, s, cov, k)
+        .Screen => whole_rows(.Screen, mut d, s, cov, k)
+        .Overlay => whole_rows(.Overlay, mut d, s, cov, k)
+        .HardLight => whole_rows(.HardLight, mut d, s, cov, k)
+        .Darken => whole_rows(.Darken, mut d, s, cov, k)
+        .Lighten => whole_rows(.Lighten, mut d, s, cov, k)
+        .Difference => whole_rows(.Difference, mut d, s, cov, k)
+        .Exclusion => whole_rows(.Exclusion, mut d, s, cov, k)
+        .SrcOver => whole_rows(.SrcOver, mut d, s, cov, k)
+        _ => { return false }
+    }
+    true
+}
