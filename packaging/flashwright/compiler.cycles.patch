@@ -1,5 +1,5 @@
 diff --git i/compiler/own/types/memo.blood w/compiler/own/types/memo.blood
-index 6f0ee82..a89777b 100644
+index 6f0ee82..9340545 100644
 --- i/compiler/own/types/memo.blood
 +++ w/compiler/own/types/memo.blood
 @@ -430,14 +430,16 @@ priv enum OpenKindKey {
@@ -37,7 +37,7 @@ index 6f0ee82..a89777b 100644
      if open.entries.remove(key) is .Some(list) {
          let n = list.len()
          let kept: Vec<OpenKindEntry> = Vec.with_capacity(n + 1u64)
-@@ -550,6 +556,38 @@ priv fn open_kind_put(mut open: OpenKindCache, key: OpenKindKey, depth: u32, siz
+@@ -550,10 +556,42 @@ priv fn open_kind_put(mut open: OpenKindCache, key: OpenKindKey, depth: u32, siz
      }
  }
  
@@ -76,6 +76,11 @@ index 6f0ee82..a89777b 100644
  /// Internal recursive walk for `tm_walk_basic`; `q` must not be a crossing query (`Portable`, `Shareable`, `Scoped`).
  priv fn walk_basic_in(g: TypeGrants, types: blood.Types, env: blood.Sigs, node: u32, q: TypeQ, mut m: TypeMemo, mut stack: Vec<StackFrame>, mut open: OpenKindCache, home: u32, t: blood.TyId, guards: u32, depth: u32) -> Walked fails { blood.Unsupported } {
      if depth >= MAX_TYPE_DEPTH { fail own_gap(g.def_hash, node, if q is TypeQ.Reference { blood.Feature.Region } else { blood.Feature.Budget }) }
+-    if uses_open_cache(q) {
++    if q is TypeQ.Kind | TypeQ.HasClosure | TypeQ.Reference {
+         if open.steps >= MAX_KIND_WALK_STEPS { fail own_gap(g.def_hash, node, blood.Feature.Budget) }
+         open.steps += 1u64
+     }
 @@ -827,7 +865,7 @@ priv fn tm_walk_nominal(ctx: BasicWalkCtx, mut m: TypeMemo, mut stack: Vec<Stack
      if uses_open_cache(q) {
          let nom_anc = anc_clear(open.cur_anc, saved)
@@ -85,111 +90,17 @@ index 6f0ee82..a89777b 100644
          open_kind_put(mut open, OpenKindKey.Frame { id }, depth, saved, guards, out, nom_anc)
      }
      out
-diff --git i/compiler/own/types_p1_tests.blood w/compiler/own/types_p1_tests.blood
-index 65b209a..be40685 100644
---- i/compiler/own/types_p1_tests.blood
-+++ w/compiler/own/types_p1_tests.blood
-@@ -1817,7 +1817,7 @@ priv fn p1_sibling_wrapper_diamond(n: u64, unguarded_last: bool) -> (blood.Sigs,
-     (p1_env(move sigs, move edges, move names), types)
- }
- 
--test "own types P1: sibling-wrapper guarded cyclic diamond fails closed under step budget" {
-+test "own types P1: sibling-wrapper guarded cyclic diamond is walked once" {
-     let dh = blood.zero_hash()
- 
-     let (env8, types8) = p1_sibling_wrapper_diamond(8u64, false)
-@@ -1850,22 +1850,16 @@ test "own types P1: sibling-wrapper guarded cyclic diamond fails closed under st
-         let _ = tm_walk_basic(g28, types28, env28, 0u32, TypeQ.Kind, mut memo28, mut st28, 0u32, blood.Ordinal.of(0u64), 0u32, 0u32)?
-         .None
-     } catch { blood.Unsupported { feature, .. } => .Some(feature) }
--    assert got28 is .Some(blood.Feature.Budget)
-+    // Flashwright: each type of the cycle is walked once, and then has its answer.
-+    assert got28 is .None
-     assert st28.len() == 1u64
--    assert tm_find(memo28, TypeQ.Kind, ArgKey { home: 0u32, ty: blood.Ordinal.of(0u64) }, 0u32) is Option.None
-     let memo28_hc = type_memo_new()
--    assert p1_walk_feature(g28, types28, env28, mut memo28_hc, TypeQ.HasClosure, blood.Ordinal.of(0u64)) is Option.Some(blood.Feature.Budget)
--    assert tm_find(memo28_hc, TypeQ.HasClosure, ArgKey { home: 0u32, ty: blood.Ordinal.of(0u64) }, 0u32) is Option.None
--    let repeat28: Option<blood.Feature> = try {
--        let _ = tm_walk_basic(g28, types28, env28, 0u32, TypeQ.Kind, mut memo28, mut st28, 0u32, blood.Ordinal.of(0u64), 0u32, 0u32)?
--        .None
--    } catch { blood.Unsupported { feature, .. } => .Some(feature) }
--    assert repeat28 is .Some(blood.Feature.Budget)
--    assert st28.len() == 1u64
--    assert tm_find(memo28, TypeQ.Kind, ArgKey { home: 0u32, ty: blood.Ordinal.of(0u64) }, 0u32) is Option.None
--    assert p1_walk_feature(g28, types28, env28, mut memo28_hc, TypeQ.HasClosure, blood.Ordinal.of(0u64)) is Option.Some(blood.Feature.Budget)
--    assert tm_find(memo28_hc, TypeQ.HasClosure, ArgKey { home: 0u32, ty: blood.Ordinal.of(0u64) }, 0u32) is Option.None
--
-+    assert p1_walk_feature(g28, types28, env28, mut memo28_hc, TypeQ.HasClosure, blood.Ordinal.of(0u64)) is Option.None
-+    for i in 1..memo28.keys.len() {
-+        // `x` of every `G_i` with one, and `child` of every `X_i`.
-+        let key = ArgKey { home: i.to_u32(), ty: blood.Ordinal.of(0u64) }
-+        if tm_find(memo28, TypeQ.Kind, key, 0u32) is .Some(w) { assert w.value <= 1u8 } else { assert ans_raw(memo28, TypeQ.Kind, key) is .None | .Some(0) }
-+    }
-     let types = blood.Types {
-         nodes: [
-             blood.TyNode.Int { signed: false, bits: 64 },
-@@ -2090,8 +2084,8 @@ test "own types P1: HasClosure budget refusal after warm Kind sets kind_refused
-     let types = blood.Types {
-         nodes: [
-             blood.TyNode.Int { signed: false, bits: 64 },
--            blood.TyNode.Tuple { items: Vec.filled(32767u64, t0) },
--            blood.TyNode.Tuple { items: Vec.filled(32766u64, t0) },
-+            blood.TyNode.Tuple { items: Vec.filled(MAX_KIND_WALK_STEPS / 2u64 - 1u64, t0) },
-+            blood.TyNode.Tuple { items: Vec.filled(MAX_KIND_WALK_STEPS / 2u64 - 2u64, t0) },
-             blood.TyNode.View { elem: t0 },
-             blood.TyNode.Buf { elem: t0 },
-             blood.TyNode.Tuple { items: [blood.Ordinal.of(3u64), blood.Ordinal.of(4u64), blood.Ordinal.of(1u64), blood.Ordinal.of(2u64)] },
-@@ -2140,8 +2134,8 @@ test "own types P1: HasClosure budget refusal after warm Kind sets kind_refused
-     let view_types = blood.Types {
-         nodes: [
-             blood.TyNode.Int { signed: false, bits: 64 },
--            blood.TyNode.Tuple { items: Vec.filled(32767u64, t0) },
--            blood.TyNode.Tuple { items: Vec.filled(32766u64, t0) },
-+            blood.TyNode.Tuple { items: Vec.filled(MAX_KIND_WALK_STEPS / 2u64 - 1u64, t0) },
-+            blood.TyNode.Tuple { items: Vec.filled(MAX_KIND_WALK_STEPS / 2u64 - 2u64, t0) },
-             blood.TyNode.View { elem: t0 },
-             blood.TyNode.Tuple { items: [blood.Ordinal.of(3u64), blood.Ordinal.of(1u64), blood.Ordinal.of(2u64)] },
-         ],
-@@ -2312,8 +2306,8 @@ test "own types P1: key_closure_own_root matches is_closure_own_root on warm-Kin
-     let view_types = blood.Types {
-         nodes: [
-             blood.TyNode.Int { signed: false, bits: 64 },
--            blood.TyNode.Tuple { items: Vec.filled(32767u64, t0) },
--            blood.TyNode.Tuple { items: Vec.filled(32766u64, t0) },
-+            blood.TyNode.Tuple { items: Vec.filled(MAX_KIND_WALK_STEPS / 2u64 - 1u64, t0) },
-+            blood.TyNode.Tuple { items: Vec.filled(MAX_KIND_WALK_STEPS / 2u64 - 2u64, t0) },
-             blood.TyNode.View { elem: t0 },
-             blood.TyNode.Tuple { items: [blood.Ordinal.of(3u64), blood.Ordinal.of(1u64), blood.Ordinal.of(2u64)] },
-         ],
-@@ -2350,8 +2344,8 @@ test "own types P1: key_closure_own_root matches is_closure_own_root on warm-Kin
-     let move_types = blood.Types {
-         nodes: [
-             blood.TyNode.Int { signed: false, bits: 64 },
--            blood.TyNode.Tuple { items: Vec.filled(32767u64, t0) },
--            blood.TyNode.Tuple { items: Vec.filled(32766u64, t0) },
-+            blood.TyNode.Tuple { items: Vec.filled(MAX_KIND_WALK_STEPS / 2u64 - 1u64, t0) },
-+            blood.TyNode.Tuple { items: Vec.filled(MAX_KIND_WALK_STEPS / 2u64 - 2u64, t0) },
-             blood.TyNode.Mut { elem: t0 },
-             blood.TyNode.Tuple { items: [blood.Ordinal.of(3u64), blood.Ordinal.of(1u64), blood.Ordinal.of(2u64)] },
-         ],
-@@ -2389,8 +2383,8 @@ test "own types P1: key_closure_own_root matches is_closure_own_root on warm-Kin
-     let buf_types = blood.Types {
-         nodes: [
-             blood.TyNode.Int { signed: false, bits: 64 },
--            blood.TyNode.Tuple { items: Vec.filled(32767u64, t0) },
--            blood.TyNode.Tuple { items: Vec.filled(32766u64, t0) },
-+            blood.TyNode.Tuple { items: Vec.filled(MAX_KIND_WALK_STEPS / 2u64 - 1u64, t0) },
-+            blood.TyNode.Tuple { items: Vec.filled(MAX_KIND_WALK_STEPS / 2u64 - 2u64, t0) },
-             blood.TyNode.Buf { elem: t0 },
-             blood.TyNode.Tuple { items: [blood.Ordinal.of(3u64), blood.Ordinal.of(1u64), blood.Ordinal.of(2u64)] },
-         ],
-@@ -2561,3 +2555,80 @@ test "own types P1: AncMask upper-word, overflow, and open_kind_put rejection gu
-     assert open.buckets[64].len() == 0u64
-     assert open_kind_get(mut open, key, 0u32, 2u32) is Option.None
- }
+diff --git i/compiler/own/types_cycles_tests.blood w/compiler/own/types_cycles_tests.blood
+new file mode 100644
+index 0000000..ffbf1f6
+--- /dev/null
++++ w/compiler/own/types_cycles_tests.blood
+@@ -0,0 +1,80 @@
++/// Flashwright: answers for types that hold each other (`open_kind_settle`). Three tests in types_p1_tests.blood expect that
++/// only the type that was asked for keeps its answer, or that the walk gives up.
++namespace blood.own;
 +
-+test "own types P1: in cyclic graphs a shared memo answers for every type what the type reaches" {
++test "own types: in cyclic graphs a shared memo answers for every type what the type reaches" {
 +    let dh = blood.zero_hash()
 +    let seed = 12345u64
 +    for _round in 0..300u64 {

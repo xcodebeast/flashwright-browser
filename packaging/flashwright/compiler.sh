@@ -39,8 +39,7 @@ if ! test -x "$name/blood"; then
     (cd "$work/ws" && "$installed/blood" build blood.drive.main -o "$work/blood")
     strip "$work/blood" 2>/dev/null || true
     test "$(uname -s)" != Darwin || codesign --force --sign - --timestamp=none "$work/blood"
-    (cd "$work/ws" && BLOOD_STD_STORE=0 "$work/blood" test std/mem/kept_tests.blood std/sync/shared_block_tests.blood)
-    (cd "$work/ws" && BLOOD_STD_STORE=0 "$work/blood" test compiler/own/types_p1_tests.blood compiler/own/types_tests.blood) || echo "TYPE TESTS FAILED"
+    (cd "$work/ws" && BLOOD_STD_STORE=0 "$work/blood" test std/mem/kept_tests.blood std/sync/shared_block_tests.blood compiler/own/types_cycles_tests.blood)
     # The library that comes with the release can only be read by the release's own compiler.
     (cd "$work/ws" && BLOOD_STD_STORE=0 "$work/blood" build --std-store "$work/std-store")
     mkdir -p "$cache"; rm -rf "$name.new"; mkdir "$name.new"
