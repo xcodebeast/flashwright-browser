@@ -12,12 +12,12 @@ permissions:
 
 concurrency:
   # A push for one system leaves the run of the other one alone.
-  group: systems-${{ github.ref }}-${{ contains(github.event.head_commit.message, '[profile]') && 'profile' || contains(github.event.head_commit.message, '[only windows]') && 'windows' || contains(github.event.head_commit.message, '[only mac]') && 'mac' || 'all' }}
+  group: systems-${{ github.ref }}-${{ contains(github.event.head_commit.message, '[profile]') && 'profile' || contains(github.event.head_commit.message, '[hang]') && 'hang' || contains(github.event.head_commit.message, '[only windows]') && 'windows' || contains(github.event.head_commit.message, '[only mac]') && 'mac' || 'all' }}
   cancel-in-progress: true
 
 jobs:
   mac:
-    if: ${{ !contains(github.event.head_commit.message, '[only windows]') && !contains(github.event.head_commit.message, '[profile]') }}
+    if: ${{ !contains(github.event.head_commit.message, '[only windows]') && !contains(github.event.head_commit.message, '[profile]') && !contains(github.event.head_commit.message, '[hang]') }}
     uses: ./.github/workflows/cross.yml
     with: { windows: false }
 
@@ -28,12 +28,12 @@ jobs:
 
   # The same tests in the build of main for Linux, to compare with.
   linux-tests:
-    if: ${{ !contains(github.event.head_commit.message, '[no reference]') && !contains(github.event.head_commit.message, '[profile]') }}
+    if: ${{ !contains(github.event.head_commit.message, '[no reference]') && !contains(github.event.head_commit.message, '[profile]') && !contains(github.event.head_commit.message, '[hang]') }}
     uses: ./.github/workflows/systems-tests.yml
     with: { system: linux-x64, runner: ubuntu-24.04 }
 
   windows:
-    if: ${{ !contains(github.event.head_commit.message, '[only mac]') && !contains(github.event.head_commit.message, '[profile]') }}
+    if: ${{ !contains(github.event.head_commit.message, '[only mac]') && !contains(github.event.head_commit.message, '[profile]') && !contains(github.event.head_commit.message, '[hang]') }}
     uses: ./.github/workflows/cross.yml
     with: { mac: false }
 
@@ -70,6 +70,59 @@ jobs:
           path: program/
           compression-level: 0
           retention-days: 7
+
+  # A test that sometimes hangs, over and over. Only with [hang] in the message.
+  hang:
+    if: ${{ contains(github.event.head_commit.message, '[hang]') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix: { part: [1, 2, 3, 4] }
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/browsers
+      FLASHWRIGHT_SESSION: '0'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          repository: xcodebeast/flashwright
+          path: flashwright
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: flashwright/.bun-version
+      - name: The program
+        run: |
+          for branch in "$GITHUB_REF_NAME" systems; do
+            for run in $(gh run list -R "$GITHUB_REPOSITORY" --workflow branch.yml --branch $branch --limit 20 --json databaseId -q '.[].databaseId'); do gh run download "$run" -R "$GITHUB_REPOSITORY" -n flashwright-browser-linux-x64 -D in && break 2; done
+          done
+          node packaging/flashwright/ci/install.mjs flashwright browsers in/flashwright-browser-linux-x64.zip
+          cd flashwright && bun ci && bun run build && bun run playwright install --with-deps chromium ffmpeg
+      - name: Rounds
+        run: |
+          for k in 1 2; do timeout 900 node packaging/flashwright/ci/hang.cjs 250 flashwright >rounds-$k.txt 2>&1 & done; wait
+          tail -n 200 rounds-*.txt
+      - name: The test itself
+        if: always()
+        working-directory: flashwright
+        env: { PWTEST_CHANNEL: flashwright-browser, PWTEST_KNOWN_FAILURES: run, CI: '' }
+        run: |
+          timeout 700 node packages/playwright-test/cli.js test --config=tests/library/playwright.config.ts --project=chromium-library --reporter=list --workers=2 \
+            --max-failures=0 --repeat-each=4 browsertype-connect -g "should upload large file|filter local paths from" 2>&1 | tail -n 80
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: hang-${{ matrix.part }}
+          path: hang-*.log
+          retention-days: 7
+          if-no-files-found: ignore
 
   compare:
     needs: [mac-tests, linux-tests, windows-tests]
