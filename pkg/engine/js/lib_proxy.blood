@@ -118,13 +118,17 @@ priv struct ProxyTrap {
     t: Value
     h: Value
     f: Value
-    /// The engine's own stand-in for an object of another heap (`PROXY_FAR`). Its answers come from a real object, so
-    /// they are not measured against the empty target.
-    far: bool = false
 }
 
-/// Third hidden slot of a proxy: 1 can be called, 2 constructs too; this bit marks the engine's own.
+/// Third hidden slot of a proxy: 1 can be called, 2 constructs too. This bit marks the engine's own stand-in for an object of
+/// another heap. It has no handler: `web.far_operation` answers, and as that asks a real object, nothing is measured against
+/// the empty target. Its place in `web.FrameBridge.refs` is above `PROXY_BITS`.
 pub const PROXY_FAR: u64 = 4
+pub const PROXY_BITS: u32 = 3
+
+/// Flashwright: scripts that work with frames spend their time in these calls, so none goes through a handler and its functions.
+@inline
+priv fn is_stand_in(rt: Runtime, o: u32) -> bool { rt.val(o + 4).bits & PROXY_FAR != 0 }
 
 priv fn proxy_enter(mut rt: Runtime) fails { Throw } {
     if rt.depth >= rt.max_depth { fail rt.range_error("Proxy recursion limit") }
@@ -136,8 +140,7 @@ priv fn proxy_trap(mut rt: Runtime, o: u32, k: Key) -> ProxyTrap fails { Throw }
     let t = rt.val(o + 2)
     let h = rt.val(o + 3)
     if !t.is_object() { fail rt.type_error("Cannot perform operation on a revoked proxy") }
-    let far = rt.val(o + 4).bits & PROXY_FAR != 0
-    ProxyTrap { t, h, f: rt.get_method(h, k)?, far }
+    ProxyTrap { t, h, f: rt.get_method(h, k)? }
 }
 
 priv fn proxy_invariant(mut rt: Runtime) -> Throw { rt.type_error("Proxy result violates a target invariant") }
@@ -151,6 +154,11 @@ priv fn proxy_call(mut rt: Runtime, o: Value, this: Value, args: [Value], target
     if !rt.is_callable(o) || (target.is_object() && !rt.is_constructor(o)) { fail rt.type_error("Proxy is not callable") }
     rt.no_gc += 1
     defer { rt.no_gc -= 1 }
+    if is_stand_in(rt, o.ix()) {
+        proxy_enter(mut rt)?
+        defer { rt.depth -= 1; rt.no_gc -= 1 }
+        return web.far_operation(mut rt, o.ix(), if target.is_object() { web.FAR_CONSTRUCT } else { web.FAR_CALL }, this, UNDEFINED, args)?
+    }
     let p = proxy_trap(mut rt, o.ix(), if target.is_object() { js.sym.CONSTRUCT } else { js.sym.APPLY })?
     if p.f.is_undefined() { return apply(mut rt, p.t, this, args, target)? }
     let arr = rt.new_array(args)
@@ -164,6 +172,11 @@ priv fn proxy_access(mut rt: Runtime, o: u32, key: Key, receiver: Value, value: 
     proxy_enter(mut rt)?
     defer { rt.depth -= 1; rt.no_gc -= 1 }
     let get = value.is_empty()
+    if is_stand_in(rt, o) {
+        let name = rt.key_value(key)
+        if get { return web.far_operation(mut rt, o, web.FAR_GET, name, UNDEFINED, [])? }
+        return web.far_operation(mut rt, o, web.FAR_SET, name, value, [])?
+    }
     let p = proxy_trap(mut rt, o, if get { js.sym.GET } else { js.sym.SET })?
     if p.f.is_undefined() {
         if get { return rt.get_prop(p.t.ix(), key, receiver)? }
@@ -172,7 +185,6 @@ priv fn proxy_access(mut rt: Runtime, o: u32, key: Key, receiver: Value, value: 
     let k = rt.key_value(key)
     let v = if get { rt.call(p.f, p.h, [p.t, k, receiver])? } else { rt.call(p.f, p.h, [p.t, k, value, receiver])? }
     if !get && !rt.truthy(v) { return FALSE }
-    if p.far { return if get { v } else { TRUE } }
     if rt.get_own(p.t.ix(), key)? is .Some(d) && d.flags & CONFIGURABLE == 0 {
         if d.is_accessor() {
             if get && d.get.is_undefined() && !v.is_undefined() {
@@ -193,11 +205,14 @@ priv fn proxy_access(mut rt: Runtime, o: u32, key: Key, receiver: Value, value: 
 priv fn proxy_has_delete(mut rt: Runtime, o: u32, k: Key, delete: bool) -> bool fails { Throw } {
     proxy_enter(mut rt)?
     defer { rt.depth -= 1; rt.no_gc -= 1 }
+    if is_stand_in(rt, o) {
+        let name = rt.key_value(k)
+        return web.far_operation(mut rt, o, if delete { web.FAR_DELETE } else { web.FAR_HAS }, name, UNDEFINED, [])? == TRUE
+    }
     let p = proxy_trap(mut rt, o, if delete { js.sym.DELETE_PROPERTY } else { js.sym.HAS })?
     if p.f.is_undefined() { return if delete { rt.delete(p.t, k)? } else { rt.has(p.t, k)? } }
     let v = rt.call(p.f, p.h, [p.t, rt.key_value(k)])?
     let answer = rt.truthy(v)
-    if p.far { return answer }
     if answer == delete && rt.get_own(p.t.ix(), k)? is .Some(d) {
         let fixed = d.flags & CONFIGURABLE == 0
         if fixed || !rt.is_extensible(p.t.ix())? {
@@ -212,6 +227,9 @@ priv fn proxy_proto(mut rt: Runtime, o: u32, proto: Value) -> Value fails { Thro
     proxy_enter(mut rt)?
     defer { rt.depth -= 1; rt.no_gc -= 1 }
     let get = proto.is_empty()
+    if is_stand_in(rt, o) {
+        return web.far_operation(mut rt, o, if get { web.FAR_PROTO } else { web.FAR_SET_PROTO }, if get { UNDEFINED } else { proto }, UNDEFINED, [])?
+    }
     let p = proxy_trap(mut rt, o, if get { js.sym.GET_PROTOTYPE_OF } else { js.sym.SET_PROTOTYPE_OF })?
     if p.f.is_undefined() {
         if get { return rt.proto_of(p.t.ix())? }
@@ -220,7 +238,6 @@ priv fn proxy_proto(mut rt: Runtime, o: u32, proto: Value) -> Value fails { Thro
     let result = if get { rt.call(p.f, p.h, [p.t])? } else { rt.call(p.f, p.h, [p.t, proto])? }
     if get && !result.is_object() && !result.is_null() { fail proxy_invariant(mut rt) }
     if !get && !rt.truthy(result) { return FALSE }
-    if p.far { return if get { result } else { TRUE } }
     if !rt.is_extensible(p.t.ix())? && rt.proto_of(p.t.ix())? != (if get { result } else { proto }) { fail proxy_invariant(mut rt) }
     if get { result } else { TRUE }
 }
@@ -228,13 +245,16 @@ priv fn proxy_proto(mut rt: Runtime, o: u32, proto: Value) -> Value fails { Thro
 priv fn proxy_extensible(mut rt: Runtime, o: u32, prevent: bool) -> bool fails { Throw } {
     proxy_enter(mut rt)?
     defer { rt.depth -= 1; rt.no_gc -= 1 }
+    if is_stand_in(rt, o) {
+        return web.far_operation(mut rt, o, if prevent { web.FAR_PREVENT } else { web.FAR_EXTENSIBLE }, UNDEFINED, UNDEFINED, [])? == TRUE
+    }
     let p = proxy_trap(mut rt, o, if prevent { js.sym.PREVENT_EXTENSIONS } else { js.sym.IS_EXTENSIBLE })?
     if p.f.is_undefined() {
         return if prevent { rt.prevent_extensions(p.t.ix())? } else { rt.is_extensible(p.t.ix())? }
     }
     let v = rt.call(p.f, p.h, [p.t])?
     let answer = rt.truthy(v)
-    if p.far || (prevent && !answer) { return answer }
+    if prevent && !answer { return answer }
     if rt.is_extensible(p.t.ix())? != (answer && !prevent) { fail proxy_invariant(mut rt) }
     answer
 }
@@ -242,15 +262,14 @@ priv fn proxy_extensible(mut rt: Runtime, o: u32, prevent: bool) -> bool fails {
 priv fn proxy_own(mut rt: Runtime, o: u32, k: Key) -> Option<Desc> fails { Throw } {
     proxy_enter(mut rt)?
     defer { rt.depth -= 1; rt.no_gc -= 1 }
+    if is_stand_in(rt, o) {
+        let name = rt.key_value(k)
+        return web.far_own(mut rt, o, name)?
+    }
     let p = proxy_trap(mut rt, o, js.sym.GET_OWN_PROPERTY_DESCRIPTOR)?
     if p.f.is_undefined() { return rt.get_own(p.t.ix(), k)? }
     let v = rt.call(p.f, p.h, [p.t, rt.key_value(k)])?
     if !v.is_object() && !v.is_undefined() { fail proxy_invariant(mut rt) }
-    if p.far {
-        if v.is_undefined() { return .None }
-        let real = rt.to_descriptor(v)?
-        return .Some(if real.is_accessor() { Desc.accessor(real.get, real.set, real.flags & 6) } else { Desc.data(real.value, real.flags & 7) })
-    }
     let current = rt.get_own(p.t.ix(), k)?
     if v.is_undefined() {
         if current is .Some(d) && (d.flags & CONFIGURABLE == 0 || !rt.is_extensible(p.t.ix())?) { fail proxy_invariant(mut rt) }
@@ -270,11 +289,15 @@ priv fn proxy_own(mut rt: Runtime, o: u32, k: Key) -> Option<Desc> fails { Throw
 priv fn proxy_define(mut rt: Runtime, o: u32, k: Key, d: Desc) -> bool fails { Throw } {
     proxy_enter(mut rt)?
     defer { rt.depth -= 1; rt.no_gc -= 1 }
+    if is_stand_in(rt, o) {
+        let name = rt.key_value(k)
+        let wanted = rt.from_descriptor(d)
+        return web.far_operation(mut rt, o, web.FAR_DEFINE, name, wanted, [])? == TRUE
+    }
     let p = proxy_trap(mut rt, o, js.sym.DEFINE_PROPERTY)?
     if p.f.is_undefined() { return rt.define_own(p.t.ix(), k, d)? }
     let v = rt.call(p.f, p.h, [p.t, rt.key_value(k), rt.from_descriptor(d)])?
     if !rt.truthy(v) { return false }
-    if p.far { return true }
     let current = rt.get_own(p.t.ix(), k)?
     let extend = rt.is_extensible(p.t.ix())?
     let lock = d.flags & (HAS_CONFIGURABLE | CONFIGURABLE) == HAS_CONFIGURABLE
@@ -292,6 +315,7 @@ priv fn proxy_define(mut rt: Runtime, o: u32, k: Key, d: Desc) -> bool fails { T
 priv fn proxy_keys(mut rt: Runtime, o: u32) -> Vec<Key> fails { Throw } {
     proxy_enter(mut rt)?
     defer { rt.depth -= 1; rt.no_gc -= 1 }
+    if is_stand_in(rt, o) { return web.far_keys(mut rt, o)? }
     let p = proxy_trap(mut rt, o, js.sym.OWN_KEYS)?
     if p.f.is_undefined() { return rt.own_keys(p.t.ix())? }
     let v = rt.call(p.f, p.h, [p.t])?
@@ -308,7 +332,6 @@ priv fn proxy_keys(mut rt: Runtime, o: u32) -> Vec<Key> fails { Throw } {
         out.push(k)
     }
     if out.len() != seen.len() { fail proxy_invariant(mut rt) }
-    if p.far { return move out }
     let extend = rt.is_extensible(p.t.ix())?
     let target_keys = rt.own_keys(p.t.ix())?
     let invalid = !extend && target_keys.len() != n
