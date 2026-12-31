@@ -24,7 +24,7 @@ Per site, about 260 MB can be kept. Larger changes work until the browser ends, 
 | `Cookies` | Cookies, a key for each |
 | `Sites/ORIGIN` | Workers, caches, private files and databases of an origin. Characters other than `a-z`, `0-9`, `.` and `-` are written as `%xx`; very long origins are hashed |
 | `Sites/ORIGIN.local` | Its `localStorage` |
-| `HTTP Cache/TIME/` | The HTTP cache (`cache_shared.blood`). A new one begins after two weeks or 4000 addresses |
+| `HTTP Cache/TIME/` | The HTTP cache (`cache_shared.blood`). A new one begins after two weeks or 4000 addresses. Cookies matter only to answers with `Vary: Cookie`, so what a session cached counts after it |
 | `Lock` | Held while a file is written |
 
 All but the HTTP cache are journals. A change is added at the end, in one write:
