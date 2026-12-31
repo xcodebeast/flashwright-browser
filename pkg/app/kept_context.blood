@@ -41,7 +41,7 @@ priv fn keep_context(mut context: Context, folder: str) -> bool needs { std.sys.
     let lock = std.os.lock_file_blocking("$dir/Lock") catch { _ => return false }
     std.os.close_quiet(move lock)
     context.keep.dir = move dir
-    let (data, j) = context.keep.load("Cookies")
+    let (data, j) = kept_load(mut context.keep, "Cookies")
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let cookies: Vec<net.Cookie> = []
     for key in j.items.keys() {
@@ -57,7 +57,7 @@ priv fn keep_context(mut context: Context, folder: str) -> bool needs { std.sys.
 }
 
 /// The file `name`, and what of it counts. What a killed browser left at its end goes.
-pub fn Kept.load(mut k: Kept, name: str) -> (std.bytes.Bytes, web.SiteJournal) needs { std.sys.Host, std.os.Libc } {
+priv fn kept_load(mut k: Kept, name: str) -> (std.bytes.Bytes, web.SiteJournal) needs { std.sys.Host, std.os.Libc } {
     let path = "${k.dir}/$name"
     let data = std.bytes.Bytes.new()
     let lock = std.os.lock_file_blocking("${k.dir}/Lock") catch { _ => return (move data, web.read_journal([])) }
@@ -94,8 +94,8 @@ priv fn tidy_file(path: str) -> KeptFile needs { std.sys.Fs } fails { std.sys.Io
 }
 
 /// Write a change. Its number is higher than that of any before, also by another browser with this folder.
-pub fn Kept.write(mut k: Kept, name: str, changes: Vec<(str, str)>) -> u64 needs { std.sys.Host, std.os.Libc } {
-    let lock = std.os.lock_file_blocking("${k.dir}/Lock") catch { _ => { k.number += 1; k.lost(name); return k.number } }
+priv fn kept_write(mut k: Kept, name: str, changes: Vec<(str, str)>) -> u64 needs { std.sys.Host, std.os.Libc } {
+    let lock = std.os.lock_file_blocking("${k.dir}/Lock") catch { _ => { k.number += 1; kept_lost(mut k, name); return k.number } }
     defer std.os.close_quiet(move lock)
     k.number = std.num.max(k.number + 1, std.sys.Clock.wall().ns.to_u64())
     let path = "${k.dir}/$name"
@@ -105,31 +105,31 @@ pub fn Kept.write(mut k: Kept, name: str, changes: Vec<(str, str)>) -> u64 needs
     if file.size + data.len() > KEPT_BYTES {
         file = tidy_file(path) ?? file
         k.files.insert(base.own(name), file)
-        if file.size + data.len() > KEPT_BYTES { k.lost(name); return k.number }
+        if file.size + data.len() > KEPT_BYTES { kept_lost(mut k, name); return k.number }
     }
-    file.size = append_file(path, data) catch { _ => { k.lost(name); return k.number } }
+    file.size = append_file(path, data) catch { _ => { kept_lost(mut k, name); return k.number } }
     if file.size > 2 * file.base + KEPT_SLACK { file = tidy_file(path) ?? file }
     k.files.insert(base.own(name), file)
     k.number
 }
 
-pub fn Kept.lost(mut k: Kept, name: str) needs { std.sys.Stdio } {
+priv fn kept_lost(mut k: Kept, name: str) needs { std.sys.Stdio } {
     if k.told { return }
     k.told = true
     std.sys.Stdio.eprintln("blood-browser: ${k.dir}/$name can't be written or would be larger than 260 MB, so the profile doesn't keep all there is")
 }
 
 /// A page read the file of a site: go on from what it found.
-priv fn site_read(mut k: Kept, v: std.json.Value) needs { std.sys.Host, std.os.Libc } {
+priv fn kept_site_read(mut k: Kept, v: std.json.Value) needs { std.sys.Host, std.os.Libc } {
     let name = "Sites/${web.site_file(j_str(v, "origin"))}"
     let size = j_num(v, "size", 0.0).to_u64()
     // It may also have read while somebody wrote.
-    if j_num(v, "good", 0.0).to_u64() < size { let _ = k.load(name) }
+    if j_num(v, "good", 0.0).to_u64() < size { let _ = kept_load(mut k, name) }
     else if !k.files.contains(name) { k.files.insert(move name, KeptFile { size, base: j_num(v, "live", 0.0).to_u64() }) }
 }
 
-pub fn Kept.local_storage(mut k: Kept, origin: str) -> Map<str, str> needs { std.sys.Host, std.os.Libc } {
-    let (data, j) = k.load("Sites/${web.site_file(origin)}.local")
+priv fn kept_local_storage(mut k: Kept, origin: str) -> Map<str, str> needs { std.sys.Host, std.os.Libc } {
+    let (data, j) = kept_load(mut k, "Sites/${web.site_file(origin)}.local")
     let out: Map<str, str> = Map.new()
     for key in j.items.keys() {
         let at = j.items.lookup(key) ?? continue
@@ -157,7 +157,7 @@ priv fn save_cookies(mut context: Context) needs { std.sys.Host, std.os.Libc } {
         let same = if context.keep.cookies.get_view(key) is .Some(old) { old == text } else { false }
         if !same { changes.push((key.clone(), text.clone())) }
     }
-    if !changes.is_empty() { let _ = context.keep.write("Cookies", changes) }
+    if !changes.is_empty() { let _ = kept_write(mut context.keep, "Cookies", changes) }
     context.keep.cookies = move next
 }
 
@@ -169,7 +169,7 @@ priv fn save_due_cookies(mut f: Front) -> Option<u64> needs { std.sys.Host, std.
         if !f.contexts[i].keep.unsaved { continue }
         let due = f.contexts[i].keep.saved_at + 1_000_000_000
         let now = std.perf.now_ns()
-        if now >= due { save_cookies(mut f.contexts[i]) } else { wait = .Some(std.num.min(wait ?? due - now, due - now)) }
+        if now >= due { save_cookies(mut f.contexts[i]) } else { let left = due - now; wait = .Some(std.num.min(wait ?? left, left)) }
     }
     wait
 }
@@ -204,12 +204,14 @@ priv fn cache_root(dir: str) -> str { "$dir/HTTP Cache" }
 priv fn kept_cache(dir: str) -> str needs { std.sys.Host } {
     let last: u64 = 0
     let names: Vec<str> = []
-    for e in std.sys.Fs.list(cache_root(dir)) ?? [] {
+    let entries = std.sys.Fs.list(cache_root(dir)) ?? []
+    for e in entries {
         names.push(e.name.clone())
         last = std.num.max(last, std.num.parse_u64(e.name) ?? 0)
     }
     let now = std.sys.Clock.wall().ns.to_u64()
-    let old = last == 0 || now > last.saturating_add(CACHE_AGE_NS) || (std.sys.Fs.list("${cache_root(dir)}/$last") ?? []).len() > CACHE_FILES
+    let addresses = std.sys.Fs.list("${cache_root(dir)}/$last") ?? []
+    let old = last == 0 || now > last.saturating_add(CACHE_AGE_NS) || addresses.len() > CACHE_FILES
     for name in names { if old || name != "$last" { let _ = try std.sys.Fs.remove_tree("${cache_root(dir)}/$name") } }
     if old { new_kept_cache(dir) } else { "${cache_root(dir)}/$last" }
 }
