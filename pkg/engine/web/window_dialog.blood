@@ -2,9 +2,9 @@
 /// meanwhile, inside the script that asked, so the sheet is drawn over what the window shows already.
 namespace web
 
-/// A page's window: its number for the desktop, its pixels for one of the page, and the size of the picture it shows.
+/// A page's window: its number for the desktop, its pixels for one of the page, the size of the picture it shows, and the rows above the page.
 @derive(Copy)
-pub struct WindowSeat { pub id: u32, pub scale: f32, pub w: u32 = 0, pub h: u32 = 0 }
+pub struct WindowSeat { pub id: u32, pub scale: f32, pub w: u32 = 0, pub h: u32 = 0, pub top: u32 = 0 }
 
 /// A client that answers dialogs does so before a person sees them.
 priv const CLIENT_NS: u64 = 200_000_000
@@ -19,9 +19,8 @@ priv struct Sheet {
     lines: Vec<str>
     yes: str
     no: str = ""
-    /// What is typed, and the byte of it that the caret is before.
-    text: Option<str> = .None
-    at: u64 = 0
+    /// What is typed.
+    line: Option<LineEdit> = .None
     area: base.Rect = base.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
     /// The button that is held: 1 for yes, 2 for no.
     held: u8 = 0
@@ -93,7 +92,7 @@ priv fn show_sheet(mut h: Host, s: Sheet) {
     canvas.concat(base.Affine { a: k, d: k, e: 0.0 - x.to_f32(), f: 0.0 - y.to_f32(), ..base.IDENTITY })
     let a = s.area
     sheet_box(mut canvas, base.Rect { x: a.x + 1.0, y: a.y + 1.0, w: a.w - 2.0, h: a.h - 2.0 }, 0.0, base.WHITE)
-    if s.text.is_some() {
+    if s.line.is_some() {
         let f = s.field()
         sheet_box(mut canvas, f, 4.0, base.Color { r: 25, g: 103, b: 210, a: 255 })
         sheet_box(mut canvas, base.Rect { x: f.x + 2.0, y: f.y + 2.0, w: f.w - 4.0, h: f.h - 4.0 }, 2.0, base.WHITE)
@@ -113,18 +112,7 @@ priv fn show_sheet(mut h: Host, s: Sheet) {
         let (r, run) = (s.button(b), sheet_run(mut h.db, name, 13.0, false))
         desk = paint.draw_letters(move desk, mut h.db, [(run, 0.0)], r.x + (r.w - run.width) / 2.0, r.y + 21.0, if b == 1 { base.WHITE } else { grey(32) })
     }
-    if s.text is .Some(t) {
-        let f = s.field()
-        let before = sheet_run(mut h.db, t[0..s.at], 13.0, false).width
-        let run = sheet_run(mut h.db, t, 13.0, false)
-        // The caret stays inside.
-        let left = f.x + 10.0 - std.f32.max(0.0, before - (f.w - 24.0))
-        desk.canvas.save()
-        desk.canvas.clip_rect(base.Rect { x: f.x + 6.0, y: f.y, w: f.w - 12.0, h: f.h })
-        desk = paint.draw_letters(move desk, mut h.db, [(run, 0.0)], left, f.y + 21.0, grey(32))
-        desk.canvas.fill_rect(base.Rect { x: (left + before).round(), y: f.y + 8.0, w: 1.0, h: 16.0 }, grey(0))
-        desk.canvas.restore()
-    }
+    if s.line is .Some(e) { desk = e.draw(mut h.db, move desk, s.field(), true) }
     let paint.Desk { canvas: done, .. } = move desk
     let raster.Bitmap { px, .. } = done.finish()
     h.io.send(.Picture { window: s.seat.id, whole: (s.seat.w, s.seat.h), at: [x, y, w.to_i32(), height.to_i32()], by: (0, 0), more: false, pixels: move px })
@@ -137,7 +125,7 @@ priv fn open_sheet(mut h: Host, window: u32, move s: Sheet) -> Sheet {
         let doc = h.window_doc(window)
         let size = if doc == NO_SLOT { h.view.size } else { frame_view(h, doc).size }
         s.seat.w = pixels_of(size.w, s.seat.scale)
-        s.seat.h = pixels_of(size.h, s.seat.scale)
+        s.seat.h = pixels_of(size.h, s.seat.scale) + s.seat.top
         let white: Vec<u8> = Vec.filled(s.seat.w.to_u64() * s.seat.h.to_u64() * 4, 255)
         h.io.send(.Picture { window: s.seat.id, whole: (s.seat.w, s.seat.h), at: [0, 0, s.seat.w.to_i32(), s.seat.h.to_i32()], by: (0, 0), more: true, pixels: move white })
         h.tools.window.seats.insert(window, s.seat)
@@ -145,7 +133,7 @@ priv fn open_sheet(mut h: Host, window: u32, move s: Sheet) -> Sheet {
     let port = s.seat.w.to_f32() / s.seat.scale
     let w = std.f32.min(SHEET_WIDTH, port)
     s.lines = sheet_lines(mut h.db, s.lines[0], w - 2.0 * SHEET_EDGE)
-    let tall = SHEET_EDGE + 24.0 + s.lines.len().to_f32() * SHEET_LINE + (if s.text.is_some() { 46.0 } else { 4.0 }) + 10.0 + 32.0 + SHEET_EDGE
+    let tall = SHEET_EDGE + 24.0 + s.lines.len().to_f32() * SHEET_LINE + (if s.line.is_some() { 46.0 } else { 4.0 }) + 10.0 + 32.0 + SHEET_EDGE
     s.area = base.Rect { x: ((port - w) / 2.0).round(), y: std.f32.min(8.0, std.f32.max(0.0, s.seat.h.to_f32() / s.seat.scale - tall)).round(), w, h: tall }
     show_sheet(mut h, s)
     // The page is painted again after it.
@@ -177,28 +165,15 @@ priv fn sheet_event(mut h: Host, mut s: Sheet, move bytes: Vec<u8>) -> Decision 
             let (sym, state) = (r.large(), r.large())
             if what != 1 { return sheet_key(mut h, mut s, sym, state, what == 2, r.line()) }
         }
-        net.FROM_PASTED => { type_in_sheet(mut s, r.line()); show_sheet(mut h, s) }
+        net.FROM_PASTED => if move std.mem.replace(mut s.line, .None) is .Some(e) {
+            e.put(r.line())
+            s.line = .Some(move e)
+            show_sheet(mut h, s)
+        }
         net.FROM_CLOSE => { h.backlog.push(.Window { bytes: move bytes }); return .No }
         _ => h.backlog.push(.Window { bytes: move bytes })
     }
     .Open
-}
-
-priv fn type_in_sheet(mut s: Sheet, text: str) {
-    let .Some(t) = s.text else { return }
-    let plain = ""
-    for c in text.chars() { if c >= 32 && c != 127 { plain.push_scalar(0u32 + c) } }
-    s.text = .Some("${t[0..s.at]}$plain${t[s.at..]}")
-    s.at += plain.len()
-}
-
-/// The start of the letter before or after byte `at`.
-priv fn next_letter(t: str, at: u64, back: bool) -> u64 {
-    let i = at
-    loop {
-        if back { if i == 0 { return 0 }; i -= 1 } else { if i >= t.len() { return t.len() }; i += 1 }
-        if i == 0 || i == t.len() || t.byte(i) & 0xc0 != 0x80 { return i }
-    }
 }
 
 /// `sym` is X11's number for what the key means.
@@ -208,20 +183,15 @@ priv fn sheet_key(mut h: Host, mut s: Sheet, sym: u32, state: u32, again: bool, 
         0xff1b => return .No
         _ => {}
     }
-    let .Some(t) = s.text.clone() else { return .Open }
-    if state & 4 != 0 {
-        if sym == 'v' || sym == 'V' { h.io.send(.Window { bytes: std.bytes.Bytes.into_vec(net.desk_message(net.TO_PASTE, s.seat.id)) }) }
-        return .Open
+    let .Some(e) = move std.mem.replace(mut s.line, .None) else { return .Open }
+    let wish = e.key(sym, state, text)
+    if wish == .Paste { h.io.send(.Window { bytes: std.bytes.Bytes.into_vec(net.desk_message(net.TO_PASTE, s.seat.id)) }) }
+    if wish == .Copy && e.all {
+        let b = net.desk_message(net.TO_COPY, s.seat.id)
+        net.desk_line(mut b, e.text)
+        h.io.send(.Window { bytes: std.bytes.Bytes.into_vec(move b) })
     }
-    match sym {
-        0xff51 | 0xff96 => s.at = next_letter(t, s.at, true)
-        0xff53 | 0xff98 => s.at = next_letter(t, s.at, false)
-        0xff50 | 0xff95 => s.at = 0
-        0xff57 | 0xff9c => s.at = t.len()
-        0xff08 => { let from = next_letter(t, s.at, true); s.text = .Some("${t[0..from]}${t[s.at..]}"); s.at = from }
-        0xffff | 0xff9f => s.text = .Some("${t[0..s.at]}${t[next_letter(t, s.at, false)..]}")
-        _ => type_in_sheet(mut s, text)
-    }
+    s.line = .Some(move e)
     show_sheet(mut h, s)
     .Open
 }
@@ -233,7 +203,7 @@ priv fn dialog_sheet(h: Host, seat: WindowSeat, d: Dialog) -> Sheet {
     let title = if origin == "" { "This page says" } else { "$origin says" }
     Sheet {
         seat, title: move title, lines: [d.message.clone()], yes: "OK", no: if d.kind == "alert" { "" } else { "Cancel" }
-        text: if d.kind == "prompt" { .Some(d.fallback.clone()) } else { .None }, at: if d.kind == "prompt" { d.fallback.len() } else { 0 }
+        line: if d.kind == "prompt" { .Some(LineEdit { text: d.fallback.clone(), at: d.fallback.len(), all: d.fallback != "" }) } else { .None }
     }
 }
 

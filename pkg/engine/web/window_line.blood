@@ -1,0 +1,101 @@
+/// Flashwright: a line of text that a person edits outside of the page: what a prompt asks for, or an address.
+namespace web
+
+pub struct LineEdit {
+    pub text: str = ""
+    /// The byte that the caret is before.
+    pub at: u64 = 0
+    /// All of it is chosen, and what is typed takes its place.
+    pub all: bool = false
+}
+
+/// What a key asks of the desktop's clipboard.
+@derive(Copy, Eq)
+pub enum LineWish { Nothing, Copy, Paste }
+
+priv const LINE_FONT: f32 = 13.0
+/// Between the field's edge and its text.
+priv const LINE_INSET: f32 = 10.0
+
+pub fn LineEdit.put(mut e: LineEdit, text: str) {
+    if e.all { e.text = ""; e.at = 0; e.all = false }
+    let plain = ""
+    for c in text.chars() { if c >= 32 && c != 127 { plain.push_scalar(0u32 + c) } }
+    let both = "${e.text[0..e.at]}$plain${e.text[e.at..]}"
+    e.text = move both
+    e.at += plain.len()
+}
+
+/// The start of the letter before or after byte `at`.
+priv fn next_letter(t: str, at: u64, back: bool) -> u64 {
+    let i = at
+    loop {
+        if back { if i == 0 { return 0 }; i -= 1 } else { if i >= t.len() { return t.len() }; i += 1 }
+        if i == 0 || i == t.len() || t.byte(i) & 0xc0 != 0x80 { return i }
+    }
+}
+
+/// `sym` is X11's number for what the key means, `state` its number for the keys held with it.
+pub fn LineEdit.key(mut e: LineEdit, sym: u32, state: u32, text: str) -> LineWish {
+    if state & 4 != 0 {
+        let letter = sym | 0x20
+        if letter == 'v' { return .Paste }
+        if letter == 'c' { return .Copy }
+        if letter == 'a' { e.all = e.text != "" }
+        return .Nothing
+    }
+    if state & 8 != 0 { return .Nothing }
+    let was_all = e.all
+    match sym {
+        0xff51 | 0xff96 => e.at = if was_all { 0 } else { next_letter(e.text, e.at, true) }
+        0xff53 | 0xff98 => e.at = if was_all { e.text.len() } else { next_letter(e.text, e.at, false) }
+        0xff50 | 0xff95 => e.at = 0
+        0xff57 | 0xff9c => e.at = e.text.len()
+        0xff08 | 0xffff | 0xff9f => if was_all { e.text = ""; e.at = 0 } else {
+            let other = next_letter(e.text, e.at, sym == 0xff08)
+            let (from, to) = (std.num.min(e.at, other), std.num.max(e.at, other))
+            let rest = "${e.text[0..from]}${e.text[to..]}"
+            e.text = move rest
+            e.at = from
+        }
+        _ => { e.put(text); return .Nothing }
+    }
+    e.all = false
+    .Nothing
+}
+
+/// How far the text is moved so that the caret stays inside of a field that is `w` wide.
+priv fn line_left(mut db: fonts.FontDb, e: LineEdit, w: f32) -> f32 {
+    if e.all { return LINE_INSET }
+    LINE_INSET - std.f32.max(0.0, sheet_run(mut db, e.text[0..e.at], LINE_FONT, false).width - (w - 2.0 * LINE_INSET - 4.0))
+}
+
+/// Puts the caret where the person pressed, `x` from the left edge of a field that is `w` wide.
+pub fn LineEdit.press(mut e: LineEdit, mut db: fonts.FontDb, w: f32, x: f32) {
+    let want = x - line_left(mut db, e, w)
+    let (low, high) = (0u64, e.text.len())
+    while low < high {
+        let mid = next_letter(e.text, (low + high) / 2, false)
+        if mid >= high { mid = next_letter(e.text, high, true) }
+        let start = next_letter(e.text, mid, false)
+        let half = (sheet_run(mut db, e.text[0..mid], LINE_FONT, false).width + sheet_run(mut db, e.text[0..start], LINE_FONT, false).width) / 2.0
+        if want < half { high = mid } else { low = start }
+    }
+    e.at = low
+    e.all = false
+}
+
+/// Draws the text into the field `f`, with the caret or the choice if it's being edited.
+pub fn LineEdit.draw(e: LineEdit, mut db: fonts.FontDb, move desk: paint.Desk, f: base.Rect, edited: bool) -> paint.Desk {
+    let left = f.x + if edited { line_left(mut db, e, f.w) } else { LINE_INSET }
+    let run = sheet_run(mut db, e.text, LINE_FONT, false)
+    desk.canvas.save()
+    desk.canvas.clip_rect(base.Rect { x: f.x + 6.0, y: f.y, w: f.w - 12.0, h: f.h })
+    let middle = f.y + f.h / 2.0
+    if edited && e.all { desk.canvas.fill_rect(base.Rect { x: left, y: middle - 9.0, w: run.width, h: 18.0 }, base.Color { r: 170, g: 205, b: 250, a: 255 }) }
+    let x = if edited && !e.all { left + sheet_run(mut db, e.text[0..e.at], LINE_FONT, false).width } else { -1.0 }
+    let out = paint.draw_letters(move desk, mut db, [(run, 0.0)], left, middle + 5.0, grey(32))
+    if x >= 0.0 { out.canvas.fill_rect(base.Rect { x: x.round(), y: middle - 8.0, w: 1.0, h: 16.0 }, grey(0)) }
+    out.canvas.restore()
+    out
+}

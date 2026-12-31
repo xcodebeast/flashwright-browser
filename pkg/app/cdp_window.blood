@@ -12,6 +12,8 @@ priv struct WindowSettings {
     state: str = "normal"
     /// Everything is as large as the desktop shows other programs. No argument gives another scale.
     follow: bool = true
+    /// An address and buttons over the page, for a person who browses.
+    toolbar: bool = false
 }
 
 priv const WINDOW_STATES: [str; 4] = ["normal", "maximized", "fullscreen", "minimized"]
@@ -52,6 +54,9 @@ priv struct Shown {
     list: Option<OpenList> = .None
     /// The control that a dialog of the desktop is open for, its document, and what the dialog asks.
     asking: Option<(u32, base.NodeId, u8)> = .None
+    bar: Option<Toolbar> = .None
+    /// The size of the picture that the toolbar was drawn for, none if it has to be drawn again.
+    bar_shown: (u32, u32) = (0, 0)
 }
 
 /// A scrollbar in a person's hand, and where the pointer took it.
@@ -98,19 +103,20 @@ priv fn open_window(mut c: Cdp, mut p: web.Page) {
     net.desk_number(mut b, if c.lead { to_desktop(c.config.window.x, k) } else { net.ANYWHERE })
     net.desk_number(mut b, if c.lead { to_desktop(c.config.window.y, k) } else { net.ANYWHERE })
     net.desk_number(mut b, (size.w * k).to_i32())
-    net.desk_number(mut b, (size.h * k).to_i32())
+    net.desk_number(mut b, (size.h * k).to_i32() + bar_rows(c))
     b.push_byte(if c.lead { state_number(c.config.window.state) } else { 0 })
     net.desk_line(mut b, "about:blank")
     to_window(p, move b)
     p.host.tools.window.on = true
-    p.host.tools.window.seats.insert(c.window, web.WindowSeat { id, scale: k })
-    c.shown = .Some(Shown { id })
+    p.host.tools.window.seats.insert(c.window, web.WindowSeat { id, scale: k, top: bar_rows(c).to_u32() })
+    c.shown = .Some(Shown { id, bar: if c.config.window.toolbar { .Some(Toolbar {}) } else { .None } })
 }
 
 priv fn window_turn(mut c: Cdp, mut p: web.Page, mut s: Shown) -> u64 needs { std.tasks.Tasks } {
     if !s.placed { return std.u64.MAX }
     name_window(c, p, mut s)
     fit_window(c, p, mut s)
+    toolbar_turn(mut c, mut p, mut s)
     if std.mem.replace(mut p.host.tools.window.copied, .None) is .Some(text) {
         let b = net.desk_message(net.TO_COPY, s.id)
         net.desk_line(mut b, text)
@@ -118,8 +124,9 @@ priv fn window_turn(mut c: Cdp, mut p: web.Page, mut s: Shown) -> u64 needs { st
     }
     if std.mem.replace(mut p.host.tools.window.list, .None) is .Some(at) { open_list(mut p, mut s, at.0, at.1) }
     if std.mem.replace(mut p.host.tools.window.color, .None) is .Some(at) { ask_desktop(mut p, mut s, at.0, at.1, net.ASK_COLOR) }
-    if p.host.tools.window.covered.remove(c.window) { s.look = .None; s.marks = 0 }
+    if p.host.tools.window.covered.remove(c.window) { s.look = .None; s.marks = 0; s.bar_shown = (0, 0) }
     if !s.seen { return std.u64.MAX }
+    show_toolbar(c, mut p, mut s)
     let now = std.perf.now_ns()
     if now < s.asked + BUSY_NS && now < s.at + LONGEST_NS { return s.asked + BUSY_NS }
     let doc = key_doc(mut p)
@@ -133,6 +140,7 @@ priv fn window_turn(mut c: Cdp, mut p: web.Page, mut s: Shown) -> u64 needs { st
     s.marks = marks
     s.stirred = false
     show_page(mut c, mut p, mut s)
+    show_toolbar(c, mut p, mut s)
     s.at = std.perf.now_ns()
     s.took = s.at - now
     next
@@ -152,7 +160,7 @@ priv fn fit_window(c: Cdp, p: web.Page, mut s: Shown) {
     if !c.override_size { s.fitted = .None; return }
     let k = window_scale(c)
     let (size, zoom) = p.host.shown_size()
-    let want = ((size.w * zoom * k).round().to_i32(), (size.h * zoom * k).round().to_i32())
+    let want = ((size.w * zoom * k).round().to_i32(), (size.h * zoom * k).round().to_i32() + bar_rows(c))
     if s.state != 0 || s.fitted == .Some(want) { return }
     s.fitted = .Some(want)
     let b = net.desk_message(net.TO_SIZE, s.id)
@@ -177,12 +185,13 @@ priv fn show_page(mut c: Cdp, mut p: web.Page, mut s: Shown) needs { std.tasks.T
     over = draw_over(mut p.host.db, move over, k, bars, s.list)
     look.notes.append(over.take_notes())
     let change = web.what_changed(std.mem.replace(mut s.look, .None), look)
-    let (w, h) = (look.w, look.h)
-    p.host.tools.window.seats.insert(c.window, web.WindowSeat { id: s.id, scale: window_scale(c), w, h })
+    let top = bar_rows(c)
+    let (w, h) = (look.w, look.h + top.to_u32())
+    p.host.tools.window.seats.insert(c.window, web.WindowSeat { id: s.id, scale: window_scale(c), w, h, top: top.to_u32() })
     s.look = .Some(move look)
     if change.is_empty() { s.same += 1 } else { s.same = 0 }
     if !change.moved.is_empty() {
-        p.host.io.send(.Picture { window: s.id, whole: (w, h), at: sides(change.moved), by: (change.dx, change.dy), more: !change.parts.is_empty(), pixels: [] })
+        p.host.io.send(.Picture { window: s.id, whole: (w, h), at: sides(change.moved, top), by: (change.dx, change.dy), more: !change.parts.is_empty(), pixels: [] })
     }
     for i in 0..change.parts.len() {
         let a = change.parts[i]
@@ -192,14 +201,14 @@ priv fn show_page(mut c: Cdp, mut p: web.Page, mut s: Shown) needs { std.tasks.T
             canvas = draw_over(mut p.host.db, move canvas, k, bars, s.list)
         }
         let raster.Bitmap { px, .. } = canvas.finish()
-        p.host.io.send(.Picture { window: s.id, whole: (w, h), at: sides(a), by: (0, 0), more: i + 1 < change.parts.len(), pixels: move px })
+        p.host.io.send(.Picture { window: s.id, whole: (w, h), at: sides(a, top), by: (0, 0), more: i + 1 < change.parts.len(), pixels: move px })
     }
     p.host.tools.window.watching = false
     p.host.o.scale = was
 }
 
-/// Left, top, width and height.
-priv fn sides(a: raster.Area) -> [i32; 4] { [a.x0, a.y0, a.x1 - a.x0, a.y1 - a.y0] }
+/// Left, top, width and height in the window, whose page begins at row `top`.
+priv fn sides(a: raster.Area, top: i32) -> [i32; 4] { [a.x0, a.y0 + top, a.x1 - a.x0, a.y1 - a.y0] }
 
 priv fn client_asked(mut c: Cdp) {
     let .Some(s) = move std.mem.replace(mut c.shown, .None) else { return }
@@ -221,12 +230,12 @@ priv fn window_says(c: Cdp, p: web.Page, v: std.json.Value) {
     let b = net.desk_message(kind, s.id)
     let k = window_scale(c)
     if kind == net.TO_PLACE { put_given(mut b, v, "left", k); put_given(mut b, v, "top", k) }
-    if kind != net.TO_RAISE { put_given(mut b, v, "width", k); put_given(mut b, v, "height", k) }
+    if kind != net.TO_RAISE { put_given(mut b, v, "width", k); put_given(mut b, v, "height", k, if kind == net.TO_SIZE { bar_rows(c) } else { 0 }) }
     if kind == net.TO_PLACE { b.push_byte(state_number(j_str(v, "windowState"))) }
     to_window(p, move b)
 }
 
-priv fn put_given(mut b: std.bytes.Bytes, v: std.json.Value, key: str, k: f32) { net.desk_number(mut b, if j_has(v, key) { to_desktop(j_num(v, key, 0.0).to_i32(), k) } else { net.ANYWHERE }) }
+priv fn put_given(mut b: std.bytes.Bytes, v: std.json.Value, key: str, k: f32, more: i32 = 0) { net.desk_number(mut b, if j_has(v, key) { to_desktop(j_num(v, key, 0.0).to_i32(), k) + more } else { net.ANYWHERE }) }
 
 // ---- In the front process, which answers clients about windows
 
@@ -277,6 +286,7 @@ priv fn window_event(mut c: Cdp, mut p: web.Page, mut s: Shown, kind: u8, move r
         net.FROM_ASKED => desktop_answered(mut c, mut p, mut s, mut r)
         net.FROM_PASTED => {
             let text = r.line()
+            if toolbar_paste(mut s, text) { return }
             let doc = c.key_target(mut p)
             if text != "" { p.lend_clipboard(doc, text) }
             s.pasting = false
@@ -312,7 +322,7 @@ priv fn window_placed(mut c: Cdp, mut p: web.Page, mut s: Shown, mut r: net.Desk
     if s.state != 3 {
         // A page that is a part of a pixel too large leaves no gap.
         c.config.width = (v[4].to_f32() / k - 0.01).ceil().to_u32()
-        c.config.height = (v[5].to_f32() / k - 0.01).ceil().to_u32()
+        c.config.height = (std.num.max(1, v[5] - bar_rows(c)).to_f32() / k - 0.01).ceil().to_u32()
         if !c.override_size {
             let scale = p.host.o.scale
             resize(mut c, mut p, c.config.width.to_f32(), c.config.height.to_f32(), scale)
@@ -335,8 +345,13 @@ priv fn person_pointer(mut c: Cdp, mut p: web.Page, mut s: Shown, mut r: net.Des
     for i in 0..7 { v[i] = r.number() }
     let (size, zoom) = p.host.shown_size()
     let k = zoom * window_scale(c)
-    let (x, y) = (v[0].to_f32() / k, v[1].to_f32() / k)
+    let (x, y) = (v[0].to_f32() / k, (v[1] - bar_rows(c)).to_f32() / k)
     let state = v[4].to_u32()
+    if toolbar_pointer(c, mut p, mut s, kind, v[2], v[3], v[0].to_f32() / window_scale(c), v[1].to_f32() / window_scale(c)) {
+        if kind != net.POINTER_MOVE { return }
+        // The page's pointer has left it.
+        kind = net.POINTER_LEAVE
+    }
     if hold_bar(mut p, mut s, kind, v[2], x, y) || hold_list(mut p, mut s, kind, x, y, v[6]) { return }
     if c.input.ignore { return }
     let inside = x >= 0.0 && y >= 0.0 && x < size.w && y < size.h
@@ -366,7 +381,10 @@ priv fn person_pointer(mut c: Cdp, mut p: web.Page, mut s: Shown, mut r: net.Des
 priv fn point_at(mut p: web.Page, mut s: Shown, x: f32, y: f32) {
     let (a, at) = hit_at(mut p, x, y)
     let name = p.cursor_over(a.doc, a.node, at)
-    if name == s.cursor { return }
+    if name != s.cursor { set_cursor(p, mut s, move name) }
+}
+
+priv fn set_cursor(p: web.Page, mut s: Shown, move name: str) {
     let b = net.desk_message(net.TO_CURSOR, s.id)
     net.desk_line(mut b, name)
     s.cursor = move name
@@ -395,6 +413,7 @@ priv fn hold_bar(mut p: web.Page, mut s: Shown, kind: u8, button: i32, x: f32, y
 priv fn person_key(mut c: Cdp, mut p: web.Page, mut s: Shown, mut r: net.DeskReading) {
     let start = r.at
     let k = PersonKey { kind: r.small(), place: r.large(), sym: r.large(), state: r.large(), text: r.line() }
+    if toolbar_key(p, mut s, k) { return }
     let (key, mods, _) = key_event(k)
     if k.kind != 1 && mods & (MOD_CTRL | MOD_ALT) == MOD_CTRL && key.ascii_lower_str() == "v" {
         // What the desktop has copied comes first.

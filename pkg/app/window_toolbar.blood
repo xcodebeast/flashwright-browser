@@ -1,0 +1,233 @@
+/// Back, forward, reload and the address, over the page in windows that a person browses with: `open` and codegen of Flashwright ask
+/// for it with `--toolbar`. What it does goes the way of a client's commands.
+namespace app
+
+@derive(Copy, Eq)
+priv enum Errand { Nothing, Back, Forward, Reload, Stop, Go }
+
+priv struct Toolbar {
+    address: web.LineEdit = web.LineEdit {}
+    /// The person edits the address.
+    edits: bool = false
+    /// The address the page had when the field was last filled.
+    told: str = ""
+    /// The buttons that are of use, by bit, whether the page loads, and the button under the pointer.
+    use_of: u8 = 0
+    loads: bool = false
+    over: u8 = 0
+    held: u8 = 0
+    errand: Errand = .Nothing
+    /// Something about it has changed since it was drawn.
+    fresh: bool = true
+}
+
+priv const BAR_HEIGHT: f32 = 44.0
+priv const BAR_BUTTON: f32 = 32.0
+priv const BAR_GAP: f32 = 6.0
+
+/// Rows of the window above the page.
+priv fn bar_rows(c: Cdp) -> i32 { if c.config.window.toolbar { (BAR_HEIGHT * window_scale(c)).round().to_i32() } else { 0 } }
+
+priv fn bar_button(i: u8) -> base.Rect { base.Rect { x: BAR_GAP + (i - 1).to_f32() * (BAR_BUTTON + 2.0), y: BAR_GAP, w: BAR_BUTTON, h: BAR_BUTTON } }
+
+priv fn bar_field(wide: f32) -> base.Rect {
+    let x = bar_button(3).right() + BAR_GAP
+    base.Rect { x, y: BAR_GAP, w: std.f32.max(40.0, wide - x - BAR_GAP), h: BAR_BUTTON }
+}
+
+priv fn bar_part(wide: f32, x: f32, y: f32) -> u8 {
+    for i in [1u8, 2, 3] { if bar_button(i).contains(x, y) { return i } }
+    if bar_field(wide).contains(x, y) { 4 } else { 0 }
+}
+
+/// Where the text of an address field leads: a file, a site by its name, or a whole address.
+priv fn address_to_url(text: str) -> str {
+    let t = text.trim()
+    if t.starts_with("/") { return "file://$t" }
+    for scheme in ["http:", "https:", "file:", "about:", "data:", "blob:"] { if t.ascii_lower_str().starts_with(scheme) { return base.own(t) } }
+    let host = t[..t.find("/") ?? t.len()]
+    let name = host[..host.find(":") ?? host.len()]
+    // Machines nearby seldom have a certificate.
+    let near = name == "localhost" || name.ends_with(".localhost") || !name.contains(".") || name.chars().all({ c => c == '.' || c >= '0' && c <= '9' })
+    if near || host != name { "http://$t" } else { "https://$t" }
+}
+
+/// Does what the person asked for and draws the toolbar where something about it has changed.
+priv fn toolbar_turn(mut c: Cdp, mut p: web.Page, mut s: Shown) needs { std.tasks.Tasks } {
+    let .Some(b) = move std.mem.replace(mut s.bar, .None) else { return }
+    let errand = std.mem.replace(mut b.errand, .Nothing)
+    let (urls, at) = p.host.page_history(c.window)
+    let command: Option<(str, str)> = match errand {
+        .Nothing => .None
+        .Back => if at > 0 { .Some(("Page.navigateToHistoryEntry", "{\"entryId\":${at - 1}}")) } else { .None }
+        .Forward => if at + 1 < urls.len() { .Some(("Page.navigateToHistoryEntry", "{\"entryId\":${at + 1}}")) } else { .None }
+        .Reload => .Some(("Page.reload", "{}"))
+        .Stop => .Some(("Page.stopLoading", "{}"))
+        .Go => .Some(("Page.navigate", "{\"url\":${q(address_to_url(b.address.text))}}"))
+    }
+    if command is .Some(x) && std.json.Value.parse(x.1) is .Some(v) { let _ = try page_domain(mut c, mut p, 0, 0, x.0, v) }
+    let (all, now_at) = p.host.page_history(c.window)
+    let use_of = (if now_at > 0 { 1u8 } else { 0 }) | (if now_at + 1 < all.len() { 2 } else { 0 })
+    let loads = c.nav.is_some()
+    // An address that is on its way shows already.
+    let url = if c.nav is .Some(n) && n.frame == 0 { n.url.clone() } else if c.unreached != "" { c.unreached.clone() } else { c.frames[0].url.clone() }
+    if url == "about:blank" { url = "" }
+    if url != b.told {
+        b.told = url.clone()
+        if !b.edits { b.address = web.LineEdit { text: move url }; b.fresh = true }
+    }
+    if use_of != b.use_of || loads != b.loads { b.use_of = use_of; b.loads = loads; b.fresh = true }
+    s.bar = .Some(move b)
+}
+
+/// Shows the toolbar if something about it has changed. The first picture of the page comes before it, and sets the size.
+priv fn show_toolbar(c: Cdp, mut p: web.Page, mut s: Shown) {
+    let (w, h) = if s.look is .Some(l) { (l.w, l.h + bar_rows(c).to_u32()) } else { return }
+    let .Some(b) = move std.mem.replace(mut s.bar, .None) else { return }
+    if b.fresh || s.bar_shown != (w, h) {
+        b.fresh = false
+        s.bar_shown = (w, h)
+        draw_toolbar(c, mut p, b, s.id, w, h)
+    }
+    s.bar = .Some(move b)
+}
+
+priv fn draw_toolbar(c: Cdp, mut p: web.Page, b: Toolbar, id: u32, w: u32, h: u32) {
+    let k = window_scale(c)
+    let rows = bar_rows(c)
+    let wide = w.to_f32() / k
+    let canvas = raster.Canvas.new(w, rows.to_u32())
+    canvas.fill_rect(base.Rect { x: 0.0, y: 0.0, w: w.to_f32(), h: rows.to_f32() }, bar_grey(241))
+    canvas.concat(base.Affine { a: k, d: k, ..base.IDENTITY })
+    canvas.fill_rect(base.Rect { x: 0.0, y: BAR_HEIGHT - 1.0, w: wide, h: 1.0 }, bar_grey(205))
+    for i in [1u8, 2, 3] {
+        let r = bar_button(i)
+        let useful = i == 3 || b.use_of & i != 0
+        if useful && b.over == i { fill_round(mut canvas, r, 6.0, bar_grey(if b.held == i { 205 } else { 224 })) }
+        draw_sign(mut canvas, r.x + BAR_BUTTON / 2.0, r.y + BAR_BUTTON / 2.0, if i == 3 && b.loads { 4 } else { i }, bar_grey(if useful { 60 } else { 180 }))
+    }
+    let f = bar_field(wide)
+    fill_round(mut canvas, f, 6.0, if b.edits { base.Color { r: 25, g: 103, b: 210, a: 255 } } else { bar_grey(205) })
+    let edge: f32 = if b.edits { 2.0 } else { 1.0 }
+    fill_round(mut canvas, base.Rect { x: f.x + edge, y: f.y + edge, w: f.w - 2.0 * edge, h: f.h - 2.0 * edge }, 6.0 - edge, base.WHITE)
+    let desk = b.address.draw(mut p.host.db, paint.Desk { canvas: move canvas, cache: paint.Cache.new() }, f, b.edits)
+    let paint.Desk { canvas: done, .. } = move desk
+    let raster.Bitmap { px, .. } = done.finish()
+    p.host.io.send(.Picture { window: id, whole: (w, h), at: [0, 0, w.to_i32(), rows], by: (0, 0), more: false, pixels: move px })
+}
+
+priv fn bar_grey(v: u8) -> base.Color { base.Color { r: v, g: v, b: v, a: 255 } }
+
+/// The sign of a button around its middle: 1 and 2 are arrows, 3 a turn, 4 a cross.
+priv fn draw_sign(mut canvas: raster.Canvas, x: f32, y: f32, which: u8, ink: base.Color) {
+    let p = raster.Path.new()
+    if which <= 2 {
+        let d: f32 = if which == 1 { -1.0 } else { 1.0 }
+        p.move_to(x - 6.0 * d, y)
+        p.line_to(x + 6.0 * d, y)
+        p.move_to(x + 1.0 * d, y - 5.0)
+        p.line_to(x + 6.0 * d, y)
+        p.line_to(x + 1.0 * d, y + 5.0)
+    } else if which == 4 {
+        p.move_to(x - 5.0, y - 5.0)
+        p.line_to(x + 5.0, y + 5.0)
+        p.move_to(x + 5.0, y - 5.0)
+        p.line_to(x - 5.0, y + 5.0)
+    } else {
+        for i in 0..=20 {
+            let turn = 0.6 + i.to_f32() * 0.25
+            let (px, py) = (x + 6.0 * turn.cos(), y + 6.0 * turn.sin())
+            if i == 0 { p.move_to(px, py) } else { p.line_to(px, py) }
+        }
+        p.move_to(x + 6.0, y - 7.0)
+        p.line_to(x + 6.0, y - 2.0)
+        p.line_to(x + 1.0, y - 2.0)
+    }
+    canvas.stroke(p, raster.Stroke { width: 1.8, cap: .Round, join: .Round }, .Solid(ink), .SrcOver)
+}
+
+/// Whether the toolbar takes what the pointer did. `x` and `y` are in the window, in pixels of the page.
+priv fn toolbar_pointer(c: Cdp, mut p: web.Page, mut s: Shown, kind: u8, button: i32, clicks: i32, x: f32, y: f32) -> bool {
+    let .Some(b) = move std.mem.replace(mut s.bar, .None) else { return false }
+    let inside = y >= 0.0 && y < BAR_HEIGHT && kind != net.POINTER_LEAVE
+    let wide = s.bar_shown.0.to_f32() / window_scale(c)
+    let part = if inside && s.buttons == 0 && s.grip.is_none() { bar_part(wide, x, y) } else { 0 }
+    if part != b.over { b.over = part; b.fresh = true }
+    if kind == net.POINTER_DOWN && button == 1 {
+        b.held = part
+        if part == 4 {
+            let f = bar_field(wide)
+            // The first click chooses all of it, as the next thing is mostly another address.
+            if !b.edits || clicks > 1 { b.edits = true; b.address.all = b.address.text != "" } else { b.address.press(mut p.host.db, f.w, x - f.x) }
+        } else if part == 0 { leave_address(mut b) }
+        b.fresh = true
+    }
+    if kind == net.POINTER_UP && button == 1 && b.held != 0 {
+        if b.held == part { b.errand = match part { 1 => .Back, 2 => .Forward, 3 => if b.loads { .Stop } else { .Reload }, _ => .Nothing } }
+        b.held = 0
+        b.fresh = true
+        s.bar = .Some(move b)
+        return true
+    }
+    let shape = if part == 4 { "text" } else { "default" }
+    s.bar = .Some(move b)
+    if !inside || s.buttons != 0 || s.grip.is_some() { return false }
+    if s.cursor != shape { set_cursor(p, mut s, base.own(shape)) }
+    if s.list.is_some() { s.list = .None; s.marks = 0 }
+    true
+}
+
+/// The person is done with the address: it says again where the page is.
+priv fn leave_address(mut b: Toolbar) {
+    if !b.edits { return }
+    b.edits = false
+    b.address = web.LineEdit { text: b.told.clone() }
+    b.fresh = true
+}
+
+/// Whether the toolbar takes a key.
+priv fn toolbar_key(p: web.Page, mut s: Shown, k: PersonKey) -> bool {
+    let .Some(b) = move std.mem.replace(mut s.bar, .None) else { return false }
+    let taken = bar_takes(p, mut b, s.id, k)
+    s.bar = .Some(move b)
+    taken
+}
+
+priv fn bar_takes(p: web.Page, mut b: Toolbar, id: u32, k: PersonKey) -> bool {
+    let (ctrl, alt) = (k.state & 4 != 0, k.state & 8 != 0)
+    let letter = k.sym | 0x20
+    let edit = k.sym == 0xffc3 || ctrl && letter == 'l' || alt && letter == 'd'
+    let errand: Errand = if k.sym == 0xffc2 || ctrl && letter == 'r' { .Reload } else if alt && k.sym == 0xff51 { .Back } else if alt && k.sym == 0xff53 { .Forward } else { .Nothing }
+    if k.kind == 1 { return b.edits || edit || errand != .Nothing }
+    if errand != .Nothing { b.errand = errand; return true }
+    if edit { b.edits = true; b.address.all = b.address.text != ""; b.fresh = true; return true }
+    if !b.edits { return false }
+    b.fresh = true
+    match k.sym {
+        0xff0d | 0xff8d => {
+            if b.address.text.trim() != "" { b.errand = .Go }
+            b.edits = false
+            b.address = web.LineEdit { text: b.address.text.clone() }
+        }
+        0xff1b | 0xff09 => leave_address(mut b)
+        _ => match b.address.key(k.sym, k.state, k.text) {
+            .Paste => to_window(p, net.desk_message(net.TO_PASTE, id))
+            .Copy => if b.address.all {
+                let m = net.desk_message(net.TO_COPY, id)
+                net.desk_line(mut m, b.address.text)
+                to_window(p, move m)
+            }
+            .Nothing => {}
+        }
+    }
+    true
+}
+
+/// Whether the text that the desktop had copied was for the address.
+priv fn toolbar_paste(mut s: Shown, text: str) -> bool {
+    let .Some(b) = move std.mem.replace(mut s.bar, .None) else { return false }
+    let mine = b.edits && !s.pasting
+    if mine { b.address.put(text); b.fresh = true }
+    s.bar = .Some(move b)
+    mine
+}
