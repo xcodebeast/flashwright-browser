@@ -231,7 +231,7 @@ priv fn indic_masks(p: Plan, mut b: Buf) {
                     let topped = reph != 0 && i == start+2 && indic_ra(b.items[start].ch)
                     if topped || !(p.script == SC_BENG && b.items[i].ch == 0x9AF && b.items[i-1].ch == 0x9CD) {
                         base_at = i
-                    }
+                    } else { b.items[i - 1].place = 3 }
                     linked = false
                 } else if cat == ISC_VIRAMA || cat == ISC_INVISIBLE_STACKER { linked = true }
                 else if cat == ISC_NON_JOINER { linked = false }
@@ -249,6 +249,50 @@ priv fn indic_masks(p: Plan, mut b: Buf) {
             if w_ipc(b.items[j].word) == IPC_LEFT { b.items[j].place = 2 }
         }
     }
+}
+
+/// A sign that stays behind everything else of its syllable: nasal and breath marks, accents.
+priv fn closing_sign(w: u32) -> bool {
+    let c = w_isc(w)
+    c == ISC_BINDU || c == ISC_VISARGA || c == ISC_CANTILLATION_MARK || c == ISC_SYLLABLE_MODIFIER || c == ISC_AVAGRAHA
+}
+
+/// Where the RA on top of syllable `first..end`, now at `first`, goes: HarfBuzz's `reph_pos` of each
+/// script. Oriya and Malayalam have it right after the letter, Bengali also after what hangs under
+/// the letter, the others last.
+priv fn reph_place(items: [Item], first: u64, end: u64, script: u32) -> u64 {
+    let base = first
+    for j in first + 1..end {
+        let g = items[j]
+        if syllable_base(w_isc(g.word)) || g.ch == 0x25CC { base = j }
+    }
+    if script != SC_TELU && script != SC_KNDA && script != SC_TAML {
+        for j in first + 1..base {
+            if w_isc(items[j].word) == ISC_VIRAMA && (items[j].props & G_LIGATED) == 0 {
+                let c = w_isc(items[j + 1].word)
+                return if c == ISC_JOINER || c == ISC_NON_JOINER { j + 1 } else { j }
+            }
+        }
+    }
+    let to = base
+    if script == SC_ORYA || script == SC_MLYM || script == SC_BENG {
+        while to + 1 < end {
+            let w = items[to + 1].word
+            let c = w_isc(w)
+            let formed = (items[to + 1].props & G_LIGATED) != 0 && c == ISC_VIRAMA
+            let stays = c == ISC_NUKTA || match script {
+                SC_ORYA => c == ISC_VOWEL_DEPENDENT && w_ipc(w) == IPC_TOP
+                SC_BENG => c == ISC_VOWEL_DEPENDENT && w_ipc(w) == IPC_BOTTOM || formed && items[to + 1].place != 3
+                _ => false
+            }
+            if !stays { break }
+            to += 1
+        }
+        return to
+    }
+    to = end - 1
+    while to > first && closing_sign(items[to].word) { to -= 1 }
+    to
 }
 
 priv fn run_pause(d: [u8], f: Font, p: Plan, mut b: Buf, what: Pause) {
@@ -279,8 +323,9 @@ priv fn run_pause(d: [u8], f: Font, p: Plan, mut b: Buf, what: Pause) {
         }
         let ra = b.items[first]
         if ra.place == 1 && (ra.props & G_LIGATED) != 0 {
-            for j in first..i - 1 { b.items[j] = b.items[j + 1] }
-            b.items[i - 1] = ra
+            let to = reph_place(b.items, first, i, p.script)
+            for j in first..to { b.items[j] = b.items[j + 1] }
+            b.items[to] = ra
         }
         let front = first
         for j in first..i {

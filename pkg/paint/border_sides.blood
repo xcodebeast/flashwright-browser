@@ -1,0 +1,372 @@
+/// Flashwright: a border's sides one by one, by the rules of Chromium's box_border_painter.cc: which side goes over which at a
+/// corner, and where that cut is soft. Widths and places are whole layout pixels; `scale` of them are one unit.
+namespace paint
+
+priv struct BorderFrame {
+    scale: f32
+    sides: [css.BorderSide; 4]
+    outer: RBox
+    inner: RBox
+    e: base.Edges
+    seen: [bool; 4]
+}
+
+/// How a side ends at a corner: not cut, or cut with a soft or a hard edge.
+@derive(Copy, Eq)
+priv enum Mitre { No, Soft, Hard }
+
+@derive(Copy)
+priv struct IntRect { x1: i32, y1: i32, x2: i32, y2: i32 }
+
+priv fn fills_area(s: css.BorderStyle) -> bool { !(s is .Dotted | .Dashed | .Double) }
+
+/// Top and right, and bottom and left, differ in a 3D style.
+priv fn shaded_apart(s: css.BorderStyle, i: u64, j: u64) -> bool { s is .Inset | .Groove | .Ridge | .Outset && i / 2 == j / 2 }
+
+priv fn colors_match(f: BorderFrame, i: u64, j: u64) -> bool {
+    f.seen[j] && f.sides[i].color == f.sides[j].color && !shaded_apart(f.sides[i].style, i, j)
+}
+
+priv fn wants_cut(a: css.BorderStyle, b: css.BorderStyle, i: u64, j: u64) -> bool {
+    a is .Double || b is .Double | .Groove | .Ridge || a != b || shaded_apart(a, i, j)
+}
+
+/// How side `i` ends at the corner it shares with side `j`. Whatever is still to be drawn over it needs no cut.
+priv fn cut_at(f: BorderFrame, i: u64, j: u64, done: [bool; 4]) -> Mitre {
+    if edge(f.e, j) <= 0.0 || (!done[j] && fills_area(f.sides[j].style)) { return .No }
+    if !colors_match(f, i, j) { return .Soft }
+    if wants_cut(f.sides[i].style, f.sides[j].style, i, j) { .Hard } else { .No }
+}
+
+priv fn renderable(b: RBox) -> bool {
+    let w = b.r.w + 0.001
+    let h = b.r.h + 0.001
+    b.rx[0] + b.rx[1] <= w && b.rx[3] + b.rx[2] <= w && b.ry[0] + b.ry[3] <= h && b.ry[1] + b.ry[2] <= h
+}
+
+priv fn style_rank(s: css.BorderStyle) -> u32 {
+    match s {
+        .Solid => 3
+        .Inset | .Groove | .Outset | .Ridge => 2
+        .Dotted | .Dashed | .Double => 1
+        _ => 0
+    }
+}
+
+priv fn paint_sides(mut p: Painter, f: BorderFrame) {
+    let order: Vec<u64> = []
+    for i in 0u64..4 { if f.seen[i] { order.push(i) } }
+    let place: [u32; 4] = [0, 2, 1, 3]
+    order.sort_by() { a, b =>
+        let (x, y) = (f.sides[a], f.sides[b])
+        if x.color.a != y.color.a { x.color.a.cmp(y.color.a) }
+        else if style_rank(x.style) != style_rank(y.style) { style_rank(x.style).cmp(style_rank(y.style)) }
+        else { place[a].cmp(place[b]) }
+    }
+    let round = is_round(f.outer)
+    if round {
+        save(mut p)
+        p.c.clip_path(path(f.outer), .NonZero)
+        if renderable(f.inner) && !f.inner.r.is_empty() { clip_out(mut p, f.inner) }
+    }
+    let one = f.sides[order[0]]
+    // Dashes that are the same all around need no cuts.
+    if round && bent_inside(f, 0) && bent_inside(f, 1) && bent_inside(f, 2) && bent_inside(f, 3) && order.len() == 4 && one.style is .Dotted | .Dashed && f.e == even_edges(f.e.t) && renderable(f.inner) && f.sides == [one, one, one, one] {
+        stroke_dashes(mut p, f, f.e.t, f.e.t, one.style is .Dotted, one.color)
+        restore(mut p)
+        return
+    }
+    let done: [bool; 4] = [!f.seen[0], !f.seen[1], !f.seen[2], !f.seen[3]]
+    // The strongest colour comes last, in the layer that holds the weaker ones.
+    paint_group(mut p, f, order, order.len(), 1.0, mut done)
+    if round { restore(mut p) }
+}
+
+/// The last sides of `order[..end]` that share their opacity, after all that are weaker.
+priv fn paint_group(mut p: Painter, f: BorderFrame, order: Vec<u64>, end: u64, opacity: f32, mut done: [bool; 4]) {
+    if end == 0 { return }
+    let a = f.sides[order[end - 1]].color.a
+    let from = end
+    while from > 0 && f.sides[order[from - 1]].color.a == a { from -= 1 }
+    let across = false
+    let down = false
+    for k in from..end { if order[k] % 2 == 0 { across = true } else { down = true } }
+    let alpha = a.to_f32() / 255.0
+    let layer = a != 255 && (across && down || from > 0)
+    if layer { p.c.push_layer(alpha / opacity, .SrcOver, []) }
+    let under = if layer { alpha } else { opacity }
+    paint_group(mut p, f, order, from, under, mut done)
+    let own = std.f32.round(alpha / under * 255.0).to_u8()
+    for k in from..end {
+        let i = order[k]
+        let color = f.sides[i].color
+        color.a = own
+        paint_one_side(mut p, f, i, color, done)
+        done[i] = true
+    }
+    if layer { p.c.pop_layer() }
+}
+
+/// Whether the inner edge of side `i` turns at either end.
+priv fn bent_inside(f: BorderFrame, i: u64) -> bool {
+    let k = (i + 1) % 4
+    f.inner.rx[i] + f.inner.ry[i] > 0.0 || f.inner.rx[k] + f.inner.ry[k] > 0.0
+}
+
+priv fn paint_one_side(mut p: Painter, f: BorderFrame, i: u64, color: base.Color, done: [bool; 4]) {
+    let (j, k) = ((i + 3) % 4, (i + 1) % 4)
+    let style = f.sides[i].style
+    if is_round(f.outer) && (style is .Groove | .Ridge | .Double || bent_inside(f, i)) {
+        save(mut p)
+        clip_side(mut p, f, i, if colors_match(f, i, j) { .Hard } else { .Soft }, if colors_match(f, i, k) { .Hard } else { .Soft })
+        if !renderable(f.inner) {
+            let hole = stretched_inner(f.inner, i)
+            if !hole.r.is_empty() { clip_out(mut p, hole) }
+        }
+        curved_side(mut p, f, i, color)
+        restore(mut p)
+        return
+    }
+    let r = side_rect(f.outer.r, f.e, i)
+    if !sees(p, r) { return }
+    let a = cut_at(f, i, j, done)
+    let b = cut_at(f, i, k, done)
+    let clip = a is .Hard || b is .Hard || (style is .Dotted | .Dashed && !(a is .No && b is .No))
+    if clip {
+        save(mut p)
+        clip_side(mut p, f, i, a, b)
+        a = .No
+        b = .No
+    }
+    // Neighbours by their place on the page: left or top, then right or bottom.
+    let near = if i < 2 { (j, a) } else { (k, b) }
+    let far = if i < 2 { (k, b) } else { (j, a) }
+    side_line(mut p, f.scale, r, i, color, style, if near.1 is .No { 0.0 } else { edge(f.e, near.0) }, if far.1 is .No { 0.0 } else { edge(f.e, far.0) })
+    if clip { restore(mut p) }
+}
+
+/// One straight side, that takes up `r`. `near` and `far` are the widths of the sides it's cut against at its left or top and
+/// at its right or bottom end.
+priv fn side_line(mut p: Painter, scale: f32, r: base.Rect, i: u64, color: base.Color, style: css.BorderStyle, near: f32, far: f32) {
+    let q = IntRect { x1: layout_px(r.x * scale), y1: layout_px(r.y * scale), x2: layout_px(r.right() * scale), y2: layout_px(r.bottom() * scale) }
+    line_side(mut p, scale, q, i, color, style, layout_px(near * scale), layout_px(far * scale))
+}
+
+priv fn layout_px(x: f32) -> i32 { std.f32.round(x).to_i32() }
+
+/// A strip of side `i`, from `from` to `to` of its thickness counted from the left or top, starting `a` and `b` further in.
+priv fn layout_strip(q: IntRect, i: u64, from: i32, to: i32, a: i32, b: i32) -> IntRect {
+    if i % 2 == 0 { IntRect { x1: q.x1 + a, y1: q.y1 + from, x2: q.x2 - b, y2: q.y1 + to } }
+    else { IntRect { x1: q.x1 + from, y1: q.y1 + a, x2: q.x1 + to, y2: q.y2 - b } }
+}
+
+priv fn line_side(mut p: Painter, scale: f32, q: IntRect, i: u64, color: base.Color, style: css.BorderStyle, near: i32, far: i32) {
+    let (w, h) = (q.x2 - q.x1, q.y2 - q.y1)
+    let thick = if i % 2 == 0 { h } else { w }
+    if w <= 0 || h <= 0 { return }
+    // Whether the outer edge comes first on the page.
+    let first = i == 0 || i == 3
+    match style {
+        .Dotted | .Dashed => {
+            let r = rect(q.x1.to_f32() / scale, q.y1.to_f32() / scale, w.to_f32() / scale, h.to_f32() / scale)
+            dash_line(mut p, r, i % 2 == 0, thick.to_f32() / scale, css.BorderSide { width: thick.to_f32() / scale, style, color }, scale)
+        }
+        .Double if thick >= 3 => {
+            let third = (thick + 1) / 3
+            let (a, b) = ((near + 1) / 3, (far + 1) / 3)
+            let (u, v) = ((near * 2 + 1) / 3, (far * 2 + 1) / 3)
+            line_side(mut p, scale, if first { layout_strip(q, i, 0, third, 0, 0) } else { layout_strip(q, i, 0, third, u, v) }, i, color, .Solid, a, b)
+            line_side(mut p, scale, if first { layout_strip(q, i, thick - third, thick, u, v) } else { layout_strip(q, i, thick - third, thick, 0, 0) }, i, color, .Solid, a, b)
+        }
+        .Groove | .Ridge if thick >= 2 => {
+            let half = (thick + 1) / 2
+            let ridge = style is .Ridge
+            let (a, b) = ((near + 1) / 2, (far + 1) / 2)
+            // The one that comes first on the page takes the odd pixel.
+            let one = if first { layout_strip(q, i, 0, half, 0, 0) } else { layout_strip(q, i, 0, half, near / 2, far / 2) }
+            let two = if first { layout_strip(q, i, half, thick, a, b) } else { layout_strip(q, i, half, thick, 0, 0) }
+            line_side(mut p, scale, one, i, relief(color, i, ridge == first), .Solid, a, b)
+            line_side(mut p, scale, two, i, relief(color, i, ridge != first), .Solid, near / 2, far / 2)
+        }
+        _ => {
+            let color = if style is .Inset | .Outset { relief(color, i, style is .Outset) } else { color }
+            let (l, t, r, b) = (q.x1.to_f32() / scale, q.y1.to_f32() / scale, q.x2.to_f32() / scale, q.y2.to_f32() / scale)
+            if near == 0 && far == 0 { p.c.fill_rect(ltrb(l, t, r, b), color); return }
+            let (m, n) = (near.to_f32() / scale, far.to_f32() / scale)
+            let c: [base.Point; 4] = match i {
+                0 => [dot(l, t), dot(l + m, b), dot(r - n, b), dot(r, t)]
+                2 => [dot(l + m, t), dot(l, b), dot(r, b), dot(r - n, t)]
+                3 => [dot(l, t), dot(l, b), dot(r, b - n), dot(r, t + m)]
+                _ => [dot(l, t + m), dot(l, b - n), dot(r, b), dot(r, t)]
+            }
+            p.c.fill(corners_path(c), .NonZero, .Solid(color), .SrcOver)
+        }
+    }
+}
+
+priv fn dot(x: f32, y: f32) -> base.Point { base.Point { x, y } }
+
+priv fn corners_path(c: [base.Point]) -> raster.Path {
+    let q = raster.Path.new()
+    q.move_to(c[0].x, c[0].y)
+    for k in 1..c.len() { q.line_to(c[k].x, c[k].y) }
+    q.close()
+    q
+}
+
+/// The inside of a round corner cuts the whole ring of a side; `clip_side` leaves only the side.
+priv fn curved_side(mut p: Painter, f: BorderFrame, i: u64, color: base.Color) {
+    let style = f.sides[i].style
+    let all = f.outer.r
+    match style {
+        .Dotted | .Dashed => {
+            let most = max2(edge(f.e, i), max2(edge(f.e, (i + 1) % 4), edge(f.e, (i + 3) % 4)))
+            stroke_dashes(mut p, f, edge(f.e, i), most, style is .Dotted, color)
+        }
+        .Double => {
+            let third = map_edges(f.e, 1.0 / 3.0, f.scale)
+            let rest = map_edges(f.e, 2.0 / 3.0, f.scale)
+            save(mut p)
+            clip_box(mut p, shrink(f.outer, rest))
+            p.c.fill_rect(all, color)
+            restore(mut p)
+            save(mut p)
+            clip_out(mut p, shrink(f.outer, third))
+            p.c.fill_rect(all, color)
+            restore(mut p)
+        }
+        .Groove | .Ridge => {
+            let ridge = style is .Ridge
+            p.c.fill_rect(all, relief(color, i, ridge))
+            save(mut p)
+            clip_box(mut p, center_line(f))
+            p.c.fill_rect(all, relief(color, i, !ridge))
+            restore(mut p)
+        }
+        .Inset | .Outset => p.c.fill_rect(all, relief(color, i, style is .Outset))
+        _ => p.c.fill_rect(all, color)
+    }
+}
+
+/// The middle of a rounded border: half of each width in, without the half pixel of an odd one.
+priv fn center_line(f: BorderFrame) -> RBox {
+    shrink(f.outer, base.Edges { t: half_down(f.e.t, f.scale), r: half_down(f.e.r, f.scale), b: half_down(f.e.b, f.scale), l: half_down(f.e.l, f.scale) })
+}
+
+priv fn clip_out(mut p: Painter, b: RBox) {
+    let q = raster.Path.new()
+    q.rect(grow(p.cull.union(b.r), 4.0))
+    add_to(b, mut q, true)
+    p.c.clip_path(q, .NonZero)
+}
+
+/// Clips to a polygon without soft edges.
+priv fn clip_hard(mut p: Painter, q: raster.Path) {
+    if !p.c.record && invert(p.m) is .Some(back) {
+        let out = raster.Path.new()
+        for s in q.transformed(p.m).hard_spans() {
+            out.rect(rect(s.from.to_f32(), s.top.to_f32(), (s.to - s.from).to_f32(), (s.bottom - s.top).to_f32()))
+        }
+        if out.verbs.is_empty() { p.c.clip_rect(rect(0.0, 0.0, 0.0, 0.0)) } else { p.c.clip_path(out.transformed(back), .NonZero) }
+        return
+    }
+    p.c.clip_path(q, .NonZero)
+}
+
+priv fn clip_corners(mut p: Painter, c: [base.Point], cut: Mitre) {
+    if cut is .Soft { p.c.clip_path(corners_path(c), .NonZero) } else { clip_hard(mut p, corners_path(c)) }
+}
+
+/// A place `a` along side `i`, clockwise, and `d` in from it.
+priv fn along(r: base.Rect, i: u64, a: f32, d: f32) -> base.Point {
+    match i {
+        0 => dot(r.x + a, r.y + d)
+        1 => dot(r.right() - d, r.y + a)
+        2 => dot(r.right() - a, r.bottom() - d)
+        _ => dot(r.x + d, r.bottom() - a)
+    }
+}
+
+/// Where the lines through `a` and `b` and through `c` and `d` meet, or `other`.
+priv fn meeting(a: base.Point, b: base.Point, c: base.Point, d: base.Point, other: base.Point) -> base.Point {
+    let (ux, uy, vx, vy) = (b.x - a.x, b.y - a.y, d.x - c.x, d.y - c.y)
+    let det = ux * vy - uy * vx
+    if abs1(det) < 1.0e-6 { return other }
+    let t = ((c.x - a.x) * vy - (c.y - a.y) * vx) / det
+    dot(a.x + ux * t, a.y + uy * t)
+}
+
+/// The radii of corner `at` along side `i` and in from it.
+priv fn corner_along(b: RBox, i: u64, at: u64) -> (f32, f32) { if i % 2 == 0 { (b.rx[at], b.ry[at]) } else { (b.ry[at], b.rx[at]) } }
+
+/// Clips to the part of the frame that belongs to side `i`: `first` is the cut at the corner where it starts, going clockwise.
+priv fn clip_side(mut p: Painter, f: BorderFrame, i: u64, first: Mitre, second: Mitre) {
+    let k = (i + 1) % 4
+    let (r, o) = (f.inner.r, f.outer.r)
+    let wide = if i % 2 == 0 { o.w } else { o.h }
+    // The inner edges, along the side and in from it.
+    let (a0, a1, d0, d1) = match i {
+        0 => (r.x - o.x, r.right() - o.x, r.y - o.y, r.bottom() - o.y)
+        1 => (r.y - o.y, r.bottom() - o.y, o.right() - r.right(), o.right() - r.x)
+        2 => (o.right() - r.right(), o.right() - r.x, o.bottom() - r.bottom(), o.bottom() - r.y)
+        _ => (o.bottom() - r.bottom(), o.bottom() - r.y, r.x - o.x, r.right() - o.x)
+    }
+    let c: [base.Point; 4] = [dot(0.0, 0.0), dot(a0, d0), dot(a1, d0), dot(wide, 0.0)]
+    let five: Vec<base.Point> = []
+    let bound = d0
+    let (ra, rd) = corner_along(f.inner, i, i)
+    if ra > 0.0 || rd > 0.0 {
+        c[1] = meeting(c[0], c[1], dot(a0 + ra, d0), dot(a0, d0 + rd), c[1])
+        bound = c[1].y
+        if c[1].y > d1 { c[1] = meeting(c[0], c[1], dot(a0, d1), dot(a1, d1), c[1]) }
+        if c[1].x > a1 { c[1] = meeting(c[0], c[1], dot(a1, d0), dot(a1, d1), c[1]) }
+        if c[2].y < c[1].y && c[2].x > c[1].x { five = [c[0], c[1], dot(c[2].x, c[1].y), c[2], c[3]] }
+    }
+    let (rb, re) = corner_along(f.inner, i, k)
+    if rb > 0.0 || re > 0.0 {
+        c[2] = meeting(c[3], c[2], dot(a1 - rb, d0), dot(a1, d0 + re), c[2])
+        bound = max2(bound, c[2].y)
+        if c[2].y > d1 { c[2] = meeting(c[3], c[2], dot(a0, d1), dot(a1, d1), c[2]) }
+        if c[2].x < a0 { c[2] = meeting(c[3], c[2], dot(a0, d0), dot(a0, d1), c[2]) }
+        if c[2].y > c[1].y && c[2].x > c[1].x { five = [c[0], c[1], dot(c[1].x, c[2].y), c[2], c[3]] }
+    }
+    let (b1, b2) = (dot(0.0, bound), dot(wide, bound))
+    if first == second {
+        let shape: Vec<base.Point> = []
+        if !five.is_empty() && !renderable(f.inner) { for q in five { shape.push(along(o, i, q.x, q.y)) } }
+        else { for q in c { shape.push(along(o, i, q.x, q.y)) } }
+        clip_corners(mut p, shape, first)
+        return
+    }
+    // Each end on its own, a little longer at the end that isn't cut.
+    let more: f32 = 0.1
+    if !(first is .No) {
+        let m = meeting(c[0], c[1], b1, b2, dot(0.0, 0.0))
+        clip_corners(mut p, [along(o, i, -more, 0.0), along(o, i, m.x - more, m.y), along(o, i, b2.x, b2.y), along(o, i, c[3].x, c[3].y)], first)
+    }
+    if !(second is .No) {
+        let m = meeting(c[2], c[3], b1, b2, dot(0.0, 0.0))
+        clip_corners(mut p, [along(o, i, 0.0, 0.0), along(o, i, b1.x, b1.y), along(o, i, m.x + more, m.y), along(o, i, c[3].x + more, 0.0)], second)
+    }
+}
+
+/// The inner edge for a side whose corners are larger than what's left inside: made larger, away from the side.
+priv fn stretched_inner(b: RBox, i: u64) -> RBox {
+    let out = b
+    // The corners of this side by their place on the page.
+    let u: u64 = if i == 1 { 1 } else if i == 2 { 3 } else { 0 }
+    let v: u64 = if i == 0 { 1 } else if i == 3 { 3 } else { 2 }
+    for k in 0u64..4 { if k != u && k != v { out.rx[k] = 0.0; out.ry[k] = 0.0 } }
+    if i % 2 == 0 {
+        let over = b.rx[u] + b.rx[v] - b.r.w
+        if over > 0.1 { out.r.w += over; if b.rx[u] == 0.0 { out.r.x -= over } }
+        let most = max2(b.ry[u], b.ry[v])
+        if most > out.r.h { if i == 2 { out.r.y += out.r.h - most }; out.r.h = most }
+    } else {
+        let over = b.ry[u] + b.ry[v] - b.r.h
+        if over > 0.1 { out.r.h += over; if b.ry[u] == 0.0 { out.r.y -= over } }
+        let most = max2(b.rx[u], b.rx[v])
+        if most > out.r.w { if i == 1 { out.r.x += out.r.w - most }; out.r.w = most }
+    }
+    out
+}

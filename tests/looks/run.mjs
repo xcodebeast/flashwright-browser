@@ -17,7 +17,6 @@ const { getComparator, PNG } = require(join(out, 'comparators.cjs'));
 const compare = getComparator('image/png');
 const only = new RegExp(flag('only', '.'));
 const refs = join(out, 'chromium'), dir = join(out, flag('name', 'last'));
-if (has('fresh')) rmSync(refs, { recursive: true, force: true });
 rmSync(dir, { recursive: true, force: true });
 for (const d of [refs, dir]) mkdirSync(d, { recursive: true });
 
@@ -26,11 +25,12 @@ const { bases, close } = await serve(out, flashwright);
 async function shoot(browser, c) {
   const context = await browser.newContext({ viewport: { width: c.size?.[0] ?? 1280, height: c.size?.[1] ?? 720 }, deviceScaleFactor: c.dsf ?? 1, isMobile: !!c.mobile, hasTouch: !!c.mobile, colorScheme: c.dark ? 'dark' : 'light' });
   try {
-    if (/^\/(svgomg|assets)/.test(c.url)) await context.route(u => u.hostname !== '127.0.0.1', r => r.abort());
+    await context.route(u => u.hostname !== '127.0.0.1', r => r.abort());
     const p = await context.newPage();
     p.setDefaultTimeout(10000);
     const [, app, path] = /^(?:(\w+):)?(\/.*)$/.exec(c.url);
-    await p.goto(bases[app ?? ''] + path);
+    const got = await p.goto(bases[app ?? ''] + path);
+    if (!got.ok()) throw new Error(`${got.status()} for ${c.url}: run build.mjs again`);
     await p.evaluate(() => document.fonts.ready.then(() => {}));
     if (c.do) await c.do(p);
     await p.waitForTimeout(c.wait ?? (c.kind === 'mui' ? 400 : 100)); // MUI measures its tabs again 166 ms after a font loads
@@ -55,6 +55,7 @@ function measure(a, b) {
 
 const report = [];
 const list = cases.filter(c => only.test(`${c.kind}/${c.name}`));
+if (has('fresh')) for (const c of list) rmSync(join(refs, c.name + '.png'), { force: true });
 const browsers = {};
 for (const [k, channel] of [['chromium', 'chromium-headless-shell'], ['ours', 'flashwright-browser']]) browsers[k] = await chromium.launch({ channel });
 try {

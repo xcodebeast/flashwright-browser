@@ -1,0 +1,205 @@
+/// Shadows with a sigma below 2, as Skia's SkMaskBlurFilter makes them: coverage in whole levels goes through a
+/// small kernel in fixed point, down the columns and then along the rows.
+namespace raster
+
+/// `g[k]` is the weight `k` pixels away, in 65536ths.
+@derive(Copy)
+priv struct Taps { r: i32, g: [u32; 6] }
+
+/// SkGaussFilter: the discrete Gaussian of Lindeberg, up to the first weight that no longer counts.
+priv fn small_taps(sigma: f32) -> Taps {
+    let v = sigma.to_f64() * sigma.to_f64()
+    let q = v * v / 4.0
+    let b: [f64; 7] = [0.0; 7]
+    let f = 1.0f64
+    let k = 1.0f64
+    b[0] = 1.0
+    while f > 0.000001 {
+        f *= q / (k * k)
+        b[0] += f
+        k += 1.0
+    }
+    b[1] = v / 2.0
+    f = b[1]
+    k = 1.0
+    while f > 0.000001 {
+        f *= q / (k * (k + 1.0))
+        b[1] += f
+        k += 1.0
+    }
+    let d = v.exp()
+    let g: [f64; 7] = [0.0; 7]
+    g[0] = b[0] / d
+    g[1] = b[1] / d
+    let n = 1u64
+    while n < 5 && g[n] > 0.01 {
+        b[n + 1] = b[n - 1] - 2.0 * n.to_f64() / v * b[n]
+        g[n + 1] = b[n + 1] / d
+        n += 1
+    }
+    let all = g[0]
+    for i in 1..n { all += 2.0 * g[i] }
+    let out = Taps { r: n.to_i32() - 1, g: [0; 6] }
+    let rest = 1.0f64
+    for i in 1..n {
+        let w = g[i] / all
+        rest -= 2.0 * w
+        out.g[i] = (w * 65536.0 + 0.5).to_u32()
+    }
+    out.g[0] = (rest * 65536.0 + 0.5).to_u32()
+    out
+}
+
+/// Adds `src` times a weight, cut to 256ths of a level.
+@inline
+priv fn add_tap(mut sum: [u32], src: view [u8], g: u32) {
+    for i in 0..sum.len() { sum[i] += (src[i].to_u32() * g) >> 8 }
+}
+
+/// The mask has room for the kernel on every side.
+priv fn small_blur(mut m: Mask, t: Taps) {
+    let (w, h, r) = (m.w.to_u64(), m.h.to_u64(), t.r.to_u64())
+    if w == 0 || h == 0 || r == 0 { return }
+    let down: Vec<u8> = Vec.filled(w * h, 0)
+    let sum: Vec<u32> = Vec.filled(w, 0)
+    for y in 0..h {
+        for i in 0..w { sum[i] = 128 }
+        for j in y.saturating_sub(r)..std.num.min(y + r + 1, h) {
+            add_tap(mut sum[0..w], m.a[j * w..(j + 1) * w], t.g[if j > y { j - y } else { y - j }])
+        }
+        for i in 0..w { down[y * w + i] = (sum[i] >> 8).to_u8() }
+    }
+    for y in 0..h {
+        for i in 0..w { sum[i] = 128 }
+        let row = down[y * w..(y + 1) * w]
+        for k in 0..std.num.min(r + 1, w) {
+            add_tap(mut sum[0..w - k], row[k..w], t.g[k])
+            if k > 0 { add_tap(mut sum[k..w], row[0..w - k], t.g[k]) }
+        }
+        for i in 0..w { m.a[y * w + i] = (sum[i] >> 8).to_u8() }
+    }
+}
+
+/// The blur of the smallest box with these corners; its middle column and row stretch to any size.
+/// Boxes that look alike share it.
+struct SmallShadow { sigma: f32, corners: Radii, cx: i32, cy: i32, mask: Mask }
+
+priv fn same_radii(a: Radii, b: Radii) -> bool {
+    a.tl.w == b.tl.w && a.tl.h == b.tl.h && a.tr.w == b.tr.w && a.tr.h == b.tr.h
+        && a.br.w == b.br.w && a.br.h == b.br.h && a.bl.w == b.bl.w && a.bl.h == b.bl.h
+}
+
+/// The one for this box, made if need be; none when the box is too small to have a middle.
+priv fn Canvas.small_shadow(mut c: Canvas, w: f32, h: f32, rs: Radii, sigma: f32) -> Option<u64> {
+    for i in 0..c.small.len() {
+        let s: view SmallShadow = c.small[i]
+        if s.sigma == sigma && same_radii(s.corners, rs) {
+            let r = s.mask.x
+            return if (s.mask.w.to_i32() + 2 * r).to_f32() < w && (s.mask.h.to_i32() + 2 * r).to_f32() < h { .Some(i) } else { .None }
+        }
+    }
+    let t = small_taps(sigma)
+    let left = to_px(max32(rs.tl.w, rs.bl.w).ceil()) + t.r
+    let top = to_px(max32(rs.tl.h, rs.tr.h).ceil()) + t.r
+    let sw = left + to_px(max32(rs.tr.w, rs.br.w).ceil()) + t.r + 1
+    let sh = top + to_px(max32(rs.bl.h, rs.br.h).ceil()) + t.r + 1
+    if sw.to_f32() >= w || sh.to_f32() >= h || sw.to_u64() * sh.to_u64() > 262144 { return .None }
+    let p = Path.new()
+    p.round_rect(base.Rect { x: 0.0, y: 0.0, w: sw.to_f32(), h: sh.to_f32() }, rs)
+    let sc = Scan.new()
+    sc.begin(0 - t.r, 0 - t.r, (sw + 2 * t.r).to_u32(), (sh + 2 * t.r).to_u32())
+    let m = scan_mask(mut sc, p, base.IDENTITY, .NonZero)
+    small_blur(mut m, t)
+    if c.small.len() >= 32 { c.small.clear() }
+    c.small.push(SmallShadow { sigma, corners: rs, cx: left + t.r, cy: top + t.r, mask: move m })
+    .Some(c.small.len() - 1)
+}
+
+/// Where pixel `i` of `n` is in the small one of `size` pixels that stretches at `mid`.
+@inline
+priv fn stretched(i: i32, n: i32, mid: i32, size: i32) -> i32 { if i <= mid { i } else { imax(mid, size - n + i) } }
+
+/// Whether it drew the shadow. Skia works out those of upright square boxes in another way.
+fn Canvas.soft_shadow(mut c: Canvas, shape: Path, sigma: f32, color: base.Color) -> bool {
+    let m = c.m
+    if path_box(shape) is .Some(r) && upright(m, r) is .Some(_) { return false }
+    // A blur this small leaves every pixel as it is.
+    if sigma * 3.0 <= 1.0 {
+        c.fill(shape, .NonZero, .Solid(color), .SrcOver)
+        return true
+    }
+    if m.b == 0.0 && m.c == 0.0 && m.a > 0.0 && m.d > 0.0 && corners(shape) is .Some((r, rs)) && upright(m, r) is .Some(b) {
+        let to = Radii {
+            tl: base.Size { w: rs.tl.w * m.a, h: rs.tl.h * m.d }
+            tr: base.Size { w: rs.tr.w * m.a, h: rs.tr.h * m.d }
+            br: base.Size { w: rs.br.w * m.a, h: rs.br.h * m.d }
+            bl: base.Size { w: rs.bl.w * m.a, h: rs.bl.h * m.d }
+        }
+        if c.small_shadow(b.x1 - b.x0, b.y1 - b.y0, to, sigma) is .Some(at) {
+            c.stretch_shadow(at, to_px(snap(b.x0).floor()), to_px(snap(b.y0).floor()), to_px(snap(b.x1).ceil()), to_px(snap(b.y1).ceil()), color)
+            return true
+        }
+    }
+    let k = c.shadow_mask(shape, sigma)
+    if !c.afford(k.w, k.h, 25) { return true }
+    small_blur(mut k, small_taps(sigma))
+    c.cover(k, 0, 0, premul(color), 264)
+    true
+}
+
+/// Draws a small shadow over the box from `l`, `t` to `r`, `b`.
+priv fn Canvas.stretch_shadow(mut c: Canvas, at: u64, l: i32, t: i32, r: i32, b: i32, color: base.Color) {
+    let s: view SmallShadow = c.small[at]
+    let (sw, sh, cx, cy) = (s.mask.w.to_i32(), s.mask.h.to_i32(), s.cx, s.cy)
+    let (left, top) = (l + s.mask.x, t + s.mask.y)
+    let (w, h) = (r - s.mask.x - left, b - s.mask.y - top)
+    let x0 = imax(c.clip.x0, left)
+    let x1 = imin(c.clip.x1, left + w)
+    let y0 = imax(c.clip.y0, top)
+    let y1 = imin(c.clip.y1, top + h)
+    if x0 >= x1 || y0 >= y1 || !c.afford((x1 - x0).to_u32(), (y1 - y0).to_u32(), 2) { return }
+    let ink = Ink { sh: Shader { kind: .Solid, solid: premul(color) }, tex: Texture {}, alpha: 255, blend: .SrcOver }
+    let none = no_image()
+    let n = x1 - x0
+    // The stretched part, within the window.
+    let a = imin(imax(left + cx - x0, 0), n)
+    let z = imin(imax(left + w - (sw - cx - 1) - x0, a), n)
+    c.touch(x0, y0, x1, y1)
+    c.scan.begin(x0, y0, n.to_u32(), (y1 - y0).to_u32())
+    c.scan.need_row()
+    for y in y0..y1 {
+        let from = (stretched(y - top, h, cy, sh) * sw).to_u64()
+        let mid = c.small[at].mask.a[from + cx.to_u64()].to_u32()
+        for i in 0..a { c.scan.cov[i.to_u64()] = c.small[at].mask.a[from + (x0 + i - left).to_u64()] }
+        for i in z..n { c.scan.cov[i.to_u64()] = c.small[at].mask.a[from + (sw - (left + w - x0 - i)).to_u64()] }
+        c.scan.runs.clear()
+        if a > 0 { c.scan.runs.push(Run { x0: 0, x1: a.to_u32(), v: FROM_COV }) }
+        if z > a && mid > 0 { c.scan.runs.push(Run { x0: a.to_u32(), x1: z.to_u32(), v: mid }) }
+        if n > z { c.scan.runs.push(Run { x0: z.to_u32(), x1: n.to_u32(), v: FROM_COV }) }
+        clip_runs(mut c.scan, c.clip, c.masks, y)
+        paint_runs(mut c.bm, mut c.half, c.ox, c.oy, c.scan, y, ink, none, mut c.line)
+    }
+}
+
+test "a small blur has Skia's weights" {
+    // sigma 1: gauss 0.4658, 0.2079, 0.0499, 0.0082: the last one is below a hundredth.
+    let t = small_taps(1.0)
+    assert t.r == 2
+    assert t.g[0] + 2 * (t.g[1] + t.g[2]) >= 65534 && t.g[0] + 2 * (t.g[1] + t.g[2]) <= 65538
+    assert (t.g[0].to_f32() / 65536.0 - 0.4745).abs() < 0.001
+    assert small_taps(0.5).r == 1 && small_taps(1.99).r == 4
+}
+
+test "a small shadow is the same stretched as drawn whole" {
+    let round = base.Size { w: 5.0, h: 4.0 }
+    let p = Path.new()
+    p.round_rect(base.Rect { x: 12.0, y: 9.0, w: 40.0, h: 30.0 }, Radii { tl: round, tr: round, br: base.Size { w: 9.0, h: 9.0 }, bl: Radii.default().bl })
+    let c = Canvas.new(64, 50)
+    c.shadow(p, 1.5, base.BLACK)
+    assert c.small.len() == 1
+    let m = c.shadow_mask(p, 1.5)
+    small_blur(mut m, small_taps(1.5))
+    let whole = Canvas.new(64, 50)
+    whole.cover(m, 0, 0, premul(base.BLACK), 264)
+    assert c.pixels().px == whole.pixels().px
+}

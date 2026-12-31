@@ -27,10 +27,16 @@ priv struct Registration {
     preload_value: str = "true"
     /// Its page went before it was active. The next one goes on from here.
     unfinished: bool = false
-    /// From the folder of the context, and nobody has asked yet whether there is a newer script: site_open.blood.
+    /// The first worker of the same registration: worker_versions.blood.
+    home: u32 = 0
+    /// The scripts it imported while it was installed, and when that was: worker_update.blood.
+    imports: Vec<WorkerImport> = []
+    installed_ms: f64 = 0.0
+    /// From the folder of the context, and nobody has asked yet whether there is a newer script.
     aged: bool = false
-    /// The question for that, and which one it is about.
+    /// Only asks whether there is something newer than this one. `compared`: how many scripts were the same so far.
     newer_than: u32 = NO_SLOT
+    compared: u64 = 0
 }
 pub struct ServiceState {
     priv caches: Vec<ObjectCache> = []
@@ -65,6 +71,7 @@ priv fn service_reset(mut state: ServiceState) {
     state.handles.clear()
     state.work.clear()
     state.fetches.clear()
+    forget_questions(mut state)
     for r in mut state.registrations {
         r.promises.clear()
         // Flashwright: a registration goes on without the page that asked for it.
@@ -108,8 +115,9 @@ priv fn service_post(mut h: Host, doc: u32, move task: ServiceJob) {
     h.enter(old)
 }
 
-priv fn service_wrapper(mut rt: js.Runtime, reg:u32, worker:bool) -> js.Value {
-    if reg >= rt.host.services.registrations.len() { return js.NULL }
+priv fn service_wrapper(mut rt: js.Runtime, id:u32, worker:bool) -> js.Value {
+    if id >= rt.host.services.registrations.len() { return js.NULL }
+    let reg = if worker { id } else { rt.host.services.registrations[id].home }
     let key = (rt.host.at.to_u64()<<32) | (reg.to_u64()<<1) | (if worker { 1 } else { 0 })
     if rt.host.services.handles.lookup(key) is .Some(root) { return rt.rooted(root) }
     let v = if worker {
@@ -149,7 +157,7 @@ priv fn service_allowed(url:str) -> bool {
     if !service_path_valid(url) { return false }
     u.scheme == "https" || u.scheme == "http" && (u.host == "localhost" || u.host.ends_with(".localhost") || u.host == "[::1]" || u.host.starts_with("127.") && socket_numeric(u.host))
 }
-priv fn service_registration(mut rt: js.Runtime, raw:str, opts:js.Value, update:bool) -> js.Value fails { js.Throw } {
+priv fn service_registration(mut rt: js.Runtime, raw:str, opts:js.Value, update:u32 = NO_SLOT) -> js.Value fails { js.Throw } {
     if !rt.host.o.scripts || rt.host.view.opaque_origin { fail dom_error(mut rt,"SecurityError","Unavailable in this context") }
     let .Some(s) = rt.host.resolve(raw) else { fail rt.type_error("Invalid service worker URL") }
     let url = strip_fragment(s)
@@ -174,7 +182,7 @@ priv fn service_registration(mut rt: js.Runtime, raw:str, opts:js.Value, update:
     let promise = rt.new_promise()
     let owner = rt.host.at
     let i = rt.host.services.registrations.len()
-    while !update && i > 0 {
+    while update == NO_SLOT && i > 0 {
         i -= 1
         let r: view Registration = rt.host.services.registrations[i]
         if r.removed || r.scope != scope || r.phase == "redundant" { continue }
@@ -192,9 +200,10 @@ priv fn service_registration(mut rt: js.Runtime, raw:str, opts:js.Value, update:
     let reg = rt.host.services.registrations.len().to_u32()
     if reg >= 128 { fail dom_error(mut rt,"QuotaExceededError","Too many registrations") }
     let root = rt.root(promise)
-    rt.host.services.registrations.push(Registration {url:move url,scope:move scope,origin:move origin,owner,module,promises:[root]})
+    let newer_than = if update != NO_SLOT && rt.host.services.registrations[update].phase == "activated" { update } else { NO_SLOT }
+    let _ = add_version(mut rt.host,Registration {url:move url,scope:move scope,origin:move origin,owner,module,promises:[root],newer_than})
     // Under a debugger the worker is there first, held, and its script is the first thing it asks for.
-    if !(rt.host.platform.pause_workers && service_boot(mut rt.host,reg)) { service_ask(mut rt.host,reg) }
+    if !(rt.host.platform.pause_workers && newer_than == NO_SLOT && service_boot(mut rt.host,reg)) { service_ask(mut rt.host,reg) }
     promise
 }
 /// Ask for the script of a registration, on behalf of the page that made it.
@@ -232,7 +241,7 @@ pub fn Host.service_lasts(h: Host, reg:u32) -> bool {
 }
 
 pub fn ServiceWorkerContainer_register(mut rt: js.Runtime, url:str, opts:js.Value) -> js.Value fails { js.Throw } {
-    service_registration(mut rt,url,opts,false)?
+    service_registration(mut rt,url,opts)?
 }
 pub fn ServiceWorkerContainer_controller(mut rt: js.Runtime) -> js.Value {
     let id = rt.host.services.control.lookup(rt.host.at) ?? NO_SLOT
@@ -264,6 +273,7 @@ pub fn ServiceWorkerContainer_get_registrations(mut rt: js.Runtime) -> js.Value 
     let result = rt.new_array([])
     for i in 0..rt.host.services.registrations.len() {
         if rt.host.services.registrations[i].removed || rt.host.services.registrations[i].origin != origin || rt.host.services.registrations[i].phase is "checking" | "redundant" { continue }
+        if version_of(rt.host,rt.host.services.registrations[i].home) != i.to_u32() { continue }
         let v = service_wrapper(mut rt,i.to_u32(),false)
         rt.array_push(result,v)
     }
@@ -306,7 +316,9 @@ priv fn service_boot(mut h: Host, reg:u32) -> bool {
     // enqueue startup ahead of the request they will handle.
     let waits = h.services.registrations[reg].phase == "checking"
     let paused = h.platform.pause_workers && waits && !h.services.registrations[reg].unfinished
-    h.platform.workers.push(WorkerInfo {service:reg,serial:h.platform.next_worker,paused,started:true,fetched:!paused,doc,owner,endpoint:NO_SLOT,url:url.clone(),policy_origin:origin.clone(),origin:move origin,name:"",shared:false,module,
+    // One that was compared with an older one has its script.
+    let fetched = !paused || h.services.registrations[reg].valid
+    h.platform.workers.push(WorkerInfo {service:reg,serial:h.platform.next_worker,paused,started:true,fetched,doc,owner,endpoint:NO_SLOT,url:url.clone(),policy_origin:origin.clone(),origin:move origin,name:"",shared:false,module,
         credentials:.SameOrigin,extended:false,source:.Some(move source)})
     h.services.registrations[reg].doc = doc
     h.services.registrations[reg].worker = ix
@@ -324,7 +336,7 @@ priv fn service_boot(mut h: Host, reg:u32) -> bool {
 
 priv fn service_script(mut rt: js.Runtime, reg:u32, move ev:net.Event) {
     if reg >= rt.host.services.registrations.len() || rt.host.services.registrations[reg].phase != "checking" { return }
-    if aged_worker_stays(mut rt.host,reg,ev) { return }
+    if compare_worker(mut rt,reg,ev) { return }
     let done = ev is .Done
     match move ev {
         .Head {head,..} => {
@@ -356,12 +368,16 @@ priv fn service_script(mut rt: js.Runtime, reg:u32, move ev:net.Event) {
             if !rt.host.services.registrations[reg].valid { service_reject(mut rt,reg,"Invalid service worker response or scope"); return }
             let data = std.mem.take(mut rt.host.services.registrations[reg].incoming)
             rt.host.services.registrations[reg].source = fetch_utf8(data)
-            if rt.host.services.registrations[reg].doc < rt.host.documents() { service_start(mut rt.host,reg) }
-            else if !service_boot(mut rt.host,reg) { service_reject(mut rt,reg,"Worker limit reached") }
+            install_service(mut rt,reg)
         }
         .Failed { kind,message,.. } => service_error(mut rt,reg,message,kind is .TooManyRedirects | .Cors)
         _ => {}
     }
+}
+
+priv fn install_service(mut rt: js.Runtime, reg:u32) {
+    if rt.host.services.registrations[reg].doc < rt.host.documents() { service_start(mut rt.host,reg) }
+    else if !service_boot(mut rt.host,reg) { service_reject(mut rt,reg,"Worker limit reached") }
 }
 
 pub fn ServiceWorker_script_url(rt: js.Runtime, this:Handle) -> str {
@@ -370,30 +386,32 @@ pub fn ServiceWorker_script_url(rt: js.Runtime, this:Handle) -> str {
 pub fn ServiceWorker_state(rt: js.Runtime, this:Handle) -> str {
     rt.host.services.registrations[rt.host.slots.service_worker.at[this.ix].reg].phase.clone()
 }
-priv fn reg_handle(rt: js.Runtime, h:Handle) -> u32 { rt.host.slots.service_worker_registration.at[h.ix].reg }
+priv fn reg_home(rt: js.Runtime, h:Handle) -> u32 { rt.host.slots.service_worker_registration.at[h.ix].reg }
+priv fn reg_handle(rt: js.Runtime, h:Handle) -> u32 { version_of(rt.host,reg_home(rt,h)) }
 pub fn ServiceWorkerRegistration_scope(rt: js.Runtime, this:Handle) -> str {
     rt.host.services.registrations[reg_handle(rt,this)].scope.clone()
 }
 pub fn ServiceWorkerRegistration_update_via_cache() -> str { "imports" }
 pub fn ServiceWorkerRegistration_active(mut rt: js.Runtime, this:Handle) -> js.Value {
-    let reg = reg_handle(rt,this)
-    if rt.host.services.registrations[reg].phase is "activated" | "activating" { return service_wrapper(mut rt,reg,true) }
-    js.NULL
+    let reg = version_in(rt.host,reg_home(rt,this),"activated","activating")
+    service_wrapper(mut rt,reg,true)
 }
 pub fn ServiceWorkerRegistration_installing(mut rt: js.Runtime, this:Handle) -> js.Value {
-    let reg = reg_handle(rt,this)
-    if rt.host.services.registrations[reg].phase == "installing" { return service_wrapper(mut rt,reg,true) }
-    js.NULL
+    let reg = version_in(rt.host,reg_home(rt,this),"installing")
+    service_wrapper(mut rt,reg,true)
 }
 pub fn ServiceWorkerRegistration_waiting(mut rt: js.Runtime, this:Handle) -> js.Value {
-    let reg = reg_handle(rt,this)
-    if rt.host.services.registrations[reg].phase == "installed" { return service_wrapper(mut rt,reg,true) }
-    js.NULL
+    let reg = version_in(rt.host,reg_home(rt,this),"installed")
+    service_wrapper(mut rt,reg,true)
 }
 pub fn ServiceWorkerRegistration_unregister(mut rt:js.Runtime, this:Handle) -> js.Value {
     let reg = reg_handle(rt,this)
     if rt.host.services.registrations[reg].removed || rt.host.services.registrations[reg].phase == "redundant" { return js.FALSE }
-    service_remove(mut rt.host,reg)
+    let home = reg_home(rt,this)
+    for i in 0..rt.host.services.registrations.len() {
+        let r: view Registration = rt.host.services.registrations[i]
+        if r.home == home && !r.removed && r.phase != "redundant" { service_remove(mut rt.host,i.to_u32()) }
+    }
     js.TRUE
 }
 priv fn service_remove(mut h: Host, reg:u32) {
@@ -413,7 +431,7 @@ priv fn service_remove(mut h: Host, reg:u32) {
 }
 pub fn ServiceWorkerRegistration_update(mut rt:js.Runtime, this:Handle) -> js.Value fails { js.Throw } {
     let reg = reg_handle(rt,this)
-    if rt.host.services.registrations[reg].removed { fail dom_error(mut rt,"InvalidStateError","Registration was removed") }
+    if rt.host.services.registrations[reg].removed { fail rt.type_error("Failed to update a ServiceWorker: the registration was removed") }
     let url = rt.host.services.registrations[reg].url.clone()
     let scope = ServiceWorkerRegistration_scope(rt,this)
     let opts = rt.new_object()
@@ -423,9 +441,7 @@ pub fn ServiceWorkerRegistration_update(mut rt:js.Runtime, this:Handle) -> js.Va
         let v = rt.str("module")
         web.bind.set_text_key(mut rt,opts,"type",v)
     }
-    let p = service_registration(mut rt,url,opts,true)?
-    let discard = stream_native(mut rt,37,[js.UNDEFINED])
-    rt.then(p,discard,js.UNDEFINED)
+    service_registration(mut rt,url,opts,reg)?
 }
 pub fn ServiceWorkerGlobalScope_registration(mut rt:js.Runtime) -> js.Value {
     let reg = service_current(rt.host)
@@ -477,6 +493,13 @@ priv fn service_notice(mut rt:js.Runtime, reg:u32, op:u32) {
             rt.resolve(p,registration)
             rt.unroot(root)
         }
+        // Who asked can listen before it happens.
+        let owner = rt.host.at
+        service_post(mut rt.host,owner,ServiceJob {reg,op:15})
+        return
+    }
+    if op == 15 {
+        let registration = service_wrapper(mut rt,reg,false)
         let target = unwrap(rt,registration)
         let _ = fire_event(mut rt,target,"updatefound",false,false,false)
         service_post(mut rt.host,doc,ServiceJob {reg,op:2})
@@ -544,12 +567,18 @@ priv fn lifetime_end(mut rt:js.Runtime, h:Handle, failed:bool) {
         let scope = rt.host.services.registrations[reg].scope.clone()
         for i in 0..reg.to_u64() {
             if !rt.host.services.registrations[i].removed && rt.host.services.registrations[i].scope == scope {
+                if rt.host.services.registrations[i].phase == "activated" {
+                    rt.host.services.registrations[reg].preload = rt.host.services.registrations[i].preload
+                    rt.host.services.registrations[reg].preload_value = rt.host.services.registrations[i].preload_value.clone()
+                    service_post(mut rt.host,owner,ServiceJob {reg:i.to_u32(),op:12})
+                }
                 rt.host.services.registrations[i].phase = "redundant"
                 rt.host.services.registrations[i].source = ""
             }
         }
         rt.host.services.registrations[reg].phase = "activated"
         rt.host.services.registrations[reg].stamp = "${std.perf.now_ns()}"
+        rt.host.services.registrations[reg].installed_ms = rt.host.io.now_ms()
         service_clients(mut rt.host,reg)
         share_worker(mut rt.host,reg)
     }
@@ -575,7 +604,7 @@ priv fn service_run(mut rt:js.Runtime, id:u32) fails { js.Throw } {
                 service_post(mut rt.host,owner,ServiceJob {reg,op:1})
             }
         }
-        1 | 3 | 5 | 9 | 11 | 12 => service_notice(mut rt,reg,task.op)
+        1 | 3 | 5 | 9 | 11 | 12 | 15 => service_notice(mut rt,reg,task.op)
         2 | 4 => {
             if rt.host.services.registrations[reg].removed {
                 rt.host.services.registrations[reg].phase = "redundant"
