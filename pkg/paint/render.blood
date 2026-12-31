@@ -60,6 +60,12 @@ priv struct Painter {
     /// Drawing the mask for `background-clip: text`: text only, all of it black.
     text_mask: bool
     lcd: bool = false
+    /// Flashwright: device pixels for each of the page's, and whether text is grey for being scaled.
+    unit: f32 = 1.0
+    corner: Option<Corner> = .None
+    flat: bool = false
+    /// Flashwright: `beside_surface` of a page that is one layer, once it's known.
+    surfaces: Option<bool> = .None
     /// Flashwright: which text is grey although `lcd` is on.
     text_layers: TextLayers = TextLayers {}
     /// Flashwright: the inline boxes that text was painted in, and whether Chromium makes a fragment for them.
@@ -163,7 +169,7 @@ pub fn render_jobs(mut cache:Cache,tree:layout.Tree,doc:dom.Document,styles:css.
     let p = Painter {
         c: Device { canvas: move canvas }, cache: std.mem.replace(mut cache, Cache.new()), m: base.IDENTITY
         cull: rect(0.0, 0.0, w.to_f32(), h.to_f32()), states: [], depth: 0, text_mask: false, lcd:o.lcd && o.backdrop.a == 255
-        dense: ratio >= 1.5 || o.mobile
+        dense: ratio >= 1.5 || o.mobile, unit: scale
     }
     concat(mut p, scaling(scale, scale).mul(translate(0.0 - sane(o.clip.x), 0.0 - sane(o.clip.y))))
     // Blending sees the page's own background, not what shows through it.
@@ -294,6 +300,7 @@ priv fn paint_item(mut p: Painter, mut db: fonts.FontDb, v: View, ix: u32, base_
     p.depth += 1
     let b = v.scene.items[ix].box
     let striped = p.lcd
+    let flat = p.flat
     if ix.to_u64() < p.text_layers.items.len() { p.lcd = !p.text_layers.items[ix] }
     if v.scene.items[ix].changes_canvas {
         let depth = v.scene.spatial.lookup(ix)
@@ -316,6 +323,7 @@ priv fn paint_item(mut p: Painter, mut db: fonts.FontDb, v: View, ix: u32, base_
         paint_item_body(mut p, mut db, v, ix, base_box, true)
     }
     p.lcd = striped
+    p.flat = flat
     p.depth -= 1
 }
 
@@ -341,7 +349,10 @@ priv fn paint_effects(mut p: Painter, mut db: fonts.FontDb, v: View, ix: u32) {
     } else if s.transform.len() > 0 && !inline {
         let m = box_transform(v.css, s, r)
         if invert(m).is_none() { return }
+        let (before, known) = (p.m,p.corner)
         concat(mut p, m)
+        p.corner = .Some(corner_of(before,p.m,known,r,own_transform(v.css,s,r),transform_origin(v.css,s,r)))
+        if p.lcd { p.flat = only_scaled(p) && beside_surface(mut p,v,ix) }
     }
     paint_plane(mut p,mut db,v,ix,r)
 }
@@ -376,7 +387,7 @@ priv fn paint_plane(mut p: Painter, mut db: fonts.FontDb, v: View, ix: u32,r:bas
     // Flashwright: text in a group that's just translucent keeps its subpixels.
     let under: Option<Under> = .None
     if p.lcd && !p.c.record && group && s.opacity < 1.0 && s.blend == 0 && !masked && s.filters.is_empty() &&
-        !v.scene.items[ix].blend_backdrop && !p.text_mask && p.c.canvas.direct_clip().is_some() { under = .Some(keep_under(mut p.c.canvas)) }
+        !v.scene.items[ix].blend_backdrop && !p.text_mask && p.c.canvas.is_direct() && !beside_surface(mut p,v,ix) { under = .Some(keep_under(mut p.c.canvas)) }
     if under.is_some() { group = false }
     if group { p.c.push_layer(s.opacity, blend_mode(s.blend), []) }
     let filtered = s.filters.len() > 0
@@ -704,7 +715,8 @@ priv fn backdrop(mut p: Painter,v: View,s: css.ComputedStyle,r: base.Rect) {
     if p.c.record || !sees(p,r) || p.c.canvas.pixels().px.len() > 64_000_000 { return }
     let filters = filters_of(p,v,s.backdrop_filters,r)
     save(mut p)
-    clip_box(mut p,radii(v.css,s,r,r))
+    // Flashwright: Chromium keeps the filtered part to whole pixels.
+    clip_box(mut p,radii(v.css,s,r,snap(r,v.scale)))
     // In a group of its own (`isolation`, an opacity) the canvas is clear where nothing was drawn. Laid over it, the
     // blurred copy would let the sharp original through.
     p.c.push_layer(s.opacity,if s.opacity >= 1.0 { .Copy } else { .SrcOver },move filters)
