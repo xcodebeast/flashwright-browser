@@ -28,7 +28,7 @@ while IFS= read -r line; do
   esac
 done < MANIFEST.txt
 # Flashwright: our own C needs the headers of mingw-w64, and media.sh's libraries.
-for src in "$root"/pkg/app/c/windows.c "$root"/pkg/{loops,webgl,media}/c/*.c; do
+for src in "$root"/pkg/app/c/windows.c "$root"/pkg/{loops,webgl,media}/c/*.c "$root"/pkg/window/c/none.c; do
   "$CC" --target=x86_64-w64-windows-gnu -std=gnu11 -O2 -march=x86-64-v3 -D_GNU_SOURCE -DJUICE_STATIC -I"$root/pkg/media/vendor/include" -c "$src" -o "$obj/fw-$(basename "$(dirname "$(dirname "$src")")")-${src##*/}.o"
 done
 "$trip-gcc" -c "$root/packaging/windows/stack-probe.S" -o "$obj/stack-probe.o"
