@@ -1,0 +1,112 @@
+/// Flashwright: a band full of short edges, such as the outline of a chart's line through thousands of points. Looking for every
+/// place where two edges cross takes longer the more there are, so this looks at eight heights in each row of pixels instead, twice
+/// as many as Skia does. Across, the coverage stays exact.
+namespace raster
+
+/// Edges in a band from which it pays.
+priv const MANY: u64 = 192
+priv const SLICES: u32 = 8
+
+/// An edge at the current height: where it is, how far it goes until the next one, and where it ends.
+@derive(Copy)
+struct Lane { x: f32, step: f32, end: f32, way: i32 }
+
+/// Moves the last lane to its place.
+@inline(always)
+priv fn sink(mut lanes: [Lane], at: u64, l: Lane) {
+    let j = at
+    while j > 0 && lanes[j - 1].x > l.x { lanes[j] = lanes[j - 1]; j -= 1 }
+    lanes[j] = l
+}
+
+fn dense_band(mut s: Scan, top: u32, end: u32, rule: FillRule) {
+    let lanes = std.mem.take(mut s.lanes)
+    dense_rows(s.events, mut lanes, mut s.firsts, mut s.nexts, mut s.acc, mut s.marks, Dense { stride: s.stride.to_u64(), words: s.words.to_u64(), w: s.w.to_f32(), top, end, odd: rule is .EvenOdd })
+    s.lanes = move lanes
+}
+
+@derive(Copy)
+priv struct Dense { stride: u64, words: u64, w: f32, top: u32, end: u32, odd: bool }
+
+@overflow(wrap)
+priv fn dense_rows(events: [Seg], mut lanes: Vec<Lane>, mut firsts: Vec<u32>, mut nexts: Vec<u32>, mut acc: [i32], mut marks: [u64], d: Dense) {
+    let slices = SLICES.to_f32()
+    let heights = (d.end - d.top) * SLICES
+    let top = d.top.to_f32()
+    // The edges that start at each height, as chains.
+    firsts.clear()
+    nexts.clear()
+    for _ in 0..heights { firsts.push(NIL_EDGE) }
+    for i in 0..events.len() {
+        let k = max32((events[i].y0 - top) * slices + 0.5, 0.0).to_u32()
+        if k < heights { nexts.push(firsts[k.to_u64()]); firsts[k.to_u64()] = i.to_u32() } else { nexts.push(NIL_EDGE) }
+    }
+    lanes.clear()
+    let fresh: Vec<Lane> = []
+    for h in 0..heights {
+        let y = top + (h.to_f32() + 0.5) / slices
+        let n: u64 = 0
+        for i in 0..lanes.len() {
+            let l = lanes[i]
+            if l.end <= y { continue }
+            l.x += l.step
+            // They hardly ever change places from one height to the next.
+            sink(mut lanes, n, l)
+            n += 1
+        }
+        lanes.truncate(n)
+        fresh.clear()
+        let i = firsts[h.to_u64()]
+        while i != NIL_EDGE {
+            let e = events[i.to_u64()]
+            i = nexts[i.to_u64()]
+            if e.y1 <= y { continue }
+            let slope = (e.x1 - e.x0) / (e.y1 - e.y0)
+            let l = Lane { x: e.x0 + (y - e.y0) * slope, step: slope / slices, end: e.y1, way: if e.down { 1 } else { -1 } }
+            fresh.push(l)
+            let last = fresh.len() - 1
+            sink(mut fresh, last, l)
+        }
+        join_lanes(mut lanes, fresh)
+        let row = (h / SLICES).to_u64()
+        fill_height(lanes, mut acc[row * d.stride..row * d.stride + d.stride], mut marks[row * d.words..row * d.words + d.words], d.w, d.odd)
+    }
+}
+
+/// Puts sorted lanes among other sorted ones, from the back.
+priv fn join_lanes(mut lanes: Vec<Lane>, fresh: [Lane]) {
+    let i = lanes.len()
+    for l in fresh { lanes.push(l) }
+    let k = fresh.len()
+    while k > 0 {
+        let l = fresh[k - 1]
+        while i > 0 && lanes[i - 1].x > l.x { lanes[i + k - 1] = lanes[i - 1]; i -= 1 }
+        lanes[i + k - 1] = l
+        k -= 1
+    }
+}
+
+/// Adds an eighth of a row between where the lanes go in and out.
+@overflow(wrap)
+priv fn fill_height(lanes: [Lane], mut line: [i32], mut mark: [u64], w: f32, odd: bool) {
+    let part = COVER / SLICES.to_i32()
+    let winding: i32 = 0
+    for l in lanes {
+        let before = winding
+        winding += l.way
+        let was = if odd { before & 1 != 0 } else { before != 0 }
+        let is = if odd { winding & 1 != 0 } else { winding != 0 }
+        if was == is { continue }
+        let x = clamp32(l.x, 0.0, w)
+        let cell = x.to_i32()
+        let right = ((x - cell.to_f32()) * part.to_f32()).to_i32()
+        let h = if is { part } else { right = 0 - right; 0 - part }
+        let c = cell.to_u64()
+        line[c] += h - right
+        line[c + 1] += right
+        mark[c >> 9] |= 1 << ((c >> 3) & 63)
+        mark[c + 1 >> 9] |= 1 << ((c + 1 >> 3) & 63)
+    }
+}
+
+priv const NIL_EDGE: u32 = 0xFFFF_FFFF

@@ -61,9 +61,14 @@ priv fn cv_stretch(s: CanvasFontStretch) -> f32 {
 pub fn CanvasTextDrawingStyles_font(rt: js.Runtime, this: Ref) -> str { cv(rt,this).state.text.font.clone() }
 pub fn CanvasTextDrawingStyles_set_font(mut rt: js.Runtime, this: Ref, value: str) {
     if value.len() > 4096 || value.contains(";") { return }
+    let env = cv_env(mut rt,this)
+    if rt.host.canvases.types.get_view(value) is .Some(k) && k.em == env.size && k.root == env.root && k.view == rt.host.view.size {
+        let face = k.face.clone()
+        edit_cv(mut rt.host.slots,this) { mut c => c.state.text.wear(face) }
+        return
+    }
     let decls = css.Decls {}
     if !decls.set("font",value,false) { return }
-    let env = cv_env(mut rt,this)
     let media = media_of(rt.host.o,rt.host.view.size)
     let size: f32 = -1.0
     let query = fonts.Query { families:[] }
@@ -96,13 +101,33 @@ pub fn CanvasTextDrawingStyles_set_font(mut rt: js.Runtime, this: Ref, value: st
     font.push(css.num_text(size.to_f64()))
     font.push("px ")
     font.push(decls.get("font-family").replace("\\ "," "))
-    edit_cv(mut rt.host.slots,this) { mut c =>
-        c.state.text.size = size
-        c.state.text.query = query.clone()
-        c.state.text.font = font.clone()
-        c.state.text.caps = caps
-        c.state.text.stretch = stretch
+    let face = TypeFace { size, query: move query, font: move font, caps, stretch }
+    let worn = face.clone()
+    edit_cv(mut rt.host.slots,this) { mut c => c.state.text.wear(worn) }
+    if value.len() <= 256 {
+        if rt.host.canvases.types.len() >= 128 { rt.host.canvases.types.clear() }
+        rt.host.canvases.types.insert(base.own(value),KnownFont { em: env.size, root: env.root, view: rt.host.view.size, face: move face })
     }
+}
+
+/// Flashwright: what a script's `font` sets.
+priv struct TypeFace {
+    size: f32
+    query: fonts.Query
+    font: str
+    caps: CanvasFontVariantCaps
+    stretch: CanvasFontStretch
+}
+
+/// Flashwright: a `font` that was read before, and the sizes that its units may have depended on.
+priv struct KnownFont { em: f32, root: f32, view: base.Size, face: TypeFace }
+
+priv fn CanvasType.wear(mut t: CanvasType, f: TypeFace) {
+    t.size = f.size
+    t.query = f.query.clone()
+    t.font = f.font.clone()
+    t.caps = f.caps
+    t.stretch = f.stretch
 }
 
 priv fn cv_spacing(value: str) -> Option<css.Val> {
@@ -333,17 +358,67 @@ priv fn cv_typeset(mut rt: js.Runtime, r: Ref, value: str, bitmaps: bool, use: T
     out
 }
 
+/// Flashwright: a text shaped before, by `cv_text_key`, and the fonts of that time. Empty while it's being drawn.
+priv struct KnownText { held: bool = false, version: u64 = 0, doc: u32 = 0, runs: Vec<(fonts.Run,f32)> = [], metrics: TextMetrics = TextMetrics {}, x: f32 = 0.0 }
+
+/// Flashwright: everything that decides what a text looks like, but the fonts.
+priv fn cv_text_key(rt: js.Runtime, r: Ref, env: TypeEnv, text: str, use: TextUse) -> str {
+    let t: view CanvasType = cv(rt,r).state.text
+    let more = ""
+    if !(t.kern is .Auto && t.caps is .Normal && t.stretch is .Normal && t.rendering is .Auto) {
+        more.push("${t.kern.text()} ${t.caps.text()} ${t.stretch.text()} ${t.rendering.text()}")
+    }
+    if t.letter != "0px" || t.word != "0px" {
+        let v = rt.host.view.size
+        more.push("${t.letter} ${t.word} ${env.root} ${v.w} ${v.h}")
+    }
+    let (kind,way,lang) = (if use is .Measure { "m" } else { "d" },if env.rtl { "r" } else { "l" },if t.lang != "inherit" { t.lang.clone() } else { "" })
+    "$kind$way${t.align.text()}${t.baseline.text()}${t.direction.text()}$more\n$lang\n${t.font}\n$text"
+}
+
+/// Flashwright: `cv_typeset` for text that may have been shaped before. `cv_put_back` wants the result again.
+priv fn cv_known(mut rt: js.Runtime, r: Ref, value: str, use: TextUse) -> (u32, KnownText) {
+    let env = cv_env(mut rt,r)
+    rt.host.fonts_ready()
+    register_faces(mut rt.host)
+    let key = if value.len() <= 256 { cv_text_key(rt,r,env,value,use) } else { "" }
+    let doc = rt.host.at
+    let slot = NO_TEXT
+    if !key.is_empty() && rt.host.canvases.texts.lookup(key) is .Some(i) {
+        slot = i
+        let k = std.mem.replace(mut rt.host.canvases.shaped[i],KnownText {})
+        if k.version == rt.host.db.version && k.doc == doc && k.held { return (i,move k) }
+    }
+    let s = cv_typeset(mut rt,r,value,use is .Measure,use)
+    if slot == NO_TEXT && !key.is_empty() {
+        if rt.host.canvases.shaped.len() >= 4096 { rt.host.canvases.texts.clear(); rt.host.canvases.shaped.clear() }
+        slot = rt.host.canvases.shaped.len().to_u32()
+        rt.host.canvases.shaped.push(KnownText {})
+        rt.host.canvases.texts.insert(move key,slot)
+    }
+    (slot,KnownText { held: true, version: rt.host.db.version, doc, runs: move s.runs, metrics: s.metrics, x: s.x })
+}
+
+priv const NO_TEXT: u32 = 0xffff_ffff
+
+priv fn cv_put_back(mut rt: js.Runtime, slot: u32, move k: KnownText) {
+    if slot != NO_TEXT { rt.host.canvases.shaped[slot] = move k }
+}
+
 pub fn CanvasText_measure_text(mut rt: js.Runtime, this: Ref, text: str) -> Handle {
-    let result = cv_typeset(mut rt,this,text,true,.Measure)
-    add_text_metrics(mut rt,move result.metrics)
+    let (slot,known) = cv_known(mut rt,this,text,.Measure)
+    let metrics = known.metrics
+    cv_put_back(mut rt,slot,move known)
+    add_text_metrics(mut rt,move metrics)
 }
 
 priv fn cv_text(mut rt: js.Runtime, r: Ref, text: str, x: f64, y: f64, max_width: Option<f64>, stroke: bool) {
     if !x.is_finite() || !y.is_finite() || text.is_empty() { return }
     if max_width is .Some(v) && (!v.is_finite() || v <= 0.0) { return }
     if !stroke && max_width.is_none() && cv_plain(rt,r) {
-        let result = cv_typeset(mut rt,r,text,false,.Letters)
-        cv_letters(mut rt,r,result.runs,x.to_f32()+result.x,y.to_f32()+result.metrics.baseline)
+        let (slot,known) = cv_known(mut rt,r,text,.Letters)
+        cv_letters(mut rt,r,known.runs,x.to_f32()+known.x,y.to_f32()+known.metrics.baseline)
+        cv_put_back(mut rt,slot,move known)
         return
     }
     let result = cv_typeset(mut rt,r,text,!stroke,.Outlines)
@@ -376,15 +451,22 @@ priv fn cv_letters(mut rt: js.Runtime, r: Ref, runs: [(fonts.Run,f32)], x: f32, 
     let ink = cv(rt,r).state.fill
     let color = cv_pigment(ink.color,ink.wide,cv(rt,r).settings.color_space)
     color.a = (color.a.to_f64() * cv(rt,r).state.alpha).round().to_u8()
-    let surface = raster.Canvas.new(1,1)
-    edit_cv(mut rt.host.slots,r) { mut c => std.mem.swap(mut c.surface,mut surface) }
-    let glyphs = std.mem.replace(mut rt.host.paint_cache,paint.Cache.new())
-    paint.draw_letters(mut glyphs,mut surface,mut rt.host.db,runs,x,y,color)
-    rt.host.paint_cache = move glyphs
-    edit_cv(mut rt.host.slots,r) { mut c =>
-        std.mem.swap(mut c.surface,mut surface)
-        cv_opaque(mut c)
-    }
+    let known = if r.cls == CLS_CANVAS_RENDERING_CONTEXT2_D {
+        paint.draw_known(mut rt.host.slots.canvas_rendering_context2_d.at[r.ix].ctx.surface,mut rt.host.paint_cache,rt.host.db,runs,x,y,color)
+    } else { paint.draw_known(mut rt.host.slots.offscreen_canvas_rendering_context2_d.at[r.ix].ctx.surface,mut rt.host.paint_cache,rt.host.db,runs,x,y,color) }
+    if known { edit_cv(mut rt.host.slots,r) { mut c => cv_opaque(mut c) }; return }
+    // A page draws thousands of words a frame, so what stands in for the canvas and the cache is kept.
+    let desk = rt.host.canvases.desk.pop() ?? paint.Desk.new()
+    cv_trade(mut rt.host,r,mut desk)
+    let drawn = paint.draw_letters(move desk,mut rt.host.db,runs,x,y,color)
+    cv_trade(mut rt.host,r,mut drawn)
+    edit_cv(mut rt.host.slots,r) { mut c => cv_opaque(mut c) }
+    rt.host.canvases.desk.push(move drawn)
+}
+/// Trades the canvas and the cache of the page for those of the desk. The compiler refuses to move what a closure held.
+priv fn cv_trade(mut h: Host, r: Ref, mut desk: paint.Desk) {
+    edit_cv(mut h.slots,r) { mut c => std.mem.swap(mut c.surface,mut desk.canvas) }
+    std.mem.swap(mut h.paint_cache,mut desk.cache)
 }
 
 pub fn CanvasText_fill_text(mut rt: js.Runtime, this: Ref, text: str, x: f64, y: f64, max_width: Option<f64>) {

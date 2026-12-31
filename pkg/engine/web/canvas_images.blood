@@ -5,6 +5,12 @@ pub struct ImageBitmap {
     priv bm: raster.Bitmap = raster.Bitmap { w: 0, h: 0, px: [] }
     priv tainted: bool = false
     priv open_layers: bool = false
+    /// Flashwright: smaller copies, for the next draw.
+    priv mips: Vec<raster.Bitmap> = []
+    /// Flashwright: for WebGL, its colours as they were before alpha, if the page asked for that and it isn't opaque.
+    priv straight: Vec<u8> = []
+    /// Flashwright: WebGL gets its colours as they were before alpha, though nobody kept them.
+    priv loose: bool = false
 }
 
 pub struct ImageBitmapRenderingContext {
@@ -32,23 +38,51 @@ priv fn cv_sample(p: Pen) -> raster.Sampling {
 priv fn cv_snapshot(c: Drawing) -> ImageBitmap {
     ImageBitmap { bm: c.surface.backing().to_owned(), space:c.settings.color_space, tainted: c.tainted, open_layers: !c.layers.is_empty() }
 }
+/// Flashwright: what a script finds on a canvas.
+priv fn cv_seen(c: Drawing) -> ImageBitmap {
+    if !c.gl.is_empty() && c.gl[0].state.gone() {
+        let none = raster.Canvas.new(c.surface.w,c.surface.h)
+        if !c.gl[0].state.settings.alpha { none.fill_rect(base.Rect { x:0.0,y:0.0,w:c.surface.w.to_f32(),h:c.surface.h.to_f32() },base.BLACK) }
+        return ImageBitmap { bm: none.finish(), space:c.settings.color_space }
+    }
+    let out = cv_snapshot(c)
+    if !c.gl.is_empty() && c.gl[0].state.width() == out.bm.w && c.gl[0].state.height() == out.bm.h { out.straight = c.gl[0].state.straight() }
+    out
+}
 
 /// Flashwright: before anything reads a canvas: WebGL may still have to draw it.
 priv fn cv_show(mut rt: js.Runtime, r: Ref) {
-    let ns = gl_show(mut rt.host.slots,r,rt.deadline_ns,rt.host.gl_pool)
+    let gl = !cv(rt,r).gl.is_empty()
+    if gl { gl_turn(mut rt,r,false) }
+    let until = gl_until(rt)
+    let ns = gl_show(mut rt.host.slots,r,until,rt.host.gl_pool)
     rt.host.tools.drawing_ns += ns
+    if gl { gl_waited(mut rt,r) }
 }
 priv fn cv_element(mut rt: js.Runtime, n: base.NodeId) -> ImageBitmap {
-    if rt.host.canvases.nodes.lookup(cv_key(rt.host,n)) is .Some(r) { cv_show(mut rt,r); return cv_snapshot(cv(rt,r)) }
+    if rt.host.canvases.nodes.lookup(cv_key(rt.host,n)) is .Some(r) { cv_show(mut rt,r); return cv_seen(cv(rt,r)) }
     ImageBitmap { bm: raster.Bitmap.new(HTMLCanvasElement_width(rt.host.doc,n), HTMLCanvasElement_height(rt.host.doc,n)) }
 }
 
 priv fn cv_offscreen(mut rt: js.Runtime, id: Handle) -> ImageBitmap {
     let r = unwrap(rt,rt.host.slots.offscreen_canvas.at[id.ix].context)
-    if !r.is_none() { cv_show(mut rt,r); return cv_snapshot(cv(rt,r)) }
+    if !r.is_none() { cv_show(mut rt,r); return cv_seen(cv(rt,r)) }
     let c: view OffscreenCanvas = rt.host.slots.offscreen_canvas.at[id.ix]
     if c.w > 131072 || c.h > 131072 { return ImageBitmap {} }
     ImageBitmap { bm: raster.Bitmap.new(c.w.to_u32(),c.h.to_u32()) }
+}
+
+/// The picture that an image element shows, and whether it's from another site. Nothing while it loads.
+priv fn cv_file(mut rt: js.Runtime, r: Ref) -> Option<(u32, bool)> fails { js.Throw } {
+    let .Some(use) = rt.host.view.images.lookup(r.ix) else { return .None }
+    let slot: view ImageSlot = rt.host.images[use.ix]
+    if slot.state is .Loading { return .None }
+    let .Some(ix) = rt.host.pictures.find(slot.name()) else { fail cv_error(mut rt,"InvalidStateError") }
+    let origin = WindowOrWorkerGlobalScope_origin(rt)
+    let data = slot.url.starts_with("data:")
+    let same = (try std.url.parse(slot.url)).ok() is .Some(u) && u.origin() == origin && origin != "null"
+    let allowed = !slot.reader.is_empty() && slot.reader == origin
+    .Some((ix, !data && !allowed && (slot.opaque || !same) && !rt.host.platform.switches.any_origin))
 }
 
 priv fn cv_source(mut rt: js.Runtime, value: js.Value, extended: bool) -> ImageBitmap fails { js.Throw } {
@@ -57,7 +91,10 @@ priv fn cv_source(mut rt: js.Runtime, value: js.Value, extended: bool) -> ImageB
     let out = ImageBitmap {}
     if r.cls == CLS_HTML_CANVAS_ELEMENT { out = cv_element(mut rt,r.as_node()) }
     else if r.cls == CLS_OFFSCREEN_CANVAS { out = cv_offscreen(mut rt,id) }
-    else if r.cls == CLS_IMAGE_BITMAP { out = rt.host.slots.image_bitmap.at[r.ix].clone() }
+    else if r.cls == CLS_IMAGE_BITMAP {
+        let b: view ImageBitmap = rt.host.slots.image_bitmap.at[r.ix]
+        out = ImageBitmap { space: b.space, bm: b.bm.clone(), tainted: b.tainted, open_layers: b.open_layers, straight: b.straight.clone(), loose: b.loose }
+    }
     else if r.cls == CLS_VIDEO_FRAME {
         if !rt.host.slots.video_frame.at[r.ix].open { fail dom_error(mut rt,"InvalidStateError",if extended { "The image source is not usable." } else { "The VideoFrame has been closed" }) }
         out.bm = frame_bitmap(rt.host.slots.video_frame.at[r.ix])
@@ -82,15 +119,8 @@ priv fn cv_source(mut rt: js.Runtime, value: js.Value, extended: bool) -> ImageB
             let .Some(shown) = media_bitmap(mut rt, r.as_node()) else { return ImageBitmap {} }
             return ImageBitmap { bm: shown.0, tainted: shown.1 }
         }
-        let .Some(use) = rt.host.view.images.lookup(r.ix) else { return ImageBitmap {} }
-        let slot: view ImageSlot = rt.host.images[use.ix]
-        if slot.state is .Loading { return ImageBitmap {} }
-        let .Some(ix) = rt.host.pictures.find(slot.name()) else { fail cv_error(mut rt,"InvalidStateError") }
-        let origin = WindowOrWorkerGlobalScope_origin(rt)
-        let data = slot.url.starts_with("data:")
-        let same = (try std.url.parse(slot.url)).ok() is .Some(u) && u.origin() == origin && origin != "null"
-        let allowed = !slot.reader.is_empty() && slot.reader == origin
-        out.tainted = !data && !allowed && (slot.opaque || !same) && !rt.host.platform.switches.any_origin
+        let .Some((ix, tainted)) = cv_file(mut rt,r)? else { return ImageBitmap {} }
+        out.tainted = tainted
         out.bm = cv_picture(mut rt.host,ix) ?? raster.Bitmap.new(0,0)
     } else { fail rt.type_error("The provided value is not of type '(CSSImageValue or HTMLCanvasElement or HTMLImageElement or HTMLVideoElement or ImageBitmap or OffscreenCanvas or SVGImageElement or VideoFrame)'.") }
     if out.open_layers || out.bm.w == 0 || out.bm.h == 0 { fail cv_error(mut rt,"InvalidStateError") }
@@ -132,7 +162,7 @@ priv fn cv_pattern(mut c: Drawing, pat: CanvasPattern, path: raster.Path, rule: 
 
 priv fn cv_image_rect(b: raster.Bitmap) -> base.Rect { base.Rect { x:0.0,y:0.0,w:b.w.to_f32(),h:b.h.to_f32() } }
 
-priv fn cv_image(mut rt: js.Runtime, r: Ref, b: ImageBitmap, src: base.Rect, dst: base.Rect) {
+priv fn cv_image(mut rt: js.Runtime, r: Ref, mut b: ImageBitmap, src: base.Rect, dst: base.Rect) {
     if src.is_empty() || dst.is_empty() || b.bm.w == 0 || raster.invert(cv(rt,r).surface.transform()).is_none() { return }
     edit_cv(mut rt.host.slots,r) { mut c =>
         let n = cv_passes(c.state)
@@ -143,7 +173,7 @@ priv fn cv_image(mut rt: js.Runtime, r: Ref, b: ImageBitmap, src: base.Rect, dst
                 let p = raster.Path.new()
                 p.rect(dst)
                 c.surface.fill(p,.NonZero,.Solid(base.BLACK),mode)
-            } else { c.surface.image(b.bm,src,dst,cv_sample(c.state),c.state.alpha.to_f32(),mode) }
+            } else { c.surface.image_again(b.bm,mut b.mips,src,dst,cv_sample(c.state),c.state.alpha.to_f32(),mode) }
             if layer { c.surface.pop_layer() }
         }
         if b.tainted { c.tainted = true }
@@ -153,23 +183,23 @@ priv fn cv_image(mut rt: js.Runtime, r: Ref, b: ImageBitmap, src: base.Rect, dst
 
 pub fn CanvasDrawImage_draw_image(mut rt: js.Runtime, this: Ref, v: js.Value, x: f64, y: f64) fails { js.Throw } {
     if !x.is_finite() || !y.is_finite() { return }
-    let b = cv_source(mut rt,v,false)?
-    cv_convert(mut b.bm,b.space,cv(rt,this).settings.color_space)
+    let (b, from) = cv_borrow(mut rt,this,v)?
     let src = cv_image_rect(b.bm)
-    cv_image(mut rt,this,b,src,src.offset(x.to_f32(),y.to_f32()))
+    cv_image(mut rt,this,mut b,src,src.offset(x.to_f32(),y.to_f32()))
+    cv_return(mut rt,move b,from)
 }
 pub fn CanvasDrawImage_draw_image_2(mut rt: js.Runtime, this: Ref, v: js.Value, x: f64, y: f64, w: f64, h: f64) fails { js.Throw } {
     let .Some(dst) = cv_rect(x,y,w,h) else { return }
-    let b = cv_source(mut rt,v,false)?
-    cv_convert(mut b.bm,b.space,cv(rt,this).settings.color_space)
-    cv_image(mut rt,this,b,cv_image_rect(b.bm),dst)
+    let (b, from) = cv_borrow(mut rt,this,v)?
+    cv_image(mut rt,this,mut b,cv_image_rect(b.bm),dst)
+    cv_return(mut rt,move b,from)
 }
 pub fn CanvasDrawImage_draw_image_3(mut rt: js.Runtime, this: Ref, v: js.Value, sx: f64, sy: f64, sw: f64, sh: f64, x: f64, y: f64, w: f64, h: f64) fails { js.Throw } {
     let .Some(src) = cv_rect(sx,sy,sw,sh) else { return }
     let .Some(dst) = cv_rect(x,y,w,h) else { return }
-    let b = cv_source(mut rt,v,false)?
-    cv_convert(mut b.bm,b.space,cv(rt,this).settings.color_space)
-    cv_image(mut rt,this,b,src,dst)
+    let (b, from) = cv_borrow(mut rt,this,v)?
+    cv_image(mut rt,this,mut b,src,dst)
+    cv_return(mut rt,move b,from)
 }
 
 pub fn ImageBitmapRenderingContext_transfer_from_image_bitmap(mut rt: js.Runtime, this: Handle, bitmap: Handle) fails { js.Throw } {
@@ -182,15 +212,28 @@ pub fn ImageBitmapRenderingContext_transfer_from_image_bitmap(mut rt: js.Runtime
     rt.host.slots.image_bitmap_rendering_context.at[this.ix].ctx.settings.color_space = b.space
     rt.host.slots.image_bitmap_rendering_context.at[this.ix].ctx.tainted = b.tainted
     rt.host.slots.image_bitmap_rendering_context.at[this.ix].ctx.surface = raster.Canvas.over(move b.bm)
+    rt.host.slots.image_bitmap_rendering_context.at[this.ix].ctx.drawn += 1
+}
+
+/// Flashwright: the pixels themselves, when an empty canvas is all that has to stay behind.
+priv fn cv_hand_over(mut rt: js.Runtime, r: Ref) -> Option<ImageBitmap> {
+    let d = cv(rt,r)
+    if !d.gl.is_empty() || !d.layers.is_empty() || !d.settings.alpha || !d.surface.half_pixels().is_empty() || d.surface.w == 0 || d.surface.h == 0 { return .None }
+    let out = ImageBitmap { space:d.settings.color_space,tainted:d.tainted,bm:raster.Bitmap.new(d.surface.w,d.surface.h) }
+    if out.bm.w != d.surface.w { return .None }
+    edit_cv(mut rt.host.slots,r) { mut c => c.surface.swap_pixels(mut out.bm) }
+    .Some(move out)
 }
 
 pub fn OffscreenCanvas_transfer_to_image_bitmap(mut rt: js.Runtime, this: Handle) -> Handle fails { js.Throw } {
     let r = unwrap(rt,rt.host.slots.offscreen_canvas.at[this.ix].context)
     if r.is_none() { fail cv_error(mut rt,"InvalidStateError") }
     cv_show(mut rt,r)
-    let b = cv_snapshot(cv(rt,r))
+    if cv_hand_over(mut rt,r) is .Some(b) { return add_image_bitmap(mut rt,move b) }
+    let b = cv_seen(cv(rt,r))
     if b.open_layers || b.bm.w == 0 || b.bm.h == 0 { fail cv_error(mut rt,"InvalidStateError") }
     edit_cv(mut rt.host.slots,r) { mut c =>
+        if !c.gl.is_empty() { c.gl[0].state.taken() }
         let opaque = !c.settings.alpha
         c.surface.edit_channels { mut px, mut fp =>
             for v in mut px { v = 0 }
@@ -204,11 +247,16 @@ pub fn OffscreenCanvas_transfer_to_image_bitmap(mut rt: js.Runtime, this: Handle
     add_image_bitmap(mut rt,move b)
 }
 
-priv fn cv_bitmap_promise(mut rt: js.Runtime, move b: ImageBitmap, rect: base.Rect, options: ImageBitmapOptions) -> js.Value fails { js.Throw } {
+priv fn cv_bitmap_promise(mut rt: js.Runtime, source: js.Value, move b: ImageBitmap, rect: base.Rect, options: ImageBitmapOptions) -> js.Value fails { js.Throw } {
     if rect.is_empty() || b.bm.w == 0 || options.resize_width == .Some(0) || options.resize_height == .Some(0) { fail rt.range_error("Empty bitmap") }
     let w = options.resize_width ?? (if options.resize_height is .Some(h) { (rect.w*h.to_f32()/rect.h).ceil().to_u32() } else { rect.w.to_u32() })
     let h = options.resize_height ?? (rect.h*w.to_f32()/rect.w).ceil().to_u32()
     let flip = options.image_orientation is .FlipY
+    // Chromium's default is "none" for WebGL. What multiplying can't undo is kept; the rest waits until WebGL asks.
+    let default = options.premultiply_alpha is .Default
+    let keeps = options.premultiply_alpha is .None || default && (!b.straight.is_empty() || unwrap(rt,source).cls == CLS_IMAGE_DATA)
+    b.straight = if keeps { cv_straight_part(mut rt,b,source,rect,w,h,flip) } else { [] }
+    b.loose = default && !keeps
     if flip || rect != cv_image_rect(b.bm) || w != b.bm.w || h != b.bm.h {
         let temp = raster.Canvas.new(w,h)
         if temp.w == 0 || temp.h == 0 { fail rt.range_error("Invalid bitmap dimensions") }
@@ -227,10 +275,10 @@ priv fn cv_bitmap_promise(mut rt: js.Runtime, move b: ImageBitmap, rect: base.Re
 pub fn WindowOrWorkerGlobalScope_create_image_bitmap(mut rt: js.Runtime, value: js.Value, options: ImageBitmapOptions) -> js.Value fails { js.Throw } {
     let src = cv_source(mut rt,value,true)?
     let rect = cv_image_rect(src.bm)
-    cv_bitmap_promise(mut rt,move src,rect,options)?
+    cv_bitmap_promise(mut rt,value,move src,rect,options)?
 }
 pub fn WindowOrWorkerGlobalScope_create_image_bitmap_2(mut rt: js.Runtime, value: js.Value, x: i32, y: i32, w: i32, h: i32, options: ImageBitmapOptions) -> js.Value fails { js.Throw } {
     let src = cv_source(mut rt,value,true)?
     let rect = cv_rect(x.to_f64(),y.to_f64(),w.to_f64(),h.to_f64()) ?? cv_image_rect(src.bm)
-    cv_bitmap_promise(mut rt,move src,rect,options)?
+    cv_bitmap_promise(mut rt,value,move src,rect,options)?
 }
