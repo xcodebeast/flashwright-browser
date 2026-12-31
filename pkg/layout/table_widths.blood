@@ -117,7 +117,7 @@ priv fn collect_columns(mut c:Ctx,mut t:Table,fixed:bool) {
         if !need.percent.is_nan() { spread_percent(mut cols,a.col,a.cols,need.percent) }
         let low = share_width(cols,a.col,a.cols,fmax(need.min - gaps,0.0))
         for j in 0..a.cols { cols[a.col + j].min = fmax(cols[a.col + j].min,low[j]) }
-        let high = share_width(cols,a.col,a.cols,fmax(need.max - gaps,0.0))
+        let high = share_width(cols,a.col,a.cols,fmax(need.max - gaps,0.0),need.fixed)
         for j in 0..a.cols { cols[a.col + j].max = fmax(cols[a.col + j].max,fmax(cols[a.col + j].min,high[j])) }
     }
     let left:f32 = 1.0
@@ -137,69 +137,76 @@ priv fn spread_percent(mut v:Vec<Col>,i:u32,n:u32,percent:f32) {
     let count:f32 = 0.0
     let sum:f32 = 0.0
     for j in i..i + n {
+        if v[j].merged { continue }
         if !v[j].percent.is_nan() { percent -= v[j].percent } else { count += 1.0; sum += v[j].max }
     }
     if percent <= 0.0 { return }
     for j in i..i + n {
-        if v[j].percent.is_nan() { v[j].percent = percent * (if sum > 0.0 { v[j].max / sum } else { 1.0 / count }) }
+        if v[j].percent.is_nan() && !v[j].merged { v[j].percent = percent * (if sum > 0.0 { v[j].max / sum } else { 1.0 / count }) }
     }
 }
 
+/// A width in 64ths of a pixel, cut.
+priv fn cut64(x:f32) -> i64 { (x.to_f64() * 64.0 + 0.001).floor().to_i64() }
+
+priv fn larger(a:i64,b:i64) -> i64 { if a > b { a } else { b } }
+
 /// Share `width` among `n` columns from `i`. Going up from their minimums, percentages are met first,
-/// then specified lengths, then the text of the others, and what is left grows the others.
-priv fn share_width(v:Vec<Col>,i:u32,n:u32,width:f32) -> Vec<f32> {
-    let low:f32 = 0.0
-    let grow:[f32;3] = [0.0;3]
-    let autos:f32 = 0.0
-    let auto_max:f32 = 0.0
-    let fixed_max:f32 = 0.0
+/// then specified lengths, then the text of the others, and what is left grows the others. Lengths only grow further
+/// if `grows`. Shares are cut to 64ths of a pixel, and the last column that grew gets what that leaves over: it decides
+/// whether a word that just fits its column stays on the line (DistributeInlineSizeToComputedInlineSizeAuto).
+priv fn share_width(v:Vec<Col>,i:u32,n:u32,width:f32,grows:bool = true) -> Vec<f32> {
+    // 0 for percentages, 1 for lengths and 2 for the others.
+    let count:[i64;3] = [0;3]
+    let low:[i64;3] = [0;3]
+    let full:[i64;3] = [0;3]
     let percents:f32 = 0.0
     for j in i..i + n {
-        let x = v[j]
-        low += x.min
-        if !x.percent.is_nan() {
-            grow[0] += fmax(x.percent * width - x.min,0.0)
-            percents += x.percent
-        } else if x.fixed {
-            grow[1] += fmax(x.max - x.min,0.0)
-            fixed_max += x.max
-        } else {
-            grow[2] += fmax(x.max - x.min,0.0)
-            // An equal share isn't for a column where no cell starts.
-            if !x.merged { autos += 1.0 }
-            auto_max += x.max
-        }
+        if v[j].merged { continue }
+        let k = v[j].kind()
+        count[k] += 1
+        low[k] += cut64(v[j].min)
+        if k == 0 { percents += v[j].percent } else { full[k] += cut64(v[j].max) }
     }
-    let room = fmax(width - low,0.0)
-    // How much of each step fits, from 0 to 1.
-    let part:[f32;3] = [0.0;3]
-    for k in 0u64..3 {
-        part[k] = if grow[k] <= room { 1.0 } else { room / grow[k] }
-        // Rounding must not leave less than nothing: a step that asks for nothing would divide by it.
-        room = fmax(room - grow[k] * part[k],0.0)
-    }
-    let grown:u64 = if room > 0.0 { if autos > 0.0 || auto_max > 0.0 { 2 } else if fixed_max > 0.0 { 1 } else { 0 } }
-        else if part[0] < 1.0 { 0 } else if part[1] < 1.0 { 1 } else { 2 }
+    let target = larger(cut64(width),low[0] + low[1] + low[2])
+    let wide = target.to_f32() / 64.0
+    for j in i..i + n { if !v[j].merged && v[j].kind() == 0 { full[0] += v[j].share_of(wide) } }
+    // How many of the steps fit whole.
+    let steps:u64 = 0
+    let used = low[0] + low[1] + low[2]
+    while steps < 3 && used + full[steps] - low[steps] < target { used += full[steps] - low[steps]; steps += 1 }
+    // The last one that fits exactly isn't shared: rounding could wrap a line.
+    if steps == 2 && used + full[2] - low[2] == target { used = target; steps = 3 }
+    let room = target - used
+    let grown = if steps < 3 { steps } else if count[2] > 0 { 2 } else if count[1] > 0 && grows { 1 } else { 0 }
+    let left = room
     let last = NONE
     let out:Vec<f32> = Vec.with_capacity(n.to_u64())
     for j in i..i + n {
         let x = v[j]
-        let kind:u64 = if !x.percent.is_nan() { 0 } else if x.fixed { 1 } else { 2 }
-        if kind == grown && !x.merged { last = j - i }
-        let full = if kind == 0 { fmax(x.percent * width,x.min) } else { fmax(x.max,x.min) }
-        let size = x.min + (full - x.min) * part[kind]
-        if room > 0.0 {
-            if autos > 0.0 || auto_max > 0.0 {
-                if kind == 2 { size += room * (if auto_max > 0.0 { x.max / auto_max } else if x.merged { 0.0 } else { 1.0 / autos }) }
-            } else if fixed_max > 0.0 {
-                if kind == 1 { size += room * x.max / fixed_max }
-            } else if percents > 0.0 && kind == 0 { size += room * x.percent / percents }
+        if x.merged { out.push(0.0); continue }
+        let k = x.kind()
+        let min = cut64(x.min)
+        let max = if k == 0 { x.share_of(wide) } else { cut64(x.max) }
+        let size = if k < steps { max } else { min }
+        if k == grown && count[k] > 0 && room > 0 {
+            last = j - i
+            let more = if steps < 3 { if full[k] > low[k] { room * (max - min) / (full[k] - low[k]) } else { room / count[k] } }
+                else if k == 0 { if percents > 0.0 { (room.to_f32() * x.percent / percents).to_i64() } else { room / count[k] } }
+                else if full[k] > 0 { room * max / full[k] } else { room / count[k] }
+            size += more
+            left -= more
         }
-        out.push(size)
+        out.push(size.to_f32() / 64.0)
     }
-    cut_shares(mut out,last)
+    if last != NONE { out[last] += left.to_f32() / 64.0 }
     out
 }
+
+priv fn Col.kind(c:Col) -> u64 { if !c.percent.is_nan() { 0 } else if c.fixed { 1 } else { 2 } }
+
+/// What a percentage comes to, in 64ths of a pixel.
+priv fn Col.share_of(c:Col,width:f32) -> i64 { larger(cut64(c.min),(c.percent * width * 64.0).to_i64()) }
 
 /// Browsers cut each share to a 64th of a pixel and give what is left over to the last column that grew. It decides whether a
 /// word that just fits its column stays on the line.
