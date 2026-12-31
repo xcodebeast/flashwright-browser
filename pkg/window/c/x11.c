@@ -3,20 +3,25 @@
 // says what it is, a u32 that says which window, and the rest.
 #include "x11.h"
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <locale.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
+#include <spawn.h>
 #include <stdbool.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ipc.h>
 #include <sys/shm.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
-// pkg/app/window_wire.blood has the same numbers.
-enum { IN_OPEN = 1, IN_CLOSE, IN_PLACE, IN_TITLE, IN_CURSOR, IN_RAISE, IN_COPY, IN_PASTE, IN_SIZE };
-enum { OUT_OPENED = 1, OUT_FAILED, OUT_PLACED, OUT_CLOSE, OUT_POINTER, OUT_KEY, OUT_FOCUS, OUT_PASTED, OUT_SEEN };
+// pkg/net/desk.blood has the same numbers.
+enum { IN_OPEN = 1, IN_CLOSE, IN_PLACE, IN_TITLE, IN_CURSOR, IN_RAISE, IN_COPY, IN_PASTE, IN_SIZE, IN_ASK };
+enum { OUT_OPENED = 1, OUT_FAILED, OUT_PLACED, OUT_CLOSE, OUT_POINTER, OUT_KEY, OUT_FOCUS, OUT_PASTED, OUT_SEEN, OUT_ASKED };
 enum { NORMAL, MAXIMIZED, FULLSCREEN, MINIMIZED };
 enum { MOVE, DOWN, UP, LEAVE, WHEEL };
 #define ANYWHERE INT32_MIN
@@ -59,6 +64,7 @@ typedef struct {
     char *copied; size_t copied_len;
     uint8_t held[32];
     Msg *incoming; uint32_t incoming_for;
+    pid_t asking; int answer; Msg *answered; uint32_t asked_by; // a dialog of the desktop that is open
     Time last;
 } Port;
 
@@ -473,6 +479,74 @@ static const char *connect_to(Port *p) {
     return NULL;
 }
 
+// The desktop's own dialogs, by the program that its users have for scripts.
+enum { ASK_FILE, ASK_FILES, ASK_FOLDER, ASK_COLOR };
+enum { CHOSEN, CANCELLED, NO_PROGRAM };
+extern char **environ;
+static bool start_program(Port *p, char *const *args) {
+    int out[2];
+    if (pipe(out)) return false;
+    posix_spawn_file_actions_t files; posix_spawnattr_t how; sigset_t none;
+    posix_spawn_file_actions_init(&files); posix_spawnattr_init(&how); sigemptyset(&none);
+    posix_spawn_file_actions_addopen(&files, 0, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_adddup2(&files, out[1], 1);
+    // A client waits for the end of these.
+    for (int fd = 3; fd < 256; fd++) posix_spawn_file_actions_addclose(&files, fd);
+    posix_spawnattr_setsigmask(&how, &none);
+    posix_spawnattr_setflags(&how, POSIX_SPAWN_SETSIGMASK);
+    bool ok = !posix_spawnp(&p->asking, args[0], &files, &how, args, environ);
+    posix_spawn_file_actions_destroy(&files); posix_spawnattr_destroy(&how);
+    close(out[1]);
+    if (!ok) { close(out[0]); p->asking = 0; return false; }
+    fcntl(out[0], F_SETFL, O_NONBLOCK); fcntl(out[0], F_SETFD, FD_CLOEXEC);
+    p->answer = out[0];
+    return true;
+}
+static void say_answer(Port *p, uint32_t id, uint8_t how, const char *s, size_t n) { Msg *m = out_new(OUT_ASKED, id); put(m, &how, 1); put_text(m, s, n); out_send(p, m); }
+static void ask(Port *p, Win *w, Msg *m) {
+    int what = get_u8(m);
+    char *title = get_text(m, NULL), *names = get_text(m, NULL), *now = get_text(m, NULL);
+    if (p->asking) { say_answer(p, w->id, CANCELLED, "", 0); goto done; }
+    char window[32], filter[1024], shown[256];
+    snprintf(window, sizeof window, "%lu", w->x);
+    snprintf(filter, sizeof filter, "--file-filter=%s", names);
+    snprintf(shown, sizeof shown, "--color=%s", now);
+    char *zenity[12] = { "zenity", "--title", title }, *kdialog[12] = { "kdialog", "--title", title, "--attach", window };
+    char **z = zenity + 3, **k = kdialog + 5;
+    if (what == ASK_COLOR) { *z++ = "--color-selection"; *z++ = shown; *k++ = "--getcolor"; *k++ = "--default"; *k++ = now; }
+    else {
+        *z++ = "--file-selection";
+        if (what == ASK_FOLDER) { *z++ = "--directory"; *k++ = "--getexistingdirectory"; *k++ = "."; }
+        else {
+            if (what == ASK_FILES) { *z++ = "--multiple"; *z++ = "--separator=\n"; *k++ = "--multiple"; *k++ = "--separate-output"; }
+            if (*names) { *z++ = filter; *z++ = "--file-filter=*"; }
+            *k++ = "--getopenfilename"; *k++ = "."; if (*names) *k++ = names;
+        }
+    }
+    const char *desk = getenv("XDG_CURRENT_DESKTOP");
+    bool kde = desk && strstr(desk, "KDE");
+    if (start_program(p, kde ? kdialog : zenity) || start_program(p, kde ? zenity : kdialog)) { p->asked_by = w->id; p->answered = msg_new(256); }
+    else say_answer(p, w->id, NO_PROGRAM, "", 0);
+done:
+    free(title); free(names); free(now);
+}
+static void on_answer(Port *p) {
+    uint8_t b[4096]; ssize_t n;
+    while ((n = read(p->answer, b, sizeof b)) > 0) put(p->answered, b, n);
+    if (n < 0 && (errno == EAGAIN || errno == EINTR)) return;
+    int status = 0;
+    while (waitpid(p->asking, &status, 0) < 0 && errno == EINTR) {}
+    close(p->answer);
+    say_answer(p, p->asked_by, WIFEXITED(status) && !WEXITSTATUS(status) && p->answered->len ? CHOSEN : CANCELLED, (char *)p->answered->data, p->answered->len);
+    msg_free(p->answered); p->answered = NULL; p->asking = 0;
+}
+static void stop_asking(Port *p) {
+    if (!p->asking) return;
+    kill(p->asking, SIGKILL);
+    while (waitpid(p->asking, NULL, 0) < 0 && errno == EINTR) {}
+    close(p->answer); msg_free(p->answered); p->answered = NULL; p->asking = 0;
+}
+
 static void on_message(Port *p, Msg *m) {
     uint8_t op = get_u8(m);
     uint32_t id = get_i32(m);
@@ -480,7 +554,8 @@ static void on_message(Port *p, Msg *m) {
     Win *w = win_by(p, id);
     if (!w) return;
     switch (op) {
-    case IN_CLOSE: close_window(p, w); break;
+    case IN_CLOSE: if (p->asking && p->asked_by == id) stop_asking(p); close_window(p, w); break;
+    case IN_ASK: ask(p, w, m); break;
     case IN_PLACE: { int x = get_i32(m), y = get_i32(m), width = get_i32(m), height = get_i32(m); place(p, w, x, y, width, height, get_u8(m)); break; }
     case IN_SIZE: { int width = get_i32(m), height = get_i32(m); if (width > 0 && height > 0) XResizeWindow(p->d, w->x, width, height); break; }
     case IN_TITLE: { size_t n; char *s = get_text(m, &n); XStoreName(p->d, w->x, s); XChangeProperty(p->d, w->x, atoms[NET_NAME], atoms[UTF8], 8, 0, (uint8_t *)s, n); free(s); break; }
@@ -511,11 +586,13 @@ static void *run(void *arg) {
             XFlush(p->d);
             if (XPending(p->d)) continue; // came while drawing
         }
-        struct pollfd on[] = { { p->in[0], POLLIN, 0 }, { p->d ? XConnectionNumber(p->d) : -1, POLLIN, 0 } };
-        if (!stop) poll(on, 2, -1);
+        struct pollfd on[] = { { p->in[0], POLLIN, 0 }, { p->d ? XConnectionNumber(p->d) : -1, POLLIN, 0 }, { p->asking ? p->answer : -1, POLLIN, 0 } };
+        if (!stop) poll(on, 3, -1);
+        if (p->asking && on[2].revents) on_answer(p);
         char b[64];
         while (read(p->in[0], b, sizeof b) > 0) {}
     }
+    stop_asking(p);
     if (p->d) {
         while (p->wins) close_window(p, p->wins);
         if (p->im) XCloseIM(p->im);

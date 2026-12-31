@@ -1,0 +1,78 @@
+/// Files and colors that a person chooses in a dialog of the desktop: of zenity or kdialog, which run beside the browser.
+namespace app
+
+priv const NO_ASKER: str = "To choose files or colors here, install zenity or kdialog."
+
+/// A click opened the file chooser of an input, and no client takes care of it.
+priv fn person_chooses(mut c: Cdp, mut p: web.Page, doc: u32, n: base.NodeId, many: bool) {
+    // A client's click opens nothing on the desktop. What it wants to choose it sets.
+    if std.perf.now_ns() > p.host.tools.window.acted_at + 1_000_000_000 { return }
+    let .Some(s) = move std.mem.replace(mut c.shown, .None) else { return }
+    p.host.enter(doc)
+    let folder = attr_of(p.host.doc, n, "webkitdirectory").is_some()
+    ask_desktop(mut p, mut s, doc, n, if folder { net.ASK_FOLDER } else if many { net.ASK_FILES } else { net.ASK_FILE })
+    c.shown = .Some(move s)
+}
+
+priv fn ask_desktop(mut p: web.Page, mut s: Shown, doc: u32, n: base.NodeId, what: u8) {
+    if s.asking.is_some() || doc >= p.host.documents() { return }
+    s.asking = .Some((doc, n, what))
+    let color = "#000000"
+    if what == net.ASK_COLOR && p.open_heap(doc) is .Some(h) {
+        color = web.HTMLInputElement_value(p.runtimes[h.ix], n)
+        p.close_heap(h)
+    }
+    let back = p.host.at
+    p.host.enter(doc)
+    let b = net.desk_message(net.TO_ASK, s.id)
+    b.push_byte(what)
+    net.desk_line(mut b, match what { net.ASK_COLOR => "Choose a color", net.ASK_FOLDER => "Choose a folder", net.ASK_FILES => "Choose files", _ => "Choose a file" })
+    net.desk_line(mut b, if what == net.ASK_COLOR { "" } else { file_patterns(attr_of(p.host.doc, n, "accept") ?? "") })
+    net.desk_line(mut b, color)
+    p.host.enter(back)
+    to_window(p, move b)
+}
+
+/// The names of files that `accept` allows, "" where it names a kind whose endings aren't known.
+priv fn file_patterns(accept: str) -> str {
+    let out: Vec<str> = []
+    for part in accept.split(",") {
+        let kind = part.trim().ascii_lower_str()
+        if kind == "" { continue }
+        out.push(if kind.starts_with(".") { "*$kind *${kind.ascii_upper_str()}" } else {
+            match kind {
+                "image/*" => "*.png *.jpg *.jpeg *.gif *.webp *.avif *.svg *.bmp *.ico"
+                "video/*" => "*.mp4 *.webm *.mkv *.mov *.ogv"
+                "audio/*" => "*.mp3 *.wav *.ogg *.opus *.flac *.m4a"
+                "image/png" => "*.png", "image/jpeg" => "*.jpg *.jpeg", "image/webp" => "*.webp", "image/gif" => "*.gif", "image/svg+xml" => "*.svg"
+                "application/pdf" => "*.pdf", "application/json" => "*.json", "application/zip" => "*.zip", "text/csv" => "*.csv", "text/plain" => "*.txt"
+                "text/html" => "*.html *.htm"
+                _ => return ""
+            }
+        })
+    }
+    std.text.join(out, " ")
+}
+
+priv fn desktop_answered(mut c: Cdp, mut p: web.Page, mut s: Shown, mut r: net.DeskReading) {
+    let .Some(asked) = std.mem.replace(mut s.asking, .None) else { return }
+    let (doc, n, what) = asked
+    let how = r.small()
+    let text = r.line()
+    if how == 2 { p.host.tell_person(c.window, "Nothing to choose with", NO_ASKER); return }
+    if doc >= p.host.documents() { return }
+    if how == 0 && what != net.ASK_COLOR {
+        let files: Vec<str> = []
+        for line in text.split("\n") { if line != "" { files.push(base.own(line)) } }
+        let _ = try set_files(mut p, NodeAt { doc, node: n }, move files, true)
+        return
+    }
+    let .Some(h) = p.open_heap(doc) else { return }
+    if how != 0 { web.user_cancel(mut p.runtimes[h.ix], n) }
+    else {
+        p.host.enter(doc)
+        let color = text.trim()
+        if web.user_takes(p.host.doc, n, color) { let _ = web.user_pick(mut p.runtimes[h.ix], n, color) }
+    }
+    p.close_heap(h)
+}
