@@ -97,10 +97,23 @@ typedef struct Vp8 Vp8;
 typedef void (*Vp8Out)(void *to, const uint8_t *data, size_t len, bool key);
 Vp8 *vp8_new(int w, int h, int kbps);
 void vp8_encode(Vp8 *v, const uint8_t *rgba, double ms, bool key, Vp8Out out, void *to);
-void vp8_encode_full(Vp8 *v, const uint8_t *rgba, double ms, bool key, Vp8Out out, void *to); // as BT.709 of full range
-void vp8_encode_yuv(Vp8 *v, const uint8_t *planes, double ms, bool key, Vp8Out out, void *to); // I420 without gaps
 void vp8_rate(Vp8 *v, int kbps);
 void vp8_free(Vp8 *v);
+
+// What scripts encode: VP8 or VP9, in up to three layers of time.
+typedef struct Encoder Encoder;
+enum { ENCODER_CONSTANT, ENCODER_VARIABLE, ENCODER_QUANTIZER };
+typedef struct EncoderSetup { bool nine, live; uint8_t mode, layers; uint32_t w, h, bits, pace; } EncoderSetup; // `pace` in microseconds for a picture
+typedef struct EncoderPicture {
+    const uint8_t *data; // I420 without gaps, or RGBA
+    bool planes, key;
+    uint8_t space, quantizer; // the colour space as VP9 numbers them, and 8 for the full range
+    int64_t at, lasts;
+} EncoderPicture;
+typedef void (*EncoderOut)(void *to, const uint8_t *data, size_t len, bool key, int layer);
+Encoder *encoder_new(EncoderSetup set);
+bool encoder_encode(Encoder *e, const EncoderPicture *p, EncoderOut out, void *to);
+void encoder_free(Encoder *e);
 
 // Sound of any rate and channel count as 48 kHz Opus packets of 20 ms.
 typedef struct Voice Voice;

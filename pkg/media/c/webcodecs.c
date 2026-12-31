@@ -1,12 +1,12 @@
-// WebCodecs: decoders that scripts feed packet by packet, and the VP8 and Opus encoders.
+// WebCodecs: decoders that scripts feed packet by packet, and the encoders.
 #include "fwm.h"
 #include <libavcodec/avcodec.h>
 #include <libavutil/channel_layout.h>
 #include <libswresample/swresample.h>
 #include <opus/opus.h>
 
-enum { DECODE_VIDEO, DECODE_AUDIO, ENCODE_VP8, ENCODE_OPUS };
-enum { LOW_DELAY = 1, SPEECH = 2, VARIABLE = 4, FEC = 8, DTX = 16 };
+enum { DECODE_VIDEO, DECODE_AUDIO, ENCODE_VIDEO, ENCODE_OPUS };
+enum { LOW_DELAY = 1, SPEECH = 2, VARIABLE = 4, FEC = 8, DTX = 16, QUANTIZER = 32 };
 // The order of `CodecId` in webcodecs.blood.
 static const enum AVCodecID CODECS[] = {
     AV_CODEC_ID_H264, AV_CODEC_ID_VP8, AV_CODEC_ID_VP9, AV_CODEC_ID_AV1, AV_CODEC_ID_AAC, AV_CODEC_ID_MP3, AV_CODEC_ID_OPUS, AV_CODEC_ID_VORBIS, AV_CODEC_ID_FLAC,
@@ -31,7 +31,7 @@ typedef struct Coder {
     int64_t base; // when the sound began, and how much there has been since
     uint64_t samples;
     bool placed;
-    Vp8 *vp8;
+    Encoder *encoder;
     OpusEncoder *opus;
     SwrContext *swr;
     float *queue; // sound that doesn't fill a packet yet
@@ -190,9 +190,9 @@ static void end_decoding(Coder *c) {
 
 // ---- Encoding ----
 
-static void send_chunk(Coder *c, int64_t ts, uint64_t lasts, bool key, const uint8_t *data, size_t n) {
+static void send_chunk(Coder *c, int64_t ts, uint64_t lasts, bool key, int layer, const uint8_t *data, size_t n) {
     Out o; out_begin(&o, OUT_CODER_CHUNK, c->id);
-    out_u64(&o, ts); out_u64(&o, lasts); out_u8(&o, key);
+    out_u64(&o, ts); out_u64(&o, lasts); out_u8(&o, key); out_u8(&o, layer);
     bool first = !c->head_sent;
     c->head_sent = true;
     out_u8(&o, first);
@@ -201,14 +201,14 @@ static void send_chunk(Coder *c, int64_t ts, uint64_t lasts, bool key, const uin
     out_bytes(&o, data, n);
     out_send(c->owner->port, &o);
 }
-static void vp8_done(void *to, const uint8_t *data, size_t n, bool key) { Coder *c = to; send_chunk(c, c->at, c->lasts, key, data, n); }
+static void encoded(void *to, const uint8_t *data, size_t n, bool key, int layer) { Coder *c = to; send_chunk(c, c->at, c->lasts, key, layer, data, n); }
 static void encode_picture(Coder *c, In in) {
     c->at = (int64_t)in_u64(&in); c->lasts = in_u64(&in);
-    bool key = in_u8(&in), planes = in_u8(&in);
+    EncoderPicture p = {.at = c->at, .lasts = (int64_t)c->lasts - 1};
+    p.key = in_u8(&in); p.planes = in_u8(&in); p.space = in_u8(&in); p.quantizer = in_u8(&in);
+    p.data = in.p;
     size_t w = c->a, h = c->b, half = ((w + 1) / 2) * ((h + 1) / 2);
-    if ((size_t)(in.end - in.p) < (planes ? w * h + 2 * half : w * h * 4)) { failed(c, "EncodingError", "Encoding error."); return; }
-    if (planes) vp8_encode_yuv(c->vp8, in.p, c->at / 1000.0, key, vp8_done, c);
-    else vp8_encode_full(c->vp8, in.p, c->at / 1000.0, key, vp8_done, c);
+    if ((size_t)(in.end - in.p) < (p.planes ? w * h + 2 * half : w * h * 4) || !encoder_encode(c->encoder, &p, encoded, c)) failed(c, "EncodingError", "Encoding error.");
 }
 static void opus_packets(Coder *c, bool end) {
     size_t ch = c->b, at = 0;
@@ -223,7 +223,7 @@ static void opus_packets(Coder *c, bool end) {
         uint8_t packet[4000 * 6];
         int n = opus_encode_float(c->opus, c->queue + at * ch, c->size, packet, sizeof packet);
         if (n < 0) { failed(c, "EncodingError", "Encoding error."); return; }
-        send_chunk(c, c->base + (int64_t)(c->samples * 1000000 / 48000), c->size * 1000000 / 48000 + 1, true, packet, n);
+        send_chunk(c, c->base + (int64_t)(c->samples * 1000000 / 48000), c->size * 1000000 / 48000 + 1, true, 0, packet, n);
         c->samples += c->size;
     }
     c->queued -= at;
@@ -251,9 +251,10 @@ static void encode_sound(Coder *c, In in) {
 }
 static void open_encoder(Coder *c, uint32_t bits, uint32_t size, uint8_t flags, uint8_t effort, uint8_t loss) {
     c->head_sent = false;
-    if (c->kind == ENCODE_VP8) {
-        c->vp8 = vp8_new(c->a, c->b, bits / 1000 ? bits / 1000 : 1);
-        if (!c->vp8) unsupported(c);
+    if (c->kind == ENCODE_VIDEO) {
+        c->encoder = encoder_new((EncoderSetup){.nine = CODECS[c->codec] == AV_CODEC_ID_VP9, .live = flags & LOW_DELAY, .layers = effort, .w = c->a, .h = c->b, .bits = bits, .pace = size,
+            .mode = flags & QUANTIZER ? ENCODER_QUANTIZER : flags & VARIABLE ? ENCODER_VARIABLE : ENCODER_CONSTANT});
+        if (!c->encoder) unsupported(c);
         return;
     }
     int e;
@@ -280,7 +281,7 @@ static void open_encoder(Coder *c, uint32_t bits, uint32_t size, uint8_t flags, 
 
 static void shut(Coder *c) {
     avcodec_free_context(&c->av);
-    vp8_free(c->vp8); c->vp8 = NULL;
+    encoder_free(c->encoder); c->encoder = NULL;
     if (c->opus) opus_encoder_destroy(c->opus);
     c->opus = NULL;
     swr_free(&c->swr);
@@ -306,8 +307,8 @@ static void work(Coder *c, Job *j) {
         if (c->kind <= DECODE_AUDIO) open_decoder(c, flags & LOW_DELAY, in.p, extra);
         else open_encoder(c, bits, size, flags, effort, loss);
     } else if (j->op == IN_CODER_DATA) {
-        if (!c->av && !c->vp8 && !c->opus) return; // its configuration was refused, which the script hears in a moment
-        if (c->kind <= DECODE_AUDIO) decode(c, in); else if (c->kind == ENCODE_VP8) encode_picture(c, in); else encode_sound(c, in);
+        if (!c->av && !c->encoder && !c->opus) return; // its configuration was refused, which the script hears in a moment
+        if (c->kind <= DECODE_AUDIO) decode(c, in); else if (c->kind == ENCODE_VIDEO) encode_picture(c, in); else encode_sound(c, in);
     } else if (j->op == IN_CODER_FLUSH) {
         drain(c);
         if (c->broken) return;
