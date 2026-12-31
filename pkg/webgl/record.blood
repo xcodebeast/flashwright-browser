@@ -7,11 +7,11 @@ namespace webgl
 /// Storage that a page replaced while waiting draws still read it.
 priv struct Retired { ref_id: u32, data: Vec<u8> }
 /// Drawing on one target. `clears`: it begins by clearing all of it.
-priv struct Pass { target: [u32;13], from: u64, reads: Vec<u32> = [], clears: bool = false, asks: bool = false, gone: bool = false }
+priv struct Pass { target: [u32;33], from: u64, reads: Vec<u32> = [], clears: bool = false, asks: bool = false, gone: bool = false }
 priv struct Batch {
     words: Vec<u32> = []
     passes: Vec<Pass> = []
-    target: [u32;13] = [0;13]
+    target: [u32;33] = [0;33]
     /// Where the data of the last draw begin, 0 when they have to be written again.
     state_at: u32 = 0
     attrs_at: u32 = 0
@@ -33,6 +33,8 @@ priv struct Batch {
     result: u32 = 0
     limit_ns: u64 = 0
     began_ns: u64 = 0
+    /// Draws since the clock was last read, which takes over a microsecond on some machines.
+    unclocked: u32 = 0
     /// Processor time of drawing that nobody asked about yet.
     spent_ns: u64 = 0
     /// Nobody answers. The interpreter draws.
@@ -44,17 +46,22 @@ priv const DATA: u32 = 1
 priv const TARGET: u32 = 2
 priv const CLEAR: u32 = 3
 priv const DRAW: u32 = 4
-/// Longer than any draw of a real page takes: what ends shaders that would never end.
-priv const LIMIT_NS: u64 = 10000000000
 priv const MOST_WORDS: u64 = 1048576
 priv const MOST_RETIRED: u64 = 33554432
 /// Nothing may ever look at the canvas: its draws still take place about when they are asked for.
 priv const MOST_NS: u64 = 50000000
+priv const MOST_UNCLOCKED: u32 = 32
 priv fn full(mut b: Batch) -> bool {
+    if b.words.len() > MOST_WORDS { return true }
+    b.unclocked += 1
+    if b.began_ns != 0 && b.unclocked < MOST_UNCLOCKED { return false }
+    b.unclocked = 0
     let t = std.perf.now_ns()
     if b.began_ns == 0 { b.began_ns = t }
-    b.words.len() > MOST_WORDS || t.saturating_sub(b.began_ns) > MOST_NS
+    t.saturating_sub(b.began_ns) > MOST_NS
 }
+/// Another task of the page draws from here on: time may have passed.
+pub fn Context.next_task(mut g: Context) { g.batch.unclocked = MOST_UNCLOCKED }
 
 /// Whether the C renderer drew the last batch.
 pub fn Context.native(g: Context) -> bool { g.batch.served }
@@ -65,9 +72,17 @@ pub fn Context.take_spent(mut g: Context) -> u64 {
     ns
 }
 
+/// How long the page waited for drawings since the last call.
+pub fn Context.take_waited(mut g: Context) -> u64 {
+    let ns = g.waited_ns
+    g.waited_ns = 0
+    ns
+}
+
 /// A call of a page whose draws `pool` takes.
 pub fn execute_native(mut g: Context, name: str, a: Args, pool: Pool) -> Reply {
     if g.lost || g.batch.refused { return execute(mut g,name,a) }
+    if early(mut g,name,a) is .Some(reply) { return reply }
     if draws(name) {
         if record_draw(mut g,name,a,pool) is .Some(reply) { return reply }
         flush(mut g,pool)
@@ -78,6 +93,15 @@ pub fn execute_native(mut g: Context, name: str, a: Args, pool: Pool) -> Reply {
         // What waits can't be drawn any other way.
         if !g.batch.served && !hop(mut g,pool,.Ask) { return execute(mut g,name,a) }
         record_clear(mut g,a.u[0],g.state)
+        if full(mut g.batch) { flush(mut g,pool) }
+        return .Void
+    }
+    if name.starts_with("clearBuffer") {
+        if status(g,g.frames.draw) != 36053 { return error(mut g,1286) }
+        if !g.batch.served && !hop(mut g,pool,.Ask) { return execute(mut g,name,a) }
+        let s = g.state
+        let mask = match clear_values(g,name,a,mut s) { .Ok(m) => m, .Err(code) => return error(mut g,code) }
+        if mask != 0 { record_clear(mut g,mask,s,if mask == 16384 { 1 << a.u[1] } else { 63 }) }
         if full(mut g.batch) { flush(mut g,pool) }
         return .Void
     }
@@ -104,11 +128,15 @@ priv fn disturbs(mut g: Context, name: str, a: Args) -> bool {
             name != "bindTexture" && slot < 4 && g.tex.textures[g.tex.units[g.tex.active][slot]].used
         }
         "renderbufferStorage" | "renderbufferStorageMultisample" => g.frames.rb[g.frames.render].used
-        "linkProgram" => g.batch.programs.contains(a.id[0])
+        "linkProgram" | "deleteProgram" => g.batch.programs.contains(a.id[0])
+        "useProgram" => g.programs[g.program].dead && g.batch.programs.contains(g.program)
+        "deleteFramebuffer" => lets_go(g,a.id[0])
+        "framebufferTexture2D" | "framebufferTextureLayer" | "framebufferRenderbuffer" => lets_go(g,g.frames.draw) || lets_go(g,g.frames.read)
+        "deleteVertexArray" => true
         "getQueryParameter" | "deleteQuery" => g.batch.queries.contains(a.id[0])
         "beginQuery" => g.batch.queries.contains(a.id[1])
         "readPixels" | "blitFramebuffer" | "copyTexImage2D" | "copyTexSubImage2D" | "copyTexSubImage3D" | "loseContext" => true
-        _ => name.starts_with("clearBuffer")
+        _ => false
     }
 }
 /// New contents for a buffer that waiting draws read: they keep the old storage. False when that takes too much memory.
@@ -159,25 +187,30 @@ priv fn use_plain(mut g: Context, i: u32) {
     g.frames.rb[i].used = true
     g.batch.plain.push(i)
 }
-/// Colour, depth and stencil as kind, object, level and layer, then whether its rows are the other way up in Chromium, and has no alpha.
-priv fn target_words(g: Context) -> [u32;13] {
-    let t: [u32;13] = [0;13]
+/// Where a target has its attachments: colour, depth, stencil and the other colours.
+priv const PLACES: [u32;8] = [0,4,8,13,17,21,25,29]
+/// Attachments as kind, object, level and layer. After the third whether its rows are the other way up in Chromium, has no alpha,
+/// and draws leave the first colour alone.
+priv fn target_words(g: Context) -> [u32;33] {
+    let t: [u32;33] = [0;33]
     if g.frames.draw == 0 {
         t[0] = 1
         t[4] = on(g.settings.depth)
         t[8] = on(g.settings.stencil)
-        t[12] = 1+2*on(g.target.opaque)
+        t[12] = 1+2*on(g.target.opaque)+4*on(g.draws == 0)
         return t
     }
     let f = g.frames.fb[g.frames.draw]
-    let all = [f.color,f.depth,f.stencil]
-    for i in 0u32..3 {
-        if all[i].id == 0 { continue }
-        t[i*4] = if all[i].kind == TEXTURE { 2 } else { 1 }
-        t[i*4+1] = all[i].id
-        t[i*4+2] = all[i].key
-        t[i*4+3] = all[i].layer
+    let all = attached(f)
+    for i in 0u32..8 {
+        if all[i].id == 0 || i > 2 && f.draws[i-2] == 0 { continue }
+        let at = PLACES[i]
+        t[at] = if all[i].kind == TEXTURE { 2 } else { 1 }
+        t[at+1] = all[i].id
+        t[at+2] = all[i].key
+        t[at+3] = all[i].layer
     }
+    t[12] = 4*on(f.draws[0] == 0)
     t
 }
 priv fn aim(mut g: Context, clears: bool) {
@@ -188,26 +221,28 @@ priv fn aim(mut g: Context, clears: bool) {
     if same { return }
     let _ = command(mut g.batch,TARGET,t)
     g.batch.target = t
-    for i in 0u32..3 { if t[i*4] == 2 { use_texture(mut g,t[i*4+1]) } else if t[i*4] == 1 { use_plain(mut g,t[i*4+1]) } }
+    for at in PLACES { if t[at] == 2 { use_texture(mut g,t[at+1]) } else if t[at] == 1 { use_plain(mut g,t[at+1]) } }
 }
-priv fn record_clear(mut g: Context, mask: u32, s: State) {
+/// `which`: a bit for each colour it is for.
+priv fn record_clear(mut g: Context, mask: u32, s: State, which: u32 = 63) {
     let planes = on((mask & 16384) != 0)+2*on((mask & 256) != 0 && s.write_z)+4*on((mask & 1024) != 0)
     let t = target_words(g)
-    let has = on(t[0] != 0)+2*on(t[4] != 0)+4*on(t[8] != 0)
+    let more = t[13]+t[17]+t[21]+t[25]+t[29]
+    let has = on(t[0]+more != 0)+2*on(t[4] != 0)+4*on(t[8] != 0)
     let rgba = on(s.rgba[0])+2*on(s.rgba[1])+4*on(s.rgba[2])+8*on(s.rgba[3])
-    aim(mut g,!s.clip && (planes & has) == has && rgba == 15 && (s.front.write & 255) == 255)
+    aim(mut g,!s.clip && t[12] < 4 && (which == 63 || more == 0 && which == 1) && (planes & has) == has && rgba == 15 && (s.front.write & 255) == 255)
     let a = s.scissor
     let box = if s.clip { [std.num.max(a[0],0),std.num.max(a[1],0),
         std.num.min(16384i64,a[0].to_i64()+a[2].to_i64()).to_i32(),std.num.min(16384i64,a[1].to_i64()+a[3].to_i64()).to_i32()] } else { [0i32,0,16384,16384] }
     let c = s.clear
     let _ = command(mut g.batch,CLEAR,[box[0].to_u32(),box[1].to_u32(),box[2].to_u32(),box[3].to_u32(),planes,rgba,
-        c[0].to_bits(),c[1].to_bits(),c[2].to_bits(),c[3].to_bits(),s.clear_z.to_bits(),s.clear_s,s.front.write])
+        c[0].to_bits(),c[1].to_bits(),c[2].to_bits(),c[3].to_bits(),s.clear_z.to_bits(),s.clear_s,s.front.write,which])
     if g.frames.draw == 0 { g.target.dirty = true }
 }
 
 priv fn state_words(s: State) -> [u32;39] {
     let flags = on(s.clip)+2*on(s.depth)+4*on(s.write_z)+8*on(s.blend)+16*on(s.cull)+32*on(s.ccw)+64*on(s.stencil)+128*on(s.offset)+256*on(s.discard)+
-        512*on(s.rgba[0])+1024*on(s.rgba[1])+2048*on(s.rgba[2])+4096*on(s.rgba[3])
+        512*on(s.rgba[0])+1024*on(s.rgba[1])+2048*on(s.rgba[2])+4096*on(s.rgba[3])+8192*on(s.alpha_coverage)+16384*covered(s)
     let v = s.viewport
     let c = s.scissor
     let k = s.constant
@@ -240,11 +275,11 @@ priv fn attribute_words(mut g: Context) -> [u32;208] {
 /// Attributes a program reads that a draw can't take: of another family, without a buffer or, without indices, past its end.
 priv fn attributes_fit(g: Context, last: u64, instances: u64, indexed: bool) -> bool {
     for item in g.programs[g.program].attrs {
-        let int = whole(family(item.kind))
+        let kind = family(item.kind)
         for col in 0u32..cols(item.kind) {
             let loc = item.loc+col
             let a = g.vaos[g.vao].attrs[loc]
-            if (if a.enabled { a.integer } else { g.whole[loc] }) != int { return false }
+            if attribute_family(g,a,loc) != kind { return false }
             if !a.enabled { continue }
             if a.buffer == 0 { return false }
             if indexed && a.divisor == 0 { continue }
@@ -279,13 +314,16 @@ priv fn record_units(mut g: Context) -> bool {
         for x in sampler_words(if of_unit { g.tex.samplers[own] } else { Sampler {} }) { w.push(x) }
         w.push(0)
         if id == 0 { continue }
+        if !reads(g,p,i/3-1,id,own) { return false }
         let faces: u32 = if slot == 1 { 6 } else { 1 }
-        for k in 0u32..3 {
-            if t[k*4] != 2 || t[k*4+1] != id { continue }
+        for k in PLACES {
+            if t[k] != 2 || t[k+1] != id { continue }
             let from: view Texture = g.tex.textures[id]
             let min = if of_unit { g.tex.samplers[own].min } else { from.with.min }
+            // Without all its levels it reads as black, which is no loop.
+            if from.chain == 0 || min >= 9984 && from.chain < from.whole { continue }
             let many = if min >= 9984 { std.num.max(1u32,from.chain) } else { 1 }
-            if t[k*4+2] >= from.base_level*faces && t[k*4+2] < (from.base_level+many)*faces { return false }
+            if t[k+2] >= from.base_level*faces && t[k+2] < (from.base_level+many)*faces { return false }
         }
         use_texture(mut g,id)
         if !g.batch.passes[pass].reads.contains(id) { g.batch.passes[pass].reads.push(id) }
@@ -315,13 +353,14 @@ priv fn record_values(mut g: Context) {
     g.programs[p].epoch = g.batch.epoch
 }
 
+/// Whether the call, other than draws and `clear`, uses the pixels of a target.
+pub fn looks(name: str) -> bool { name is "readPixels" | "blitFramebuffer" || name.starts_with("copyTex") || name.starts_with("clearBuffer") }
 pub fn draws(name: str) -> bool { name.starts_with("draw") && !(name is "drawBuffers" | "drawingBufferStorage") }
 /// Nothing when the C side can't draw it.
 priv fn record_draw(mut g: Context, name: str, a: Args, pool: Pool) -> Option<Reply> {
     let ranged = name == "drawRangeElements"
     let u = if ranged { [a.u[0],a.u[3],a.u[4],a.u[5],0,0,0,0,0,0,0,0] } else { a.u }
     if ranged && a.u[2] < a.u[1] { return .Some(error(mut g,1281)) }
-    if status(g,g.frames.draw) != 36053 { return .Some(error(mut g,1286)) }
     let indexed = ranged || name.starts_with("drawElements")
     let size = if indexed { component_size(u[2]) } else { 0 }
     let count = if indexed { u[1] } else { u[2] }
@@ -332,21 +371,23 @@ priv fn record_draw(mut g: Context, name: str, a: Args, pool: Pool) -> Option<Re
     if count.to_i32() < 0 || first.to_i32() < 0 || instances.to_i32() < 0 { return .Some(error(mut g,1281)) }
     if indexed && u[2] == 5125 && !g.settings.two && !g.indices32 { return .Some(error(mut g,1280)) }
     if indexed && first%size != 0 { return .Some(error(mut g,1282)) }
+    let code = unready(g)
+    if code != 0 { return .Some(error(mut g,code)) }
+    if !moves(g,name) { return .Some(error(mut g,1282)) }
     let p = g.program
-    if !g.programs[p].linked { return .Some(error(mut g,1282)) }
     let index = g.vaos[g.vao].index
-    if indexed && (index == 0 || first.to_u64()+count.to_u64()*size.to_u64() > g.buffers[index].data.len()) { return .Some(error(mut g,1282)) }
+    if indexed && (index == 0 || count != 0 && first.to_u64()+count.to_u64()*size.to_u64() > g.buffers[index].data.len()) { return .Some(error(mut g,1282)) }
     if !load_blocks(mut g.programs[p],g.bindings,g.buffers) { return .Some(error(mut g,1282)) }
     if count == 0 || instances == 0 { return .Some(.Void) }
     if !attributes_fit(g,first.to_u64()+count.to_u64()-1,instances.to_u64(),indexed) { return .Some(error(mut g,1282)) }
-    if color_kind(g) is .Some(k) && k != g.programs[p].fragment.output_kind && !g.state.discard { return .Some(error(mut g,1282)) }
+    if !suits(g,g.programs[p].fragment) { return .Some(error(mut g,1282)) }
     if g.programs[p].native == 0 && !hop(mut g,pool,.Compile) { return .None }
     if g.programs[p].native == REFUSED { return .None }
     let stream = g.streams[g.feedback]
     if stream.active && !stream.paused {
         let words = g.programs[p].out_words.to_u64()
         let n = count.to_u64()*instances.to_u64()
-        if mode != stream.mode || words == 0 { return .Some(error(mut g,1282)) }
+        if mode != stream.mode || words == 0 || !holds_results(g,n) { return .Some(error(mut g,1282)) }
         if n*words > 33554432 { return .Some(error(mut g,1285)) }
         flush(mut g,pool)
         aim(mut g,false)
@@ -365,14 +406,6 @@ priv fn record_draw(mut g: Context, name: str, a: Args, pool: Pool) -> Option<Re
     if g.frames.draw == 0 { g.target.dirty = true }
     if full(mut g.batch) { flush(mut g,pool) }
     .Some(.Void)
-}
-/// The family of what the target takes.
-priv fn color_kind(g: Context) -> Option<u32> {
-    if g.frames.draw == 0 { return .Some(FLOAT) }
-    let c = g.frames.fb[g.frames.draw].color
-    if c.id == 0 { return .None }
-    let f = if c.kind == TEXTURE { g.tex.textures[c.id].levels[c.key].format } else { g.frames.rb[c.id].target.format }
-    .Some(if f.store == 4 { f.kind } else { FLOAT })
 }
 priv fn write_draw(mut g: Context, mode: u32, first: u32, count: u32, size: u32, index: u32, instances: u32) {
     let p = g.program
@@ -413,11 +446,11 @@ priv fn sweep(mut b: Batch) {
         }
     }
 }
-priv fn meets(p: Pass, target: [u32;13]) -> bool {
-    for k in 0u32..3 {
-        if target[k*4] == 0 { continue }
-        if target[k*4] == 2 && p.reads.contains(target[k*4+1]) { return true }
-        for q in 0u32..3 { if p.target[q*4] == target[k*4] && p.target[q*4+1] == target[k*4+1] { return true } }
+priv fn meets(p: Pass, target: [u32;33]) -> bool {
+    for k in PLACES {
+        if target[k] == 0 { continue }
+        if target[k] == 2 && p.reads.contains(target[k+1]) { return true }
+        for q in PLACES { if p.target[q] == target[k] && p.target[q+1] == target[k+1] { return true } }
     }
     false
 }
@@ -435,7 +468,7 @@ priv fn drop_canvas(mut g: Context) {
     for i in 0..g.batch.passes.len() {
         if g.batch.passes[i].target[0] == 1 && g.batch.passes[i].target[1] == 0 { drop_pass(mut g.batch,i) }
     }
-    g.batch.target = [0;13]
+    g.batch.target = [0;33]
 }
 
 /// Draws all that waits.
@@ -464,8 +497,9 @@ priv fn reset(mut g: Context) {
 }
 /// Hands the context to the thread that draws and waits until it is back. False when nobody is there.
 priv fn hop(mut g: Context, pool: Pool, work: Work) -> bool {
-    let left = if g.deadline_ns == 0 { LIMIT_NS } else { g.deadline_ns.saturating_sub(std.perf.now_ns()) }
-    g.batch.limit_ns = std.num.min(LIMIT_NS,left)
+    // As long as the script that draws may take, which is forever for a page's own.
+    let from = std.perf.now_ns()
+    g.batch.limit_ns = if g.deadline_ns == 0 { 0 } else { std.num.max(1,g.deadline_ns.saturating_sub(from)) }
     g.batch.result = 0
     let empty = Context { settings:g.settings }
     let context = std.mem.replace(mut g,move empty)
@@ -480,6 +514,7 @@ priv fn hop(mut g: Context, pool: Pool, work: Work) -> bool {
         }
     }
     g = pool.replies.recv() catch { std.sync.ChannelClosed {} => { g.lost = true; let _ = error(mut g,1285); return false } }
+    g.waited_ns += std.perf.now_ns().saturating_sub(from)
     if g.batch.refused { return false }
     g.batch.served = true
     if g.batch.result != 0 {
@@ -499,10 +534,14 @@ pub fn Context.renew(mut g: Context, name: str) {
     g.blank = false
     if g.batch.served && !g.batch.refused && g.frames.draw == 0 {
         let dirty = g.target.dirty
+        let draws = g.draws
+        g.draws = 1029
         record_clear(mut g,17664,State { clear:[0.0f32,0.0,0.0,if g.target.opaque { 1.0 } else { 0.0 }] })
+        g.draws = draws
         g.target.dirty = dirty
         return
     }
+    drop_samples(mut g.target)
     let last: u8 = if g.target.opaque { 255 } else { 0 }
     for i in 0..g.target.color.len() { g.target.color[i] = if i%4 == 3 { last } else { 0 } }
     for i in 0..g.target.depth.len() { g.target.depth[i] = 1.0 }

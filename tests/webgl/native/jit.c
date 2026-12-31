@@ -79,7 +79,7 @@ static bool check(int t, bool vertex, bool dump) { /* true when wrong */
         static uint32_t seeds[NR]; for (int k = 0; k < NR; k++) seeds[k] = asu(before[k].l[0]);
         Source s = {.seed = seeds, .vertex = vertex, .code = code, .ncode = nc, .nregs = NR, .steps = &st, .nsteps = 1, .inputs = inputs, .ninputs = NIN + 1, .outputs = outputs, .noutputs = (uint32_t)no};
         Stage *g = stage_new(&s); if (!g) { return true; }
-        vf *consts = aligned_alloc(32, 32 * (K_FIXED + g->nconsts)); for (uint32_t k = 0; k < g->nconsts; k++) consts[K_FIXED + k] = g->consts[k].given ? (vf)viset((int)g->consts[k].v) : vset(before[g->consts[k].v].l[0]);
+        vf *consts = aligned_new(32, 32 * (K_FIXED + g->nconsts)); for (uint32_t k = 0; k < g->nconsts; k++) consts[K_FIXED + k] = g->consts[k].given ? (vf)viset((int)g->consts[k].v) : vset(before[g->consts[k].v].l[0]);
         consts[K_LANES] = (vf)(vi){0, 1, 2, 3, 4, 5, 6, 7}; static const int o[4][4] = {{1, 1, 3, 3}, {0, 0, 2, 2}, {2, 3, 2, 3}, {0, 1, 0, 1}}; for (int q = 0; q < 4; q++) { vi v; for (int l = 0; l < 8; l++) { v[l] = o[q][l & 3]; } consts[K_DX1 + q] = (vf)v; consts[K_DX1B + q] = (vf)(v * 0x04040404 + 0x03020100); }
         for (uint32_t k = 0; k < g->frame; k++) frame[k] = vset(NAN);
         for (int k = 0; k < NR; k++) if (g->home[k] >= 0) { vf v; memcpy(&v, &before[k], 32); frame[g->home[k]] = v; }
@@ -87,10 +87,10 @@ static bool check(int t, bool vertex, bool dump) { /* true when wrong */
         for (int k = 0; want == RAN && !bad && k < no; k++) for (int l = 0; l < 8; l++) { float x = r[outputs[k]].l[l], y = frame[g->home[outputs[k]]][l]; if (asu(x) != asu(y) && x != y && !(x != x && y != y)) { if (dump && !bad) printf("case %d (%s, %u instructions) register %u lane %d: %g (%x), not %g (%x)\n", t, vertex ? "vertex" : "fragment", nc, outputs[k], l, y, asu(y), x, asu(x)); bad = true; break; } }
         if (dump && want != got) printf("case %d: returned %d, not %d\n", t, got, want);
         if (bad && dump) for (uint32_t k = 0; k < nc; k++) { static const char *nm[] = {"MOV","ADD","SUB","MUL","DIV","MIN","MAX","ABS","SQRT","SEL","LT","LE","EQ","NE","FLOOR","CEIL","ROUND","ROUNDEVEN","TRUNC","SIN","COS","TAN","ASIN","ACOS","ATAN","ATAN2","SINH","COSH","TANH","ASINH","ACOSH","ATANH","POW","EXP","EXP2","LOG","LOG2","IADD","ISUB","IMUL","IDIV","UDIV","IMOD","UMOD","IMIN","IMAX","UMIN","UMAX","IABS","ISIGN","ILT","ILE","ULT","ULE","IEQ","INE","AND","OR","XOR","SHL","SHR","USHR","FTOI","FTOU","ITOF","UTOF","HALF","UNHALF","MAD","DX","DY","REPEAT","SKIP","STOP","FILL","LOAD","STORE"}; printf("%3u %-6s %3u = %3u %3u %3u\n", k, nm[code[k].op], code[k].dst, code[k].a, code[k].b, code[k].c); }
-        stage_free(g); free(consts); return bad;
+        stage_free(g); aligned_free(consts); return bad;
 }
 int main(int argc, char **argv) {
-    int cases = argc > 1 ? atoi(argv[1]) : 3000, wrong = 0, ran = 0; frame = aligned_alloc(32, 32 * 4096);
+    int cases = argc > 1 ? atoi(argv[1]) : 3000, wrong = 0, ran = 0; frame = aligned_new(32, 32 * 4096);
     int from = argc > 2 ? atoi(argv[2]) : 0; for (int t = from; t < from + cases && wrong < 5; t++) {
         seed = 77777u * (uint32_t)(t + 1); nc = 0; bool vertex = t & 1; exact = vertex;
         for (int k = 0; k < NR; k++) { uint32_t w = rnd(6); float x = k == 0 ? 0 : k == 1 ? 1 : w < 3 ? (float)((int)rnd(2000) - 1000) * .013f : w < 4 ? asf(rnd(20)) : w < 5 ? asf(rnd(0xffffffffu)) : rnd(2) ? 0.f : 1.f; if (k == K0) x = (float)(1 + rnd(5)); if (x != x) x = 2; for (int l = 0; l < 8; l++) r[k].l[l] = x; }

@@ -16,13 +16,36 @@ priv struct Frame {
     color: Attachment = Attachment {}
     depth: Attachment = Attachment {}
     stencil: Attachment = Attachment {}
+    /// Flashwright: depth, stencil and both, as WebGL 1 has them.
+    points: [Attachment;3] = [Attachment {};3]
+    /// READ_BUFFER and DRAW_BUFFER0.
+    reads: u32 = 36064
+    draws: [u32;6] = [36064,0,0,0,0,0]
+    /// The colours after the first.
+    more: [Attachment;5] = [Attachment {};5]
 }
+priv fn colour_of(f: Frame, k: u32) -> Attachment { if k == 0 { f.color } else if k < MOST_COLORS { f.more[k-1] } else { Attachment {} } }
+/// Whether draws go to colour `k`.
+priv fn takes(f: Frame, k: u32) -> bool { f.draws[k] != 0 && colour_of(f,k).id != 0 }
+/// Whether that is more than the first colour, or not that one.
+priv fn several(f: Frame) -> bool {
+    if f.draws[0] == 0 { return true }
+    for k in 1..MOST_COLORS { if takes(f,k) { return true } }
+    false
+}
+/// The frame with colour `k` as its first and only.
+priv fn only_colour(f: Frame, k: u32) -> Frame { Frame { color:colour_of(f,k),more:[Attachment {};5],draws:[36064,0,0,0,0,0],reads:36064,..f } }
+/// Colour, depth, stencil, and the other colours.
+priv fn attached(f: Frame) -> [Attachment;8] { [f.color,f.depth,f.stencil,f.more[0],f.more[1],f.more[2],f.more[3],f.more[4]] }
 priv struct Renderbuffer {
     format: u32 = 32854
     samples: u32 = 0
     target: Target = Target {}
     /// Flashwright: the batch draws on it.
     used: bool = false
+    dead: bool = false
+    /// It was bound once, which makes it one.
+    bound: bool = false
 }
 priv struct Frames {
     fb: Vec<Frame> = [Frame {}]
@@ -32,7 +55,8 @@ priv struct Frames {
     draw: u32 = 0
 }
 priv fn rb_size(r: Renderbuffer) -> u64 {
-    r.target.color.len()+4*(r.target.fp.len()+r.target.depth.len())+r.target.stencil.len()
+    let one = r.target.color.len()+4*(r.target.fp.len()+r.target.depth.len())+r.target.stencil.len()
+    if r.target.smooth { one*(SAMPLES+1) } else { one }
 }
 priv fn rb_storage(mut g: Context, a: Args, multi: bool) -> Reply {
     let i = g.frames.render
@@ -42,17 +66,18 @@ priv fn rb_storage(mut g: Context, a: Args, multi: bool) -> Reply {
     let format = a.u[at]
     let w = a.u[at+1]
     let h = a.u[at+2]
-    let samples: u32 = if multi { a.u[1] } else { 0 }
-    if w > 8192 || h > 8192 || samples > 4 { return error(mut g,1281) }
+    // 4 is the only number of samples there is besides 1.
+    let samples: u32 = if multi && a.u[1] > 1 { std.num.max(4,a.u[1]) } else { 0 }
+    if w > MOST_WIDE || h > MOST_WIDE { return error(mut g,1281) }
+    if samples > (if format == 36168 || (format_of(format,0) ?? Format {}).store != 4 { 4u32 } else { 0u32 }) { return error(mut g,1282) }
     let used = g.bytes-rb_size(g.frames.rb[i])
     let n = w.to_u64()*h.to_u64()
     let kept = if format == 36168 { Format { store:3,channels:0,stencil:true } } else {
         format_of(if format == 34041 { 35056 } else { format },0) ?? return error(mut g,1280)
     }
     let color = kept.store != 3
-    if color && (kept.store == 1 || kept.store == 2) && !g.float_color { return error(mut g,1280) }
-    if used+n*(if kept.store == 0 || kept.store == 3 { 5u64 } else { 16u64 }) > 134217728 { return error(mut g,1285) }
-    let t = Target { w,h,format:if color { kept } else { Format {} } }
+    if used+n*(if kept.store == 0 || kept.store == 3 { 5u64 } else { 16u64 })*(if samples > 1 { SAMPLES+1 } else { 1u64 }) > 134217728 { return error(mut g,1285) }
+    let t = Target { w,h,format:if color { kept } else { Format {} },smooth:samples > 1 }
     if kept.depth != 0 { t.depth = Vec.filled(n,1.0); t.depth_bits = kept.depth }
     if kept.stencil { t.stencil = Vec.filled(n,0) }
     if color && kept.store == 0 {
@@ -62,7 +87,7 @@ priv fn rb_storage(mut g: Context, a: Args, multi: bool) -> Reply {
         t.fp = Vec.filled(n*4,0.0)
         if kept.channels < 4 { for j in 0..n { t.fp[j*4+3] = if kept.store == 4 { as_bits(1) } else { 1.0 } } }
     }
-    g.frames.rb[i] = Renderbuffer { format,samples,target:move t }
+    g.frames.rb[i] = Renderbuffer { format,samples,target:move t,bound:true }
     g.bytes = used+rb_size(g.frames.rb[i])
     .Void
 }
@@ -74,11 +99,19 @@ priv fn dimensions(g: Context, a: Attachment, plane: u32) -> (u32,u32) {
         let l: view Level = t.levels[a.key]
         let store = l.format.store
         let fits = match plane {
-            0 => store == 0 || store == 4 || ((store == 1 || store == 2) && l.format.channels != 3 && g.float_color)
+            0 => renderable(g,l.internal,l.kind)
             1 => store == 3
             _ => store == 3 && l.format.stencil
         }
         if !fits || a.layer >= l.d { return (0,0) }
+        // Flashwright: other levels than the first only count in a texture that has all of them.
+        if g.settings.two && !t.immutable && a.level != t.base_level && (t.chain != t.whole || a.level < t.base_level || a.level >= t.base_level+t.whole) { return (0,0) }
+        if t.target == 34067 {
+            // All six faces have to be there.
+            let first = a.key-a.key%6
+            if first+6 > t.levels.len() { return (0,0) }
+            for i in 0u32..6 { if t.levels[first+i].w != l.w || t.levels[first+i].h != l.w || t.levels[first+i].internal != l.internal { return (0,0) } }
+        }
         return (l.w,l.h)
     }
     if a.kind == RENDERBUFFER && a.id < g.frames.rb.len() {
@@ -92,18 +125,34 @@ priv fn dimensions(g: Context, a: Attachment, plane: u32) -> (u32,u32) {
 priv fn status(g: Context, id: u32) -> u32 {
     if id == 0 { return 36053 }
     let f = g.frames.fb[id]
-    let attachments = [f.color,f.depth,f.stencil]
+    if crowded(f) { return 36061 }
+    if !g.settings.two {
+        for i in 0u32..3 {
+            let a = f.points[i]
+            if a.id == 0 { continue }
+            let format = image_of(g,a).1
+            if format != (match i { 0 => if a.kind == TEXTURE { 6402u32 } else { 33189 }, 1 => 36168, _ => 34041 }) { return 36054 }
+        }
+    }
+    let attachments = attached(f)
     let w: u32 = 0
     let h: u32 = 0
-    for j in 0u32..3 {
-        if attachments[j].id == 0 { continue }
-        let size = dimensions(g,attachments[j],j)
+    let many: Option<u32> = .None
+    for j in 0u32..8 {
+        let a = attachments[j]
+        if a.id == 0 { continue }
+        let size = dimensions(g,a,if j < 3 { j } else { 0 })
         if size.0 == 0 || size.1 == 0 { return 36054 }
         if w != 0 && (size.0 != w || size.1 != h) { return 36057 }
+        let samples = if a.kind == TEXTURE { 0 } else { g.frames.rb[a.id].samples }
+        if (many ?? samples) != samples { return 36182 }
+        many = .Some(samples)
+        for i in 0u32..j { if j > 2 && !(i is 1 | 2) && attachments[i].kind == a.kind && attachments[i].id == a.id && attachments[i].key == a.key && attachments[i].layer == a.layer { return 36061 } }
         w = size.0
         h = size.1
     }
-    if w == 0 { 36055 } else { 36053 }
+    let split = f.depth.id != 0 && f.stencil.id != 0 && !one_image(f.depth,f.stencil)
+    if w == 0 { 36055 } else if split { 36061 } else { 36053 }
 }
 /// Takes the storage of the attachments for drawing on it, or lends a copy of one layer.
 priv fn target_in(mut g: Context, id: u32) -> Target {
@@ -200,11 +249,42 @@ priv fn color_at(t: Target, x: i32, y: i32) -> [f32;4] {
     }
     c
 }
+/// `blitFramebuffer` goes to every colour that draws go to.
 priv fn blit(mut g: Context, a: Args) -> Reply {
+    let fb = g.frames.draw
+    let mask = a.u[8]
+    if (mask & 16384) == 0 || fb == g.frames.read { return blit_one(mut g,a) }
+    let rest = Args { u:a.u,f:a.f }
+    rest.u[8] = mask & ~16384u32
+    if !legible(g) { return if rest.u[8] == 0 { .Void } else { blit_one(mut g,rest) } }
+    if fb == 0 { return if g.draws == 0 { blit_one(mut g,rest) } else { blit_one(mut g,a) } }
+    let f = g.frames.fb[fb]
+    if !several(f) { return blit_one(mut g,a) }
+    if status(g,fb) != 36053 { return error(mut g,1286) }
+    for k in 0u32..MOST_COLORS {
+        if !takes(f,k) { continue }
+        g.frames.fb[fb] = only_colour(f,k)
+        rest.u[8] = 16384
+        let reply = blit_one(mut g,rest)
+        g.frames.fb[fb] = f
+        if g.error != 0 { return move reply }
+    }
+    rest.u[8] = mask & ~16384u32
+    if rest.u[8] == 0 { .Void } else { blit_one(mut g,rest) }
+}
+priv fn blit_one(mut g: Context, a: Args) -> Reply {
     let read = g.frames.read
     let draw = g.frames.draw
     if read == draw { return error(mut g,1282) }
     if status(g,read) != 36053 || status(g,draw) != 36053 { return error(mut g,1286) }
+    let mask = a.u[8]
+    // Flashwright: both may have what isn't copied.
+    let from = g.frames.fb[read]
+    let to = g.frames.fb[draw]
+    g.frames.fb[read] = with_planes(from,mask)
+    g.frames.fb[draw] = with_planes(to,mask)
+    settle(mut g,read,true)
+    settle(mut g,draw)
     let s = target_in(mut g,read)
     let t = target_in(mut g,draw)
     let r = clip_rect(t,g.state)
@@ -212,7 +292,6 @@ priv fn blit(mut g: Context, a: Args) -> Reply {
     let x1 = a.u[6].to_i32()
     let y0 = a.u[5].to_i32()
     let y1 = a.u[7].to_i32()
-    let mask = a.u[8]
     let dx = x1.to_f32()-x0.to_f32()
     let dy = y1.to_f32()-y0.to_f32()
     let has = (!s.color.is_empty() || !s.fp.is_empty()) && (!t.color.is_empty() || !t.fp.is_empty())
@@ -262,7 +341,17 @@ priv fn blit(mut g: Context, a: Args) -> Reply {
     }
     target_out(mut g,read,move s)
     target_out(mut g,draw,move t)
+    g.frames.fb[read] = from
+    g.frames.fb[draw] = to
     .Void
+}
+/// The frame with only what the bits of `clear` and `blitFramebuffer` name.
+priv fn with_planes(f: Frame, mask: u32) -> Frame {
+    let out = f
+    if (mask & 16384) == 0 { out.color = Attachment {}; out.more = [Attachment {};5] }
+    if (mask & 256) == 0 { out.depth = Attachment {} }
+    if (mask & 1024) == 0 { out.stencil = Attachment {} }
+    out
 }
 
 priv fn frame_call(mut g: Context, name: str, a: Args) -> Reply {
@@ -283,6 +372,7 @@ priv fn frame_call(mut g: Context, name: str, a: Args) -> Reply {
         if target != 36161 { return error(mut g,1280) }
         if i >= g.frames.rb.len() { return error(mut g,1282) }
         g.frames.render = i
+        g.frames.rb[i].bound = true
         return .Void
     }
     if name == "deleteFramebuffer" {
@@ -290,7 +380,10 @@ priv fn frame_call(mut g: Context, name: str, a: Args) -> Reply {
         if id > 0 && id < g.frames.fb.len() {
             if g.frames.read == id { g.frames.read = 0 }
             if g.frames.draw == id { g.frames.draw = 0 }
+            let old = g.frames.fb[id]
             g.frames.fb[id] = Frame {}
+            for x in [old.points[0],old.points[1]] { let_go(mut g,x) }
+            for x in attached(old) { let_go(mut g,x) }
         }
         return .Void
     }
@@ -298,8 +391,7 @@ priv fn frame_call(mut g: Context, name: str, a: Args) -> Reply {
         let id = a.id[0]
         if id > 0 && id < g.frames.rb.len() {
             if g.frames.render == id { g.frames.render = 0 }
-            g.bytes -= rb_size(g.frames.rb[id])
-            g.frames.rb[id] = Renderbuffer {}
+            discard(mut g,RENDERBUFFER,id)
         }
         return .Void
     }
@@ -311,11 +403,10 @@ priv fn frame_call(mut g: Context, name: str, a: Args) -> Reply {
             36163 => rb.target.h
             36164 => rb.format
             36011 => rb.samples
-            36176 | 36177 | 36178 | 36179 => if (rb.target.color.is_empty() && rb.target.fp.is_empty()) || a.u[1]-36176 >= rb.target.format.channels { 0 } else {
-                match rb.target.format.store { 0 => 8, 2 => 16, _ => 32 }
+            36176 | 36177 | 36178 | 36179 | 36180 | 36181 => {
+                let i = image_of(g,Attachment { kind:RENDERBUFFER,id:g.frames.render })
+                if rb.target.w == 0 { 0 } else { channel_bits(i.0,i.1,a.u[1]-36176) }
             }
-            36180 => if rb.target.depth.is_empty() { 0 } else { rb.target.depth_bits }
-            36181 => if rb.target.stencil.is_empty() { 0 } else { 8 }
             _ => 0
         }
         return .Int(n.to_i32())
@@ -328,34 +419,23 @@ priv fn frame_call(mut g: Context, name: str, a: Args) -> Reply {
         if target != 36009 { g.frames.read = i }
         return .Void
     }
+    if name == "getFramebufferAttachmentParameter" { return attachment_parameter(mut g,a) }
     let id = if target == 36008 { g.frames.read } else { g.frames.draw }
     if name == "checkFramebufferStatus" { return .Int(status(g,id).to_i32()) }
     if id == 0 { return error(mut g,1282) }
     let which = a.u[1]
-    if name == "getFramebufferAttachmentParameter" {
-        let f = g.frames.fb[id]
-        let b = if which == 36064 { f.color } else if which == 36128 { f.stencil } else { f.depth }
-        return match a.u[2] {
-            36048 => .Int(if b.id == 0 { 0 } else if b.kind == TEXTURE { 5890 } else { 36161 })
-            36049 => .Bound(b.kind,b.id)
-            36050 => .Int(b.level.to_i32())
-            36051 => .Int(if b.target == 3553 { 0 } else { b.target.to_i32() })
-            36052 => .Int(b.layer.to_i32())
-            _ => error(mut g,1280)
-        }
-    }
     let layer = name == "framebufferTextureLayer"
     let tex = layer || name == "framebufferTexture2D"
-    let level = if layer { a.u[3] } else { a.u[4] }
+    let none = (if layer { a.id[2] } else { a.attachment }) == 0
+    let level = if none { 0 } else if layer { a.u[3] } else { a.u[4] }
     if tex && level > 13 { return error(mut g,1281) }
     let b = Attachment { kind:if tex { TEXTURE } else { RENDERBUFFER },id:if layer { a.id[2] } else { a.attachment },
         key:if layer { level } else if tex { level_key(a.u[2],level) } else { 0 },target:if layer { 0 } else { a.u[2] },level,layer:if layer { a.u[4] } else { 0 } }
-    if which == 36064 { g.frames.fb[id].color = b }
-    else if which > 36064 && which < 36080 { return error(mut g,1282) }
-    else if which == 36096 { g.frames.fb[id].depth = b }
-    else if which == 36128 { g.frames.fb[id].stencil = b }
-    else if which == 33306 { g.frames.fb[id].depth = b; g.frames.fb[id].stencil = b }
-    else { return error(mut g,1280) }
+    if which >= 36064+MOST_COLORS && which < 36080 { return error(mut g,1282) }
+    if b.id == 0 { b = Attachment {} }
+    let old = g.frames.fb[id]
+    place(mut g.frames.fb[id],which,b,g.settings.two)
+    for x in attached(old) { let_go(mut g,x) }
     .Void
 }
 

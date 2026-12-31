@@ -1,0 +1,207 @@
+/// Flashwright: calls of WebGL 2 that Chromium refuses.
+namespace webgl
+
+priv fn code(mut g: Context, name: str, numbers: [u32]) -> u32 {
+    g.error = 0
+    let _ = call(mut g,name,numbers)
+    g.error
+}
+priv fn with_id(mut g: Context, name: str, numbers: [u32], id: u32, at: u32) -> u32 {
+    g.error = 0
+    let a = Args {}
+    for j in 0..numbers.len() { a.u[j] = numbers[j] }
+    a.id[at] = id
+    let _ = execute(mut g,name,a)
+    g.error
+}
+
+test "blits need formats, places and samples that go together" {
+    let g = Context.new(Attributes { two:true },4,4)
+    for i in 1u32..3 {
+        let _ = code(mut g,"createRenderbuffer",[])
+        let _ = code(mut g,"createFramebuffer",[])
+        let _ = with_id(mut g,"bindRenderbuffer",[36161],i,1)
+        assert code(mut g,"renderbufferStorageMultisample",[36161,if i == 1 { 4 } else { 0 },32856,4,4]) == 0
+        let _ = with_id(mut g,"bindFramebuffer",[36160],i,1)
+        let a = Args { attachment:i }
+        a.u = [36160,36064,36161,0,0,0,0,0,0,0,0,0]
+        let _ = execute(mut g,"framebufferRenderbuffer",a)
+    }
+    let _ = with_id(mut g,"bindFramebuffer",[36008],1,1)
+    assert blits(g,Args { u:[0,0,4,4,0,0,4,4,16384,9728,0,0] }) == 0
+    assert blits(g,Args { u:[0,0,4,4,0,0,2,2,16384,9728,0,0] }) == 1282
+    assert blits(g,Args { u:[0,0,4,4,0,0,4,4,256,9729,0,0] }) == 1282
+    assert blits(g,Args { u:[0,0,4,4,0,0,4,4,1,9728,0,0] }) == 1281
+    assert blits(g,Args { u:[0xffffffff,0,0x7fffffff,4,0,0,4,4,16384,9728,0,0] }) == 1281
+    assert code(mut g,"renderbufferStorageMultisample",[36161,0,36220,4,4]) == 0
+    assert blits(g,Args { u:[0,0,4,4,0,0,4,4,16384,9728,0,0] }) == 1282
+    let _ = with_id(mut g,"bindFramebuffer",[36009],1,1)
+    let _ = with_id(mut g,"bindFramebuffer",[36008],2,1)
+    assert blits(g,Args { u:[0,0,4,4,0,0,4,4,16384,9728,0,0] }) == 1282
+}
+
+test "a buffer of a transform feedback is for nothing else, and one of indices stays one" {
+    let g = Context.new(Attributes { two:true },4,4)
+    for _ in 0..3 { let _ = code(mut g,"createBuffer",[]) }
+    let _ = with_id(mut g,"bindBuffer",[34963],1,1)
+    let _ = with_id(mut g,"bindBuffer",[34962],2,1)
+    let fill = Args { storage:true }
+    for target in [34963u32,34962] { fill.u[0] = target; fill.u[1] = 16; fill.u[2] = 35044; let _ = execute(mut g,"bufferData",fill) }
+    assert g.error == 0
+    assert with_id(mut g,"bindBufferBase",[0x8c8e,0],1,2) == 1282
+    assert code(mut g,"copyBufferSubData",[34963,34962,0,0,4]) == 1282
+    assert with_id(mut g,"bindBufferBase",[0x8c8e,0],2,2) == 0
+    assert torn(g,2)
+    let _ = execute(mut g,"bufferData",fill)
+    assert g.error == 1282
+    let _ = with_id(mut g,"bindBuffer",[34962],0,1)
+    assert !torn(g,2)
+}
+
+test "queries and syncs answer in the next task" {
+    let g = Context.new(Attributes { two:true },4,4)
+    g.task = 7
+    let _ = code(mut g,"createQuery",[])
+    let _ = with_id(mut g,"beginQuery",[0x8c2f],1,1)
+    let other = Args {}
+    other.u = [0x8d6a,0x8865,0,0,0,0,0,0,0,0,0,0]
+    assert execute(mut g,"getQuery",other) is .Bound(_,0)
+    let _ = code(mut g,"endQuery",[0x8c2f])
+    let _ = code(mut g,"fenceSync",[0x9117,0])
+    assert g.error == 0
+    let done = Args { id:[1,0,0] }
+    done.u[1] = 0x8867
+    assert execute(mut g,"getQueryParameter",done) is .Bool(false)
+    let wait = Args { id:[1,0,0] }
+    assert execute(mut g,"clientWaitSync",wait) is .Int(0x911b)
+    g.task = 8
+    assert execute(mut g,"getQueryParameter",done) is .Bool(true)
+    assert execute(mut g,"clientWaitSync",wait) is .Int(0x911a)
+    wait.u[2] = 1
+    assert execute(mut g,"clientWaitSync",wait) is .Int(0x911d)
+    assert g.error == 1282
+}
+
+test "a deleted renderbuffer leaves the others of its framebuffer alone" {
+    let g = Context.new(Attributes {},4,4)
+    let _ = code(mut g,"createFramebuffer",[])
+    let _ = with_id(mut g,"bindFramebuffer",[36160],1,1)
+    for i in 1u32..4 {
+        let _ = code(mut g,"createRenderbuffer",[])
+        let _ = with_id(mut g,"bindRenderbuffer",[36161],i,1)
+        assert code(mut g,"renderbufferStorage",[36161,if i == 1 { 32854 } else { 34041 },4,4]) == 0
+        let a = Args { attachment:i }
+        a.u = [36160,if i == 1 { 36064 } else if i == 2 { 36096 } else { 33306 },36161,0,0,0,0,0,0,0,0,0]
+        let _ = execute(mut g,"framebufferRenderbuffer",a)
+    }
+    assert crowded(g.frames.fb[1])
+    let _ = with_id(mut g,"deleteRenderbuffer",[],2,0)
+    assert !crowded(g.frames.fb[1])
+    assert g.frames.fb[1].depth.id == 3 && g.frames.fb[1].stencil.id == 3 && g.frames.fb[1].color.id == 1
+}
+
+test "a canvas without a size has one pixel, and one with separate alpha keeps its colours" {
+    let g = Context.new(Attributes { premultiplied:false },0,0)
+    assert g.width() == 1 && g.height() == 1
+    let clear = Args {}
+    clear.f = [1.0,0.5,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]
+    let _ = execute(mut g,"clearColor",clear)
+    let _ = code(mut g,"clear",[16384])
+    let seen = g.straight()
+    assert seen.len() == 4 && seen[0] == 255 && seen[1] == 128 && seen[3] == 0
+}
+
+test "a blit leaves alone what both framebuffers have and it doesn't copy" {
+    let g = Context.new(Attributes { two:true },4,4)
+    for i in 1u32..4 {
+        let _ = code(mut g,"createRenderbuffer",[])
+        let _ = with_id(mut g,"bindRenderbuffer",[36161],i,1)
+        assert code(mut g,"renderbufferStorage",[36161,if i == 3 { 35056 } else { 32856 },4,4]) == 0
+    }
+    for i in 1u32..3 {
+        let _ = code(mut g,"createFramebuffer",[])
+        let _ = with_id(mut g,"bindFramebuffer",[36160],i,1)
+        for point in [36064u32,36096] {
+            let a = Args { attachment:if point == 36064 { i } else { 3 } }
+            a.u = [36160,point,36161,0,0,0,0,0,0,0,0,0]
+            let _ = execute(mut g,"framebufferRenderbuffer",a)
+        }
+    }
+    let _ = with_id(mut g,"bindFramebuffer",[36008],1,1)
+    assert code(mut g,"blitFramebuffer",[0,0,4,4,0,0,4,4,16384,9728]) == 0
+    assert status(g,1) == 36053 && status(g,2) == 36053
+    assert code(mut g,"blitFramebuffer",[0,0,4,4,0,0,4,4,256,9728]) == 1282
+    // A colour that isn't there can't be read, but nobody asks for it here.
+    assert code(mut g,"readBuffer",[36065]) == 0
+    assert code(mut g,"blitFramebuffer",[0,0,4,4,0,0,4,4,16384,9728]) == 1282
+    assert code(mut g,"blitFramebuffer",[0,0,4,4,0,0,4,4,1024,9728]) == 0
+}
+
+test "the levels of a texture that can't change stay inside it" {
+    let g = Context.new(Attributes { two:true },4,4)
+    for _ in 0..2 { let _ = code(mut g,"createTexture",[]) }
+    let _ = with_id(mut g,"bindTexture",[3553],1,1)
+    assert code(mut g,"texParameteri",[3553,33084,1416354905]) == 0
+    assert code(mut g,"texStorage2D",[3553,5,33321,32,32]) == 0
+    assert g.tex.textures[1].base_level == 4 && g.tex.textures[1].chain == 1
+    assert code(mut g,"generateMipmap",[3553]) == 0
+    assert code(mut g,"texStorage2D",[34070,1,32856,4,4]) == 1280
+    let _ = with_id(mut g,"bindTexture",[3553],2,1)
+    let fill = Args { storage:true }
+    for level in 0u32..2 {
+        fill.u = [3553,level,32856,8>>level,8>>level,0,6408,5121,0,0,0,0]
+        let _ = execute(mut g,"texImage2D",fill)
+    }
+    let _ = code(mut g,"createFramebuffer",[])
+    let _ = with_id(mut g,"bindFramebuffer",[36160],1,1)
+    let a = Args { attachment:2 }
+    a.u = [36160,36064,3553,0,1,0,0,0,0,0,0,0]
+    let _ = execute(mut g,"framebufferTexture2D",a)
+    assert g.error == 0
+    assert status(g,1) == 36054
+    assert code(mut g,"texParameteri",[3553,33085,1]) == 0
+    assert status(g,1) == 36053
+}
+
+test "whole numbers aren't cleared as colours, and only pictures at hand are flipped into volumes" {
+    let g = Context.new(Attributes { two:true },4,4)
+    let _ = code(mut g,"createRenderbuffer",[])
+    let _ = code(mut g,"createFramebuffer",[])
+    let _ = with_id(mut g,"bindRenderbuffer",[36161],1,1)
+    let _ = with_id(mut g,"bindFramebuffer",[36160],1,1)
+    let a = Args { attachment:1 }
+    a.u = [36160,36064,36161,0,0,0,0,0,0,0,0,0]
+    let _ = execute(mut g,"framebufferRenderbuffer",a)
+    assert code(mut g,"renderbufferStorage",[36161,32856,4,4]) == 0
+    assert code(mut g,"clear",[16384]) == 0
+    assert code(mut g,"renderbufferStorage",[36161,36220,4,4]) == 0
+    assert code(mut g,"clear",[16384]) == 1282 && code(mut g,"clear",[256]) == 0
+    let _ = code(mut g,"createTexture",[])
+    let _ = with_id(mut g,"bindTexture",[32879],1,1)
+    let _ = code(mut g,"pixelStorei",[37440,1])
+    let fill = Args { bytes:Vec.filled(32,1) }
+    fill.u = [32879,0,32856,2,2,2,0,6408,5121,0,0,0]
+    for flips in [1u32,0] {
+        assert code(mut g,"pixelStorei",[37440,flips]) == 0
+        let _ = execute(mut g,"texImage3D",fill)
+        assert g.error == (if flips == 1 { 1282u32 } else { 0u32 })
+    }
+}
+
+test "a level that doesn't exist is fine without a texture, and types nobody knows are named first" {
+    let g = Context.new(Attributes { two:true },4,4)
+    let _ = code(mut g,"createFramebuffer",[])
+    let _ = with_id(mut g,"bindFramebuffer",[36160],1,1)
+    let _ = code(mut g,"createTexture",[])
+    let _ = with_id(mut g,"bindTexture",[3553],1,1)
+    let a = Args { attachment:1 }
+    a.u = [36160,36064,3553,0,1000,0,0,0,0,0,0,0]
+    let _ = execute(mut g,"framebufferTexture2D",a)
+    assert g.error == 1281
+    g.error = 0
+    a.attachment = 0
+    a.u[4] = 0xffffffff
+    let _ = execute(mut g,"framebufferTexture2D",a)
+    assert g.error == 0
+    assert !known_type(g,0x8032) && known_type(g,36269)
+}
