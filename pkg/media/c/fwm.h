@@ -107,7 +107,7 @@ typedef struct EncoderSetup { bool nine, live; uint8_t mode, layers; uint32_t w,
 typedef struct EncoderPicture {
     const uint8_t *data; // I420 without gaps, or RGBA
     bool planes, key;
-    uint8_t space, quantizer; // the colour space as VP9 numbers them, and 8 for the full range
+    uint8_t quantizer; // 0 to 63, more for none
     int64_t at, lasts;
 } EncoderPicture;
 typedef void (*EncoderOut)(void *to, const uint8_t *data, size_t len, bool key, int layer);

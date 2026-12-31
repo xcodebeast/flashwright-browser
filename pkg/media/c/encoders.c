@@ -9,7 +9,6 @@ struct Encoder {
     EncoderSetup set;
     int64_t base, last; // the time of the first picture, and of the latest since then
     int place; // in the pattern of the layers
-    int space; // what the stream says of its colours
 };
 
 // A picture only leans on those of its own layer or a lower one, so a receiver can leave out the higher ones.
@@ -24,7 +23,7 @@ static const struct { uint8_t layer; vpx_enc_frame_flags_t flags; } PATTERN[4][4
 Encoder *encoder_new(EncoderSetup set) {
     Encoder *e = calloc(1, sizeof *e);
     if (!e) abort();
-    e->set = set; e->last = -1; e->space = -1;
+    e->set = set; e->last = -1;
     vpx_codec_iface_t *codec = set.nine ? vpx_codec_vp9_cx() : vpx_codec_vp8_cx();
     vpx_codec_enc_cfg_t cfg;
     if (vpx_codec_enc_config_default(codec, &cfg, 0)) { free(e); return NULL; }
@@ -35,8 +34,8 @@ Encoder *encoder_new(EncoderSetup set) {
     cfg.g_threads = area <= 640 * 360 ? 1 : area <= 1280 * 720 ? 2 : 4;
     cfg.g_error_resilient = set.layers > 1 ? VPX_ERROR_RESILIENT_DEFAULT : 0;
     cfg.rc_target_bitrate = set.bits / 1000 ? set.bits / 1000 : 1;
-    cfg.rc_end_usage = set.mode == ENCODER_QUANTIZER ? VPX_Q : set.mode == ENCODER_VARIABLE ? VPX_VBR : VPX_CBR;
-    cfg.rc_min_quantizer = 2; cfg.rc_max_quantizer = 58;
+    cfg.rc_end_usage = set.mode == ENCODER_VARIABLE ? VPX_VBR : VPX_CBR;
+    cfg.rc_min_quantizer = set.mode == ENCODER_QUANTIZER ? 0 : 2; cfg.rc_max_quantizer = set.mode == ENCODER_QUANTIZER ? 63 : 58;
     if (set.layers > 1) cfg.kf_mode = VPX_KF_DISABLED; // the pattern begins anew with each, so only where the script wants one
     else cfg.kf_max_dist = 3000;
     if (vpx_codec_enc_init(&e->ctx, codec, &cfg, 0)) { free(e); return NULL; }
@@ -76,12 +75,7 @@ static void from_planes(vpx_image_t *to, int w, int h, const uint8_t *from) {
 }
 bool encoder_encode(Encoder *e, const EncoderPicture *p, EncoderOut out, void *to) {
     (p->planes ? from_planes : from_rgba)(&e->img, e->set.w, e->set.h, p->data);
-    if (e->set.nine && p->space != e->space) {
-        e->space = p->space;
-        vpx_codec_control(&e->ctx, VP9E_SET_COLOR_SPACE, p->space & 7);
-        vpx_codec_control(&e->ctx, VP9E_SET_COLOR_RANGE, p->space >> 3);
-    }
-    if (e->set.nine && e->set.mode == ENCODER_QUANTIZER) vpx_codec_control(&e->ctx, VP9E_SET_QUANTIZER_ONE_PASS, p->quantizer);
+    if (e->set.nine && e->set.mode == ENCODER_QUANTIZER && p->quantizer < 64) vpx_codec_control(&e->ctx, VP9E_SET_QUANTIZER_ONE_PASS, p->quantizer);
     int64_t lasts = p->lasts > 0 && p->lasts < 1000000 ? p->lasts : e->set.pace;
     if (e->last < 0) e->base = p->at;
     int64_t at = p->at - e->base;

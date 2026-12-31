@@ -205,7 +205,7 @@ static void encoded(void *to, const uint8_t *data, size_t n, bool key, int layer
 static void encode_picture(Coder *c, In in) {
     c->at = (int64_t)in_u64(&in); c->lasts = in_u64(&in);
     EncoderPicture p = {.at = c->at, .lasts = (int64_t)c->lasts - 1};
-    p.key = in_u8(&in); p.planes = in_u8(&in); p.space = in_u8(&in); p.quantizer = in_u8(&in);
+    p.key = in_u8(&in); p.planes = in_u8(&in); p.quantizer = in_u8(&in);
     p.data = in.p;
     size_t w = c->a, h = c->b, half = ((w + 1) / 2) * ((h + 1) / 2);
     if ((size_t)(in.end - in.p) < (p.planes ? w * h + 2 * half : w * h * 4) || !encoder_encode(c->encoder, &p, encoded, c)) failed(c, "EncodingError", "Encoding error.");
