@@ -1,0 +1,43 @@
+namespace web
+
+priv fn blob_lab(head: str) -> Page fails { std.sys.IoError } {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    let _ = p.set_content("$head<title>before</title><iframe name=f></iframe>", "https://a.test/page")
+    move p
+}
+priv const TO_BLOB: str = "var u=URL.createObjectURL(new Blob(['<title>after</title><script>var ran=1</script>'],{type:'text/html'}))"
+
+test "a window can go to an object, also when its address is revoked right after" {
+    for go in ["location.href=u", "location.href=u;URL.revokeObjectURL(u)", "var a=document.createElement('a');a.href=u;document.body.append(a);a.click()"] {
+        let p = blob_lab("")?
+        defer p.close()
+        p.wait(.Load, 2000)?
+        let _ = p.evaluate("setTimeout(()=>{$TO_BLOB;$go},0); 1")?
+        p.wait(.Delay(100), 2000)?
+        let seen = p.evaluate("[document.title, origin, location.protocol, window.ran].join()")?
+        assert seen == "\"after,https://a.test,blob:,1\""
+        // The page that made it has gone, and its objects with it.
+        assert p.evaluate("var x=new XMLHttpRequest;x.open('GET',location.href,false);try{x.send();'there'}catch(e){'gone'}")? == "\"gone\""
+    }
+}
+
+test "a document from an object keeps to the policy of the page that made it" {
+    for to in ["location.href=u", "frames.f.location.href=u;URL.revokeObjectURL(u)"] {
+        let p = blob_lab("<meta http-equiv=content-security-policy content=\"script-src 'none'\">")?
+        defer p.close()
+        p.wait(.Load, 2000)?
+        let _ = p.evaluate("$TO_BLOB;$to; 1")?
+        p.wait(.Delay(100), 2000)?
+        assert p.evaluate("var d=self.f?f.document:document; [d.title, String(d.defaultView.ran)].join()")? == "\"after,undefined\""
+    }
+}
+
+test "an object goes to another process whole" {
+    let h = Host.new(net.Handle.offline()?, PageOptions { scripts: true })
+    defer h.close()
+    h.accept_parcel("blob:https://a.test/1#x", "text/html", [60, 98, 62], [(false, "script-src 'none' https://b.test; object-src 'none'"), (true, "img-src *")], "no-referrer")
+    let .Some(p) = blob_parcel(h, "blob:https://a.test/1", true) else { assert false; return }
+    assert p.mime == "text/html" && p.data == [60u8, 98, 62] && p.referer() == "no-referrer"
+    assert p.policies() == [(false, "script-src 'none' https://b.test; object-src 'none'"), (true, "img-src *")]
+    assert blob_parcel(h, "blob:https://a.test/1", false).is_none()
+}
