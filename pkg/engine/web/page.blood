@@ -114,6 +114,18 @@ pub fn Page.pump_ready(mut p: Page, until: u64) -> u64 {
     p.host.tools.wake
 }
 
+/// Flashwright: what follows for the same request of a script, when it's there already, for up to 2 ms. A service worker
+/// answers at once, and its body shouldn't wait for the client's next command.
+priv fn rest_of_answer(mut p: Page, id: u64) {
+    let end = now() + 2_000_000
+    while !p.host.unsettled && !p.host.backlog.is_empty() && event_id(p.host.backlog[0]) == id && now() < end {
+        if !(p.host.loads.get_view(id) is .Some(l) && l.what is .Bound { .. }) { return }
+        let ev = p.host.backlog.remove(0) catch { NotFound {} => return }
+        p.host.on_event(move ev)
+        let _ = script_tasks(mut p)
+    }
+}
+
 priv fn pump_one(mut p: Page, until: u64) -> bool {
     // Workers with a thread and everything else take turns.
     p.served = !p.hands.is_empty_linear() && !p.served && serve_hands(mut p)
@@ -135,8 +147,10 @@ priv fn pump_one(mut p: Page, until: u64) -> bool {
     if !p.host.backlog.is_empty() {
         let ev = p.host.backlog.remove(0) catch { NotFound {} => return true }
         if p.host.o.replay_io { p.host.scheduler.network_burst = true }
+        let id = event_id(ev)
         p.host.on_event(move ev)
         let _ = script_tasks(mut p)
+        if !p.host.o.replay_io { rest_of_answer(mut p, id) }
         return true
     }
     p.host.scheduler.network_burst = false
