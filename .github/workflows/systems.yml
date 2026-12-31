@@ -42,149 +42,20 @@ jobs:
     uses: ./.github/workflows/systems-tests.yml
     with: { system: windows-x64, runner: windows-2025 }
 
-  # Temporary: main's build and this one.
-  # A name that no server answers, beside requests to the machine itself.
-  names:
-    needs: windows
-    runs-on: windows-2025
-    timeout-minutes: 30
-    env: { GH_TOKEN: "${{ github.token }}", PLAYWRIGHT_BROWSERS_PATH: "${{ github.workspace }}/browsers" }
-    defaults: { run: { shell: bash } }
-    steps: &prepare
-      - uses: actions/checkout@v7
-        with: { persist-credentials: false }
-      - uses: actions/checkout@v7
-        with: { persist-credentials: false, repository: xcodebeast/flashwright, path: flashwright }
-      - uses: actions/setup-node@v7
-        with: { node-version: 26 }
-      - uses: oven-sh/setup-bun@v2
-        with: { bun-version-file: flashwright/.bun-version }
-      - name: Programs and Flashwright
-        run: |
-          system=${{ runner.os == 'Windows' && 'windows-x64' || 'linux-x64' }}
-          # The build of main that this branch has merged.
-          until gh run download 52982304843 -R "$GITHUB_REPOSITORY" -n flashwright-browser-$system -D main; do sleep 60; done
-          if [[ $system == linux-x64 ]]; then
-            # branch.yml makes it for the same commit.
-            run=$(gh run list -R "$GITHUB_REPOSITORY" --workflow branch.yml --commit "$GITHUB_SHA" --json databaseId -q '.[0].databaseId')
-            until gh run download "$run" -R "$GITHUB_REPOSITORY" -n flashwright-browser-$system -D new; do sleep 60; done
-          else gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n flashwright-browser-$system -D new; fi
-          ls -l main new
-          # It adds the paths for Windows to the checkout, which has to come before the build.
-          node packaging/flashwright/ci/install.mjs flashwright browsers main/*.zip
-          cd flashwright && bun ci && bun run build
-      - name: Measure
-        run: |
-          case "$GITHUB_JOB" in
-            names)
-              # Name servers that never answer. The programs are there already, so nothing else needs names.
-              powershell -Command 'Get-DnsClientServerAddress | Where-Object ServerAddresses; Get-DnsClientServerAddress -AddressFamily IPv4 | Where-Object ServerAddresses | ForEach-Object { Set-DnsClientServerAddress -InterfaceIndex $_.InterfaceIndex -ServerAddresses 192.0.2.1 }; Clear-DnsClientCache; Get-DnsClientServerAddress | Where-Object ServerAddresses'
-              for build in main new; do
-                node packaging/flashwright/ci/install.mjs flashwright browsers $build/*.zip
-                echo "== $build"; node packaging/flashwright/ci/names.mjs flashwright || echo failed
-              done
-              powershell -Command 'Get-DnsClientServerAddress -AddressFamily IPv4 | Where-Object ServerAddresses | Set-DnsClientServerAddress -ResetServerAddresses' ;;
-            compare)
-              for build in main new; do unzip -q $build/*.zip -d $build-program; ls -l $build-program/*; done
-              set -- flashwright main-program/flashwright-browser/flashwright-browser new-program/flashwright-browser/flashwright-browser
-              node packaging/flashwright/ci/speed.mjs "$@" 25
-              node packaging/flashwright/ci/wide.mjs "$@" 11 ;;
-          esac
-
-  # Every test that failed in one of the runs, five times.
-  repeat:
-    needs: windows
-    strategy: { fail-fast: false, matrix: { runner: [ubuntu-24.04, windows-2025] } }
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 120
-    env: { GH_TOKEN: "${{ github.token }}", PLAYWRIGHT_BROWSERS_PATH: "${{ github.workspace }}/browsers" }
-    defaults: { run: { shell: bash } }
-    steps:
-      - uses: actions/checkout@v7
-        with: { persist-credentials: false }
-      - uses: actions/checkout@v7
-        with: { persist-credentials: false, repository: xcodebeast/flashwright, path: flashwright }
-      - uses: actions/setup-node@v7
-        with: { node-version: 26 }
-      - uses: oven-sh/setup-bun@v2
-        with: { bun-version-file: flashwright/.bun-version }
-      - run: |
-          if [[ $RUNNER_OS == Windows ]]; then gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n flashwright-browser-windows-x64 -D in
-          else
-            run=$(gh run list -R "$GITHUB_REPOSITORY" --workflow branch.yml --commit "$GITHUB_SHA" --json databaseId -q '.[0].databaseId')
-            until gh run download "$run" -R "$GITHUB_REPOSITORY" -n flashwright-browser-linux-x64 -D in; do sleep 60; done
-          fi
-          node packaging/flashwright/ci/install.mjs flashwright browsers in/*.zip
-          cd flashwright && bun ci && bun run build && bun run playwright install ${{ runner.os == 'Linux' && '--with-deps' || '' }} chromium ffmpeg
-      - working-directory: flashwright
-        env: { CI: '', FLASHWRIGHT_SESSION: '0', PWTEST_CHANNEL: flashwright-browser, PWTEST_KNOWN_FAILURES: run }
-        run: |
-          export PLAYWRIGHT_JSON_OUTPUT_FILE=$GITHUB_WORKSPACE/reports/repeat.json
-          node packages/playwright-test/cli.js test --config=tests/library/playwright.config.ts --project=chromium-library --project=chromium-page --reporter=json,dot --workers=2 --max-failures=0 --repeat-each=5 \
-            browsertype-connect.spec.ts:197 browsercontext-reuse.spec.ts chromium/chromium.spec.ts:650 chromium/chromium.spec.ts:784 connect-over-cdp.spec.ts:127 connect-over-cdp.spec.ts:170 oopif.spec.ts:243 \
-            library/debugger.spec.ts:67 flashwright-trace-video.spec.ts:26 inspector/pause.spec.ts trace-viewer.spec.ts:123 trace-viewer.spec.ts:2793 launcher.spec.ts:45 network-post-data.spec.ts:121 page-goto.spec.ts:815 \
-            page-network-response.spec.ts:331 page-request-fulfill.spec.ts:376 >tests.log 2>&1 || true
-          tail -c 3000 tests.log; test -s "$PLAYWRIGHT_JSON_OUTPUT_FILE"
-      - uses: actions/upload-artifact@v7
-        with: { name: "repeat-${{ matrix.runner }}", path: reports/, retention-days: 7 }
-
   compare:
+    needs: [mac-tests, linux-tests, windows-tests]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    env: { GH_TOKEN: "${{ github.token }}" }
-    steps: *prepare
-
-  # The build in an emulated processor without AVX2. Its file says so to the kernel in a byte nobody reads, because the browser
-  # starts itself again for its workers.
-  old-processor:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    env: { GH_TOKEN: "${{ github.token }}" }
-    strategy: { fail-fast: false, matrix: { cpu: [qemu64, Westmere] } }
     steps:
       - uses: actions/checkout@v7
-        with: { persist-credentials: false }
-      - uses: actions/checkout@v7
-        with: { persist-credentials: false, repository: xcodebeast/flashwright, path: flashwright }
-      - uses: actions/setup-node@v7
-        with: { node-version: 26 }
-      - uses: oven-sh/setup-bun@v2
-        with: { bun-version-file: flashwright/.bun-version }
-      - name: Program, emulator and Flashwright
-        run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user >/dev/null
-          (cd flashwright && bun ci && bun run build)
-          run=$(gh run list -R "$GITHUB_REPOSITORY" --workflow branch.yml --commit "$GITHUB_SHA" --json databaseId -q '.[0].databaseId')
-          until gh run download "$run" -R "$GITHUB_REPOSITORY" -n flashwright-browser-linux-x64 -D new; do sleep 60; done
-          unzip -q new/*.zip -d new
-          mkdir old && cp new/flashwright-browser/flashwright-browser old/
-          printf 'FW' | dd of=old/flashwright-browser bs=1 seek=10 conv=notrunc status=none
-          printf '#!/bin/sh\nexec /usr/bin/qemu-x86_64 -cpu ${{ matrix.cpu }} "$@"\n' | sudo tee /usr/local/bin/old-processor && sudo chmod +x /usr/local/bin/old-processor
-          printf '%s' ':old-processor:M:0:\x7fELF\x02\x01\x01\x00\x00\x00FW::/usr/local/bin/old-processor:' | sudo tee /proc/sys/fs/binfmt_misc/register
-          old/flashwright-browser version
-      - name: Smoke
-        run: node tests/smoke/smoke.mjs old/flashwright-browser --js
-      # The same pictures and results as on the runner's own processor, which has AVX2.
-      - name: Same results
-        run: node packaging/flashwright/ci/wide.mjs flashwright new/flashwright-browser/flashwright-browser old/flashwright-browser 1
-
-  # Windows on Arm runs programs for x64 in an emulator.
-  windows-arm:
-    needs: windows
-    runs-on: windows-11-arm
-    timeout-minutes: 40
-    defaults: { run: { shell: bash } }
-    steps:
-      - uses: actions/checkout@v7
-        with: { persist-credentials: false }
-      - uses: actions/setup-node@v7
-        with: { node-version: 26 }
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v8
-        with: { name: flashwright-browser-windows-x64, path: in }
+        with:
+          pattern: report-*
+          merge-multiple: true
+          path: reports
       - run: |
-          C:/Windows/System32/tar.exe -xf in/*.zip -C "$RUNNER_TEMP"
-          program=$RUNNER_TEMP/flashwright-browser/flashwright-browser.exe
-          node -p 'process.arch + " " + require("os").release() + " " + require("os").cpus()[0].model'
-          "$program" version
-          "$program" doctor
-          node tests/smoke/smoke.mjs "$program" --js
+          for system in macos-x64 windows-x64; do
+            node packaging/flashwright/ci/compare.mjs reports linux-x64 $system || true
+          done
