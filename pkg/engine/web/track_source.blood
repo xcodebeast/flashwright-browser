@@ -65,19 +65,23 @@ priv enum Later {
     /// The sound and pictures of an element have come or gone.
     Capture { element: u32, on: bool }
     Call { call: js.Root, step: CallStep }
-    /// A `MediaSource` has opened or, when `last`, let go of its element.
-    Source { source: js.Root, name: str, last: bool }
+    /// A `MediaSource` has opened or let go of its element.
+    Source { source: u32, name: str }
+    /// A `MediaSource` has news for its element: media_source.blood.
+    Element { source: u32, element: u32, news: SourceNews }
     /// A `SourceBuffer` does what it has been told.
-    Buffer { buffer: js.Root, turn: u32 }
+    Buffer { buffer: u32, turn: u32 }
     /// A coder of WebCodecs can't go on, unless it has been told something else since.
     CoderFails { coder: js.Root, life: u32, name: str, why: str }
     Dequeue { coder: js.Root }
 }
 
-priv fn do_later(mut h: Host, move what: Later) {
-    let doc = h.at
+priv fn do_later(mut h: Host, move what: Later) { let doc = h.at; do_later_in(mut h, doc, move what) }
+/// In a document that may be another one, such as a worker's.
+priv fn do_later_in(mut h: Host, doc: u32, move what: Later) {
     h.html_api.streams.later.push((doc, move what))
-    h.schedule(.Media, STREAM_CALL, 0, false)
+    let at = h.page_now()
+    h.scheduler.alarms.push(Alarm { doc, kind: .Media, handle: STREAM_CALL, at, interval: 0 })
 }
 priv fn fire_later(mut rt: js.Runtime, target: js.Value, event: Handle) {
     let a = rt.root(target)
@@ -124,17 +128,9 @@ priv fn stream_due(mut rt: js.Runtime, handle: u32) {
             call_step(mut rt, value_handle(rt, v), step)
             rt.unroot(call)
         }
-        .Source { source, name, last } => {
-            let v = rt.rooted(source)
-            let e = new_event(mut rt, CLS_EVENT, name, EventInit {})
-            let _ = dispatch_event(mut rt, unwrap(rt, v), e, true)
-            if last { rt.unroot(source) }
-        }
-        .Buffer { buffer, turn } => {
-            let v = rt.rooted(buffer)
-            buffer_work(mut rt, value_handle(rt, v), turn)
-            rt.unroot(buffer)
-        }
+        .Source { source, name } => source_turn(mut rt, source, name)
+        .Element { source, element, news } => element_hears(mut rt.host, element, source, move news)
+        .Buffer { buffer, turn } => buffer_work(mut rt, buffer, turn)
         .CoderFails { coder, life, name, why } => {
             let c = Handle { ix: unwrap(rt, rt.rooted(coder)).ix }
             if rt.host.slots.video_decoder.at[c.ix].life == life { coder_failed(mut rt, c, name, why) }
@@ -176,8 +172,8 @@ priv fn streams_drop(mut h: Host, doc: u32) {
     }
     h.html_api.streams.recorders.retain { r => r.0 != doc }
     h.html_api.streams.calls.retain { c => c.0 != doc }
-    h.html_api.streams.later.retain { l => l.0 != doc }
     h.html_api.streams.ticking.retain { d => d != doc }
+    sources_drop(mut h, doc)
 }
 
 // ---- Sources
