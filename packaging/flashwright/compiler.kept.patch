@@ -1,0 +1,190 @@
+diff --git i/compiler/check/call/dot.blood w/compiler/check/call/dot.blood
+index f6428d5..dfc9063 100644
+--- i/compiler/check/call/dot.blood
++++ w/compiler/check/call/dot.blood
+@@ -136,7 +136,7 @@ pub fn copy_place(d: blood.Def, s: State, n: u32) -> Option<CopyPlace> {
+             .Some(value) => { value.path.append_copy(path); .Some(value) }
+             .None => .None
+         }
+-        VShape.Get { buffer, at } if s.vals[n.to_u64()].origin.to_u64() < d.exprs.len() && d.exprs[s.vals[n.to_u64()].origin.to_u64()] is std.meta.ExprNode.Index => match closed_ty(s, n) {
++        VShape.Get { buffer, at } if s.vals[n.to_u64()].origin.to_u64() < d.exprs.len() && d.exprs[s.vals[n.to_u64()].origin.to_u64()] is std.meta.ExprNode.Index | std.meta.ExprNode.Field => match closed_ty(s, n) {
+             .Some(elem_ty) => match copy_place(d, s, buffer) {
+                 .Some(value) => {
+                     value.path.push(VStep.Index { at, ty: elem_ty })
+diff --git i/compiler/check/call/materialize.blood w/compiler/check/call/materialize.blood
+index 736ef2c..fcdbf94 100644
+--- i/compiler/check/call/materialize.blood
++++ w/compiler/check/call/materialize.blood
+@@ -692,10 +692,15 @@ pub fn call_arg_mut_expr(env: Env, mut s: State, r: Request, i: u64) -> u32 fail
+     call_mut_root(env, s, r, r.expr)?
+     let first = s.vals.len()
+     let sliced = r.expr.id < env.d.exprs.len() && env.d.exprs[r.expr.id] is std.meta.ExprNode.ByteSlice
+-    try { if sliced { byte_slice_mut(env, mut s, r)? } else { expr(env, mut s, r)? } } catch {
++    let n: u32 = try { if sliced { byte_slice_mut(env, mut s, r)? } else { expr(env, mut s, r)? } } catch {
+         blood.Rejected { diags } => fail blood.Rejected { diags: call_mut_sealed(env, s, call_arg_range(move diags, i), r.expr, first) }
+         blood.Unsupported { feature, site: blame, rule } => fail blood.Unsupported { feature, site: blame, rule }
+     }
++    // Flashwright: a path through a `Kept` was read as an element. Lend its place, as `fill_dot_place` does.
++    if sliced || !(s.vals[n.to_u64()].shape is VShape.Project | VShape.Get) { return n }
++    let Option.Some(value) = copy_place(env.d, s, n) else { return n }
++    let place = v_like(mut s, VShape.Place { local: value.local, path: value.path }, n, r.expr)
++    v_like(mut s, VShape.Use { place, access: blood.Binder.View, copy: false }, n, r.expr)
+ }
+ 
+ /// `first` is the value count before `arg` was checked.
+diff --git i/compiler/check/expr/aggregate.blood w/compiler/check/expr/aggregate.blood
+index c0127ea..86a6667 100644
+--- i/compiler/check/expr/aggregate.blood
++++ w/compiler/check/expr/aggregate.blood
+@@ -204,6 +204,12 @@ pub fn agg_field_of(env: Env, mut s: State, r: Request, base: std.meta.Expr, nam
+     let read = expr(env, mut s, child(r, base, Option.None))?
+     let b = refine_operand(env, mut s, read, base)?
+     let bt = known_ty(mut s, b, site(base))?
++    // Flashwright: a field of what a `Kept` holds is reached through it by its name, as element 0 of its buffer.
++    if name != "kept_value" && std_kept(env, s, bt, at)? is Option.Some(elem) {
++        let zero = v_lit(mut s, 0, index_ty(mut s, at)?, r.expr)?
++        b = vec_get(env, mut s, b, zero, r.expr)?
++        bt = elem
++    }
+     match s.b.g.types.nodes[blood.Ordinal.index(bt)] {
+         blood.TyNode.Str => {
+             if name != "len" { fail agg_name_error(at, blood.Code.UnknownField, name) }
+diff --git i/compiler/check/expr/assign.blood w/compiler/check/expr/assign.blood
+index 260c7f3..7acb4f3 100644
+--- i/compiler/check/expr/assign.blood
++++ w/compiler/check/expr/assign.blood
+@@ -72,6 +72,14 @@ pub fn assign_field(env: Env, mut s: State, r: Request, base: std.meta.Expr, nam
+     let at = site(r.expr)
+     let b = assign_address(env, mut s, child(r, base, Option.None))?
+     let bt = known_ty(mut s, b, site(base))?
++    // Flashwright: writes go through a `Kept` as reads do (`agg_field_of`).
++    if name != "kept_value" && std_kept(env, s, bt, at)? is Option.Some(elem) {
++        let buf_ty = ty(mut s, blood.TyNode.Buf { elem }, at)?
++        let buffer = assign_project(mut s, b, VStep.Field { index: 0, ty: buf_ty }, buf_ty, r.expr)?
++        let zero = v_lit(mut s, 0, index_ty(mut s, at)?, r.expr)?
++        b = assign_project(mut s, buffer, VStep.Index { at: zero, ty: elem }, elem, r.expr)?
++        bt = elem
++    }
+     match s.b.g.types.nodes[blood.Ordinal.index(bt)] {
+         blood.TyNode.Named { slot, .. } => {
+             let sub = nominal_subst(env, s, bt, at)?
+@@ -127,6 +135,8 @@ pub fn assign_unsealed(env: Env, s: State, n: u32, e: std.meta.Expr) fails { blo
+         for step in value.path {
+             match step {
+                 VStep.Field { index, ty: next } | VStep.UnionField { index, ty: next } => {
++                    // Flashwright: nobody can name the one field of a `Kept`, so a path through it is one to what it holds.
++                    if std_kept(env, s, cur, at)? is Option.Some { cur = next; continue }
+                     if blood.Ordinal.index(cur) < s.b.g.types.nodes.len() && s.b.g.types.nodes[blood.Ordinal.index(cur)] is blood.TyNode.Named { slot, .. } {
+                         assign_check_priv(env, nominal_sig_view(env, slot, at)?, slot, index, at)?
+                     }
+diff --git i/compiler/check/expr/coerce.blood w/compiler/check/expr/coerce.blood
+index 26d5089..aa1d1cc 100644
+--- i/compiler/check/expr/coerce.blood
++++ w/compiler/check/expr/coerce.blood
+@@ -73,7 +73,7 @@ priv fn coerce_vec_mut_target(env: Env, s: State, value: u32) -> MutVecTarget {
+             }
+             VShape.Get { buffer, at } => {
+                 let oid = s.vals[cur.to_u64()].origin.to_u64()
+-                if oid >= env.d.exprs.len() || !(env.d.exprs[oid] is std.meta.ExprNode.Index) { return MutVecTarget.Invalid }
++                if oid >= env.d.exprs.len() || !(env.d.exprs[oid] is std.meta.ExprNode.Index | std.meta.ExprNode.Field) { return MutVecTarget.Invalid }
+                 rev.push(VStep.Index { at, ty: v_ty(s, cur) })
+                 cur = buffer
+             }
+diff --git i/compiler/check/types/generic.blood w/compiler/check/types/generic.blood
+index 2623ea8..f6badf8 100644
+--- i/compiler/check/types/generic.blood
++++ w/compiler/check/types/generic.blood
+@@ -692,7 +692,8 @@ priv fn vec_layout(sig: blood.Sig, fields: Vec<blood.SigField>, at: blood.Site)
+ 
+ priv fn std_vec_sig(sig: blood.Sig, nominal: blood.TyId, args: Vec<blood.TyId>, at: blood.Site) -> Option<blood.TyId> fails { blood.Unsupported } {
+     match sig.node {
+-        blood.SigNode.Struct { origin, fields, ownership } if origin.a == blood.STD_VEC_ORIGIN.a && origin.b == blood.STD_VEC_ORIGIN.b => {
++        // Flashwright: a `Kept` is indexed like a vector of one.
++        blood.SigNode.Struct { origin, fields, ownership } if origin == blood.STD_VEC_ORIGIN || origin == blood.STD_KEPT_ORIGIN => {
+             if ownership.is_linear() || args.len() != 1 { fail missing(at, blood.Construct.Malformed) }
+             vec_layout(sig, fields, at)?
+             Option.Some(below(nominal, args[0], at)?)
+@@ -755,6 +756,15 @@ pub fn vec_get(env: Env, mut s: State, base: u32, i: u32, origin: std.meta.Expr)
+     vec_get_items(mut s, items, i, origin)?
+ }
+ 
++/// Flashwright: the type of what a `std.Kept` holds, when `nominal` is one. Its fields are reached through it by their names.
++pub fn std_kept(env: Env, s: State, nominal: blood.TyId, at: blood.Site) -> Option<blood.TyId> fails { blood.Unsupported } {
++    if blood.Ordinal.index(nominal) >= s.b.g.types.nodes.len() { fail missing(at, blood.Construct.Malformed) }
++    match s.b.g.types.nodes[blood.Ordinal.index(nominal)] {
++        blood.TyNode.Named { slot, .. } => if nominal_sig_view(env, slot, at)?.node is blood.SigNode.Struct { origin, .. } && origin == blood.STD_KEPT_ORIGIN { std_vec(env, s, nominal, at)? } else { Option.None }
++        _ => Option.None
++    }
++}
++
+ /// `std.arena.Arena<Id, T>` as its id type and element type, when `nominal` is one.
+ @derive(Copy)
+ pub struct ArenaTy { id: blood.TyId, elem: blood.TyId }
+diff --git i/compiler/check/vals.blood w/compiler/check/vals.blood
+index 8e8b4ed..b394033 100644
+--- i/compiler/check/vals.blood
++++ w/compiler/check/vals.blood
+@@ -197,6 +197,14 @@ pub fn v_lent_get(s: State, n: u32) -> Option<VGet> {
+     }
+ }
+ 
++/// Flashwright: whether `n` is what a `Kept` holds, on the way to a field of it. It is always there, at 0, so it can be lent like
++/// a field while an argument after it changes something else. Holding it instead would copy all of it.
++pub fn v_through_kept(env: Env, s: State, n: u32) -> bool {
++    let VShape.Get { at } = s.vals[n.to_u64()].shape else { return false }
++    let e = s.vals[n.to_u64()].origin.to_u64()
++    s.vals[at.to_u64()].info is VInfo.Lit && e < env.d.exprs.len() && env.d.exprs[e] is std.meta.ExprNode.Field
++}
++
+ /// Whether `k` addresses a local-rooted place or a borrowed buffer element without staging a temp.
+ pub fn v_addressable(s: State, k: u32) -> bool {
+     loop (cur: u32 = k, steps: u64 = 0) {
+@@ -431,7 +439,7 @@ pub fn v_place_of(env: Env, mut s: State, p: u32, forming: VForming) -> Option<b
+ /// Where a projection starts: the place its base names, the element a read reads in place, or the
+ /// temp holding a computed base.
+ pub fn v_base(env: Env, mut s: State, base: u32, forming: VForming) -> Option<blood.cfg.PlaceId> fails { blood.Unsupported } {
+-    let lent: Option<VGet> = if forming is VForming.Read { v_lent_get(s, base) } else { Option.None }
++    let lent: Option<VGet> = if forming is VForming.Read || v_through_kept(env, s, base) { v_lent_get(s, base) } else { Option.None }
+     if lent is Option.Some(get) { return v_element(env, mut s, base, get)? }
+     let as_place = match s.vals[base.to_u64()].shape { VShape.Place => true, VShape.Project => !v_is_lend(env, s, base), _ => false }
+     if as_place { return v_place_of(env, mut s, base, forming)? }
+diff --git i/compiler/ir/origins_tests.blood w/compiler/ir/origins_tests.blood
+index a76e088..b4d263c 100644
+--- i/compiler/ir/origins_tests.blood
++++ w/compiler/ir/origins_tests.blood
+@@ -25,6 +25,7 @@ test "std origins are the pinned std.Vec, std.Box, std.Eq and std.Iter words" {
+     assert STD_VEC_ORIGIN.a == 0x1385ec30c1fe20da && STD_VEC_ORIGIN.b == 0xd78912f75dd9e141
+     assert STD_BOX_ORIGIN.a == 0x51d3c8f6141f8595 && STD_BOX_ORIGIN.b == 0xee8fa91441729b37
+     assert STD_BOX_ORIGIN == derived_origin("std", "Box")
++    assert STD_KEPT_ORIGIN == derived_origin("std", "Kept")
+     assert STD_EQ_ORIGIN.a == 0x09f075ba311aecf6 && STD_EQ_ORIGIN.b == 0x1c0f369f20628075
+     assert STD_ITER_ORIGIN.a == 0x9ef8962763485d8d && STD_ITER_ORIGIN.b == 0x58fc904de59a13ca
+     assert STD_COPY_ORIGIN.a == 0x7f20a72d47fce18d && STD_COPY_ORIGIN.b == 0xc7dbd54c0a1627c0
+diff --git i/compiler/ir/sig.blood w/compiler/ir/sig.blood
+index 2b1febe..1343aae 100644
+--- i/compiler/ir/sig.blood
++++ w/compiler/ir/sig.blood
+@@ -16,6 +16,9 @@ pub const STD_VEC_ORIGIN: NominalOrigin = NominalOrigin { a: 0x1385ec30c1fe20da,
+ /// layout, ABI, type glue, and primitive lowering give `Box<T>` its 8-byte tagged-pointer layout.
+ pub const STD_BOX_ORIGIN: NominalOrigin = NominalOrigin { a: 0x51d3c8f6141f8595, b: 0xee8fa91441729b37 }
+ 
++/// Flashwright: std.Kept's nominal origin: a value in memory of its own, whose fields check reaches through it by their names.
++pub const STD_KEPT_ORIGIN: NominalOrigin = NominalOrigin { a: 0x878054faf5bc604e, b: 0x1be56cc09f3a5040 }
++
+ /// std.Eq's nominal origin: what `==` and `!=` on non-scalar types dispatch to (check's
+ /// eq_call and its candidate env key on it). Golden and pack give std.Eq different definition
+ /// hashes but this same origin (bytes f6ec1a31ba75f009758062209f360f1c, little-endian words).
+diff --git i/compiler/own/types/memo.blood w/compiler/own/types/memo.blood
+index 6f0ee82..d740d6e 100644
+--- i/compiler/own/types/memo.blood
++++ w/compiler/own/types/memo.blood
+@@ -430,7 +430,8 @@ priv enum OpenKindKey {
+ /// wrappers (so branch pops must evict
+ /// `OpenKindCache`), failing closed with `Feature.Budget` rather than hanging or masking an
+ /// unresolved walk behind another refusal.
+-priv const MAX_KIND_WALK_STEPS: u64 = 65536u64
++/// Flashwright: raised for the state of a page. A type that takes more is refused, and walked again for every path to it.
++priv const MAX_KIND_WALK_STEPS: u64 = 1048576u64
+ 
+ /// Queries that reuse the call-local `OpenKindCache` and `MAX_KIND_WALK_STEPS` budget.
+ /// `TypeQ.Kind`, `TypeQ.Reference`, and `TypeQ.HasClosure` are pure monotone max walks

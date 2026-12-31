@@ -12,7 +12,7 @@ The website's brand pictures aren't covered by the MIT licence, which is why the
 
 ## Release
 
-Releases are numbered 1, 2, 3 and so on. Pushing the tag `r<number>` builds and tests all three systems and creates the GitHub release:
+Releases are numbered 1, 2, 3 and so on. Pushing the tag `r<number>` builds and tests all five systems and creates the GitHub release:
 
 ```sh
 git tag r2 && git push origin r2
@@ -22,7 +22,7 @@ Then set the revision of `flashwright-browser` in Flashwright's `packages/playwr
 
 ## Compiler
 
-`compiler.sh` builds the pinned release of Blood with `compiler.patch` and installs it. Its library has the files of `std/` in addition: memory that threads share (`std.sync`), and a value in memory of its own that is used as if it were in place (`std.Kept`). The released compiler refuses the browser's code since the state of a page reaches more than 4,096 types ([anomalyco/blood#12246](https://github.com/anomalyco/blood/issues/12246)). `compiler.memory.patch` and `compiler.time.patch` halve the memory it needs for the browser and the time it takes to check it; the program that comes out is the same. Run it before `./install.sh build`. CI keeps the result in its cache.
+`compiler.sh` builds the pinned release of Blood with `compiler.patch` and installs it. The released compiler refuses the browser's code since the state of a page reaches more than 4,096 types ([anomalyco/blood#12246](https://github.com/anomalyco/blood/issues/12246)). It also has two later fixes that programs for Intel Macs need, and a function for sockets on Windows. Its library has the files of `std/` in addition: memory that threads share (`std.sync`), and a value in memory of its own that is used as if it were in place (`std.Kept`), which `compiler.kept.patch` makes possible. `compiler.memory.patch` and `compiler.time.patch` halve the memory it needs for the browser and the time it takes to check it; the program that comes out is the same. Run it before `./install.sh build`. CI keeps the result in its cache.
 
 ## Tests on GitHub
 

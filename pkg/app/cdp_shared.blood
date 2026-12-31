@@ -1,53 +1,103 @@
 /// The front process's side of what the pages of a context share (`shared_state.blood` of the engine). It
-/// keeps the latest text of every key, in the order they came, for the pages still to open.
+/// keeps the latest text of every key for the pages still to open, unless the context is kept in a folder:
+/// then that has it, and pages read it there (kept_context.blood).
 namespace app
 
 /// More than a page's own caches and files may hold.
 priv const SHARED_BYTES: u64 = 402_653_184
 
+/// Changes go together up to this size. A larger one goes alone.
+priv const SHARED_FRAME: u64 = 1_048_576
+
 priv struct SharedStore {
+    /// In the order they came first.
     items: Map<str, str> = Map.new()
+    /// Those of databases.
+    rows: Map<str, str> = Map.new()
     bytes: u64 = 0
 }
 
-priv fn share_frame(key: str, body: str) -> str { "{\"op\":\"share\",\"key\":${q(key)},\"body\":${q(body)}}" }
+/// `number` is a string: JSON's numbers can't hold it.
+priv fn share_frame(number: u64, changes: Vec<(str, str)>) -> str {
+    let list: Vec<str> = []
+    for c in changes { list.push("[${q(c.0)},${q(c.1)}]") }
+    "{\"op\":\"share\",\"number\":\"$number\",\"list\":[${std.text.join(list, ",")}]}"
+}
+
+priv fn shared_changes(v: std.json.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let list = j_at(v, "list")
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(c) && c.at_view(0) is .Some(key) && c.at_view(1) is .Some(body) { out.push((base.own(key.as_str() ?? ""), base.own(body.as_str() ?? ""))) }
+    }
+    out
+}
 
 /// Before an answer: the client may close this page, or open the next, as soon as it has it.
 priv fn publish_shared(mut c: Cdp, mut p: web.Page) {
+    for r in std.mem.take(mut p.host.shared.read) {
+        c.tell_front("{\"op\":\"site\",\"origin\":${q(r.origin)},\"size\":${r.size},\"good\":${r.good},\"live\":${r.live}}")
+    }
     if p.host.shared.out.is_empty() { return }
-    for change in std.mem.take(mut p.host.shared.out) { c.tell_front(share_frame(change.0, change.1)) }
+    let together: Vec<(str, str)> = []
+    let size: u64 = 0
+    let origin = ""
+    for batch in std.mem.take(mut p.host.shared.out) {
+        if batch.is_empty() { continue }
+        let of = web.shared_origin(batch[0].0)
+        if !together.is_empty() && (of != origin || size > SHARED_FRAME) {
+            c.tell_front(share_frame(0, together))
+            together = []
+            size = 0
+        }
+        origin = move of
+        for change in batch { size += change.0.len() + change.1.len(); together.push(change.clone()) }
+    }
+    if !together.is_empty() { c.tell_front(share_frame(0, together)) }
 }
 
-priv fn SharedStore.put(mut s: SharedStore, key: str, body: str) -> bool {
-    if s.items.shift_remove(key) is .Some(old) { s.bytes -= key.len() + old.len() }
-    if body.is_empty() {
-        let below = "$key\n"
-        for name in s.items.keys() {
-            if !name.starts_with(below) { continue }
-            if s.items.shift_remove(name) is .Some(old) { s.bytes -= name.len() + old.len() }
-        }
-        return true
-    }
-    let size = key.len() + body.len()
+priv fn shared_put(mut s: SharedStore, changes: Vec<(str, str)>) -> bool {
+    let size: u64 = 0
+    for c in changes { if !c.1.is_empty() { size += c.0.len() + c.1.len() } }
     if s.bytes + size > SHARED_BYTES { return false }
-    s.bytes += size
-    s.items.insert(base.own(key), base.own(body))
+    for c in changes {
+        if c.1.is_empty() { s.bytes -= web.forget_key(mut s.items, mut s.rows, c.0, { text => text.len() }); continue }
+        let row = c.0.starts_with("db\n")
+        let old = if row { s.rows.lookup(c.0) } else { s.items.lookup(c.0) }
+        if old is .Some(text) { s.bytes -= c.0.len() + text.len() }
+        s.bytes += c.0.len() + c.1.len()
+        if row { s.rows.insert(c.0.clone(), c.1.clone()) } else { s.items.insert(c.0.clone(), c.1.clone()) }
+    }
     true
 }
 
-priv fn share_state(mut f: Front, ctx: u64, from: u64, v: std.json.Value) needs { std.sys.Poll, Sys } {
-    let key = j_str(v, "key")
-    let body = j_str(v, "body")
-    if !f.contexts[ctx].shared.put(key, body) { return }
-    let msg = share_frame(key, body)
+priv fn share_state(mut f: Front, ctx: u64, from: u64, v: std.json.Value) needs { std.sys.Host, std.os.Libc, Sys } {
+    let changes = shared_changes(v)
+    if changes.is_empty() { return }
+    let number: u64 = 0
+    if f.contexts[ctx].keep.dir != "" { number = kept_write(mut f.contexts[ctx].keep, "Sites/${web.site_file(web.shared_origin(changes[0].0))}", changes) }
+    else if !shared_put(mut f.contexts[ctx].shared, changes) { return }
+    let msg = share_frame(number, changes)
     for i in 0..f.targets.len() {
         if i != from && f.targets[i].live && f.targets[i].ctx == f.contexts[ctx].id && host_of(f, i) != host_of(f, from) { control(mut f, i, msg) }
     }
 }
 
 priv fn send_shared(mut f: Front, ctx: u64, t: u64) needs { std.sys.Poll, Sys } {
-    if f.contexts[ctx].shared.items.is_empty() { return }
-    let all: Vec<str> = []
-    f.contexts[ctx].shared.items.for_each { key, body => all.push(share_frame(key, body)) }
-    for msg in all { control(mut f, t, msg) }
+    if f.contexts[ctx].shared.bytes == 0 { return }
+    let frames: Vec<str> = []
+    let together: Vec<(str, str)> = []
+    let size: u64 = 0
+    f.contexts[ctx].shared.items.for_each { key, body =>
+        if size > SHARED_FRAME { frames.push(share_frame(0, together)); together = []; size = 0 }
+        size += key.len() + body.len()
+        together.push((key.clone(), body.clone()))
+    }
+    f.contexts[ctx].shared.rows.for_each { key, body =>
+        if size > SHARED_FRAME { frames.push(share_frame(0, together)); together = []; size = 0 }
+        size += key.len() + body.len()
+        together.push((key.clone(), body.clone()))
+    }
+    if !together.is_empty() { frames.push(share_frame(0, together)) }
+    for msg in frames { control(mut f, t, msg) }
 }

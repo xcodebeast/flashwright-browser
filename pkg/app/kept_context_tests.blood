@@ -1,0 +1,59 @@
+namespace app
+
+priv fn kept_folder(name: str) -> str needs { std.sys.Host } {
+    let dir = "/tmp/fwb-kept-$name-${std.perf.now_ns()}"
+    let _ = try std.sys.Fs.remove_tree(dir)
+    dir
+}
+
+test "a kept context has its cookies with an end again, in another browser too" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = kept_folder("cookies")
+        let a = Context { id: "a", storage: Map.new() }
+        let b = Context { id: "b", storage: Map.new() }
+        assert keep_context(mut a, dir) && keep_context(mut b, dir)
+        a.cookies = cookies_json([net.Cookie { name: "one", value: "1", domain: "a.test", expires: .Some(9_999_999_999) }, net.Cookie { name: "run", value: "1", domain: "a.test" }])
+        save_cookies(mut a)
+        b.cookies = cookies_json([net.Cookie { name: "two", value: "2", domain: "a.test", host_only: true, expires: .Some(9_999_999_999) }, net.Cookie { name: "past", value: "2", domain: "a.test", expires: .Some(1) }])
+        save_cookies(mut b)
+        a.cookies = "[]"
+        save_cookies(mut a)
+        let c = Context { id: "c", storage: Map.new() }
+        assert keep_context(mut c, dir)
+        let jar = cookies_of(std.json.Value.parse(c.cookies)?)
+        assert jar.len() == 1 && jar[0].name == "two" && jar[0].host_only
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "what a killed browser left half written goes, and a file with little that counts is written anew" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = kept_folder("tail")
+        let a = Context { id: "a", storage: Map.new() }
+        assert keep_context(mut a, dir)
+        let name = "Sites/${web.site_file("https://a.test")}.local"
+        let first = kept_write(mut a.keep, name, [(web.local_key(.Some("k")), web.local_text("one")), (web.local_key(.Some("empty")), web.local_text(""))])
+        assert kept_write(mut a.keep, name, [(web.local_key(.Some("k")), web.local_text("two"))]) > first
+        let path = "$dir/Flashwright/$name"
+        let size = std.sys.Fs.stat(path)?.len
+        cut_file(path, size - 1)?
+        let b = Context { id: "b", storage: Map.new() }
+        assert keep_context(mut b, dir)
+        let items = kept_local_storage(mut b.keep, "https://a.test")
+        assert items.len() == 2 && items.lookup("k") == .Some("one") && items.lookup("empty") == .Some("")
+        assert std.sys.Fs.stat(path)?.len < size - 1
+        // One that is killed while another goes on with the same file.
+        let _ = kept_write(mut a.keep, name, [(web.local_key(.Some("k")), web.local_text("three"))])
+        cut_file(path, std.sys.Fs.stat(path)?.len - 1)?
+        let _ = kept_write(mut b.keep, name, [(web.local_key(.Some("after")), web.local_text("half"))])
+        let both = kept_local_storage(mut b.keep, "https://a.test")
+        assert both.lookup("k") == .Some("one") && both.lookup("after") == .Some("half")
+        let _ = kept_write(mut a.keep, name, [(web.local_key(.Some("a")), web.local_text("whole"))])
+        assert kept_local_storage(mut b.keep, "https://a.test").len() == 4
+        let large = "x".repeat(1_000_000)
+        for _i in 0..8 { let _ = kept_write(mut b.keep, name, [(web.local_key(.Some("k")), web.local_text(large))]) }
+        assert std.sys.Fs.stat(path)?.len < 7_000_000
+        assert (kept_local_storage(mut b.keep, "https://a.test").lookup("k") ?? "").len() == 1_000_000
+        std.sys.Fs.remove_tree(dir)?
+    }
+}

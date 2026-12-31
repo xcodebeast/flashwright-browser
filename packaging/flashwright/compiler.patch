@@ -1,181 +1,275 @@
-diff --git i/compiler/check/call/dot.blood w/compiler/check/call/dot.blood
-index f6428d5..dfc9063 100644
---- i/compiler/check/call/dot.blood
-+++ w/compiler/check/call/dot.blood
-@@ -136,7 +136,7 @@ pub fn copy_place(d: blood.Def, s: State, n: u32) -> Option<CopyPlace> {
-             .Some(value) => { value.path.append_copy(path); .Some(value) }
-             .None => .None
-         }
--        VShape.Get { buffer, at } if s.vals[n.to_u64()].origin.to_u64() < d.exprs.len() && d.exprs[s.vals[n.to_u64()].origin.to_u64()] is std.meta.ExprNode.Index => match closed_ty(s, n) {
-+        VShape.Get { buffer, at } if s.vals[n.to_u64()].origin.to_u64() < d.exprs.len() && d.exprs[s.vals[n.to_u64()].origin.to_u64()] is std.meta.ExprNode.Index | std.meta.ExprNode.Field => match closed_ty(s, n) {
-             .Some(elem_ty) => match copy_place(d, s, buffer) {
-                 .Some(value) => {
-                     value.path.push(VStep.Index { at, ty: elem_ty })
-diff --git i/compiler/check/call/materialize.blood w/compiler/check/call/materialize.blood
-index 736ef2c..fcdbf94 100644
---- i/compiler/check/call/materialize.blood
-+++ w/compiler/check/call/materialize.blood
-@@ -692,10 +692,15 @@ pub fn call_arg_mut_expr(env: Env, mut s: State, r: Request, i: u64) -> u32 fail
-     call_mut_root(env, s, r, r.expr)?
-     let first = s.vals.len()
-     let sliced = r.expr.id < env.d.exprs.len() && env.d.exprs[r.expr.id] is std.meta.ExprNode.ByteSlice
--    try { if sliced { byte_slice_mut(env, mut s, r)? } else { expr(env, mut s, r)? } } catch {
-+    let n: u32 = try { if sliced { byte_slice_mut(env, mut s, r)? } else { expr(env, mut s, r)? } } catch {
-         blood.Rejected { diags } => fail blood.Rejected { diags: call_mut_sealed(env, s, call_arg_range(move diags, i), r.expr, first) }
-         blood.Unsupported { feature, site: blame, rule } => fail blood.Unsupported { feature, site: blame, rule }
+diff --git a/compiler/codegen/sites.blood b/compiler/codegen/sites.blood
+index 3880227..645a9f3 100644
+--- a/compiler/codegen/sites.blood
++++ b/compiler/codegen/sites.blood
+@@ -1,11 +1,13 @@
+ /// Trap-site records: the layout and identity of the `@.site_` / `@.lsite_` constants a body's
+ /// cold paths hand the runtime, shared by every backend.
+ ///
+-/// A site is one zero-relocation record: an `i32` distance from the record to its owner's blame
+-/// string (the assembler folds it to one PC-relative relocation), then the expression id, or
+-/// [[SITE_LOCATED_EXPR]] with a third `i32` distance to a deduplicated `"file:line"` string. No
+-/// word is a pointer, so a site costs no dynamic relocation and a reader recovers the name in two
+-/// instructions.
++/// A site is normally a zero-relocation record: an `i32` distance from the record to its owner's
++/// blame string (the assembler folds it to one PC-relative relocation), then the expression id, or
++/// [[SITE_LOCATED_EXPR]] with a third `i32` distance to a deduplicated `"file:line"` string. On
++/// x86-64 Mach-O, where the assembler rejects `A - B` relocations against an undefined cross-unit
++/// `A`, the first word is [[SITE_FN_OFF_ABS]] (`0`) and the owner's `ptr` follows at
++/// [[SITE_ABS_FN_PTR_OFF_UNLOCATED]] or [[SITE_ABS_FN_PTR_OFF_LOCATED]], aligned to
++/// [[SITE_ABS_RECORD_ALIGN]].
+ namespace compiler;
+ 
+ /// The expression word of a trap with no expression id.
+@@ -24,6 +26,22 @@ pub const SITE_RECORD_BYTES_LOCATED: u64 = 12
+ /// A site record is four-byte aligned: every word is an `i32` PC-relative distance.
+ pub const SITE_RECORD_ALIGN: u64 = 4
+ 
++/// Sentinel `fn_off` word meaning the owner's blame-string pointer follows the `i32` header instead
++/// of sitting at `site + fn_off`. A real relative offset is never zero because offset 0 holds
++/// `fn_off` itself.
++priv const SITE_FN_OFF_ABS: i32 = 0
++
++/// Byte offset of the trailing owner `ptr` in an unlocated [[SITE_FN_OFF_ABS]] record
++/// (`{ i32, i32, ptr }`, 16 bytes).
++priv const SITE_ABS_FN_PTR_OFF_UNLOCATED: u64 = 8
++
++/// Byte offset of the trailing owner `ptr` in a located [[SITE_FN_OFF_ABS]] record
++/// (`{ i32, i32, i32, i32, ptr }`, 24 bytes, 4-byte zero pad at offset 12).
++priv const SITE_ABS_FN_PTR_OFF_LOCATED: u64 = 16
++
++/// Alignment of a [[SITE_FN_OFF_ABS]] site record (64-bit trailing `ptr`).
++priv const SITE_ABS_RECORD_ALIGN: u64 = 8
++
+ /// The expression word a site writes: the expression id, or [[SITE_EXPR_NONE]]. Only a value that
+ /// fits the positive `i32` range passes, so no id can wrap onto the negative word
+ /// [[SITE_LOCATED_EXPR]] reads as a located record's third word (or collide with
+diff --git a/compiler/llvm/runtime/libc.blood b/compiler/llvm/runtime/libc.blood
+index 5baebad..6bee4cb 100644
+--- a/compiler/llvm/runtime/libc.blood
++++ b/compiler/llvm/runtime/libc.blood
+@@ -34,14 +34,25 @@ pub fn target_errno_fn(t: LlvmTarget) -> str {
+     target_profile(t).errno_fn_name()
+ }
+ 
+-/// Rewrites a libc symbol name to its target equivalent when two OSes share `os_tag == 0`
+-/// (Android shares `os_tag` with Linux while Bionic exports `__errno` instead of glibc's
+-/// `__errno_location`). Returns `None` when no rewrite applies (zero allocation on the hot
+-/// path). // kaizen:allow-compat
++/// Rewrites a libc symbol name to its target equivalent when two targets share an `os_tag`:
++/// Android shares `os_tag == 0` with Linux while Bionic exports `__errno` instead of glibc's
++/// `__errno_location`, and x86_64 macOS shares `os_tag == 1` with arm64 macOS while libSystem
++/// requires the `$INODE64` suffix on `stat`, `lstat`, `fstat`, and `fstatat` for the 144-byte
++/// 64-bit-inode `struct stat` (arm64 macOS exports only the unsuffixed names). Returns `None`
++/// when no rewrite applies (zero allocation on the hot path). // kaizen:allow-compat
+ pub fn target_c_symbol_alias(t: LlvmTarget, symbol: str) -> Option<str> {
+     if t is LlvmTarget.Aarch64Android && symbol == "__errno_location" {
+         return Option.Some("__errno")
      }
-+    // Flashwright: a path through a `Kept` was read as an element. Lend its place, as `fill_dot_place` does.
-+    if sliced || !(s.vals[n.to_u64()].shape is VShape.Project | VShape.Get) { return n }
-+    let Option.Some(value) = copy_place(env.d, s, n) else { return n }
-+    let place = v_like(mut s, VShape.Place { local: value.local, path: value.path }, n, r.expr)
-+    v_like(mut s, VShape.Use { place, access: blood.Binder.View, copy: false }, n, r.expr)
++    if t is .X86_64MacOs {
++        return match symbol {
++            "stat" => .Some("stat$$INODE64")
++            "lstat" => .Some("lstat$$INODE64")
++            "fstat" => .Some("fstat$$INODE64")
++            "fstatat" => .Some("fstatat$$INODE64")
++            _ => .None
++        }
++    }
+     Option.None
  }
  
- /// `first` is the value count before `arg` was checked.
-diff --git i/compiler/check/expr/aggregate.blood w/compiler/check/expr/aggregate.blood
-index c0127ea..86a6667 100644
---- i/compiler/check/expr/aggregate.blood
-+++ w/compiler/check/expr/aggregate.blood
-@@ -204,6 +204,12 @@ pub fn agg_field_of(env: Env, mut s: State, r: Request, base: std.meta.Expr, nam
-     let read = expr(env, mut s, child(r, base, Option.None))?
-     let b = refine_operand(env, mut s, read, base)?
-     let bt = known_ty(mut s, b, site(base))?
-+    // Flashwright: a field of what a `Kept` holds is reached through it by its name, as element 0 of its buffer.
-+    if name != "kept_value" && std_kept(env, s, bt, at)? is Option.Some(elem) {
-+        let zero = v_lit(mut s, 0, index_ty(mut s, at)?, r.expr)?
-+        b = vec_get(env, mut s, b, zero, r.expr)?
-+        bt = elem
-+    }
-     match s.b.g.types.nodes[blood.Ordinal.index(bt)] {
-         blood.TyNode.Str => {
-             if name != "len" { fail agg_name_error(at, blood.Code.UnknownField, name) }
-diff --git i/compiler/check/expr/assign.blood w/compiler/check/expr/assign.blood
-index 260c7f3..7acb4f3 100644
---- i/compiler/check/expr/assign.blood
-+++ w/compiler/check/expr/assign.blood
-@@ -72,6 +72,14 @@ pub fn assign_field(env: Env, mut s: State, r: Request, base: std.meta.Expr, nam
-     let at = site(r.expr)
-     let b = assign_address(env, mut s, child(r, base, Option.None))?
-     let bt = known_ty(mut s, b, site(base))?
-+    // Flashwright: writes go through a `Kept` as reads do (`agg_field_of`).
-+    if name != "kept_value" && std_kept(env, s, bt, at)? is Option.Some(elem) {
-+        let buf_ty = ty(mut s, blood.TyNode.Buf { elem }, at)?
-+        let buffer = assign_project(mut s, b, VStep.Field { index: 0, ty: buf_ty }, buf_ty, r.expr)?
-+        let zero = v_lit(mut s, 0, index_ty(mut s, at)?, r.expr)?
-+        b = assign_project(mut s, buffer, VStep.Index { at: zero, ty: elem }, elem, r.expr)?
-+        bt = elem
-+    }
-     match s.b.g.types.nodes[blood.Ordinal.index(bt)] {
-         blood.TyNode.Named { slot, .. } => {
-             let sub = nominal_subst(env, s, bt, at)?
-@@ -127,6 +135,8 @@ pub fn assign_unsealed(env: Env, s: State, n: u32, e: std.meta.Expr) fails { blo
-         for step in value.path {
-             match step {
-                 VStep.Field { index, ty: next } | VStep.UnionField { index, ty: next } => {
-+                    // Flashwright: nobody can name the one field of a `Kept`, so a path through it is one to what it holds.
-+                    if std_kept(env, s, cur, at)? is Option.Some { cur = next; continue }
-                     if blood.Ordinal.index(cur) < s.b.g.types.nodes.len() && s.b.g.types.nodes[blood.Ordinal.index(cur)] is blood.TyNode.Named { slot, .. } {
-                         assign_check_priv(env, nominal_sig_view(env, slot, at)?, slot, index, at)?
-                     }
-diff --git i/compiler/check/expr/coerce.blood w/compiler/check/expr/coerce.blood
-index 26d5089..aa1d1cc 100644
---- i/compiler/check/expr/coerce.blood
-+++ w/compiler/check/expr/coerce.blood
-@@ -73,7 +73,7 @@ priv fn coerce_vec_mut_target(env: Env, s: State, value: u32) -> MutVecTarget {
-             }
-             VShape.Get { buffer, at } => {
-                 let oid = s.vals[cur.to_u64()].origin.to_u64()
--                if oid >= env.d.exprs.len() || !(env.d.exprs[oid] is std.meta.ExprNode.Index) { return MutVecTarget.Invalid }
-+                if oid >= env.d.exprs.len() || !(env.d.exprs[oid] is std.meta.ExprNode.Index | std.meta.ExprNode.Field) { return MutVecTarget.Invalid }
-                 rev.push(VStep.Index { at, ty: v_ty(s, cur) })
-                 cur = buffer
-             }
-diff --git i/compiler/check/types/generic.blood w/compiler/check/types/generic.blood
-index 2623ea8..f6badf8 100644
---- i/compiler/check/types/generic.blood
-+++ w/compiler/check/types/generic.blood
-@@ -692,7 +692,8 @@ priv fn vec_layout(sig: blood.Sig, fields: Vec<blood.SigField>, at: blood.Site)
- 
- priv fn std_vec_sig(sig: blood.Sig, nominal: blood.TyId, args: Vec<blood.TyId>, at: blood.Site) -> Option<blood.TyId> fails { blood.Unsupported } {
-     match sig.node {
--        blood.SigNode.Struct { origin, fields, ownership } if origin.a == blood.STD_VEC_ORIGIN.a && origin.b == blood.STD_VEC_ORIGIN.b => {
-+        // Flashwright: a `Kept` is indexed like a vector of one.
-+        blood.SigNode.Struct { origin, fields, ownership } if origin == blood.STD_VEC_ORIGIN || origin == blood.STD_KEPT_ORIGIN => {
-             if ownership.is_linear() || args.len() != 1 { fail missing(at, blood.Construct.Malformed) }
-             vec_layout(sig, fields, at)?
-             Option.Some(below(nominal, args[0], at)?)
-@@ -755,6 +756,15 @@ pub fn vec_get(env: Env, mut s: State, base: u32, i: u32, origin: std.meta.Expr)
-     vec_get_items(mut s, items, i, origin)?
+diff --git a/compiler/llvm/runtime/trap_sites.blood b/compiler/llvm/runtime/trap_sites.blood
+index 94de9e8..2daf6ea 100644
+--- a/compiler/llvm/runtime/trap_sites.blood
++++ b/compiler/llvm/runtime/trap_sites.blood
+@@ -158,6 +158,15 @@ priv fn site_row_linkage(target: LlvmTarget) -> (str, bool) {
+     (link, local)
  }
  
-+/// Flashwright: the type of what a `std.Kept` holds, when `nominal` is one. Its fields are reached through it by their names.
-+pub fn std_kept(env: Env, s: State, nominal: blood.TyId, at: blood.Site) -> Option<blood.TyId> fails { blood.Unsupported } {
-+    if blood.Ordinal.index(nominal) >= s.b.g.types.nodes.len() { fail missing(at, blood.Construct.Malformed) }
-+    match s.b.g.types.nodes[blood.Ordinal.index(nominal)] {
-+        blood.TyNode.Named { slot, .. } => if nominal_sig_view(env, slot, at)?.node is blood.SigNode.Struct { origin, .. } && origin == blood.STD_KEPT_ORIGIN { std_vec(env, s, nominal, at)? } else { Option.None }
-+        _ => Option.None
-+    }
++/// Whether `target` emits [[SITE_FN_OFF_ABS]] plus a trailing owner `ptr` instead of a PC-relative
++/// `owner - site` subtraction. x86-64 Mach-O rejects `A - B` when `A` is undefined in the object,
++/// and function shards declare `@.fn_*` blame strings as `external hidden` (defined in the entry
++/// or metadata unit so body objects stay independent of function labels).
++priv fn site_uses_abs_owner(target: LlvmTarget) -> bool {
++    let p = target_profile(target)
++    p.obj_format is .MachO && p.arch is .X86_64
 +}
 +
- /// `std.arena.Arena<Id, T>` as its id type and element type, when `nominal` is one.
- @derive(Copy)
- pub struct ArenaTy { id: blood.TyId, elem: blood.TyId }
-diff --git i/compiler/check/vals.blood w/compiler/check/vals.blood
-index 8e8b4ed..b394033 100644
---- i/compiler/check/vals.blood
-+++ w/compiler/check/vals.blood
-@@ -197,6 +197,14 @@ pub fn v_lent_get(s: State, n: u32) -> Option<VGet> {
+ /// Shared anonymous trap-site symbol emitted under `LocateMode.Strip`.
+ pub const ANON_SITE_SYM: str = "@.site_anon"
+ /// Shared anonymous blame-function-name symbol emitted under `LocateMode.Strip`.
+@@ -208,7 +217,8 @@ pub fn intern_anon_fn(mut t: TrapSiteTable, target: LlvmTarget) -> str {
+ /// One trap site: an 8-byte { i32 fn_off, i32 expr } record whose first word is the distance from
+ /// the record to its owner's blame string (trunc (sub (ptrtoint owner) (ptrtoint site))). The
+ /// assembler folds it to one PC-relative relocation against the owner, so a site costs no dynamic
+-/// relocation and no pointer word, and a reader recovers the name in two instructions.
++/// relocation and no pointer word. On x86-64 Mach-O ([[site_uses_abs_owner]]), emits the 16-byte
++/// { i32 0, i32 expr, ptr owner } form instead.
+ pub fn intern_site(mut t: TrapSiteTable, owner: str, expr: Option<u32>, target: LlvmTarget) -> str {
+     t.trap_interns = t.trap_interns + 1u64
+     if t.strip_blame { return intern_anon_site_inner(mut t, target) }
+@@ -216,7 +226,12 @@ pub fn intern_site(mut t: TrapSiteTable, owner: str, expr: Option<u32>, target:
+     let sym = site_symbol(owner, expr_word)
+     if trap_has_site_key(mut t, sym) { return sym }
+     let (link, local) = site_row_linkage(target)
+-    trap_push_site(mut t, global_row(sym, "$sym = $link constant { i32, i32 } { i32 trunc (i64 sub (i64 ptrtoint (ptr $owner to i64), i64 ptrtoint (ptr $sym to i64)) to i32), i32 $expr_word }, align 4\n", local))
++    let text = if site_uses_abs_owner(target) {
++        "$sym = $link constant { i32, i32, ptr } { i32 $SITE_FN_OFF_ABS, i32 $expr_word, ptr $owner }, align $SITE_ABS_RECORD_ALIGN\n"
++    } else {
++        "$sym = $link constant { i32, i32 } { i32 trunc (i64 sub (i64 ptrtoint (ptr $owner to i64), i64 ptrtoint (ptr $sym to i64)) to i32), i32 $expr_word }, align 4\n"
++    }
++    trap_push_site(mut t, global_row(sym, move text, local))
+     sym
+ }
+ 
+@@ -242,7 +257,14 @@ pub fn intern_located_site(mut t: TrapSiteTable, owner: str, loc_text: str, targ
+     let sym = located_site_symbol(owner, loc_hex)
+     if !trap_has_site_key(mut t, sym) {
+         let (link, local) = site_row_linkage(target)
+-        trap_push_site(mut t, global_row(sym, "$sym = $link constant { i32, i32, i32 } { i32 trunc (i64 sub (i64 ptrtoint (ptr $owner to i64), i64 ptrtoint (ptr $sym to i64)) to i32), i32 $SITE_LOCATED_EXPR, i32 trunc (i64 sub (i64 ptrtoint (ptr $loc_sym to i64), i64 ptrtoint (ptr $sym to i64)) to i32) }, align 4\n", local))
++        let loc_off = "i32 trunc (i64 sub (i64 ptrtoint (ptr $loc_sym to i64), i64 ptrtoint (ptr $sym to i64)) to i32)"
++        let text = if site_uses_abs_owner(target) {
++            // `$loc_sym` is a private global in this same unit, so only `$owner` needs a pointer.
++            "$sym = $link constant { i32, i32, i32, i32, ptr } { i32 $SITE_FN_OFF_ABS, i32 $SITE_LOCATED_EXPR, $loc_off, i32 0, ptr $owner }, align $SITE_ABS_RECORD_ALIGN\n"
++        } else {
++            "$sym = $link constant { i32, i32, i32 } { i32 trunc (i64 sub (i64 ptrtoint (ptr $owner to i64), i64 ptrtoint (ptr $sym to i64)) to i32), i32 $SITE_LOCATED_EXPR, $loc_off }, align 4\n"
++        }
++        trap_push_site(mut t, global_row(sym, move text, local))
+     }
+     if t.idx.loc_owner != owner {
+         t.idx.loc_syms.clear()
+@@ -253,10 +275,12 @@ pub fn intern_located_site(mut t: TrapSiteTable, owner: str, loc_text: str, targ
+     sym
+ }
+ 
+-/// Inline site decoder: loads `%fn_name_<id>`, computes `#<12-lowercase-hex>`-trimmed `%fn_len_<id>`,
+-/// loads `%expr_id_<id>`, and resolves `%is_loc_<id>` / `%loc_ptr_<id>` when `expr_id == -2`.
++/// Inline site decoder: loads `%fn_name_<id>` (from the trailing `ptr` when `fn_off` is
++/// [[SITE_FN_OFF_ABS]], else `site + fn_off`), computes `#<12-lowercase-hex>`-trimmed
++/// `%fn_len_<id>`, loads `%expr_id_<id>`, and resolves `%is_loc_<id>` / `%loc_ptr_<id>` when
++/// `expr_id == -2`.
+ priv fn push_site_decode_ir(mut out: str, id: str, site: str) {
+-    out.push("%fn_off_$id = load volatile i32, ptr $site, align 4\n%fn_name_$id = getelementptr i8, ptr $site, i32 %fn_off_$id\n%exp_$id = getelementptr inbounds { i32, i32 }, ptr $site, i64 0, i32 1\n%expr_id_$id = load volatile i32, ptr %exp_$id, align 4\nbr label %sd_in_$id\nsd_in_$id:\nbr label %slen_h_$id\nslen_h_$id:\n%slen_i_$id = phi i64 [ 0, %sd_in_$id ], [ %slen_n_$id, %slen_b_$id ]\n%slen_p_$id = getelementptr inbounds i8, ptr %fn_name_$id, i64 %slen_i_$id\n%slen_c_$id = load i8, ptr %slen_p_$id, align 1\n%slen_z_$id = icmp eq i8 %slen_c_$id, 0\nbr i1 %slen_z_$id, label %slen_d_$id, label %slen_b_$id\nslen_b_$id:\n%slen_n_$id = add i64 %slen_i_$id, 1\nbr label %slen_h_$id\nslen_d_$id:\n%gt13_$id = icmp ugt i64 %slen_i_$id, 13\n%trim_$id = sub i64 %slen_i_$id, 13\nbr i1 %gt13_$id, label %chk_h_$id, label %fn_d_$id\nchk_h_$id:\n%hp_$id = getelementptr inbounds i8, ptr %fn_name_$id, i64 %trim_$id\n%hc_$id = load i8, ptr %hp_$id, align 1\n%ish_$id = icmp eq i8 %hc_$id, 35\nbr i1 %ish_$id, label %hx_l_$id, label %fn_d_$id\nhx_l_$id:\n%hxi_$id = phi i64 [ 1, %chk_h_$id ], [ %hxn_$id, %hx_ok_$id ]\n%hxd_$id = icmp ugt i64 %hxi_$id, 12\nbr i1 %hxd_$id, label %fn_d_$id, label %hx_b_$id\nhx_b_$id:\n%hxo_$id = add i64 %trim_$id, %hxi_$id\n%hxp_$id = getelementptr inbounds i8, ptr %fn_name_$id, i64 %hxo_$id\n%hxc_$id = load i8, ptr %hxp_$id, align 1\n%hxd0_$id = sub i8 %hxc_$id, 48\n%isd_$id = icmp ult i8 %hxd0_$id, 10\n%hxa0_$id = sub i8 %hxc_$id, 97\n%isaf_$id = icmp ult i8 %hxa0_$id, 6\n%ishx_$id = or i1 %isd_$id, %isaf_$id\nbr i1 %ishx_$id, label %hx_ok_$id, label %fn_d_$id\nhx_ok_$id:\n%hxn_$id = add i64 %hxi_$id, 1\nbr label %hx_l_$id\nfn_d_$id:\n%ktrim_$id = phi i1 [ false, %slen_d_$id ], [ false, %chk_h_$id ], [ true, %hx_l_$id ], [ false, %hx_b_$id ]\n%fnl64_$id = select i1 %ktrim_$id, i64 %trim_$id, i64 %slen_i_$id\n%fn_len_$id = trunc i64 %fnl64_$id to i32\n%is_loc_$id = icmp eq i32 %expr_id_$id, $SITE_LOCATED_EXPR\nbr i1 %is_loc_$id, label %loc_y_$id, label %loc_d_$id\nloc_y_$id:\n%locp_$id = getelementptr inbounds { i32, i32, i32 }, ptr $site, i64 0, i32 2\n%loco_$id = load volatile i32, ptr %locp_$id, align 4\n%locs_$id = getelementptr i8, ptr $site, i32 %loco_$id\nbr label %loc_d_$id\nloc_d_$id:\n%loc_ptr_$id = phi ptr [ %locs_$id, %loc_y_$id ], [ null, %fn_d_$id ]\n")
++    out.push("%fn_off_$id = load volatile i32, ptr $site, align 4\n%exp_$id = getelementptr inbounds { i32, i32 }, ptr $site, i64 0, i32 1\n%expr_id_$id = load volatile i32, ptr %exp_$id, align 4\n%is_loc_$id = icmp eq i32 %expr_id_$id, $SITE_LOCATED_EXPR\n%fn_abs_$id = icmp eq i32 %fn_off_$id, $SITE_FN_OFF_ABS\nbr i1 %fn_abs_$id, label %fn_a_$id, label %fn_r_$id\nfn_a_$id:\n%fn_po_$id = select i1 %is_loc_$id, i64 $SITE_ABS_FN_PTR_OFF_LOCATED, i64 $SITE_ABS_FN_PTR_OFF_UNLOCATED\n%fn_pp_$id = getelementptr inbounds i8, ptr $site, i64 %fn_po_$id\n%fn_ap_$id = load volatile ptr, ptr %fn_pp_$id, align $SITE_ABS_RECORD_ALIGN\nbr label %sd_in_$id\nfn_r_$id:\n%fn_rp_$id = getelementptr i8, ptr $site, i32 %fn_off_$id\nbr label %sd_in_$id\nsd_in_$id:\n%fn_name_$id = phi ptr [ %fn_ap_$id, %fn_a_$id ], [ %fn_rp_$id, %fn_r_$id ]\nbr label %slen_h_$id\nslen_h_$id:\n%slen_i_$id = phi i64 [ 0, %sd_in_$id ], [ %slen_n_$id, %slen_b_$id ]\n%slen_p_$id = getelementptr inbounds i8, ptr %fn_name_$id, i64 %slen_i_$id\n%slen_c_$id = load i8, ptr %slen_p_$id, align 1\n%slen_z_$id = icmp eq i8 %slen_c_$id, 0\nbr i1 %slen_z_$id, label %slen_d_$id, label %slen_b_$id\nslen_b_$id:\n%slen_n_$id = add i64 %slen_i_$id, 1\nbr label %slen_h_$id\nslen_d_$id:\n%gt13_$id = icmp ugt i64 %slen_i_$id, 13\n%trim_$id = sub i64 %slen_i_$id, 13\nbr i1 %gt13_$id, label %chk_h_$id, label %fn_d_$id\nchk_h_$id:\n%hp_$id = getelementptr inbounds i8, ptr %fn_name_$id, i64 %trim_$id\n%hc_$id = load i8, ptr %hp_$id, align 1\n%ish_$id = icmp eq i8 %hc_$id, 35\nbr i1 %ish_$id, label %hx_l_$id, label %fn_d_$id\nhx_l_$id:\n%hxi_$id = phi i64 [ 1, %chk_h_$id ], [ %hxn_$id, %hx_ok_$id ]\n%hxd_$id = icmp ugt i64 %hxi_$id, 12\nbr i1 %hxd_$id, label %fn_d_$id, label %hx_b_$id\nhx_b_$id:\n%hxo_$id = add i64 %trim_$id, %hxi_$id\n%hxp_$id = getelementptr inbounds i8, ptr %fn_name_$id, i64 %hxo_$id\n%hxc_$id = load i8, ptr %hxp_$id, align 1\n%hxd0_$id = sub i8 %hxc_$id, 48\n%isd_$id = icmp ult i8 %hxd0_$id, 10\n%hxa0_$id = sub i8 %hxc_$id, 97\n%isaf_$id = icmp ult i8 %hxa0_$id, 6\n%ishx_$id = or i1 %isd_$id, %isaf_$id\nbr i1 %ishx_$id, label %hx_ok_$id, label %fn_d_$id\nhx_ok_$id:\n%hxn_$id = add i64 %hxi_$id, 1\nbr label %hx_l_$id\nfn_d_$id:\n%ktrim_$id = phi i1 [ false, %slen_d_$id ], [ false, %chk_h_$id ], [ true, %hx_l_$id ], [ false, %hx_b_$id ]\n%fnl64_$id = select i1 %ktrim_$id, i64 %trim_$id, i64 %slen_i_$id\n%fn_len_$id = trunc i64 %fnl64_$id to i32\nbr i1 %is_loc_$id, label %loc_y_$id, label %loc_d_$id\nloc_y_$id:\n%locp_$id = getelementptr inbounds { i32, i32, i32 }, ptr $site, i64 0, i32 2\n%loco_$id = load volatile i32, ptr %locp_$id, align 4\n%locs_$id = getelementptr i8, ptr $site, i32 %loco_$id\nbr label %loc_d_$id\nloc_d_$id:\n%loc_ptr_$id = phi ptr [ %locs_$id, %loc_y_$id ], [ null, %fn_d_$id ]\n")
+ }
+ 
+ pub fn merge_traps(mut t: TrapSiteTable, move from: TrapSiteTable) {
+diff --git a/compiler/own/types/queries.blood b/compiler/own/types/queries.blood
+index f0d4fa0..67aebda 100644
+--- a/compiler/own/types/queries.blood
++++ b/compiler/own/types/queries.blood
+@@ -285,7 +285,7 @@ priv fn matches_scope_origin(origin: blood.NominalOrigin, want: ScopeOriginKind)
+ }
+ 
+ /// Per-query visit cap for `key_has_origin_walk` (bounds polymorphic recursion under `MAX_TYPE_DEPTH`).
+-priv const ORIGIN_VISIT_LIMIT: u64 = 4096u64
++priv const ORIGIN_VISIT_LIMIT: u64 = 65536u64
+ 
+ @inline
+ priv fn scope_origin_slot(want: ScopeOriginKind) -> u64 {
+diff --git a/std/rt/buf.blood b/std/rt/buf.blood
+index 2f54c7a..e988bc7 100644
+--- a/std/rt/buf.blood
++++ b/std/rt/buf.blood
+@@ -4571,17 +4571,25 @@ priv fn prof_trim_fn_hash(ptr: u64, len: u64) -> u64 {
+ /// Decodes an emitter site record pointer into `(fn_ptr, fn_len, loc_ptr, loc_len, expr_id)`.
+ /// Strips trailing `#<12hex>` before clamping at `PROF_FIELD_MAX` on a valid UTF-8 boundary.
+ /// Returns `(0, 0, 0, 0, 0)` for `0`, `RT_SITE_CHARGE_ONLY` (`1`), or odd compact tags.
++/// When `fn_off == 0` (`SITE_FN_OFF_ABS` in `compiler/codegen/sites.blood`, emitted on x86-64
++/// Mach-O), reads the 8-byte-aligned trailing owner pointer at offset 8 (unlocated) or 16
++/// (located).
+ @overflow(wrap)
+ priv fn prof_site_decode(site: u64) -> (u64, u64, u64, u64, i32) {
+     if site == 0u64 || (site & 1u64) != 0u64 { return (0u64, 0u64, 0u64, 0u64, 0i32) }
+     let fn_off: i32 = diag_u32(site, 0u64).to_i32();
+-    let fn_ptr: u64 = site + fn_off.to_i64().to_u64();
++    let expr_id: i32 = diag_u32(site, 4u64).to_i32();
++    let fn_ptr: u64 = if fn_off == 0i32 {
++        let ptr_off: u64 = if expr_id == SITE_LOCATED { 16u64 } else { 8u64 };
++        rt_load_u64(site, ptr_off)
++    } else {
++        site + fn_off.to_i64().to_u64()
++    };
+     let fn_scan: u64 = PROF_FIELD_MAX + 13u64;
+     let raw_fn_len: u64 = prof_cstr_len_bounded(fn_ptr, fn_scan);
+     let fn_at_nul: bool = raw_fn_len < fn_scan || (fn_ptr != 0u64 && rt_load_u8(fn_ptr, raw_fn_len) == 0u8);
+     let fn_trimmed: u64 = if fn_at_nul { prof_trim_fn_hash(fn_ptr, raw_fn_len) } else { raw_fn_len };
+     let fn_len: u64 = prof_utf8_fit_len(fn_ptr, fn_trimmed, PROF_FIELD_MAX);
+-    let expr_id: i32 = diag_u32(site, 4u64).to_i32();
+     if expr_id == SITE_LOCATED {
+         let loc_off: i32 = diag_u32(site, 8u64).to_i32();
+         let loc_ptr: u64 = site + loc_off.to_i64().to_u64();
+diff --git a/std/rt/term_exit/abi.blood b/std/rt/term_exit/abi.blood
+index bc648b7..7372a8a 100644
+--- a/std/rt/term_exit/abi.blood
++++ b/std/rt/term_exit/abi.blood
+@@ -144,12 +144,10 @@ priv shareable extern service TermExitSigSys {
+ /// Non-signal-context POSIX calls for `fstat`, `isatty`, Linux `ioctl(TIOCGPTN)`, and `SIGPIPE`
+ /// draining (`sigtimedwait` on Linux, `sigwait` on Darwin).
+ ///
+-/// Binds bare `"fstat"` rather than `"fstat$INODE64"` because `prune_target_blocks` gates only on
+-/// `target_os()` (not `target_arch()`) and `aarch64-apple-darwin` does not export
+-/// `_fstat$INODE64`. On `x86_64-apple-darwin`, bare `_fstat` writes the legacy 120-byte
+-/// `_DARWIN_NO_64_BIT_INODE` `struct stat` (with 32-bit `st_ino` truncation), which
+-/// [[te_decode_stat_id]] decodes explicitly when `target_os() == 1` and `arch == TE_ARCH_X86_64`;
+-/// `aarch64-apple-darwin` bare `_fstat` writes the 144-byte 64-bit-inode layout.
++/// Binds `"fstat"` across both Darwin architectures because `aarch64-apple-darwin` exports only
++/// unsuffixed `_fstat`, while the LLVM backend rewrites `"fstat"` to `"fstat$INODE64"` on
++/// `x86_64-apple-darwin`. Both Darwin architectures therefore fill the 144-byte 64-bit-inode
++/// `struct stat` decoded by [[te_decode_stat_id]].
+ @target(os: "linux", os: "macos")
+ priv shareable extern service TermExitAuxSys {
+     fn fstat(fd: i32, mut st: std.sys.CStat) -> i32 = "fstat";
+diff --git a/std/rt/term_exit/state.blood b/std/rt/term_exit/state.blood
+index c934b14..f5561b6 100644
+--- a/std/rt/term_exit/state.blood
++++ b/std/rt/term_exit/state.blood
+@@ -577,23 +577,15 @@ priv fn te_has_peer_tty_ops(st: u64, me: u64) -> bool {
+ 
+ // ---- fd_stat_id capture & seqlock-protected owned fd identities (normal context only) ----
+ 
+-/// Decodes `(dev, ino, rdev, fmt)` from the raw 18-word buffer populated by bare `fstat(2)` for
+-/// `(target_os, arch)`. On `x86_64-apple-darwin`, bare `_fstat` writes the legacy 120-byte
+-/// `_DARWIN_NO_64_BIT_INODE` `struct stat` (`st_dev` i32 @ 0, `st_ino` u32 @ 4, `st_mode` u16 @ 8,
+-/// `st_rdev` i32 @ 20); `aarch64-apple-darwin` writes the 144-byte 64-bit-inode `struct stat`
++/// Decodes `(dev, ino, rdev, fmt)` from the raw 18-word buffer populated by `fstat(2)` for
++/// `(target_os, arch)`. On Darwin, both `x86_64-apple-darwin` (via `fstat$INODE64`) and
++/// `aarch64-apple-darwin` (via `fstat`) write the 144-byte 64-bit-inode `struct stat`
+ /// (`st_dev` i32 @ 0, `st_mode` u16 @ 4, `st_ino` u64 @ 8, `st_rdev` i32 @ 24).
+ @overflow(wrap)
+ priv fn te_decode_stat_id(target_os: u8, arch: u32, words: [i64; 18]) -> TeFdStatId {
+     let w0: u64 = words[0].to_u64()
+     if target_os == 1u8 {
+-        if arch == TE_ARCH_X86_64 {
+-            let dev: u64 = w0 & 0xffff_ffffu64
+-            let ino: u64 = (w0 >> 32u64) & 0xffff_ffffu64
+-            let mode: u16 = (words[1].to_u64() & 0xffffu64).to_u16()
+-            let rdev: u64 = (words[2].to_u64() >> 32u64) & 0xffff_ffffu64
+-            return TeFdStatId { dev, ino, rdev, fmt: (mode & TE_S_IFMT).to_u64(), ptyno: 0u32, has_ptyno: 0u32, ok: 1u32 }
+-        }
+-        if arch == TE_ARCH_AARCH64 {
++        if arch == TE_ARCH_X86_64 || arch == TE_ARCH_AARCH64 {
+             let dev: u64 = w0 & 0xffff_ffffu64
+             let mode: u16 = ((w0 >> 32u64) & 0xffffu64).to_u16()
+             let ino: u64 = words[1].to_u64()
+diff --git a/std/sys/pal/win/net.blood b/std/sys/pal/win/net.blood
+index 2eb9a5e..f4edd39 100644
+--- a/std/sys/pal/win/net.blood
++++ b/std/sys/pal/win/net.blood
+@@ -306,6 +306,12 @@ priv fn win_socket_register(sock: u64) -> i32 fails { std.os.Errno } {
      }
  }
  
-+/// Flashwright: whether `n` is what a `Kept` holds, on the way to a field of it. It is always there, at 0, so it can be lent like
-+/// a field while an argument after it changes something else. Holding it instead would copy all of it.
-+pub fn v_through_kept(env: Env, s: State, n: u32) -> bool {
-+    let VShape.Get { at } = s.vals[n.to_u64()].shape else { return false }
-+    let e = s.vals[n.to_u64()].origin.to_u64()
-+    s.vals[at.to_u64()].info is VInfo.Lit && e < env.d.exprs.len() && env.d.exprs[e] is std.meta.ExprNode.Field
++/// Takes ownership of `sock`, a connected or listening socket from C or the parent process, and gives it a descriptor.
++/// Closes it when there's no room for one.
++pub fn std.os.from_win32_socket(sock: u64) -> std.os.Fd fails { std.os.Errno } {
++    std.os.from_raw(win_socket_register(sock)?)
 +}
 +
- /// Whether `k` addresses a local-rooted place or a borrowed buffer element without staging a temp.
- pub fn v_addressable(s: State, k: u32) -> bool {
-     loop (cur: u32 = k, steps: u64 = 0) {
-@@ -431,7 +439,7 @@ pub fn v_place_of(env: Env, mut s: State, p: u32, forming: VForming) -> Option<b
- /// Where a projection starts: the place its base names, the element a read reads in place, or the
- /// temp holding a computed base.
- pub fn v_base(env: Env, mut s: State, base: u32, forming: VForming) -> Option<blood.cfg.PlaceId> fails { blood.Unsupported } {
--    let lent: Option<VGet> = if forming is VForming.Read { v_lent_get(s, base) } else { Option.None }
-+    let lent: Option<VGet> = if forming is VForming.Read || v_through_kept(env, s, base) { v_lent_get(s, base) } else { Option.None }
-     if lent is Option.Some(get) { return v_element(env, mut s, base, get)? }
-     let as_place = match s.vals[base.to_u64()].shape { VShape.Place => true, VShape.Project => !v_is_lend(env, s, base), _ => false }
-     if as_place { return v_place_of(env, mut s, base, forming)? }
-diff --git i/compiler/ir/origins_tests.blood w/compiler/ir/origins_tests.blood
-index a76e088..b4d263c 100644
---- i/compiler/ir/origins_tests.blood
-+++ w/compiler/ir/origins_tests.blood
-@@ -25,6 +25,7 @@ test "std origins are the pinned std.Vec, std.Box, std.Eq and std.Iter words" {
-     assert STD_VEC_ORIGIN.a == 0x1385ec30c1fe20da && STD_VEC_ORIGIN.b == 0xd78912f75dd9e141
-     assert STD_BOX_ORIGIN.a == 0x51d3c8f6141f8595 && STD_BOX_ORIGIN.b == 0xee8fa91441729b37
-     assert STD_BOX_ORIGIN == derived_origin("std", "Box")
-+    assert STD_KEPT_ORIGIN == derived_origin("std", "Kept")
-     assert STD_EQ_ORIGIN.a == 0x09f075ba311aecf6 && STD_EQ_ORIGIN.b == 0x1c0f369f20628075
-     assert STD_ITER_ORIGIN.a == 0x9ef8962763485d8d && STD_ITER_ORIGIN.b == 0x58fc904de59a13ca
-     assert STD_COPY_ORIGIN.a == 0x7f20a72d47fce18d && STD_COPY_ORIGIN.b == 0xc7dbd54c0a1627c0
-diff --git i/compiler/ir/sig.blood w/compiler/ir/sig.blood
-index 2b1febe..1343aae 100644
---- i/compiler/ir/sig.blood
-+++ w/compiler/ir/sig.blood
-@@ -16,6 +16,9 @@ pub const STD_VEC_ORIGIN: NominalOrigin = NominalOrigin { a: 0x1385ec30c1fe20da,
- /// layout, ABI, type glue, and primitive lowering give `Box<T>` its 8-byte tagged-pointer layout.
- pub const STD_BOX_ORIGIN: NominalOrigin = NominalOrigin { a: 0x51d3c8f6141f8595, b: 0xee8fa91441729b37 }
- 
-+/// Flashwright: std.Kept's nominal origin: a value in memory of its own, whose fields check reaches through it by their names.
-+pub const STD_KEPT_ORIGIN: NominalOrigin = NominalOrigin { a: 0x878054faf5bc604e, b: 0x1be56cc09f3a5040 }
-+
- /// std.Eq's nominal origin: what `==` and `!=` on non-scalar types dispatch to (check's
- /// eq_call and its candidate env key on it). Golden and pack give std.Eq different definition
- /// hashes but this same origin (bytes f6ec1a31ba75f009758062209f360f1c, little-endian words).
+ /// Pins `win_fd_table` descriptor `raw` and verifies it holds a live `WinFdKind.Socket` handle.
+ /// Returns a linear `WinFdPin` that the caller MUST release via `defer win_fd_unpin(move pin)`.
+ priv fn win_socket_pin(raw: i32) -> WinFdPin fails { std.os.Errno } {
 diff --git i/compiler/own/types/classify.blood w/compiler/own/types/classify.blood
-index b6ebc14..2860524 100644
 --- i/compiler/own/types/classify.blood
 +++ w/compiler/own/types/classify.blood
 @@ -30,8 +30,8 @@ priv enum CrossingNode { Missing, Zero, One, Ref { elem: blood.TyId }, Param { i
@@ -189,30 +283,3 @@ index b6ebc14..2860524 100644
          blood.TyNode.View { elem } | blood.TyNode.Slice { elem } => CrossingNode.Ref { elem }
          blood.TyNode.Param { index } => CrossingNode.Param { index }
          blood.TyNode.Buf { elem } => CrossingNode.Guard { elem }
-diff --git i/compiler/own/types/memo.blood w/compiler/own/types/memo.blood
-index 6f0ee82..d740d6e 100644
---- i/compiler/own/types/memo.blood
-+++ w/compiler/own/types/memo.blood
-@@ -430,7 +430,8 @@ priv enum OpenKindKey {
- /// wrappers (so branch pops must evict
- /// `OpenKindCache`), failing closed with `Feature.Budget` rather than hanging or masking an
- /// unresolved walk behind another refusal.
--priv const MAX_KIND_WALK_STEPS: u64 = 65536u64
-+/// Flashwright: raised for the state of a page. A type that takes more is refused, and walked again for every path to it.
-+priv const MAX_KIND_WALK_STEPS: u64 = 1048576u64
- 
- /// Queries that reuse the call-local `OpenKindCache` and `MAX_KIND_WALK_STEPS` budget.
- /// `TypeQ.Kind`, `TypeQ.Reference`, and `TypeQ.HasClosure` are pure monotone max walks
-diff --git i/compiler/own/types/queries.blood w/compiler/own/types/queries.blood
-index f0d4fa0..67aebda 100644
---- i/compiler/own/types/queries.blood
-+++ w/compiler/own/types/queries.blood
-@@ -285,7 +285,7 @@ priv fn matches_scope_origin(origin: blood.NominalOrigin, want: ScopeOriginKind)
- }
- 
- /// Per-query visit cap for `key_has_origin_walk` (bounds polymorphic recursion under `MAX_TYPE_DEPTH`).
--priv const ORIGIN_VISIT_LIMIT: u64 = 4096u64
-+priv const ORIGIN_VISIT_LIMIT: u64 = 65536u64
- 
- @inline
- priv fn scope_origin_slot(want: ScopeOriginKind) -> u64 {

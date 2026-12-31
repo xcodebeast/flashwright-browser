@@ -2,14 +2,17 @@
 # compiler.sh [CACHE_DIR]: puts our build of the Blood compiler in ~/.blood. It is the pinned release with compiler.patch.
 #
 # The released compiler refuses every closure over a value behind which it counts more than 4,096 types, and a page's state has
-# reached that: https://github.com/anomalyco/blood/issues/12246. Remove that part once the pinned release has it fixed.
+# reached that: https://github.com/anomalyco/blood/issues/12246. The patch also has two fixes for Intel Macs from after that release:
+# e83dea25 (trap sites the assembler takes) and d4c1d378 (`stat` with the layout the library reads). Remove those three parts once
+# the pinned release has them.
 #
-# It also keeps function pointers on the thread they are on. They are addresses of code, and a script's heap is full of them,
-# so with the patch they may go to another thread, as a worker's heap does (pkg/engine/web/worker_desk.blood). Closures may not.
+# It adds a function to the library, std.os.from_win32_socket, which gives a socket of C's a descriptor on Windows. And it lets
+# function pointers go to another thread. They are addresses of code, and a script's heap is full of them, so
+# with the patch a worker's heap can (pkg/engine/web/worker_desk.blood). Closures may not.
 #
 # The library gets what is in std/ as well, which only the library can make: memory that threads share (pkg/engine/js/shared.blood),
 # and values in memory of their own, std.Kept. What a page keeps is large and goes from thread to thread and from frame to frame,
-# so its parts are in those. The patch has the compiler look through one, so that nothing that uses such a part had to change.
+# so its parts are in those. compiler.kept.patch has the compiler look through one, so that nothing that uses such a part had to change.
 #
 # Two patches change nothing in the program that comes out:
 # - compiler.memory.patch: with every function of a program the compiler kept all types that the function's types reach.
