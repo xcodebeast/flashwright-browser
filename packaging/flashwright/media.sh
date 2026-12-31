@@ -4,8 +4,8 @@
 # Sources are pinned by SHA-256 and compiled here, never downloaded as binaries. Each library is built once and kept in
 # MEDIA_WORK (default: .blood/media), so a second run only checks stamps. MEDIA_JOBS sets how many compilers run at once.
 # Needs clang, make, cmake, ninja, python3, perl and, for x86-64, nasm. BLOOD_SYSROOT is used when it's set (glibc 2.28).
-# MEDIA_SYSTEM=macos-x64 builds for Intel Macs on Apple silicon, windows-x64 for Windows on Linux with mingw-w64. MEDIA_CPU is the oldest x86-64 processor the plain C code runs on;
-# the libraries choose their faster code when they run.
+# MEDIA_SYSTEM=macos-x64 builds for Intel Macs on Apple silicon, windows-x64 for Windows on Linux with mingw-w64. The
+# plain C code runs on every x64 processor, and the libraries choose their faster code when they run.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 out=${1:-$root/pkg/media/vendor/lib}
@@ -20,6 +20,7 @@ ca9648b3add91f598ae8fecdddc18d8e58adc210efff22fd14a3ed39664aa7da ffmpeg-9.0.3.ta
 bf6e056c1260cd0de03bacc41a49c738809750c7c3544ec2629070dc512562b7 dav1d-1.6.0.tar.xz https://downloads.videolan.org/pub/videolan/dav1d/1.6.0/dav1d-1.6.0.tar.xz
 6ffcb593207be92584df15b32466ed64bbec99109f007c82205f0194572411a1 opus-1.6.1.tar.gz https://downloads.xiph.org/releases/opus/opus-1.6.1.tar.gz
 1020f184046187baa2985dbde38e0691f49c44088bca7a1842b0236c6081dc0a libvpx-1.17.0.tar.gz https://github.com/webmproject/libvpx/archive/refs/tags/v1.17.0.tar.gz
+5178775c8b440073e70920e97d195efff721c0e56d0a78cc82c919e95d54924d openh264-2.7.0.tar.gz https://github.com/cisco/openh264/archive/refs/tags/v2.7.0.tar.gz
 bc54b818e87f49c0b3281dd85d24adaede0e63b4e822e3fbd49c005a38b9595b mbedtls-3.6.8.tar.bz2 https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-3.6.8/mbedtls-3.6.8.tar.bz2
 eeff67ebd5c163e219d93dc1957ec0c60bf9d9e3df5fcf4e7560fdd71d4db062 libjuice-1.7.6.tar.gz https://github.com/paullouisageneau/libjuice/archive/refs/tags/v1.7.6.tar.gz
 dd658603493bfca0c66acee174c9655083a267f56f69d92a9d931300eb21b059 libsrtp-2.8.3.tar.gz https://github.com/cisco/libsrtp/archive/refs/tags/v2.8.3.tar.gz
@@ -34,12 +35,12 @@ if test -z "$cc"; then
 fi
 os=$(uname -s) arch=$(uname -m)
 flags="-O2 -fPIC -ffunction-sections -fdata-sections -fvisibility=hidden -fno-stack-protector"
-x64="-march=${MEDIA_CPU:-x86-64-v3} -mtune=generic" cross=
+x64="-march=x86-64 -mtune=generic" cross=
 case "${MEDIA_SYSTEM:-$os $arch}" in
     'Linux x86_64') flags="$flags $x64"; vpx=x86_64-linux-gcc ;;
     'Linux aarch64') flags="$flags -march=armv8.2-a+dotprod"; vpx=arm64-linux-gcc ;;
     'Darwin arm64') export MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-15.0}; vpx=arm64-darwin24-gcc ;;
-    macos-x64) export MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-15.0}; flags="$flags $x64"; vpx=x86_64-darwin24-gcc
+    macos-x64) export MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-15.0}; flags="$flags -march=x86-64-v3 -mtune=generic"; vpx=x86_64-darwin24-gcc
         arch=x86_64 cross="-arch x86_64" ;;
     windows-x64) flags="$flags $x64 -D_WIN32_WINNT=0x0A00"; vpx=x86_64-win64-gcc
         arch=x86_64 cross="--target=x86_64-w64-windows-gnu -fuse-ld=lld -Wno-unused-command-line-argument" os=Windows ;;
@@ -109,6 +110,23 @@ build_vpx() { # only the encoders: FFmpeg decodes
         --enable-runtime-cpu-detect --disable-debug >/dev/null
     make -s -j"$jobs" install >/dev/null
 }
+build_h264() { # only the encoder. Its C++ needs no library: pkg/media/c/h264.c has the few functions it asks for
+    fetch openh264; cd "$work/src/openh264"
+    local asm include="-Icodec/api/wels -Icodec/common/inc -Icodec/encoder/core/inc -Icodec/encoder/plus/inc -Icodec/processing/interface -Icodec/processing/src/common"
+    files() { # NAME SUFFIX: what the lists called NAME in its own makefiles hold
+        local part
+        for part in common processing encoder; do sed -n "/^[A-Z]*_$1=/,/^\$/p" "codec/$part/targets.mk" | grep -oE "/[A-Za-z0-9_/]+\.$2" | sed "s#^#codec/$part#"; done
+    }
+    local define="-DNDEBUG -nostdinc++ -fno-exceptions -fno-rtti -fno-threadsafe-statics"
+    if test "$arch" = x86_64; then
+        case $os in Linux) asm='-f elf64 -DUNIX64' ;; Darwin) asm='-f macho64 -DUNIX64 -DPREFIX' ;; Windows) asm='-f win64 -DWIN64' ;; esac
+        mkdir -p "$work/build/libfwh264"
+        files ASM_SRCS asm | xargs -P "$jobs" -I{} sh -c 'exec nasm $2 -DHAVE_AVX2 -Icodec/common/x86/ -o "$1/$(echo "$3" | tr / _).o" "$3"' _ "$work/build/libfwh264" "$asm" {}
+        compile libfwh264 "$define -DX86_ASM -DHAVE_AVX2 $include" -- $(files CPP_SRCS cpp)
+    else
+        compile libfwh264 "$define -DHAVE_NEON_AARCH64 -Icodec/common/arm64 $include" -- $(files CPP_SRCS cpp) $(files ASM_ARM64_SRCS S)
+    fi
+}
 build_ffmpeg() { # LGPL: neither --enable-gpl nor --enable-nonfree
     fetch ffmpeg; cd "$work/src/ffmpeg"
     PKG_CONFIG_LIBDIR="$work/prefix/lib/pkgconfig" ./configure --cc="$cc" --ar="$ar" --prefix="$work/prefix" --extra-cflags="$flags" --pkg-config-flags=--static \
@@ -116,7 +134,7 @@ build_ffmpeg() { # LGPL: neither --enable-gpl nor --enable-nonfree
         --disable-avfilter --disable-swscale --enable-static --disable-shared --enable-pic "--enable-$threads" --enable-libdav1d --disable-iconv \
         --enable-decoder=mp3float,aac,opus,vorbis,flac,alac,h264,vp8,vp9,libdav1d,pcm_s16le,pcm_s24le,pcm_s32le,pcm_u8,pcm_f32le,pcm_f64le,pcm_mulaw,pcm_alaw,pcm_s16be,pcm_s24be \
         --enable-demuxer=mov,matroska,ogg,mp3,aac,flac,wav --enable-parser=mpegaudio,aac,opus,vorbis,flac,h264,vp8,vp9,av1 \
-        --enable-muxer=webm --enable-bsf=vp9_superframe_split,av1_frame_split,extract_extradata >/dev/null
+        --enable-muxer=webm,matroska --enable-bsf=vp9_superframe_split,av1_frame_split,extract_extradata >/dev/null
     grep -q '^#define CONFIG_GPL 0' config.h && grep -q '^#define CONFIG_NONFREE 0' config.h
     make -s -j"$jobs" install >/dev/null
 }
@@ -180,14 +198,14 @@ one() { # NAME PINS
     if test "$failed" != 0; then echo "$1 failed:" >&2; tail -30 "$work/logs/$1" >&2; exit 1; fi
     echo "$want" >"$work/stamps/$1"
 }
-one opus opus; one dav1d 'dav1d|meson'; one vpx libvpx; one ffmpeg ffmpeg
+one opus opus; one dav1d 'dav1d|meson'; one vpx libvpx; one h264 openh264; one ffmpeg ffmpeg
 one mbedtls mbedtls; one srtp libsrtp; one sctp usrsctp; one juice libjuice
 
 # One archive, so that the program links one library. Object names repeat between libraries, which `ar` scripts keep apart.
 all=$(cat "$work"/stamps/* | sum)
 if test "$(cat "$out/.stamp" 2>/dev/null)" != "$all" || ! test -f "$out/libfwmedia.a"; then
     rm -f "$out/libfwmedia.a"
-    libs=(libavformat libavcodec libswresample libavutil libdav1d libopus libvpx libfwtls libfwsrtp libfwsctp libfwjuice)
+    libs=(libavformat libavcodec libswresample libavutil libdav1d libopus libvpx libfwh264 libfwtls libfwsrtp libfwsctp libfwjuice)
     if test "$os" = Darwin; then # its `ar` knows no scripts
         (cd "$work/prefix/lib" && libtool -static -no_warning_for_no_symbols -o "$out/libfwmedia.a" "${libs[@]/%/.a}")
     else
@@ -199,5 +217,6 @@ fi
 rm -rf "$out/../include"; mkdir -p "$out/../include"
 cp -R "$work/prefix/include/"{libavformat,libavcodec,libavutil,libswresample,opus,vpx} "$out/../include/"
 cp -R "$work/src/mbedtls/include/"{mbedtls,psa} "$out/../include/"
+cp "$work/src/openh264/codec/api/wels/"*.h "$out/../include/"
 cp "$work/src/libsrtp/include/srtp.h" "$work/src/libsrtp/crypto/include/"*.h "$work/src/usrsctp/usrsctplib/usrsctp.h" "$work/src/libjuice/include/juice/juice.h" "$out/../include/"
 ls -l "$out/libfwmedia.a"

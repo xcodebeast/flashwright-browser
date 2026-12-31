@@ -170,7 +170,7 @@ pub fn Runtime.compiled_loops(rt: Runtime) -> u64 {
 /// Takes the number of the frame: `dispatch` runs once per level of a recursion, so it has no room for a copy.
 @inline(never)
 priv fn warm(mut rt: Runtime, fi: u64, at: u32, to: u32, compare: bool) -> u32 {
-    if rt.host.gl_pool.is_none() || rt.gc_stress { return NIL }
+    if web.no_loops(rt.host) || rt.gc_stress { return NIL }
     let key = (at.to_u64() << 1) | (if compare { 1u64 } else { 0u64 })
     if rt.loops.places.lookup(key) is .None {
         if rt.loops.list.len() >= HOT_KEPT { rt.loops = HotLoops {} }
@@ -180,6 +180,7 @@ priv fn warm(mut rt: Runtime, fi: u64, at: u32, to: u32, compare: bool) -> u32 {
     let i = rt.loops.places.lookup(key) ?? return NIL
     if rt.loops.list[i].off { return NIL }
     if rt.loops.list[i].polls < HOT_POLLS { rt.loops.list[i].polls += 1; return NIL }
+    if !web.loops_ready(mut rt.host) { return NIL }
     // Out of its place while it's used: running it needs the whole runtime.
     let h = std.mem.replace(mut rt.loops.list[i], HotLoop { off: true })
     let next = hot_run(mut rt, mut h, rt.frames[fi], at, to, compare)
@@ -234,10 +235,7 @@ priv fn hot_run(mut rt: Runtime, mut h: HotLoop, frame: Frame, at: u32, to: u32,
     }
     for t in taken { job.buffers.push(std.mem.take(mut rt.buffers[t])) }
     if heap { job.heap = std.mem.take(mut rt.heap) }
-    if rt.host.gl_pool is .Some(p) {
-        if p.asks() { rt.host.io.send(.Drawing) }
-        job = p.loops.run(move job)
-    }
+    job = web.run_loop(mut rt.host, move job)
     if heap { rt.heap = std.mem.take(mut job.heap) }
     for t in 0..taken.len() { rt.buffers[taken[t]] = std.mem.take(mut job.buffers[t]) }
     h.plan.code = job.code
@@ -297,7 +295,7 @@ priv fn source_value(mut rt: Runtime, frame: Frame, s: Source, values: Vec<Value
         IN_PROP => {
             let o = values[s.a]
             let slot = cached_slot(mut rt, s.b, o, true)
-            if slot == NIL { if rt.sites[s.b].key == js.sym.LENGTH { typed_length_quick(rt, s.b, o) } else { EMPTY } }
+            if slot == NIL { getter_quick(rt, s.b, o) }
             else if slot != 0 { rt.val(slot) }
             else if o.is_string() && rt.sites[s.b].key == js.sym.LENGTH { Value.uint(rt.str_len(o).to_u64()) }
             else { EMPTY }
@@ -309,6 +307,19 @@ priv fn source_value(mut rt: Runtime, frame: Frame, s: Source, values: Vec<Value
         }
     }
     if v.is_empty() && !(s.from is IN_REG | IN_SPECIAL) { .None } else { .Some(v) }
+}
+/// What the getter found at `site` gives for `o` if it's a built-in one that only looks: the length of a typed array or a field
+/// of an event. Else EMPTY.
+priv fn getter_quick(rt: Runtime, site: u32, o: Value) -> Value {
+    if rt.sites[site].key == js.sym.LENGTH { return typed_length_quick(rt, site, o) }
+    if rt.sites[site].slot == OWN_ACCESS { return EMPTY }
+    let f = rt.val(rt.heap[rt.sites[site].holder].to_u32() + 1)
+    if !f.is_object() || (rt.heap[f.ix()] >> 32).to_u8() != CLASS_NATIVE { return EMPTY }
+    let raw = rt.heap[f.ix() + 2]
+    if raw & (NATIVE_NODE_GETTER.to_u64() << 36) == 0 || raw >> 40 != rt.realm.to_u64() || rt.realm != rt.host.bindings.realm ||
+        rt.heap[f.ix() + 4].to_u32() != FIELD_READ { return EMPTY }
+    let v = web.event_projection(rt, o, Key { bits: rt.heap[f.ix() + 5] })
+    if rt.worlds && v.is_object() { EMPTY } else { v }
 }
 priv fn kind_of_value(rt: Runtime, v: Value) -> u8 {
     if v.is_int() { return K_INT }

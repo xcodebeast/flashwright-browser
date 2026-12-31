@@ -1,0 +1,277 @@
+/// Flashwright: what a window on a person's desktop needs to know of the page, and what only a person does: scrollbars,
+/// the pointer's shape, the list of a `<select>`, and copying to the desktop. Nothing here changes what scripts see.
+namespace web
+
+/// How long after a person did something a copy by the page goes to the desktop.
+priv const COPY_NS: u64 = 5_000_000_000
+
+pub struct WindowTools {
+    pub on: bool = false
+    /// What runs now is something the person did, rather than a client.
+    pub acting: bool = false
+    pub acted_at: u64 = 0
+    /// For the desktop's clipboard.
+    pub copied: Option<str> = .None
+    /// The `<select>` whose list should open, and its document.
+    pub list: Option<(u32, base.NodeId)> = .None
+}
+
+/// Text went to the page's own clipboard.
+priv fn copied(mut h: Host, text: str) {
+    let t: view WindowTools = h.tools.window
+    if t.on && text != "" && std.perf.now_ns() < t.acted_at + COPY_NS { h.tools.window.copied = .Some(base.own(text)) }
+}
+
+/// What the desktop's clipboard has becomes what the document `doc` pastes.
+pub fn Page.lend_clipboard(mut p: Page, doc: u32, text: str) {
+    let back = p.host.at
+    p.host.enter(doc)
+    p.host.platform.realm.clipboard = base.own(text)
+    p.host.enter(back)
+}
+
+// ---- Scrollbars
+
+/// A scrollbar on the page. Rectangles are in the top viewport.
+@derive(Copy)
+pub struct Bar {
+    pub doc: u32
+    pub what: Scroller
+    pub upright: bool
+    pub thumb: base.Rect
+    /// How far the content scrolls for each pixel that the thumb moves, and where it is.
+    pub step: f32
+    pub now: base.Point
+}
+
+priv const BAR: f32 = 7.0
+priv const BAR_GAP: f32 = 2.0
+priv const BAR_LEAST: f32 = 24.0
+
+/// The overflow of the viewport. It takes both axes from one source: the body only when the root has visible overflow
+/// on both, otherwise the root's computed pair, visible beside clip or hidden included.
+priv fn viewport_overflow(h: Host) -> (css.Overflow, css.Overflow) {
+    let root = root_element(h.doc)
+    let of = css.style_id(h.view.styles, root, .None)
+    if of == css.NO_STYLE { return (.Visible, .Visible) }
+    let s: view css.ComputedStyle = h.view.styles.pool[of]
+    if !(s.overflow_x is .Visible && s.overflow_y is .Visible) { return (s.overflow_x, s.overflow_y) }
+    let body = h.doc.find(root, base.atom.BODY)
+    let inner = css.style_id(h.view.styles, body, .None)
+    if inner == css.NO_STYLE || s.kept_from_viewport() || h.view.styles.pool[inner].kept_from_viewport() { return (.Visible, .Visible) }
+    (h.view.styles.pool[inner].overflow_x, h.view.styles.pool[inner].overflow_y)
+}
+
+/// The bars of everything on the page that scrolls and shows.
+pub fn Page.bars(mut p: Page) -> Vec<Bar> {
+    let back = p.host.at
+    let out: Vec<Bar> = []
+    let size = p.host.view.size
+    // Documents to look at: which, where its viewport starts and what of it shows.
+    let todo: Vec<(u32, base.Point, base.Rect)> = [(p.top, base.Point { x: 0.0, y: 0.0 }, base.Rect { x: 0.0, y: 0.0, w: size.w, h: size.h })]
+    while !todo.is_empty() && out.len() < 64 {
+        let (doc, at, shown) = todo.pop() catch { NotFound {} => break }
+        p.host.enter(doc)
+        p.host.ensure_layout()
+        bars_of(mut p.host, at, shown, mut out)
+        if p.host.view.frames.is_empty() { continue }
+        let inside: Vec<(u32, u32)> = []
+        p.host.view.frames.for_each { n, d => inside.push((n, d)) }
+        for f in inside {
+            let n = base.NodeId { ix: f.0 }
+            if f.1 >= p.host.documents() || !connected(p.host.doc, n) { continue }
+            let .Some(m) = frame_matrix(mut p.host, n) else { continue }
+            // Only frames that lie straight have bars.
+            if m.a != 1.0 || m.d != 1.0 || m.b != 0.0 || m.c != 0.0 { continue }
+            let area = port_shown(p.host, n).offset(at.x, at.y).intersect(shown)
+            if !area.is_empty() { todo.push((f.1, base.Point { x: at.x + m.e, y: at.y + m.f }, area)) }
+        }
+    }
+    p.host.enter(back)
+    out
+}
+
+/// What the scroll containers around `n` and itself leave of its box, in the viewport.
+priv fn port_shown(h: Host, n: base.NodeId) -> base.Rect {
+    let r = rect_of_box(h, h.view.tree.of_node[n.ix])
+    let up = shown_parent(h, n)
+    while up.is_some() {
+        if scroll_container(h, up) { r = r.intersect(rect_of_box(h, h.view.tree.of_node[up.ix])) }
+        up = shown_parent(h, up)
+    }
+    r
+}
+
+priv fn bars_of(mut h: Host, at: base.Point, shown: base.Rect, mut out: Vec<Bar>) {
+    let size = h.view.size
+    let port = base.Rect { x: at.x, y: at.y, w: size.w, h: size.h }
+    let flow = viewport_overflow(h)
+    let root = port.intersect(shown)
+    add_bars(h, .Viewport, root, !(flow.0 is .Hidden | .Clip), !(flow.1 is .Hidden | .Clip), mut out)
+    let found: Vec<base.NodeId> = []
+    for i in 0..h.view.tree.boxes.len() {
+        let x: view layout.LBox = h.view.tree.boxes[i]
+        if x.node.is_none() || x.scroll_h <= x.h && x.scroll_w <= x.w || x.style >= h.view.styles.pool.len() { continue }
+        let s: view css.ComputedStyle = h.view.styles.pool[x.style]
+        if !(s.overflow_x is .Auto | .Scroll) && !(s.overflow_y is .Auto | .Scroll) { continue }
+        if scroll_container(h, x.node) && !input_scrolls(h.doc, x.node) { found.push(x.node) }
+    }
+    for n in found {
+        if out.len() >= 64 { return }
+        let area = port_shown(h, n)
+        let seen = area.offset(at.x, at.y).intersect(shown)
+        if seen.is_empty() || !on_top(mut h, n, area) { continue }
+        let s: view css.ComputedStyle = h.view.styles.pool[h.view.tree.boxes[h.view.tree.of_node[n.ix]].style]
+        let (across, down) = (s.overflow_x is .Auto | .Scroll, s.overflow_y is .Auto | .Scroll)
+        add_bars(h, .Box(n), seen, across, down, mut out)
+    }
+}
+
+/// Whether the middle of the area belongs to `n`, and no dialog or menu covers it.
+priv fn on_top(mut h: Host, n: base.NodeId, area: base.Rect) -> bool {
+    let hit = pointer_hit(mut h, area.x + area.w / 2.0, area.y + area.h / 2.0)
+    while hit.is_some() && hit != n { hit = shown_parent(h, hit) }
+    hit == n
+}
+
+priv fn add_bars(h: Host, s: Scroller, seen: base.Rect, across: bool, down: bool, mut out: Vec<Bar>) {
+    let (whole, inner) = size_of(h, s)
+    let now = scroll_offset(h, s)
+    for upright in [true, false] {
+        let more = if upright { whole.h - inner.h } else { whole.w - inner.w }
+        if more < 1.0 || !(if upright { down } else { across }) { continue }
+        let rail = (if upright { seen.h } else { seen.w }) - 2.0 * BAR_GAP
+        let long = std.f32.max(BAR_LEAST, rail * (if upright { inner.h / whole.h } else { inner.w / whole.w }))
+        if rail < long + 1.0 { continue }
+        // Content that runs over to the left or the top has offsets below 0.
+        let at = if upright { now.y } else { now.x }
+        let part = std.num.clamp((if at < 0.0 { at + more } else { at }) / more, 0.0, 1.0)
+        let from = BAR_GAP + part * (rail - long)
+        let thumb = if upright { base.Rect { x: seen.right() - BAR - BAR_GAP, y: seen.y + from, w: BAR, h: long } }
+            else { base.Rect { x: seen.x + from, y: seen.y + seen.h - BAR - BAR_GAP, w: long, h: BAR } }
+        out.push(Bar { doc: h.at, what: s, upright, thumb, step: more / (rail - long), now })
+    }
+}
+
+/// A person moved the thumb of `b` by so much since they took it.
+pub fn Page.drag_bar(mut p: Page, b: Bar, by: f32) {
+    if b.doc >= p.host.documents() { return }
+    let back = p.host.at
+    p.host.enter(b.doc)
+    p.host.ensure_layout()
+    let there = match b.what { .Viewport => true, .Box(n) => connected(p.host.doc, n) && scroll_container(p.host, n) }
+    if there {
+        let to = b.now
+        if b.upright { to.y += by * b.step } else { to.x += by * b.step }
+        let _ = scroll_to(mut p.host, b.what, to)
+    }
+    p.host.enter(back)
+}
+
+// ---- The pointer's shape
+
+/// The name CSS has for the pointer over `n` of document `doc`, where `at` is a point of that document's viewport.
+pub fn Page.cursor_over(mut p: Page, doc: u32, n: base.NodeId, at: base.Point) -> str {
+    if n.is_none() || doc >= p.host.documents() { return "default" }
+    let back = p.host.at
+    p.host.enter(doc)
+    let name = cursor_name(mut p.host, n, at)
+    p.host.enter(back)
+    name
+}
+
+priv fn cursor_name(mut h: Host, n: base.NodeId, at: base.Point) -> str {
+    let id = css.style_id(h.view.styles, n, .None)
+    if id >= h.view.styles.pool.len() { return "default" }
+    let set = h.view.styles.texts[h.view.styles.pool[id].text].cursor.clone()
+    // The desktop has no pictures of the page: what a list of them ends with is what counts.
+    let parts = set.split(",")
+    let name = base.own(parts[parts.len() - 1].trim())
+    if name != "auto" { return name }
+    if ElementContentEditable_is_content_editable(h.doc, n) { return "text" }
+    if css.computed_text(h.view.styles, n, .None, "user-select") == "none" { return "default" }
+    let c = h.doc.at(n).first
+    while c.is_some() {
+        if h.doc.at(c).kind is .Text && client_rects(mut h, c).any({ r => r.contains(at.x, at.y) }) { return "text" }
+        c = h.doc.at(c).next
+    }
+    "default"
+}
+
+// ---- The list of a `<select>`
+
+pub struct Choice { pub node: base.NodeId, pub text: str, pub off: bool = false, pub heading: bool = false, pub grouped: bool = false }
+
+/// The person asked for the list of `n`, which has one line and shows none by itself.
+priv fn ask_for_list(mut h: Host, n: base.NodeId) {
+    if !h.tools.window.acting || !h.doc.is_element(n, base.atom.SELECT) || is_list_box(h.doc, n) || control_disabled(h.doc, n) { return }
+    h.tools.window.list = .Some((h.at, n))
+}
+
+/// The lines of the list and which one is chosen.
+pub fn Page.choices(mut p: Page, doc: u32, n: base.NodeId) -> (Vec<Choice>, Option<u64>) {
+    if doc >= p.host.documents() { return ([], .None) }
+    let back = p.host.at
+    p.host.enter(doc)
+    let out: Vec<Choice> = []
+    let chosen: Option<u64> = .None
+    if connected(p.host.doc, n) && p.host.doc.is_element(n, base.atom.SELECT) {
+        p.host.ensure_style()
+        let current = HTMLSelectElement_selected_index(p.host.doc, n)
+        let group = base.NO_NODE
+        let at: i32 = 0
+        for o in select_items(p.host.doc, n) {
+            let up = p.host.doc.at(o).parent
+            while up != n && up.is_some() && html_tag(p.host.doc, up) != "optgroup" { up = p.host.doc.at(up).parent }
+            if up != n && up.is_some() && up != group { out.push(Choice { node: base.NO_NODE, text: base.own(ha(p.host.doc, up, "label")), off: true, heading: true }) }
+            group = up
+            let style = css.style_id(p.host.view.styles, o, .None)
+            let hidden = has_html(p.host.doc, o, "hidden") || style < p.host.view.styles.pool.len() && p.host.view.styles.pool[style].display is .None
+            if !hidden {
+                if at == current { chosen = .Some(out.len()) }
+                out.push(Choice { node: o, text: HTMLOptionElement_label(p.host.doc, o), off: option_disabled(p.host.doc, o), grouped: up != n })
+            }
+            at += 1
+        }
+    }
+    p.host.enter(back)
+    (out, chosen)
+}
+
+/// The box of `n` of document `doc` in the top viewport.
+pub fn Page.rect_in_window(mut p: Page, doc: u32, n: base.NodeId) -> base.Rect {
+    if doc >= p.host.documents() { return base.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+    let back = p.host.at
+    p.host.enter(doc)
+    let r = bounding_rect(mut p.host, n)
+    for _i in 0..32 {
+        let (up, owner) = (p.host.view.parent, p.host.view.owner)
+        if p.host.at == p.top || up == NO_SLOT { break }
+        p.host.enter(up)
+        let .Some(m) = frame_matrix(mut p.host, owner) else { break }
+        r = r.offset(m.e, m.f)
+    }
+    p.host.enter(back)
+    r
+}
+
+/// The person chose `option` in the list of `select`.
+pub fn user_choose(mut rt: js.Runtime, select: base.NodeId, option: base.NodeId) {
+    if !connected(rt.host.doc, select) || control_disabled(rt.host.doc, select) || option_disabled(rt.host.doc, option) || option_select(rt.host.doc, option) != select { return }
+    if selected_items(rt.host.doc, select).contains(option) { return }
+    select_only(mut rt.host.doc, select, option)
+    input_changed(mut rt, select)
+}
+
+/// How often the caret of document `doc` has come and gone, and when it does so next. Nothing without a caret.
+pub fn Page.blinks(mut p: Page, doc: u32) -> Option<(u64, u64)> {
+    if doc >= p.host.documents() { return .None }
+    let back = p.host.at
+    p.host.enter(doc)
+    let there = input_focused(p.host).is_some() && p.host.events.input.caret.is_some()
+    let since = p.host.events.input.caret_since
+    let times = blinked(p.host, std.perf.now_ns())
+    p.host.enter(back)
+    if !there { return .None }
+    .Some((times, if times < BLINKS { since + (times + 1) * BLINK_NS } else { std.u64.MAX }))
+}

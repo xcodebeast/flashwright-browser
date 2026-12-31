@@ -61,7 +61,7 @@ priv fn peer_export(mut rt: js.Runtime, v: js.Value) -> PeerValue {
         return PeerValue { object: rt.host.html_api.bridge.refs[i] }
     }
     if !rt.host.html_api.bridge.exported.contains(key) {
-        if rt.host.html_api.bridge.exported.len() >= 65536 { return PeerValue { invalid: true } }
+        if rt.host.html_api.bridge.exported.len() >= MAX_STAND_INS { return PeerValue { invalid: true } }
         let root = rt.root(v)
         rt.host.html_api.bridge.exported.insert(key, root)
     }
@@ -126,57 +126,44 @@ priv fn peer_proxy(mut rt: js.Runtime, r: PeerRef) -> js.Value fails { js.Throw 
     let doc = rt.host.at
     let key = (doc, peer_key(r.doc, r.ix))
     if rt.host.html_api.bridge.imports.lookup(key) is .Some(p) { return p }
-    let ix = rt.host.html_api.bridge.refs.len().to_u32()
-    if ix >= 65536 { fail rt.range_error("Frame handle limit") }
-    let m = peer_module(mut rt)
-    let handler = peer_handler(mut rt, m)
-    let target = if r.ctor { rt.new_ctor(m, 30, "", 0, js.UNDEFINED) }
-        else if r.callable { rt.new_native(m, 30, "", 0) }
-        // `Array.isArray` looks at the target.
-        else if r.list { rt.new_array([]) }
-        else { rt.new_object_with(js.NULL, js.CLASS_OBJECT, 0) }
+    if live_refs(rt.host.html_api.bridge) >= MAX_STAND_INS { fail rt.range_error("Frame handle limit") }
+    let target = peer_target(mut rt, r)
+    let ix = new_ref(mut rt.host.html_api.bridge, r)
     // The same layout as js.lib_proxy's constructor, without looking up a
     // mutable global Proxy or exposing the private handler to page code.
     let p = rt.new_object_with(js.NULL, js.CLASS_PROXY, 3)
     rt.set_hidden(p, 0, target)
-    rt.set_hidden(p, 1, handler)
-    rt.set_hidden(p, 2, js.Value.raw((if r.ctor { 2u64 } else if r.callable { 1 } else { 0 }) | js.PROXY_FAR))
+    rt.far_mod = .Some(js.FarMod { f: far_answer })
+    rt.set_hidden(p, 2, js.Value.raw((ix.to_u64() << js.PROXY_BITS) | (if r.ctor { 2u64 } else if r.callable { 1 } else { 0 }) | js.PROXY_FAR))
     let held = rt.root(p)
     rt.host.html_api.bridge.import_roots.insert(key, held)
-    rt.host.html_api.bridge.refs.push(r)
     rt.host.html_api.bridge.imports.insert(key, p)
     rt.host.html_api.bridge.wrappers.insert(peer_key(doc, p.ix()), ix)
-    rt.host.html_api.bridge.targets.insert(peer_key(doc, target.ix()), ix)
     p
 }
 
-/// The traps of every stand-in made in this realm. Each finds its object by the proxy's target, which every trap is given first:
-/// a script that steps through another frame's iterator gets a new object at each step, and a dozen functions for each cost more
-/// than all the rest. A proxy that can't be called or constructed never asks for those traps.
-priv fn peer_handler(mut rt: js.Runtime, m: u32) -> js.Value {
-    let key = (rt.host.at, rt.realm)
-    if rt.host.html_api.bridge.handlers.lookup(key) is .Some(h) { return h }
-    let handler = rt.new_object_with(js.NULL, js.CLASS_OBJECT, 0)
-    let _ = rt.root(handler)
-    let names = ["get", "set", "has", "deleteProperty", "getPrototypeOf", "getOwnPropertyDescriptor", "ownKeys", "apply", "construct", "preventExtensions", "setPrototypeOf", "defineProperty", "isExtensible"]
-    for i in 0..names.len() {
-        let f = rt.new_native(m, i.to_u32(), names[i], 2)
-        web.bind.set_text_key(mut rt, handler, names[i], f)
+/// What the proxies of this realm stand on: only what kind of object it is counts, so those of a kind share one. A script that
+/// steps through another frame's iterator gets a new stand-in at each step.
+priv fn peer_target(mut rt: js.Runtime, r: PeerRef) -> js.Value {
+    let kind: u32 = if r.ctor { 3 } else if r.callable { 2 } else if r.list { 1 } else { 0 }
+    let key = (rt.host.at, (rt.realm << 2) | kind)
+    if rt.host.html_api.bridge.targets.lookup(key) is .Some(t) { return t }
+    let m = peer_module(mut rt)
+    let t = match kind {
+        3 => rt.new_ctor(m, 30, "", 0, js.UNDEFINED)
+        2 => rt.new_native(m, 30, "", 0)
+        // `Array.isArray` looks at the target.
+        1 => rt.new_array([])
+        _ => rt.new_object_with(js.NULL, js.CLASS_OBJECT, 0)
     }
-    rt.host.html_api.bridge.handlers.insert(key, handler)
-    handler
+    let _ = rt.root(t)
+    rt.host.html_api.bridge.targets.insert(key, t)
+    t
 }
 
 priv fn peer_dispatch(mut rt: js.Runtime, id: u32, base: u32, argc: u32) -> bool {
     if id == 30 { rt.ret = js.UNDEFINED; return true }
     let a = js.Args { base, argc }
-    if id < 13 {
-        let target = rt.arg(a, 0)
-        let index = rt.host.html_api.bridge.targets.lookup(peer_key(rt.host.at, if target.is_object() { target.ix() } else { 0 })) ?? NO_SLOT
-        if index == NO_SLOT { rt.ret = js.UNDEFINED; return true }
-        rt.ret = peer_op(mut rt, id, index, a) catch { js.Throw { v } => return rt.threw(v) }
-        return true
-    }
     let index = rt.hidden(rt.callee(a), 2).ix()
     if id >= 32 {
         window_call(mut rt, id, index, a) catch { js.Throw { v } => return rt.threw(v) }
@@ -192,12 +179,101 @@ priv fn peer_dispatch(mut rt: js.Runtime, id: u32, base: u32, argc: u32) -> bool
     true
 }
 
-priv fn peer_op(mut rt: js.Runtime, id: u32, index: u32, a: js.Args) -> js.Value fails { js.Throw } {
+/// The operations of a stand-in, for `js.lib_proxy`, which reaches `far_answer` through `js.FarMod`.
+pub const FAR_GET: u32 = 0
+pub const FAR_SET: u32 = 1
+pub const FAR_HAS: u32 = 2
+pub const FAR_DELETE: u32 = 3
+pub const FAR_PROTO: u32 = 4
+pub const FAR_OWN: u32 = 5
+pub const FAR_KEYS: u32 = 6
+pub const FAR_CALL: u32 = 7
+pub const FAR_CONSTRUCT: u32 = 8
+pub const FAR_PREVENT: u32 = 9
+pub const FAR_SET_PROTO: u32 = 10
+pub const FAR_DEFINE: u32 = 11
+pub const FAR_EXTENSIBLE: u32 = 12
+
+priv fn far_answer(mut rt: js.Runtime, id: u32, o: u32, prop: js.Value, value: js.Value, argc: u32) -> bool {
+    let list: Vec<js.Value> = []
+    for i in (rt.top - argc)..rt.top { list.push(rt.at(i)) }
+    let v = far_operation(mut rt, id, o, prop, value, list) catch { js.Throw { v } => return rt.threw(v) }
+    rt.ret = v
+    true
+}
+
+/// The object that the proxy at `o` stands for does operation `id` where it lives. `prop` is the property, the prototype to set
+/// or the `this` of a call, `value` what a property gets or its descriptor, `list` the arguments of a call.
+priv fn far_operation(mut rt: js.Runtime, id: u32, o: u32, prop: js.Value, value: js.Value, list: [js.Value]) -> js.Value fails { js.Throw } {
+    if id == FAR_OWN {
+        let .Some(d) = far_own(mut rt, o, prop)? else { return js.UNDEFINED }
+        rt.desc = d
+        return js.TRUE
+    }
+    if id == FAR_KEYS {
+        let keys = far_keys(mut rt, o)?
+        rt.keys = move keys
+        return js.TRUE
+    }
+    peer_op(mut rt, id, far_index(rt, o), prop, value, list)?
+}
+
+priv fn far_index(rt: js.Runtime, o: u32) -> u32 { (rt.hidden(js.Value.object(o), 2).bits >> js.PROXY_BITS).to_u32() }
+
+/// Its own property, if scripts here may ask it: what `peer_op` says for other windows is an object made here.
+priv fn far_own(mut rt: js.Runtime, o: u32, prop: js.Value) -> Option<js.Desc> fails { js.Throw } {
+    let index = far_index(rt, o)
+    if far_target(rt, index) is .Some(x) { return peer_own(mut rt, x.0, x.1, prop)? }
+    let v = peer_op(mut rt, FAR_OWN, index, prop, js.UNDEFINED, [])?
+    if v.is_undefined() { .None } else { .Some(rt.to_descriptor(v)?) }
+}
+
+priv fn far_keys(mut rt: js.Runtime, o: u32) -> Vec<js.Key> fails { js.Throw } {
+    let index = far_index(rt, o)
+    let out: Vec<js.Key> = []
+    if far_target(rt, index) is .Some(x) {
+        let back = peer_enter(mut rt, x.1)?
+        let sent: Vec<PeerValue> = []
+        let failed = false
+        match try peer_keys(mut rt, x.0) {
+            .Ok(keys) => for k in keys { sent.push(peer_export(mut rt, rt.key_value(k))) }
+            .Err(e) => { failed = true; sent.push(peer_export(mut rt, e.v)) }
+        }
+        peer_leave(mut rt, back)
+        for x in sent {
+            let v = peer_import(mut rt, x)?
+            if failed { fail js.Throw { v } }
+            out.push(rt.to_key(v)?)
+        }
+        return move out
+    }
+    let list = peer_op(mut rt, FAR_KEYS, index, js.UNDEFINED, js.UNDEFINED, [])?
+    for i in 0u32..rt.array_len(list.ix()) {
+        let v = rt.get(list, js.Key.index(i))?
+        out.push(rt.to_key(v)?)
+    }
+    move out
+}
+
+priv fn peer_keys(mut rt: js.Runtime, r: PeerRef) -> Vec<js.Key> fails { js.Throw } {
+    rt.poll()?
+    let obj = if r.ix == 0 { rt.global() } else { peer_proxy(mut rt, r)? }
+    rt.own_keys(obj.ix())?
+}
+
+/// What stand-in `index` stands for and the document that has it, if scripts here may use that.
+priv fn far_target(rt: js.Runtime, index: u32) -> Option<(PeerRef, u32)> {
     let r = rt.host.html_api.bridge.refs[index]
-    if r.ix == FAR_LOCATION { return foreign_place(mut rt, r.doc, id, rt.arg(a, 1), a)? }
+    if r.ix == FAR_LOCATION { return .None }
+    let target = if r.ix == 0 { frame_current(rt.host, r.doc) } else { r.doc }
+    if frame_access(rt.host, rt.host.at, target) { .Some((r, target)) } else { .None }
+}
+
+priv fn peer_op(mut rt: js.Runtime, id: u32, index: u32, prop: js.Value, value: js.Value, list: [js.Value]) -> js.Value fails { js.Throw } {
+    let r = rt.host.html_api.bridge.refs[index]
+    if r.ix == FAR_LOCATION { return foreign_place(mut rt, r.doc, id, prop, value)? }
     let window = r.ix == 0
     let target = if window { frame_current(rt.host, r.doc) } else { r.doc }
-    let prop = rt.arg(a, 1)
     if window && id == 0 && prop.is_string() {
         let name = rt.to_utf8(prop)
         if name == "postMessage" { return frame_sender(mut rt, r.doc) }
@@ -212,7 +288,7 @@ priv fn peer_op(mut rt: js.Runtime, id: u32, index: u32, a: js.Args) -> js.Value
         if name is "close" | "focus" | "blur" { return window_native(mut rt, r.doc, name) }
     }
     if !frame_access(rt.host, rt.host.at, target) {
-        if window { return foreign_window(mut rt, r.doc, target, id, prop, a)? }
+        if window { return foreign_window(mut rt, r.doc, target, id, prop, value)? }
         fail foreign_error(mut rt)
     }
     // A window stays open to new properties, and its prototype is what it is.
@@ -222,12 +298,9 @@ priv fn peer_op(mut rt: js.Runtime, id: u32, index: u32, a: js.Args) -> js.Value
     let args: Vec<PeerValue> = []
     if id == 7 || id == 8 {
         if id == 7 { args.push(peer_export(mut rt, prop)) }
-        let list = rt.arg(a, if id == 7 { 2 } else { 1 })
-        let n = rt.array_len(list.ix())
-        if n > 65536 { fail rt.range_error("Too many frame arguments") }
+        if list.len() > 65536 { fail rt.range_error("Too many frame arguments") }
         let bytes: u64 = 0
-        for i in 0u32..n {
-            let v = rt.get(list, js.Key.index(i))?
+        for v in list {
             let x = peer_export(mut rt, v)
             bytes += x.string.len()
             match x.extra {
@@ -240,12 +313,8 @@ priv fn peer_op(mut rt: js.Runtime, id: u32, index: u32, a: js.Args) -> js.Value
         }
     } else if !(id is 4 | 6 | 9 | 12) {
         args.push(peer_export(mut rt, prop))
-        if id == 1 || id == 11 {
-            let v = rt.arg(a, 2)
-            args.push(peer_export(mut rt, v))
-        }
+        if id == 1 || id == 11 { args.push(peer_export(mut rt, value)) }
     }
-    if id == 5 { return peer_own(mut rt, r, target, args)? }
     let back = peer_enter(mut rt, target)?
     let result = try peer_run(mut rt, r, id, args)
     let value = match result { .Ok(v) => v, .Err(e) => e.v }
@@ -282,12 +351,13 @@ priv fn peer_peek(mut rt: js.Runtime, r: PeerRef, target: u32, prop: js.Value) -
     }
 }
 
-/// A property of an object over there. Only what it holds crosses, and the descriptor is made here: one made there is an object
+/// A property of an object over there. Only what it holds crosses: a descriptor made there is an object
 /// that `js.Runtime.to_descriptor` would ask for each field in turn, a dozen crossings and a handle for every key of a
-/// `JSON.stringify` or a spread. No script sees which it was.
-priv fn peer_own(mut rt: js.Runtime, r: PeerRef, target: u32, inputs: [PeerValue]) -> js.Value fails { js.Throw } {
+/// `JSON.stringify` or a spread.
+priv fn peer_own(mut rt: js.Runtime, r: PeerRef, target: u32, prop: js.Value) -> Option<js.Desc> fails { js.Throw } {
+    let name = peer_export(mut rt, prop)
     let back = peer_enter(mut rt, target)?
-    let result = try peer_find(mut rt, r, inputs[0])
+    let result = try peer_find(mut rt, r, name)
     let flags: u32 = 0
     let parts: Vec<PeerValue> = []
     match result {
@@ -298,13 +368,12 @@ priv fn peer_own(mut rt: js.Runtime, r: PeerRef, target: u32, inputs: [PeerValue
         .Err(e) => parts.push(peer_export(mut rt, e.v))
     }
     peer_leave(mut rt, back)
-    if parts.is_empty() { return js.UNDEFINED }
+    if parts.is_empty() { return .None }
     let first = peer_import(mut rt, parts[0])?
     if result.is_err() { fail js.Throw { v: first } }
     let second = peer_import(mut rt, parts[1])?
-    let d = if flags & (js.HAS_GET | js.HAS_SET) != 0 { js.Desc.accessor(first, second, flags & (js.ENUMERABLE | js.CONFIGURABLE)) }
-        else { js.Desc.data(first, flags & (js.WRITABLE | js.ENUMERABLE | js.CONFIGURABLE)) }
-    rt.from_descriptor(d)
+    .Some(if flags & (js.HAS_GET | js.HAS_SET) != 0 { js.Desc.accessor(first, second, flags & (js.ENUMERABLE | js.CONFIGURABLE)) }
+        else { js.Desc.data(first, flags & (js.WRITABLE | js.ENUMERABLE | js.CONFIGURABLE)) })
 }
 
 priv fn peer_find(mut rt: js.Runtime, r: PeerRef, input: PeerValue) -> Option<js.Desc> fails { js.Throw } {
@@ -321,12 +390,6 @@ priv fn peer_run(mut rt: js.Runtime, r: PeerRef, op: u32, inputs: [PeerValue]) -
     let args: Vec<js.Value> = []
     for x in inputs { args.push(peer_import(mut rt, x)?) }
     if op == 4 { return rt.proto_of(obj.ix())? }
-    if op == 6 {
-        let keys = rt.own_keys(obj.ix())?
-        let out: Vec<js.Value> = []
-        for k in keys { out.push(rt.key_value(k)) }
-        return rt.new_array(out)
-    }
     if op == 7 { return rt.call(obj, args[0], args.view_of()[1..])? }
     if op == 8 { return rt.construct(obj, args)? }
     if op == 9 { return js.Value.bool(rt.prevent_extensions(obj.ix())?) }
@@ -432,7 +495,7 @@ priv fn send_window(mut rt: js.Runtime, doc: u32, v: js.Value) fails { js.Throw 
 }
 
 /// `location` of a window of another origin: it can be told where to go, not asked where it is.
-priv fn foreign_place(mut rt: js.Runtime, context: u32, id: u32, prop: js.Value, a: js.Args) -> js.Value fails { js.Throw } {
+priv fn foreign_place(mut rt: js.Runtime, context: u32, id: u32, prop: js.Value, value: js.Value) -> js.Value fails { js.Throw } {
     if id == 4 { return js.NULL }
     if id == 9 { return js.FALSE }
     if id == 12 { return js.TRUE }
@@ -451,7 +514,7 @@ priv fn foreign_place(mut rt: js.Runtime, context: u32, id: u32, prop: js.Value,
     if id == 2 { return js.Value.bool(!soft) }
     if id == 1 && name == "href" {
         let doc = frame_current(rt.host, context)
-        send_window(mut rt, doc, rt.arg(a, 2))?
+        send_window(mut rt, doc, value)?
         return js.TRUE
     }
     if id != 0 && id != 5 { fail foreign_error(mut rt) }
@@ -465,7 +528,7 @@ priv fn foreign_place(mut rt: js.Runtime, context: u32, id: u32, prop: js.Value,
 }
 
 /// The internal methods of a window of another origin, as the HTML standard has them.
-priv fn foreign_window(mut rt: js.Runtime, context: u32, doc: u32, id: u32, prop: js.Value, a: js.Args) -> js.Value fails { js.Throw } {
+priv fn foreign_window(mut rt: js.Runtime, context: u32, doc: u32, id: u32, prop: js.Value, value: js.Value) -> js.Value fails { js.Throw } {
     if id == 4 { return js.NULL }
     if id == 9 { return js.FALSE }
     if id == 12 { return js.TRUE }
@@ -496,7 +559,7 @@ priv fn foreign_window(mut rt: js.Runtime, context: u32, doc: u32, id: u32, prop
     if !known && !soft && child == NO_SLOT { fail foreign_error(mut rt) }
     if id == 1 {
         if name != "location" { fail foreign_error(mut rt) }
-        send_window(mut rt, doc, rt.arg(a, 2))?
+        send_window(mut rt, doc, value)?
         return js.TRUE
     }
     if id == 2 { return js.Value.bool(!soft) }

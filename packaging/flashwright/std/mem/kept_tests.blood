@@ -1,0 +1,142 @@
+/// Tests for `std.Kept`, of which most are of the compiler: compiler.patch.
+namespace std.kept_tests;
+
+struct Inner { n: u64, list: Vec<u64>, pair: (u32, str) }
+struct Part { inner: Inner, name: str, more: std.Kept<Inner>, state: Option<u32> }
+struct Shelf { part: std.Kept<Part> }
+trait Finder { fn find(x: Self, a: u64, b: u64, c: u64) -> u64; }
+fn Part.find(p: Part, a: u64, b: u64) -> u64 { p.inner.n + a + b }
+fn found(s: Shelf) -> u64 { s.part.find(1, 2) }
+fn found_in(s: std.Kept<Part>) -> u64 { s.find(1, 2) }
+struct Whole { part: std.Kept<Part>, other: std.Kept<Inner>, at: u32, at_wide: u64 }
+linear struct Must { n: u64 }
+linear struct Holder { must: std.Kept<Must>, at: u32 }
+
+fn inner(n: u64) -> Inner { Inner { n, list: [n], pair: (1u32, "a") } }
+fn whole() -> Whole {
+    Whole { part: std.Kept.new(Part { inner: inner(1), name: "x", more: std.Kept.new(inner(2)), state: Option.Some(4u32) }), other: std.Kept.new(inner(3)), at: 0, at_wide: 0 }
+}
+fn Inner.sum(i: Inner) -> u64 { let s = i.n; for x in i.list { s += x }; s }
+fn Inner.add(mut i: Inner, x: u64) { i.list.push(x); i.n += x }
+fn both(mut a: Vec<u64>, mut b: str, c: u64) { a.push(c); b.push("!") }
+fn reads(k: std.Kept<Inner>) -> u64 { k.n + k.list.len() }
+fn writes(mut k: std.Kept<Inner>) { k.n = 40; k.list.push(1) }
+fn named(p: view Part) -> u64 { p.name.len() }
+fn deep(mut w: Whole) { w.part.more.n += 1 }
+fn more(n: u64, i: Inner, mut m: u64, mut l: Vec<u64>) { m += n; l.push(n + i.list.len()) }
+fn each(mut i: Inner, f: (mut Inner) -> ()) { f(mut i) }
+
+test "fields of a kept value are read and written through it" {
+    let w = whole()
+    w.part.inner.n = 5
+    w.part.inner.list.push(6)
+    w.part.name.push("y")
+    w.part.more.list[0] = 9
+    w.part.more.pair.1 = "b"
+    w.part.inner.n += w.other.n
+    assert w.part.inner.n == 8 && w.part.inner.list.len() == 2 && w.part.name == "xy"
+    assert w.part.more.list[0] == 9 && w.part.more.pair.1 == "b" && w.part.more[0].sum() == 11
+    deep(mut w)
+    assert w.part.more.n == 3
+}
+
+test "two fields of one kept value are lent at once, and methods of a field change it" {
+    let w = whole()
+    both(mut w.part.inner.list, mut w.part.name, w.part.more.n)
+    w.part.inner.add(3)
+    w.part.more[0].add(7)
+    each(mut w.part.inner, { mut i => i.add(1) })
+    each(mut w.other[0], { mut i => i.add(1) })
+    writes(mut w.part.more)
+    assert w.part.inner.list.len() == 4 && w.part.name == "x!" && w.part.inner.sum() == 5 + 1 + 2 + 3 + 1
+    assert reads(w.part.more) == 43 && w.other.n == 4
+}
+
+test "a field is lent through a kept value while the arguments after it change others" {
+    let w = whole()
+    more(w.part.more.n, w.part.more[0], mut w.other.n, mut w.part.inner.list)
+    more(w.other.list[0], w.part.inner, mut w.part.more.n, mut w.part.more.list)
+    assert w.other.n == 5 && w.part.inner.list.len() == 2 && w.part.inner.list[1] == 3
+    assert w.part.more.n == 5 && w.part.more.list.len() == 2 && w.part.more.list[1] == 5
+    let p = Part { inner: inner(7), name: "p", more: std.Kept.new(inner(8)), state: Option.None }
+    writes(mut p.more)
+    std.mem.swap(mut p.more, mut w.part.more)
+    assert w.part.more.n == 40 && p.more.n == 5
+}
+
+test "a kept value goes where what it holds is wanted, and has its methods" {
+    let w = whole()
+    w.part.more.add(7)
+    w.other.add(2)
+    more(w.part.more.sum(), w.part.more, mut w.at_wide, mut w.part.inner.list)
+    assert w.part.more.sum() == 18 && w.at_wide == 18 && w.part.inner.list[1] == 20
+    each(mut w.part.more, { mut i => i.add(1) })
+    let read: view Inner = w.part.more
+    assert read.n == 10 && named(w.part) == 1
+    let list = [std.Kept.new(inner(1)), std.Kept.new(inner(2))]
+    list[1].add(5)
+    each(mut list[0], { mut i => i.add(1) })
+    assert list[0].sum() == 4 && list[1].sum() == 14
+    let one = std.Kept.new(inner(6))
+    one.add(1)
+    more(one.n, one, mut w.at_wide, mut w.part.inner.list)
+    assert one.sum() == 14 && w.at_wide == 25
+    let list_of: Vec<str> = ["a"]
+    let words = std.Kept.new(move list_of)
+    words.push("b")
+    assert words.len() == 2 && words[0].len() == 2
+}
+
+test "a method of what a field holds is found though nothing else names its type" {
+    let Whole { part, .. } = whole()
+    assert found_in(part) == 4
+    assert found(Shelf { part: move part }) == 4
+}
+
+test "patterns, loops and moves look through a kept value" {
+    let w = whole()
+    match w.part.state { Option.Some(x) => assert x == 4, Option.None => assert false }
+    if w.part.state is Option.Some(x) { w.at = x }
+    for x in mut w.part.inner.list { x += 1 }
+    for x in w.part.inner.list { w.at += x.to_u32() }
+    assert w.at == 6
+    let old = std.mem.replace(mut w.part.inner.list, [])
+    assert old.len() == 1 && w.part.inner.list.is_empty()
+    w.part.state = Option.None
+    assert w.part.state is Option.None
+    let copy = w.part.clone()
+    copy.name.push("z")
+    assert w.part.name == "x" && copy.name == "xz"
+}
+
+test "kept values trade places without what they hold, and give it up" {
+    let a = whole()
+    let b = whole()
+    b.part.inner.n = 100
+    std.mem.swap(mut a.part, mut b.part)
+    assert a.part.inner.n == 100 && b.part.inner.n == 1
+    assert std.mem.size_of<std.Kept<Part>>() == std.mem.size_of<Vec<u8>>()
+    let Whole { part: held, .. } = move a
+    let part = std.Kept.open(move held)
+    assert part.inner.n == 100
+    let h = Holder { must: std.Kept.new(Must { n: 3 }), at: 0 }
+    h.must.n += 1
+    let Holder { must, .. } = move h
+    let Must { n } = std.Kept.open(move must)
+    assert n == 4
+}
+
+struct Nest<T> { inner: std.Kept<T>, n: u32 = 0 }
+struct Hook { run: Option<fn(u32) -> u32> = .None }
+
+fn nest<T>(move value: T) -> Nest<T> { Nest { inner: std.Kept.new(move value) } }
+
+fn count(mut w: Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Hook>>>>>>>>) { w.n += 1; w.inner.n += 2 }
+
+fn count_by(mut w: Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Hook>>>>>>>>, run: fn(mut Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Hook>>>>>>>>)) { run(mut w) }
+
+test "a function that is only known by its address may change what lies deep in kept values" {
+    let w = nest(nest(nest(nest(nest(nest(nest(nest(Hook {}))))))))
+    count_by(mut w, count)
+    assert w.n == 1 && w.inner.n == 2
+}
