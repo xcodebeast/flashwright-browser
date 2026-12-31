@@ -379,9 +379,9 @@ static void line(Batch *b, Thread *t, Bin *bins, const Draw *d, const float *p, 
     setup(b, t, bins, d, a0, a1, c1, k); setup(b, t, bins, d, a0, c0, c1, k);
 }
 static void point(Batch *b, Thread *t, Bin *bins, const Draw *d, const float *p) {
-    if (whole(p, V_OUT) & 127) return;
+    if (whole(p, V_OUT) & (16 | 32 | 64)) return; /* Only depth cuts off a point. */
     float size = p[V_SIZE] >= 1 ? p[V_SIZE] : 1; if (size > 1023) size = 1023;
-    int h = (int)(size * 8 + .5f); Corner a = corner(p); int x0 = a.x - h, y0 = a.y - h, x1 = a.x + h, y1 = a.y + h; Kind k = {true, true, (float)x0 * .0625f, (float)y0 * .0625f, 1 / size};
+    int h = (int)(size * 8 + .5f); Corner a = corner(p); if (a.x < -(1 << 20) || a.x > 1 << 20 || a.y < -(1 << 20) || a.y > 1 << 20) return; int x0 = a.x - h, y0 = a.y - h, x1 = a.x + h, y1 = a.y + h; Kind k = {true, true, (float)x0 * .0625f, (float)y0 * .0625f, 1 / size};
     Corner q[4] = {{x0, y0, p}, {x1, y0, p}, {x1, y1, p}, {x0, y1, p}}; setup(b, t, bins, d, q[0], q[1], q[2], k); setup(b, t, bins, d, q[0], q[2], q[3], k);
 }
 
@@ -593,7 +593,9 @@ static const Fetch *attrs_of(Session *s, const uint32_t *w) { /* Sixteen times: 
     }
     return f;
 }
-static const Unit *unit_of(Session *s, const uint32_t *w, bool float_linear) {
+/* What the context lets textures do: linear filters for floats and halves, and the rules of WebGL 1. */
+enum { F_FLOATS = 1, F_HALVES = 2, F_OLD = 4 };
+static const Unit *unit_of(Session *s, const uint32_t *w, uint32_t flags) {
     const Texture *x = texture_of(s, w[2]); Unit *u = take(&s->arena, sizeof *u); if (!u || !x) return NULL;
     memset(u, 0, sizeof *u); u->s = x->with; if (w[3]) memcpy(&u->s, w + 4, sizeof(Sampler));
     uint32_t faces = w[1] == 1 ? 6 : 1; u->chain = x->chain > 14 ? 14 : x->chain;
@@ -606,8 +608,9 @@ static const Unit *unit_of(Session *s, const uint32_t *w, bool float_linear) {
         n = (size_t)l->w * l->h * l->d; if ((l->store == 0 ? l->nrgba / 4 : l->store == 3 ? l->ndepth : l->nfp / 4) < n || (faces == 6 && l->w != l->h)) { u->chain = 0; return u; }
     }
     const Surface *l = u->levels[0]; uint32_t min = u->s.min, mag = u->s.mag; u->mips = min >= 9984; u->two = min >= 9986; u->linear_mag = mag == 9729; u->linear_min = min == 9729 || min == 9985 || min == 9987;
-    bool smooth = mag == 9729 || !(min == 9728 || min == 9984), hard = l->store == 4 || (l->store == 1 && !float_linear) || (l->store == 3 && !u->s.mode);
-    u->dark = (u->mips && x->chain < x->whole) || (smooth && hard); u->func = u->s.mode ? u->s.compare : 0;
+    bool smooth = mag == 9729 || !(min == 9728 || min == 9984), hard = l->store == 4 || (l->store == 1 && !(flags & F_FLOATS)) || (l->store == 2 && !(flags & F_HALVES)) || (l->store == 3 && !u->s.mode && !(flags & F_OLD));
+    bool odd = (flags & F_OLD) && ((l->w & (l->w - 1)) || (l->h & (l->h - 1))) && (u->mips || u->s.wrap[0] != 33071 || u->s.wrap[1] != 33071);
+    u->dark = odd || (u->mips && x->chain < x->whole) || (smooth && hard); u->func = u->s.mode ? u->s.compare : 0;
     u->plain = w[1] == 0 && !u->dark; u->shadow = u->func && !u->mips && u->linear_mag == u->linear_min; for (int k = 0; k < 2; k++) u->plain &= u->s.wrap[k] == 10497 || u->s.wrap[k] == 33071;
     if (u->func) u->plain &= u->shadow && u->levels[0]->store == 3; else for (uint32_t k = 0; k < u->chain; k++) u->plain &= u->levels[k]->store == 0;
     return u;
@@ -644,7 +647,7 @@ static const Program *program_of(Session *s, uint32_t serial) {
     return NULL;
 }
 /* NULL when there is nothing to draw. */
-static Draw *draw_of(Session *s, const uint32_t *w, size_t n, const uint32_t *call, const Target *t, bool float_linear, Same *same) {
+static Draw *draw_of(Session *s, const uint32_t *w, size_t n, const uint32_t *call, const Target *t, uint32_t flags, Same *same) {
     Call c; memcpy(&c, call, sizeof c); const Program *p = program_of(s, c.serial); Draw *d = take(&s->arena, sizeof *d);
     if (!p || !d || c.state + sizeof(State) / 4 > n || c.attrs + 16 * 13 > n || c.nunits > 128 || c.units + (size_t)c.nunits * 14 > n || c.values + (size_t)p->nvalues > n) return NULL;
     memset(d, 0, sizeof *d); const State *g = (const State *)(const void *)(w + c.state); static const Target nothing; if (!t) t = &nothing;
@@ -653,7 +656,7 @@ static Draw *draw_of(Session *s, const uint32_t *w, size_t n, const uint32_t *ca
     if (same->units != c.units || !same->table) {
         same->units = c.units; same->table = take(&s->arena, 32 * sizeof *same->table); if (!same->table) return NULL;
         memset(same->table, 0, 32 * sizeof *same->table);
-        for (uint32_t k = 0; k < c.nunits; k++) { const uint32_t *u = w + c.units + k * 14; if (u[0] < 32 && u[1] < 4) same->table[u[0]][u[1]] = unit_of(s, u, float_linear); }
+        for (uint32_t k = 0; k < c.nunits; k++) { const uint32_t *u = w + c.units + k * 14; if (u[0] < 32 && u[1] < 4) same->table[u[0]][u[1]] = unit_of(s, u, flags); }
     }
     d->fetch = same->fetch; d->units = same->table; if (!d->fetch) return NULL;
     if (same->serial != c.serial || same->values != c.values || same->state != c.state || !same->consts[0] || !same->consts[1]) {
@@ -759,7 +762,6 @@ static uint32_t batch_end(Session *s) {
 }
 /* Nanoseconds of processor time since the last call. The page waits meanwhile. */
 uint64_t fwgl_spent(uint64_t session) { Session *s = (Session *)(uintptr_t)session; uint64_t x = s->spent; s->spent = 0; return x; }
-enum { F_FLOATS = 1 };
 /* Commands are an operation, how many words follow, and those. `limit` in nanoseconds. `counts`: samples that passed, by query. */
 uint32_t fwgl_run(uint64_t session, const uint32_t *w, uint64_t n, uint32_t flags, uint64_t limit, uint32_t *counts, uint64_t ncounts) {
     Session *s = (Session *)(uintptr_t)session; Batch *b = &s->batch; batch_begin(s, limit); Same same = {0};
@@ -770,7 +772,7 @@ uint32_t fwgl_run(uint64_t session, const uint32_t *w, uint64_t n, uint32_t flag
         i += 2 + (size_t)many;
         if (op == C_TARGET && many >= 9 + 4 * MOST_COLORS) { pass_end(s); b->target = target_of(s, p); if (b->target) { b->across = (b->target->w + TILE - 1) / TILE; b->down = (b->target->h + TILE - 1) / TILE; } }
         else if (op == C_CLEAR && many >= 14 && b->target) { add_clear(s, b->target, p, p[4]); for (const Target *t = b->target->also; t; t = t->also) add_clear(s, t, p, p[4] & 1); }
-        else if (op == C_DRAW && many >= sizeof(Call) / 4 && b->target) { const Draw *d = draw_of(s, w, n, p, b->target, flags & F_FLOATS, &same); if (d) add_draw(s, d); }
+        else if (op == C_DRAW && many >= sizeof(Call) / 4 && b->target) { const Draw *d = draw_of(s, w, n, p, b->target, flags, &same); if (d) add_draw(s, d); }
     }
     pass_end(s);
     for (uint64_t q = 0; q < ncounts; q++) { uint64_t sum = 0; for (int k = 0; k < s->nthreads; k++) sum += s->threads[k].samples[q]; counts[q] = sum > 0xffffffff ? 0xffffffff : (uint32_t)sum; }
@@ -779,7 +781,7 @@ uint32_t fwgl_run(uint64_t session, const uint32_t *w, uint64_t n, uint32_t flag
 /* What the vertex shader of one draw writes to transform feedback, vertex by vertex. */
 uint32_t fwgl_capture(uint64_t session, const uint32_t *w, uint64_t n, uint32_t flags, uint64_t limit, uint32_t *out, uint64_t nout) {
     Session *s = (Session *)(uintptr_t)session; Batch *b = &s->batch; batch_begin(s, limit); Same same = {0}; const Draw *d = NULL; Thread *t = &s->threads[0];
-    for (size_t i = 0; i + 2 <= n && !d; i += 2 + (size_t)w[i + 1]) if (w[i] == C_DRAW && w[i + 1] >= sizeof(Call) / 4 && w[i + 1] <= n - i - 2) d = draw_of(s, w, n, w + i + 2, NULL, flags & F_FLOATS, &same);
+    for (size_t i = 0; i + 2 <= n && !d; i += 2 + (size_t)w[i + 1]) if (w[i] == C_DRAW && w[i + 1] >= sizeof(Call) / 4 && w[i + 1] <= n - i - 2) d = draw_of(s, w, n, w + i + 2, NULL, flags, &same);
     if (!d) return batch_end(s) | 8;
     const Program *p = d->program; uint32_t each = p->ncaptured; t->units = d->units; t->order = d->order;
     if ((uint64_t)d->count_ * d->instances * each > nout || !frame_for(t, p->vs, p->fs)) return batch_end(s) | 8;

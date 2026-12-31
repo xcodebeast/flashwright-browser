@@ -1,0 +1,135 @@
+/// Flashwright: what the framebuffer can be read as, and copies of it to textures with the conversions that GLES 3.0 allows.
+namespace webgl
+
+/// The colour that is read, and its internal format, 0 for the canvas.
+priv fn read_format(g: Context) -> (Format,u32) {
+    if g.frames.read == 0 { return (Format { channels:if g.settings.alpha { 4 } else { 3 } },0) }
+    let f = g.frames.fb[g.frames.read]
+    let a = if f.reads < 36064 { f.color } else { colour_of(f,f.reads-36064) }
+    if a.id == 0 { (Format {},0) } else { image_of(g,a) }
+}
+/// The format and type besides RGBA that GLES reads it as.
+priv fn read_pair(g: Context, f: Format, internal: u32) -> (u32,u32) {
+    if f.store == 4 {
+        let format = match f.channels { 1 => 36244u32, 2 => 33320, 3 => 36248, _ => 36249 }
+        return (format,match internal {
+            33329 | 33335 | 36238 => 5120
+            33330 | 33336 | 36220 => 5121
+            33331 | 33337 | 36232 => 5122
+            33332 | 33338 | 36214 => 5123
+            36975 => 33640
+            _ => if f.kind == INT { 5124 } else { 5125 }
+        })
+    }
+    let format = match f.channels { 1 => 6403u32, 2 => 33319, 3 => 6407, _ => 6408 }
+    (format,match internal {
+        36194 => 33635
+        32854 => 32819
+        32855 => 32820
+        32857 => 33640
+        35898 => 35899
+        _ => if f.store == 1 { 5126 } else if f.store == 0 { 5121 } else if g.settings.two { 5131 } else { 36193 }
+    })
+}
+/// Whether `readPixels` knows the format and the type at all.
+pub fn can_name(g: Context, format: u32, kind: u32) -> bool {
+    if !g.settings.two {
+        return format is 6406 | 6407 | 6408 && (kind is 5121 | 33635 | 32819 | 32820 || kind == 5126 && (g.on(EXT_FLOAT) || g.on(EXT_COLOR_FLOAT)) || kind == 36193 && (g.on(EXT_HALF) || g.on(EXT_COLOR_HALF)))
+    }
+    format is 6403 | 36244 | 33319 | 33320 | 6407 | 36248 | 6408 | 36249 && kind is 5120 | 5121 | 5122 | 5123 | 5124 | 5125 | 5126 | 5131 | 33635 | 32819 | 32820 | 33640 | 35899 | 35902
+}
+/// Whether the framebuffer can be read like this.
+priv fn readable(g: Context, format: u32, kind: u32) -> bool {
+    let (f,internal) = read_format(g)
+    let pair = read_pair(g,f,internal)
+    if format == pair.0 && kind == pair.1 { return true }
+    match f.store {
+        0 => format == 6408 && kind == 5121
+        4 => format == 36249 && kind == f.kind
+        _ => format == 6408 && kind == 5126
+    }
+}
+priv fn step(x: f32, most: f32) -> u32 { (clamp(x)*most+0.5).floor().to_u32() }
+/// A colour as one packed number.
+priv fn pack(c: [f32;4], kind: u32) -> u32 {
+    match kind {
+        33635 => (step(c[0],31.0)<<11) | (step(c[1],63.0)<<5) | step(c[2],31.0)
+        32819 => (step(c[0],15.0)<<12) | (step(c[1],15.0)<<8) | (step(c[2],15.0)<<4) | step(c[3],15.0)
+        32820 => (step(c[0],31.0)<<11) | (step(c[1],31.0)<<6) | (step(c[2],31.0)<<1) | step(c[3],1.0)
+        33640 => step(c[0],1023.0) | (step(c[1],1023.0)<<10) | (step(c[2],1023.0)<<20) | (step(c[3],3.0)<<30)
+        _ => tiny(c[0],6) | (tiny(c[1],6)<<11) | (tiny(c[2],5)<<22)
+    }
+}
+/// A float without sign, five bits of exponent and few of mantissa: `small_float` backwards.
+priv fn tiny(x: f32, mantissa: u32) -> u32 {
+    if x != x { return (31<<mantissa) | 1 }
+    if x <= 0.0 { return 0 }
+    (x.to_f16().to_bits().to_u32()>>(10-mantissa))
+}
+
+/// Whether a colour that is read can become a texture of the format `to`.
+priv fn converts(g: Context, to: u32) -> bool {
+    let (from,internal) = read_format(g)
+    let f = format_of(to,0) ?? return false
+    if f.store == 3 || to >= 36756 && to <= 36759 { return false }
+    if from.channels < (match to { 6409 => 1u32, 6406 | 6410 => 4, _ => f.channels }) { return false }
+    if f.srgb != from.srgb || (f.store == 4) != (from.store == 4) || f.store == 4 && f.kind != from.kind { return false }
+    if !g.settings.two || g.frames.read == 0 || to < 32849 { return true }
+    // Sizes have to be the same, too.
+    for c in 0u32..4 { let n = channel_bits(f,to,c); if n != 0 && n != channel_bits(from,internal,c) { return false } }
+    true
+}
+/// `copyTexImage2D`, `copyTexSubImage2D` and `copyTexSubImage3D`. Texels of a part outside of the framebuffer stay as they were.
+priv fn copy_image(mut g: Context, a: Args, sub: bool, three: bool) -> Reply {
+    let at: u32 = if three { 5 } else if sub { 4 } else { 3 }
+    let id = g.tex.units[g.tex.active][tex_slot(a.u[0])]
+    let key = level_key(a.u[0],a.u[1])
+    let z = if three { a.u[4] } else { 0 }
+    let from = g.frames.fb[g.frames.read].color
+    if g.frames.read != 0 && from.kind == TEXTURE && from.id == id && from.key == key && from.layer == z { return error(mut g,1282) }
+    if !sub {
+        if g.tex.textures[id].immutable { return error(mut g,1282) }
+        while key >= g.tex.textures[id].levels.len() { g.tex.textures[id].levels.push(Level {}) }
+        let format = format_of(a.u[2],5121) ?? return error(mut g,1280)
+        if !allocate(mut g.tex.textures[id].levels[key],a.u[at+2],a.u[at+3],1,format,mut g.bytes) { return error(mut g,1285) }
+        g.tex.textures[id].levels[key].internal = a.u[2]
+        g.tex.textures[id].levels[key].kind = 5121
+    }
+    let x = a.u[at].to_i32().to_i64()
+    let y = a.u[at+1].to_i32().to_i64()
+    let l = std.num.max(x,0)
+    let t = std.num.max(y,0)
+    let r = std.num.min(x+a.u[at+2].to_i64(),g.target.w.to_i64())
+    let b = std.num.min(y+a.u[at+3].to_i64(),g.target.h.to_i64())
+    if r > l && b > t {
+        let to_x = (if sub { a.u[2] } else { 0 }).to_i64()+l-x
+        let to_y = (if sub { a.u[3] } else { 0 }).to_i64()+t-y
+        copy_texels(mut g.tex.textures[id].levels[key],g.target,[l.to_u32(),t.to_u32()],[to_x.to_u32(),to_y.to_u32(),z],[(r-l).to_u32(),(b-t).to_u32()])
+    }
+    measure(mut g.tex.textures[id])
+    .Void
+}
+priv fn copy_texels(mut l: Level, t: Target, from: [u32;2], to: [u32;3], size: [u32;2]) {
+    let bytes = t.fp.is_empty()
+    let whole = bytes && l.format.store == 0 && l.format.channels == 4 && !(l.internal is 6406 | 6409 | 6410)
+    let one = if l.format.store == 4 { as_bits(1) } else { 1.0 }
+    for y in 0..size[1] {
+        let i = (((from[1]+y)*t.w+from[0])*4).to_u64()
+        let j = (to[2]*l.h+to[1]+y)*l.w+to[0]
+        if whole {
+            let _ = std.slice.copy_bytes(mut l.rgba[j.to_u64()*4..(j+size[0]).to_u64()*4],t.color[i..i+size[0].to_u64()*4])
+            continue
+        }
+        for x in 0..size[0] {
+            let p = i+x.to_u64()*4
+            let c: [f32;4] = if bytes { [t.color[p].to_f32()/255.0,t.color[p+1].to_f32()/255.0,t.color[p+2].to_f32()/255.0,t.color[p+3].to_f32()/255.0] } else { [t.fp[p],t.fp[p+1],t.fp[p+2],t.fp[p+3]] }
+            match l.internal {
+                6406 => c = [0.0,0.0,0.0,c[3]]
+                6409 => c = [c[0],c[0],c[0],1.0]
+                6410 => c = [c[0],c[0],c[0],c[3]]
+                _ => { for k in l.format.channels..4 { c[k] = if k == 3 { one } else { 0.0 } } }
+            }
+            write_texel(mut l,j+x,c,false)
+        }
+    }
+}

@@ -141,8 +141,12 @@ priv fn parameter(mut g: Context, k: u32) -> Reply {
         0x9243 => .Int(if g.tex.converts { 37444 } else { 0 })
         0x0cf5 => .Int(g.tex.unpack.to_i32())
         0x0d05 => .Int(g.tex.pack.to_i32())
-        0x8b9b => .Int(if g.target.format.store == 4 { 36249 } else { 6408 })
-        0x8b9a => .Int(5121)
+        0x8b9b | 0x8b9a => {
+            if status(g,g.frames.read) != 36053 || !legible(g) { let _ = error(mut g,1282); return .Null }
+            let (f,internal) = read_format(g)
+            let pair = read_pair(g,f,internal)
+            .Int((if k == 0x8b9b { pair.0 } else { pair.1 }).to_i32())
+        }
         0x84e0 => .Int(33984+g.tex.active.to_i32())
         _ => { let _ = error(mut g,1280); .Null }
     }
@@ -168,6 +172,7 @@ priv const PARALLEL_WORK: u64 = 786432
 priv struct DrawArgs { indexed: bool, instanced: bool, u: [u32;12] }
 
 priv fn draw_call(mut g: Context, name: str, a: Args, schedule: (mut Context, move DrawArgs) -> Reply) -> Reply {
+    if !moves(g,name) { return error(mut g,1282) }
     schedule(mut g,DrawArgs { indexed:name.starts_with("drawElements"),instanced:name.ends_with("Instanced"),u:a.u })
 }
 
@@ -239,17 +244,13 @@ priv fn read_rect(g: Context, u: [u32;12]) -> Result<Read,u32> {
     let w = u[2].to_u64()
     let h = u[3].to_u64()
     if u[2].to_i32() < 0 || u[3].to_i32() < 0 || w > 16384 || h > 16384 || w*h > 16777216 { return .Err(1281) }
-    let n = channels(u[4]).to_u64()
-    let size = component_size(u[5]).to_u64()
+    // Flashwright: a packed colour is one thing to read.
+    let packs = packed(u[5]) != 0
+    let n = if packs { 1 } else { channels(u[4]).to_u64() }
+    let size = (if packs { packed(u[5]) } else { component_size(u[5]) }).to_u64()
     if n == 0 || size == 0 { return .Err(1280) }
     let floats = !g.target.fp.is_empty()
-    if g.target.color.is_empty() && !floats { return .Err(1282) }
-    let int = u[4] is 36244 | 33320 | 36248 | 36249
-    let store = g.target.format.store
-    let fits = if !floats { u[5] == 5121 && !int }
-        else if store == 4 { int && u[5] == g.target.format.kind }
-        else { !int && (u[5] == 5126 || u[5] == 5131) }
-    if !fits { return .Err(1282) }
+    if g.target.color.is_empty() && !floats || !readable(g,u[4],u[5]) { return .Err(1282) }
     let x = u[0].to_i32().to_i64()
     let y = u[1].to_i32().to_i64()
     let l = std.num.max(x,0)
@@ -268,11 +269,19 @@ priv fn read_rect(g: Context, u: [u32;12]) -> Result<Read,u32> {
             continue
         }
         for k in 0..across {
+            if packs {
+                let p = at+k*4
+                let c: [f32;4] = if floats { [g.target.fp[p],g.target.fp[p+1],g.target.fp[p+2],g.target.fp[p+3]] }
+                    else { [g.target.color[p].to_f32()/255.0,g.target.color[p+1].to_f32()/255.0,g.target.color[p+2].to_f32()/255.0,g.target.color[p+3].to_f32()/255.0] }
+                let word = if u[4] == 36249 { (c[0].to_bits()&1023) | ((c[1].to_bits()&1023)<<10) | ((c[2].to_bits()&1023)<<20) | (c[3].to_bits()<<30) } else { pack(c,u[5]) }
+                for j in 0..size { out[i*row+k*size+j] = (word>>(8*j.to_u32())).to_u8() }
+                continue
+            }
             for j in 0..n {
                 let to = i*row+(k*n+j)*size
                 if !floats { out[to] = g.target.color[at+k*4+j]; continue }
                 let v = g.target.fp[at+k*4+j]
-                let raw = if u[5] == 5131 { v.to_f16().to_bits().to_u32() } else { v.to_bits() }
+                let raw = if u[5] is 5131 | 36193 { v.to_f16().to_bits().to_u32() } else { v.to_bits() }
                 for c in 0..size { out[to+c] = (raw>>(8*c.to_u32())).to_u8() }
             }
         }
@@ -287,7 +296,8 @@ priv fn read_pixels(mut g: Context, a: Args) -> Reply {
     let read = match move read_rect(g,u) { .Ok(r) => move r, .Err(code) => return error(mut g,code) }
     let w = u[2].to_u64()
     let h = u[3].to_u64()
-    let texel = channels(u[4]).to_u64()*component_size(u[5]).to_u64()
+    let unit = (if packed(u[5]) != 0 { packed(u[5]) } else { component_size(u[5]) }).to_u64()
+    let texel = if packed(u[5]) != 0 { unit } else { channels(u[4]).to_u64()*unit }
     let wide = if g.tex.pack_row == 0 { w } else { g.tex.pack_row.to_u64() }
     if g.tex.pack_pixels.to_u64()+w > wide && (g.tex.pack_row != 0 || g.tex.pack_pixels != 0) { return error(mut g,1282) }
     let align = g.tex.pack.to_u64()
@@ -299,7 +309,7 @@ priv fn read_pixels(mut g: Context, a: Args) -> Reply {
     if read.row == 0 { return .Void }
     let first = start+read.skip_y*pitch+read.skip_x*texel
     if into == 0 { return .Rows(read.bytes.clone(),read.row,first,pitch) }
-    if u[6].to_u64()%component_size(u[5]).to_u64() != 0 { return error(mut g,1282) }
+    if u[6].to_u64()%unit != 0 { return error(mut g,1282) }
     put_rows(mut g.buffers[into].data,read.bytes,read.row,first,pitch)
     .Void
 }
@@ -451,7 +461,11 @@ priv fn bound(mut g: Context, name: str, a: Args, schedule: (mut Context, move D
         "loseContext" => { g.lost = true; return error(mut g,37442) }
         "indices32" => g.indices32 = true
         "compressedTexImage2D" | "compressedTexSubImage2D" | "compressedTexImage3D" | "compressedTexSubImage3D" => return error(mut g,1280)
-        "extension" => { g.extensions |= extension_bit(a.text); return .Void }
+        "extension" => {
+            g.extensions |= extension_bit(a.text)
+            if a.text == "OES_texture_half_float_linear" { g.tex.half_linear = true }
+            return .Void
+        }
         "invalidEnum" => return error(mut g,1280)
         "invalidValue" => return error(mut g,1281)
         "enable" | "disable" => return cap(mut g,k,name == "enable")

@@ -113,21 +113,20 @@ priv fn gl_prototype(mut rt: js.Runtime, id: u32) -> js.Value {
             let f = rt.new_native(m,j.to_u32(),GL_METHOD_NAMES[j],GL_METHOD_VALUES[j])
             gl_set(mut rt,p,GL_METHOD_NAMES[j],f)
         }
-        rt.install(p,m,[
-            js.Def { name:"drawingBufferWidth",id:1001,kind:.Getter }
-            js.Def { name:"drawingBufferHeight",id:1002,kind:.Getter }
-            js.Def { name:"canvas",id:1003,kind:.Getter }
-        ])
-        let srgb = rt.str("srgb")
-        gl_set(mut rt,p,"drawingBufferColorSpace",srgb)
-        gl_set(mut rt,p,"unpackColorSpace",srgb)
+        // Flashwright: a page can list them, and choose colour spaces.
+        for (name,id) in [("drawingBufferWidth",1001u32),("drawingBufferHeight",1002),("canvas",1003),("unpackColorSpace",1008),("drawingBufferColorSpace",1010)] {
+            let key = rt.key(name)
+            let get = rt.new_native(m,id,"get $name",0)
+            let set = if id > 1003 { rt.new_native(m,id+1,"set $name",1) } else { js.UNDEFINED }
+            let _ = rt.ordinary_define(p.ix(),key,js.Desc.accessor(get,set,js.CONFIGURABLE | js.ENUMERABLE))
+        }
         gl_set(mut rt,p,"drawingBufferFormat",js.Value.int(32856))
     }
     p
 }
 priv fn gl_context(mut rt: js.Runtime, backing: js.Value, owner: js.Value, attrs: webgl.Attributes) -> js.Value {
     let proto = gl_prototype(mut rt,if attrs.two { 10 } else { 9 })
-    let wrapper = rt.new_object_with(proto,GL_CLASS,4)
+    let wrapper = rt.new_object_with(proto,GL_CLASS,6)
     rt.set_hidden(wrapper,0,backing)
     rt.set_hidden(wrapper,1,owner)
     rt.set_hidden(wrapper,2,js.Value.int(0))
@@ -151,7 +150,8 @@ priv fn gl_spent(mut s: Slots, r: Ref) -> u64 {
 }
 /// Flashwright: a paint has taken the canvas.
 priv fn gl_composited(mut s: Slots, r: Ref) {
-    if r.cls == CLS_CANVAS_RENDERING_CONTEXT2_D && !s.canvas_rendering_context2_d.at[r.ix].ctx.gl.is_empty() { s.canvas_rendering_context2_d.at[r.ix].ctx.gl[0].state.composited() }
+    if !(r.cls is CLS_CANVAS_RENDERING_CONTEXT2_D | CLS_OFFSCREEN_CANVAS_RENDERING_CONTEXT2_D) || cv_slots(s,r).gl.is_empty() { return }
+    let _ = gl_state(mut s,r,{ mut g => g.composited(); true })
 }
 /// Flashwright: a WebGL canvas gets its pixels only when something looks at them: a paint, an export, or a draw of it on another canvas.
 /// Gives the time that drawing took.
@@ -174,14 +174,21 @@ priv fn gl_show(mut s: Slots, r: Ref, deadline: u64, pool: Option<webgl.Pool>) -
     }
     if drawn { gl_spent(mut s,r) } else { 0 }
 }
+/// Flashwright: whether the canvas is in the page, or an OffscreenCanvas draws for one that is.
+priv fn gl_seen(rt: js.Runtime, r: Ref) -> bool {
+    if r.cls == CLS_CANVAS_RENDERING_CONTEXT2_D { return connected(rt.host.doc,rt.host.slots.canvas_rendering_context2_d.at[r.ix].node) }
+    let owner = unwrap(rt,rt.host.slots.offscreen_canvas_rendering_context2_d.at[r.ix].owner)
+    if owner.cls != CLS_OFFSCREEN_CANVAS { return false }
+    rt.host.slots.offscreen_canvas.at[owner.ix].placeholder is .Some(k) && k >> 32 == rt.host.at.to_u64() && connected(rt.host.doc,base.NodeId { ix:k.to_u32() })
+}
 /// Flashwright: before a task draws on a canvas or looks at it. The frame after the task that drew has shown it, which takes its
 /// pixels away unless they are preserved. What a frame's own callbacks draw is shown when they are done.
 priv fn gl_turn(mut rt: js.Runtime, r: Ref, draws: bool) {
     let turn = rt.host.canvases.turn
-    if r.cls != CLS_CANVAS_RENDERING_CONTEXT2_D || gl_of(rt,r).turn == turn { return }
+    if gl_of(rt,r).turn == turn { return }
     let slot = rt.host.page_now().saturating_sub(rt.host.scheduler.epoch)/std.num.max(1u64,rt.host.o.frame_ns)
     let frame = slot*2+(if rt.host.canvases.framing { 0u64 } else { 1u64 })
-    let shown = gl_of(rt,r).turn != 0 && frame > gl_of(rt,r).frame && connected(rt.host.doc,rt.host.slots.canvas_rendering_context2_d.at[r.ix].node)
+    let shown = gl_of(rt,r).turn != 0 && frame > gl_of(rt,r).frame && gl_seen(rt,r)
     edit_cv(mut rt.host.slots,r) { mut c =>
         if shown && !c.gl[0].state.gone() { c.gl[0].state.composited() }
         if draws {
@@ -226,6 +233,15 @@ priv fn gl_key(kind: u32, id: u32) -> u64 { (kind.to_u64()<<32) | id.to_u64() }
 priv fn gl_remember(mut rt: js.Runtime, r: Ref, key: u64, v: js.Value) {
     edit_cv(mut rt.host.slots,r) { mut c => c.gl[0].objects.insert(key,v) }
 }
+priv fn gl_object(mut rt: js.Runtime, context: js.Value, kind: u32, id: u32) -> js.Value {
+    let proto = gl_prototype(mut rt,kind)
+    let v = rt.new_object_with(proto,GL_OBJECT,8)
+    rt.set_hidden(v,5,rt.hidden(context,2))
+    rt.set_hidden(v,0,context)
+    rt.set_hidden(v,1,js.Value.int(kind.to_i32()))
+    rt.set_hidden(v,2,js.Value.int(id.to_i32()))
+    v
+}
 priv fn gl_result(mut rt: js.Runtime, r: Ref, context: js.Value, a: js.Args, result: webgl.Reply) -> js.Value fails { js.Throw } {
     match result {
         .Null => return js.NULL
@@ -236,12 +252,7 @@ priv fn gl_result(mut rt: js.Runtime, r: Ref, context: js.Value, a: js.Args, res
         .Float(v) => return js.Value.num(v.to_f64())
         .Text(v) => return rt.str(v)
         .New(kind,id) => {
-            let proto = gl_prototype(mut rt,kind)
-            let v = rt.new_object_with(proto,GL_OBJECT,8)
-            rt.set_hidden(v,5,rt.hidden(context,2))
-            rt.set_hidden(v,0,context)
-            rt.set_hidden(v,1,js.Value.int(kind.to_i32()))
-            rt.set_hidden(v,2,js.Value.int(id.to_i32()))
+            let v = gl_object(mut rt,context,kind,id)
             if kind == webgl.LOCATION {
                 let parent = rt.arg(a,0)
                 rt.set_hidden(v,3,parent)
@@ -268,14 +279,14 @@ priv fn gl_result(mut rt: js.Runtime, r: Ref, context: js.Value, a: js.Args, res
         }
         .Copy(bytes,off) => {
             let v = rt.arg(a,2)
-            if js.gl_write_view(rt,v) && js.platform_span(rt,v) is .Some(s) && off+bytes.len() <= s.2 {
+            if js.gl_write_view(rt,v) && js.gl_span(rt,v) is .Some(s) && off+bytes.len() <= s.2 {
                 let _ = std.slice.copy_bytes(mut rt.buffers[s.0][s.1+off..s.1+off+bytes.len()],bytes)
             }
             return js.UNDEFINED
         }
         .Rows(bytes,row,first,pitch) => {
             let v = rt.arg(a,6)
-            if js.platform_span(rt,v) is .Some(s) && first+(bytes.len()/row-1)*pitch+row <= s.2 {
+            if js.gl_span(rt,v) is .Some(s) && first+(bytes.len()/row-1)*pitch+row <= s.2 {
                 webgl.put_rows(mut rt.buffers[s.0][s.1..s.1+s.2],bytes,row,first,pitch)
             }
             return js.UNDEFINED
