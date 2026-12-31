@@ -3,7 +3,8 @@ namespace web
 /// Controller operations act on the same origin areas as Web Storage,
 /// without evaluating script or assuming that the main document is the one
 /// being inspected. Session storage is never sent to sibling pages.
-pub fn Host.storage_items(h: Host, origin: str, session: bool) -> Vec<(str,str)> {
+pub fn Host.storage_items(mut h: Host, origin: str, session: bool) -> Vec<(str,str)> {
+    open_storage(mut h,origin,session)
     let out: Vec<(str,str)> = []
     for a in h.platform.areas {
         if a.origin == origin && a.session == session {
@@ -13,14 +14,21 @@ pub fn Host.storage_items(h: Host, origin: str, session: bool) -> Vec<(str,str)>
     }
     out
 }
-pub fn Host.storage_usage(h: Host, origin: str, session: bool) -> u64 {
+pub fn Host.storage_usage(mut h: Host, origin: str, session: bool) -> u64 {
+    open_storage(mut h,origin,session)
     for a in h.platform.areas { if a.origin == origin && a.session == session { return a.data.bytes } }
     0
+}
+/// Have what a context keeps in its folder, though no script here has used it.
+priv fn open_storage(mut h: Host, origin: str, session: bool) {
+    if session || h.shared.folder.is_empty() || h.platform.areas.len() >= 4096 || h.platform.areas.any({ a => a.origin == origin && !a.session }) { return }
+    let _ = new_storage_area(mut h,origin,false)
 }
 pub fn storage_quota() -> u64 { STORAGE_BYTES }
 
 pub fn Host.storage_edit(mut h: Host, origin: str, session: bool, key: Option<str>, value: Option<str>) -> bool {
     if origin.is_empty() || origin == "null" { return false }
+    open_storage(mut h,origin,session)
     let i = h.platform.areas.len().to_u32()
     for j in 0u32..i {
         if h.platform.areas[j].origin == origin && h.platform.areas[j].session == session { i=j; break }
@@ -28,9 +36,7 @@ pub fn Host.storage_edit(mut h: Host, origin: str, session: bool, key: Option<st
     if i == h.platform.areas.len() {
         if value.is_none() { return true }
         if i >= 4096 { return false }
-        let file = if session { "" } else { storage_file(h.platform.session_name,origin) }
-        let data = storage_load(mut h,file)
-        h.platform.areas.push(StorageArea { origin:base.own(origin),session,data:move data,file:move file })
+        i = new_storage_area(mut h,origin,session)
     }
     if key is .Some(k) {
         let old = h.platform.areas[i].data.items.lookup(k)
@@ -55,16 +61,18 @@ pub fn Host.storage_edit(mut h: Host, origin: str, session: bool, key: Option<st
 /// Apply a same-context localStorage update received from another page and
 /// queue its event for every matching document. The caller has enforced
 /// browser-context routing; origin and session checks remain defensive here.
-pub fn Host.receive_storage_change(mut h: Host, origin: str, move key: Option<str>, move old: Option<str>, move value: Option<str>, url: str, notify: bool = true) {
+pub fn Host.receive_storage_change(mut h: Host, origin: str, move key: Option<str>, move old: Option<str>, move value: Option<str>, url: str, notify: bool = true, number: u64 = 0) {
     if origin.is_empty() || origin == "null" { return }
     let i = h.platform.areas.len().to_u32()
     for j in 0u32..i { if !h.platform.areas[j].session && h.platform.areas[j].origin == origin { i=j; break } }
     if i == h.platform.areas.len() {
-        let file = storage_file(h.platform.session_name,origin)
-        let data = storage_load(mut h,file)
-        h.platform.areas.push(StorageArea { origin:base.own(origin),session:false,data:move data,file:move file })
+        // Nobody here to tell, and whoever comes finds it in the folder.
+        if !h.shared.folder.is_empty() && !shows_origin(mut h,origin) { return }
+        i = new_storage_area(mut h,origin,false)
     }
-    if key is .Some(k) {
+    if number != 0 && number <= h.platform.areas[i].data.seen {
+        // The folder had it already. Only the event is missing.
+    } else if key is .Some(k) {
         let previous_bytes: u64 = 0
         let same = value.is_none()
         if h.platform.areas[i].data.items.get_view(k) is .Some(current) {
@@ -98,6 +106,17 @@ pub fn Host.receive_storage_change(mut h: Host, origin: str, move key: Option<st
         h.platform.areas[i].data = StorageData {}
     }
     if notify && h.o.scripts { queue_storage_events(mut h,i,key,old,value,url,NO_SLOT) }
+}
+
+priv fn shows_origin(mut h: Host, origin: str) -> bool {
+    let back = h.at
+    let found = false
+    for i in 0u32..h.documents() {
+        h.enter(i)
+        if !h.view.retired && frame_origin(h,i) == origin { found = true }
+    }
+    h.enter(back)
+    found
 }
 
 pub struct StorageNotice {
@@ -195,6 +214,7 @@ pub fn Host.storage_origin(h: Host, doc: u32) -> str {
 /// handles retain their current data until released by the caller.
 pub fn Page.storage_registry(mut p: Page, origin: str, caches: bool, remove: Option<str>, clear: bool) -> Vec<str> {
     let names: Vec<str> = []
+    p.host.open_site(origin)
     if caches {
         // Cache handles are ephemeral wrappers. The origin store survives
         // navigation and may also have been opened from a worker.
@@ -227,16 +247,10 @@ pub fn Page.storage_registry(mut p: Page, origin: str, caches: bool, remove: Opt
             if !names.contains(name) { names.push(name.clone()) }
         }
     }
-    // Pages opened later restore the context's copies, also of databases
-    // which no document here has opened. An empty, dirty copy tells the
-    // context to drop its own.
-    for img in mut p.host.tools.databases {
-        if img.origin != origin || img.body.is_empty() { continue }
-        if !names.contains(img.name) { names.push(img.name.clone()) }
-        if clear || (remove is .Some(k) && k == img.name) {
-            img.body = ""
-            img.dirty = true
-        }
+    // Also those which no document here has opened.
+    for name in shared_names(p.host, origin) {
+        if !names.contains(name) { names.push(name.clone()) }
+        if clear || (remove is .Some(k) && k == name) { unpublish_database(mut p.host, origin, name) }
     }
     names.sort()
     names
