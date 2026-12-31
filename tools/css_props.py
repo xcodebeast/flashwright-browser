@@ -315,6 +315,7 @@ marker-mid |i| none | none | <url>
 marker-start |i| none | none | <url>
 mask-composite || add | [ add | subtract | intersect | exclude ]#
 mask-mode || match-source | [ match-source | alpha | luminance ]#
+margin-trim || none | none | block | [ block-start || block-end ]
 mask-type || luminance | luminance | alpha
 math-shift |i| normal | normal | compact
 math-style |i| normal | normal | compact

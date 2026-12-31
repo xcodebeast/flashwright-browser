@@ -235,6 +235,7 @@ priv fn same_for_children(mut st:Styles, old:u32, next:u32) -> bool {
     if a.cw != b.cw || a.ch != b.ch || a.alternate_size != b.alternate_size || a.no_box_tree != b.no_box_tree { return false }
     let x = st.pool[old]
     let y = st.pool[next]
+    if st.texts[x.text].told.is_some() || st.texts[y.text].told.is_some() { return false }
     if x.display != y.display || x.decoration.offset != y.decoration.offset || x.container_type != 0 || y.container_type != 0 { return false }
     // Text style and everything inherited follow from the properties that may not differ.
     for i in 0..a.props.keys.len() {
@@ -262,6 +263,12 @@ priv fn unseen_below(st:Styles, old:u32, now:u32) -> bool {
 }
 /// Properties that aren't inherited and that nothing below looks at.
 priv fn own_business(p:u16) -> bool { PROP_FLAGS[p] & 1 == 0 && (preserved(p,true,true) || not_in_layout(p) || moves(p)) }
+
+/// Flashwright: a link to nowhere in particular leads to the page itself, which has been visited. Of all others the
+/// browser forgets that they were.
+priv fn visited_link(d:dom.Document, n:base.NodeId) -> bool {
+    d.is_element(n,base.atom.A) && d.attr(n,base.atom.HREF) is .Some(v) && v == ""
+}
 
 @inline
 @overflow(wrap)
@@ -508,11 +515,13 @@ priv fn style_tree(e: Engine, mut doc: dom.Document, mut st: Styles, mut plan: P
             let el = doc.at(n)
             let moving = !e.anims.is_empty() && has_samples(e, n)
             // The next frame, or the end of an animation. No rule has to be asked for that.
-            let quick = plan.frame && !all && within.is_none() &&
+            // The rules for it are asked for twice.
+            let visited = visited_link(doc,n)
+            let quick = !visited && plan.frame && !all && within.is_none() &&
                 st.under[n.ix] == family_of(st,parent) && st.base_prints.contains(n.ix)
             if quick && st.base_prints.get_view(n.ix) is .Some(k) { for h in k.hits { hits.push(h) } }
             let subject:u64 = 0
-            let known = heir && !quick && !e.asks_containers && st.hits_of.contains(n.ix)
+            let known = !visited && heir && !quick && !e.asks_containers && st.hits_of.contains(n.ix)
             if known && st.hits_of.get_view(n.ix) is .Some(list) { for h in list.view_of() { hits.push(h) } }
             if !quick && !known {
             while masks.len() <= level {
@@ -552,8 +561,23 @@ priv fn style_tree(e: Engine, mut doc: dom.Document, mut st: Styles, mut plan: P
                 if selector_bucket(e.index.classes, doc.atoms.text(cl), e.quirks) is .Some(rs) { collect(e, doc, n, rs.view_of(), tree, masks[level], subject, ordinal, st, mut hits, mut left, mut work) }
             }
             }
+            let seen: Option<Val> = .None
+            if visited {
+                work.visited = true
+                subset.clear()
+                collect(e,doc,n,universal,tree,masks[level],subject,ordinal,st,mut subset,mut left,mut work)
+                if e.index.tags.get_view(doc.atoms.text(el.name)) is .Some(rs) { collect(e,doc,n,rs.view_of(),tree,masks[level],subject,ordinal,st,mut subset,mut left,mut work) }
+                if el.id != base.NO_ATOM && selector_bucket(e.index.ids,doc.atoms.text(el.id),e.quirks) is .Some(rs) { collect(e,doc,n,rs.view_of(),tree,masks[level],subject,ordinal,st,mut subset,mut left,mut work) }
+                for cl in el.classes { if selector_bucket(e.index.classes,doc.atoms.text(cl),e.quirks) is .Some(rs) { collect(e,doc,n,rs.view_of(),tree,masks[level],subject,ordinal,st,mut subset,mut left,mut work) } }
+                work.visited = false
+                let (apart,ignored) = (VarCache {},false)
+                let look = cascade(mut apart,e,doc,n,mut subset,.None,st,parent,mut ignored)
+                if read_field(look.props,prop.COLOR) is .Some(v) && !(v is .Global(_)) {
+                    seen = .Some(if v is .Kw(kw.WEBKIT_LINK) { .Kw(kw.VISITEDTEXT) } else { v.to_owned() })
+                }
+            }
             // Equal img attributes can have different source hints.
-            let share = !(el.name == base.atom.IMG && doc.is_element(el.parent,base.atom.PICTURE))
+            let share = !visited && !(el.name == base.atom.IMG && doc.is_element(el.parent,base.atom.PICTURE))
             if e.explaining && !quick && !known {
                 let kind:u64 = if all || within.is_some() { 0 } else if heir { 3 } else if plan.forced.contains(n.ix) || alone && n == top || earlier_none(st,n) { 4 }
                     else if plan.lists.contains(doc.at(n).parent.ix) { 2 } else { 1 }
@@ -649,6 +673,7 @@ priv fn style_tree(e: Engine, mut doc: dom.Document, mut st: Styles, mut plan: P
                     variables.pending = NO_STYLE
                 } else {
                     let data = cascade(mut variables, e, doc, n, mut hits, Pseudo.None, st, parent, mut entry.saw_attr)
+                    data.visited = seen.clone()
                     if moving { plain = .Some(data.clone()) }
                     id = compute(mut st, mut doc.atoms, move data, e, root_size, parent == NO_STYLE)
                 }
