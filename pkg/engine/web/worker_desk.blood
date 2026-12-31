@@ -23,7 +23,7 @@ priv fn close_errand(move e: Errand) {
     state.drain_with { move h => h.close() }
 }
 
-/// What a new thread gets: `run_worker_thread`.
+/// What a worker's new thread gets: `run_worker_thread`.
 pub linear struct Seat { priv tasks: std.sync.Channel<Errand>, priv back: std.sync.Sink<Errand> }
 
 pub fn Seat.close(move s: Seat) {
@@ -36,24 +36,29 @@ pub fn Seat.close(move s: Seat) {
 pub linear struct Desk {
     priv loans: std.sync.Channel<Vec<Host>>
     priv back: std.sync.Sink<Errand>
-    /// The page's events, to say that the worker wants its state, and what wakes the page if it waits for something else.
+    /// The page's events, to say that the worker wants its state.
     priv events: std.sync.Sink<net.Event>
-    priv bell: net.Bell
+    /// Its bell wakes the page if that waits for something else.
+    priv office: ThreadOffice
     priv wants: std.sync.Shared<std.sync.Atomic<u32>>
     priv stop: std.sync.Shared<std.sync.Atomic<u32>>
     /// Holds next to nothing. What the page has goes back in it.
     priv carrier: Vec<Host> = Vec.new_linear<Host>()
     /// The heap's own thread runs it now.
     priv busy: bool = false
+    /// Who runs its compiled loops, at most one, and whether that has begun: worker_loops.blood.
+    priv loops: Vec<loops.Pool> = Vec.new_linear<loops.Pool>()
+    priv served: bool = false
 }
 
 priv fn close_desk(move desk: Vec<Desk>) {
     desk.drain_with { move d =>
-        let Desk { loans, back, events, bell, wants, stop, carrier, .. } = move d
+        let Desk { loans, back, events, office, wants, stop, carrier, loops, .. } = move d
         std.sync.Channel.close_drain(move loans, { move list => list.drain_with { move h => h.close() } })
         back.release()
         events.release()
-        bell.release()
+        office.close()
+        loops.drain_with { move p => p.close() }
         wants.release_atomic()
         stop.release_atomic()
         carrier.drain_with { move h => h.close() }
@@ -61,8 +66,7 @@ priv fn close_desk(move desk: Vec<Desk>) {
 }
 
 /// The thread of one worker, until the page lets go of it.
-pub fn run_worker_thread(seats: std.sync.Channel<Seat>) {
-    let seat = match move (try seats.recv()) { .Ok(s) => move s, .Err(_) => return }
+pub fn run_worker_thread(move seat: Seat) {
     while move (try seat.tasks.recv()) is .Ok(e) {
         e.ok = perform(mut e.heap[0], e.ok)
         send_errand(seat.back, move e)
@@ -128,7 +132,7 @@ pub fn borrow_page(mut h: Host) {
     // Only to wake it, so if there is no room, what's there will do. What counts is the mark, which goes away when the
     // page has seen it.
     let _ = h.desk[0].events.try_send(.WsMessage { id: net.LOAN, text: false, bytes: [] })
-    h.desk[0].bell.ring()
+    h.desk[0].office.bell.ring()
     receive_page(mut h)
 }
 

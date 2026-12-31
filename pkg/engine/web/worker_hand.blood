@@ -2,27 +2,28 @@
 namespace web
 
 /// Where threads come from: this package can't make any. For each empty message on `call` whoever listens starts
-/// `run_worker_thread(seats)`. A page without one runs its workers itself, in turns with its own scripts.
+/// a thread for the next of `seats`: `run_worker_thread`, or `loops.Server.serve`. A page without one runs its workers itself, in turns with its own scripts.
 pub linear struct ThreadOffice {
-    pub seats: std.sync.Sink<Seat>
+    pub seats: std.sync.Sink<Post>
     pub call: std.sync.Sink<Vec<u8>>
     /// Wakes the page's thread when it waits for more than its events.
     pub bell: net.Bell
 }
 
 /// Where a page gets its threads from.
-pub fn ThreadOffice.new(move seats: std.sync.Sink<Seat>, move call: std.sync.Sink<Vec<u8>>, move bell: net.Bell) -> ThreadOffice {
+pub fn ThreadOffice.new(move seats: std.sync.Sink<Post>, move call: std.sync.Sink<Vec<u8>>, move bell: net.Bell) -> ThreadOffice {
     ThreadOffice { seats: move seats, call: move call, bell: move bell }
 }
 
-priv fn close_offices(move list: Vec<ThreadOffice>) {
-    list.drain_with { move o =>
-        let ThreadOffice { seats, call, bell } = move o
-        seats.release()
-        call.release()
-        bell.release()
-    }
+priv fn ThreadOffice.share(o: ThreadOffice) -> ThreadOffice { ThreadOffice.new(o.seats.share(), o.call.share(), o.bell.share()) }
+priv fn ThreadOffice.close(move o: ThreadOffice) {
+    let ThreadOffice { seats, call, bell } = move o
+    seats.release()
+    call.release()
+    bell.release()
 }
+
+priv fn close_offices(move list: Vec<ThreadOffice>) { list.drain_with { move o => o.close() } }
 
 /// A worker with a thread.
 priv linear struct Hand {
@@ -108,14 +109,10 @@ priv fn hand_for(mut p: Page, ix: u32) -> u32 {
     p.hands.push_linear(Hand { heap: ix, doc: p.host.at, tasks: tasks.sink(), back: move back, loans: loans.sink(), wants: wants.share(), stop: stop.share(), spare: move spare })
     let n = p.hands.len_linear() - 1
     p.runtimes[ix].host.desk.push_linear(Desk {
-        loans: move loans, back: p.hands[n].back.sink(), events: p.host.io.rx.sink(), bell: p.offices[0].bell.share()
+        loans: move loans, back: p.hands[n].back.sink(), events: p.host.io.rx.sink(), office: p.offices[0].share()
         wants: move wants, stop: move stop, carrier: move carrier
     })
-    match move p.offices[0].seats.send(Seat { tasks: move tasks, back: p.hands[n].back.sink() }) {
-        .Ok(_) => {}
-        .Err(e) => match move e { .Full { item } => item.close(), .Closed { item } => item.close() }
-    }
-    let _ = p.offices[0].call.send([])
+    send_post(p.offices[0], .Worker(Seat { tasks: move tasks, back: p.hands[n].back.sink() }))
     n.to_u32()
 }
 
