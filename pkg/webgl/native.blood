@@ -15,6 +15,7 @@ pub shareable extern service Native {
     fn buffer(session: u64, id: u32, data: [u8]) = "fwgl_buffer";
     fn texture(session: u64, id: u32, info: [u32]) = "fwgl_texture";
     fn surface(session: u64, plain: u32, id: u32, info: [u32], mut rgba: [u8], mut fp: [f32], mut depth: [f32], mut stencil: [u8]) = "fwgl_surface";
+    fn samples(session: u64, id: u32, mut split: [u8], mut colors: [u8], mut depths: [f32], mut stencils: [u8]) = "fwgl_samples";
     fn run(session: u64, words: [u32], flags: u32, limit_ns: u64, mut counts: [u32]) -> u32 = "fwgl_run";
     fn capture(session: u64, words: [u32], flags: u32, limit_ns: u64, mut out: [u32]) -> u32 = "fwgl_capture";
 }
@@ -70,8 +71,7 @@ priv fn program_words(p: Program, serial: u32) -> Vec<u32> {
     let w: Vec<u32> = [serial]
     stage_words(mut w,p.vertex)
     stage_words(mut w,p.fragment)
-    w.push(p.fragment.output)
-    w.push(p.fragment.output_kind)
+    for o in p.fragment.outputs { w.push(o.at); w.push(o.kind) }
     w.push(p.attrs.len().to_u32())
     for a in p.attrs { let c = cols(a.kind); for x in [a.loc,a.vs,a.n/c,c,on(whole(family(a.kind)))] { w.push(x) } }
     w.push(p.vary.len().to_u32())
@@ -85,10 +85,11 @@ priv fn program_words(p: Program, serial: u32) -> Vec<u32> {
 priv fn compile_native(session: u64, mut p: Program, serial: u32) needs { Native } {
     p.ranges = value_ranges(p)
     p.samplers.clear()
+    p.sampled.clear()
     for u in p.uniforms {
         let k = sampler_kind(family(u.kind))
         if k.slot > 3 { continue }
-        for j in 0u32..u.count { p.samplers.push(if u.vs != 0 { 0 } else { 1 }); p.samplers.push((if u.vs != 0 { u.vs } else { u.fs })+j); p.samplers.push(k.slot) }
+        for j in 0u32..u.count { p.samplers.push(if u.vs != 0 { 0 } else { 1 }); p.samplers.push((if u.vs != 0 { u.vs } else { u.fs })+j); p.samplers.push(k.slot); p.sampled.push(if k.shadow { 0 } else { k.kind }) }
     }
     p.epoch = 0
     p.native = if Native.program(session,program_words(p,serial)) != 0 { serial } else { REFUSED }
@@ -98,6 +99,8 @@ priv fn surface_info(w: u32, h: u32, d: u32, f: Format, depth_bits: u32) -> [u32
 priv fn lend_target(session: u64, id: u32, mut t: Target) needs { Native } {
     let info = surface_info(t.w,t.h,1,t.format,t.depth_bits)
     Native.surface(session,1,id,info,mut t.color,mut t.fp,mut t.depth,mut t.stencil)
+    give_samples(mut t)
+    if sample_bytes(t.multi) != 0 { Native.samples(session,id,mut t.multi.split,mut t.multi.color,mut t.multi.depth,mut t.multi.stencil) }
 }
 priv fn sampler_words(s: Sampler) -> [u32;9] { [s.wrap[0],s.wrap[1],s.wrap[2],s.min,s.mag,s.mode,s.compare,s.min_lod.to_bits(),s.max_lod.to_bits()] }
 
@@ -126,12 +129,12 @@ priv fn lend_level(session: u64, info: [u32;8], mut l: Level) needs { Native } {
 }
 
 /// Runs `body` with a thread beside it that draws for the page at the other end of `server`.
-pub fn serve_beside<R>(server: Server, body: () -> R) -> R needs { std.tasks.Tasks, Native } {
+pub fn serve_beside<R>(server: Server, body: () -> R) -> R needs { std.tasks.Tasks, Native, loops.Native } {
     let jobs: view std.sync.Channel<Job> = server.jobs
     let back: view std.sync.Sink<Context> = server.back
     scope {
         let task = fork { serve_native(jobs,back) }
-        let r = body()
+        let r = loops.serve_beside(server.loops,body)
         jobs.close()
         std.tasks.Task.join_ok(move task)
         r
@@ -144,7 +147,7 @@ priv fn serve_native(jobs: std.sync.Channel<Job>, back: std.sync.Sink<Context>) 
     loop {
         let job = jobs.recv() catch { std.sync.ChannelClosed {} => break }
         if session == 0 { session = Native.open(THREADS) }
-        let flags = on(job.context.tex.float_linear)
+        let flags = on(job.context.tex.float_linear)+2*on(job.context.tex.half_linear)+4*on(job.context.tex.old)
         match job.work {
             _ if session == 0 => { job.context.batch.refused = true }
             .Ask => {}

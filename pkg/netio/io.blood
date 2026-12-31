@@ -136,6 +136,8 @@ pub linear struct Io {
     draws: bool = false
     /// Flashwright: 0 until a page plays something.
     media: u64 = 0
+    /// Flashwright: those of a kept profile that the page has open.
+    kept_files: Vec<std.os.Fd>
 }
 
 /// Random bytes from the system, taken in blocks.
@@ -281,7 +283,7 @@ priv fn io_open(config: net.Config, events: std.sync.Sink<net.Event>, boot: std.
         }
     }
     Io {
-        font_lock: Vec.new_linear<std.os.Fd>()
+        font_lock: Vec.new_linear<std.os.Fd>(), kept_files: Vec.new_linear<std.os.Fd>()
         config: config.clone(), events: events.share(), bell: .None, poller: move opened
         jobs: [], free_jobs: [], ids: Map.new()
         groups: [], group_of: std.SecureMap.with_key(sip), dirty: []
@@ -306,7 +308,7 @@ priv fn refuse_all(cmds: std.sync.Channel<net.Cmd>, events: std.sync.Sink<net.Ev
     while move (try cmds.recv()) is .Ok(c) {
         match c {
             .Quit => return
-            .Start { id, .. } | .ReadFile { id, .. } | .ReadUpload { id, .. } | .WsOpen { id, .. } => { let _ = events.send(.Failed { id, kind: .Connect, message: "networking could not start: $why" }) }
+            .Start { id, .. } | .ReadFile { id, .. } | .OpenKept { id, .. } | .ReadKept { id, .. } | .ReadUpload { id, .. } | .WsOpen { id, .. } => { let _ = events.send(.Failed { id, kind: .Connect, message: "networking could not start: $why" }) }
             .Cookie { id, .. } => { let _ = events.send(.Cookies { id, text: "" }) }
             .BeginPage {id,..} => { let _ = events.send(.Done {id,bytes:[]}) }
             .SnapshotHttp(id) => { let _ = events.send(.Done { id, bytes: [] }) }
@@ -322,7 +324,8 @@ priv fn refuse_all(cmds: std.sync.Channel<net.Cmd>, events: std.sync.Sink<net.Ev
 pub fn Io.close(move io: Io) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, Media } {
     if io.media != 0 { Media.close(io.media) }
     for i in 0..io.conns.len_linear() { io.conn_shut(i.to_u32(), true) }
-    let Io { events, bell, poller, conns, lookups, root_checks, font_lock, .. } = move io
+    let Io { events, bell, poller, conns, lookups, root_checks, font_lock, kept_files, .. } = move io
+    Vec.drain_with(move kept_files, { move fd => std.sys.Fs.close_quiet(move fd) })
     Vec.drain_with(move font_lock, { move fd => std.sys.Fs.close_quiet(move fd) })
     Vec.drain_with(move root_checks, { move item => { let RootCheck { child, .. } = move item; child.abort() } })
     Vec.drain_with(move conns, { move c => c.discard() })
@@ -517,6 +520,18 @@ priv fn Io.command(mut io: Io, move c: net.Cmd)
         .ClearCookies => io.jar.clear()
         .ReadFile { id, path, sample } => {
             match move (try read_local_file(system_path(io.config, path), sample)) {
+                .Ok(bytes) => io.emit(.Done { id, bytes: std.bytes.Bytes.into_vec(move bytes) })
+                .Err(e) => io.emit(.Failed { id, kind: .NotFound, message: "$e" })
+            }
+        }
+        .OpenKept { id, path } => {
+            match move (try open_kept(mut io, path)) {
+                .Ok(found) => { let (file, journal) = move found; io.emit(.Kept { id, file, journal: move journal }) }
+                .Err(e) => io.emit(.Failed { id, kind: .NotFound, message: "$e" })
+            }
+        }
+        .ReadKept { id, file, span } => {
+            match move (try read_kept(io, file, span)) {
                 .Ok(bytes) => io.emit(.Done { id, bytes: std.bytes.Bytes.into_vec(move bytes) })
                 .Err(e) => io.emit(.Failed { id, kind: .NotFound, message: "$e" })
             }

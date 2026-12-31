@@ -60,8 +60,16 @@ priv struct Painter {
     /// Drawing the mask for `background-clip: text`: text only, all of it black.
     text_mask: bool
     lcd: bool = false
+    /// Flashwright: device pixels for each of the page's, and whether text is grey for being scaled.
+    unit: f32 = 1.0
+    corner: Option<Corner> = .None
+    flat: bool = false
+    /// Flashwright: `beside_surface` of a page that is one layer, once it's known.
+    surfaces: Option<bool> = .None
     /// Flashwright: which text is grey although `lcd` is on.
     text_layers: TextLayers = TextLayers {}
+    /// Flashwright: the inline boxes that text was painted in, and whether Chromium makes a fragment for them.
+    kept: Map<u32,bool> = Map.new()
     /// Flashwright: a screen on which scrolled boxes always get layers.
     dense: bool = false
 }
@@ -150,22 +158,26 @@ pub fn render_jobs(mut cache:Cache,tree:layout.Tree,doc:dom.Document,styles:css.
     let scene = if key != 0 && key == cache.scene_key && cache.cached_scene.is_some() {
         match std.mem.replace(mut cache.cached_scene, .None) {
             .Some(sc) => move sc
-            .None => build(tree, doc, styles, scale)
+            .None => build(tree, doc, styles, 1.0)
         }
     } else {
         cache.cached_scene = .None
-        build(tree, doc, styles, scale)
+        build(tree, doc, styles, 1.0)
     }
     let v = View { tree, doc, css: styles, images, scene, scale: 1.0, dots: scale }
+    let ratio = if o.ratio > 0.0 { o.ratio } else { scale }
     let p = Painter {
         c: Device { canvas: move canvas }, cache: std.mem.replace(mut cache, Cache.new()), m: base.IDENTITY
         cull: rect(0.0, 0.0, w.to_f32(), h.to_f32()), states: [], depth: 0, text_mask: false, lcd:o.lcd && o.backdrop.a == 255
-        dense: scale >= 1.5 || o.mobile
+        dense: ratio >= 1.5 || o.mobile, unit: scale
     }
-    concat(mut p, scaling(scale, scale).mul(translate(0.0 - sane(o.clip.x), 0.0 - sane(o.clip.y))))
+    // Flashwright: a picture starts at a whole pixel of the page, at any scale.
+    concat(mut p, translate(0.0 - fonts.whole(sane(o.clip.x) * scale), 0.0 - fonts.whole(sane(o.clip.y) * scale)).mul(scaling(scale, scale)))
+    // Blending sees the page's own background, not what shows through it.
+    let group = scene.page_blends && (scene.canvas_bg == NONE || style(v,scene.canvas_bg).background.a < 255)
     if p.lcd {
-        let bare = o.dark && !scene.dark_canvas && (scene.canvas_bg == NONE || !has_background(style(v,scene.canvas_bg)))
-        p.text_layers = plan_text_layers(mut db,v,p.dense,bare,p.cache.caret)
+        let bare = group || p.dense && ground_stays(v) || o.dark && !scene.dark_canvas && (scene.canvas_bg == NONE || !has_background(style(v,scene.canvas_bg)))
+        p.text_layers = plan_text_layers(mut db,v,ratio,p.dense,bare,p.cache.caret)
         if !p.text_layers.items.is_empty() && p.text_layers.items[0] { p.lcd = false }
     }
     let page = p.cull
@@ -186,9 +198,7 @@ pub fn render_jobs(mut cache:Cache,tree:layout.Tree,doc:dom.Document,styles:css.
     } else { o.backdrop }
     if !white || scene.dark_canvas { p.c.fill_rect(grow(page, 1.0), backdrop) }
     if tree.boxes.len() > 0 {
-        // Blending sees the page's own background, not what shows through it.
-        let group = scene.page_blends && (scene.canvas_bg == NONE || style(v,scene.canvas_bg).background.a < 255)
-        if group { p.c.push_layer(1.0, .SrcOver, []) }
+        if group { p.c.push_ground() }
         paint_canvas(mut p, mut db, v, page)
         paint_item(mut p, mut db, v, 0, 0)
         if v.images.menu is .Some(m) { paint_menu(mut p, mut db, m) }
@@ -245,9 +255,14 @@ priv fn overflow_box(v: View, b: u32) -> RBox {
     let s = style(v, b)
     let r = snap(border_box(v, b), v.scale)
     let edge = snapped_border(v,b)
+    // Collapsed borders are drawn inside the clip.
+    if v.tree.boxes[b].kind is .Table && text_style(v,b).border_collapse is .Collapse { edge = base.Edges { t: 0.0, r: 0.0, b: 0.0, l: 0.0 } }
     edge.l += v.tree.boxes[b].gutter_l
     edge.r += v.tree.boxes[b].gutter_r
-    let round = shrink(radii(v.css, s, border_box(v, b), r), edge)
+    let whole = border_box(v,b)
+    // Flashwright: a box that ends before the whole pixel it is drawn on begins shows nothing of its content.
+    if whole.right()*v.scale <= r.x*v.scale || whole.bottom()*v.scale <= r.y*v.scale { return plain(rect(r.x,r.y,0.0,0.0)) }
+    let round = shrink(radii(v.css, s, whole, r), edge)
     if s.overflow_x is .Visible || s.overflow_y is .Visible {
         return plain(clip_axes(s, rect(0.0 - FAR, 0.0 - FAR, 2.0 * FAR, 2.0 * FAR), round.r))
     }
@@ -287,6 +302,7 @@ priv fn paint_item(mut p: Painter, mut db: fonts.FontDb, v: View, ix: u32, base_
     p.depth += 1
     let b = v.scene.items[ix].box
     let striped = p.lcd
+    let flat = p.flat
     if ix.to_u64() < p.text_layers.items.len() { p.lcd = !p.text_layers.items[ix] }
     if v.scene.items[ix].changes_canvas {
         let depth = v.scene.spatial.lookup(ix)
@@ -309,6 +325,7 @@ priv fn paint_item(mut p: Painter, mut db: fonts.FontDb, v: View, ix: u32, base_
         paint_item_body(mut p, mut db, v, ix, base_box, true)
     }
     p.lcd = striped
+    p.flat = flat
     p.depth -= 1
 }
 
@@ -320,7 +337,7 @@ priv fn paint_effects(mut p: Painter, mut db: fonts.FontDb, v: View, ix: u32) {
     if inline { r = v.scene.ink[b] }
     if turned_away(v,ix,r) { return }
     if v.scene.projections.lookup(ix) is .Some(q) {
-        if q.m[6] != 0.0 || q.m[7] != 0.0 {
+        if q.m[6] != 0.0 || q.m[7] != 0.0 || !p.c.record && q.m[8] > 0.0 && turns(q) {
             paint_projection(mut p,mut db,v,ix,r,q)
             return
         }
@@ -334,7 +351,10 @@ priv fn paint_effects(mut p: Painter, mut db: fonts.FontDb, v: View, ix: u32) {
     } else if s.transform.len() > 0 && !inline {
         let m = box_transform(v.css, s, r)
         if invert(m).is_none() { return }
+        let (before, known) = (p.m,p.corner)
         concat(mut p, m)
+        p.corner = .Some(corner_of(before,p.m,known,r,own_transform(v.css,s,r),transform_origin(v.css,s,r)))
+        if p.lcd { p.flat = only_scaled(p) && beside_surface(mut p,v,ix) }
     }
     paint_plane(mut p,mut db,v,ix,r)
 }
@@ -352,7 +372,8 @@ priv fn paint_plane(mut p: Painter, mut db: fonts.FontDb, v: View, ix: u32,r:bas
     if !s.clip_path.is_empty() { clip_to_shape(mut p, v, b, r) }
     if p.cull.is_empty() { return }
     let masked = has_mask(s)
-    let group = s.isolate || s.opacity < 1.0 || s.blend != 0 || masked || v.scene.items[ix].blend_backdrop
+    // Flashwright: isolation alone draws the same as none. What it's for, a blend inside, is `blend_backdrop`.
+    let group = s.opacity < 1.0 || s.blend != 0 || masked || v.scene.items[ix].blend_backdrop
     if group || !s.filters.is_empty() {
         let reach = v.scene.items[ix].reach
         // The reach is in the parent coordinate system; the canvas
@@ -368,7 +389,7 @@ priv fn paint_plane(mut p: Painter, mut db: fonts.FontDb, v: View, ix: u32,r:bas
     // Flashwright: text in a group that's just translucent keeps its subpixels.
     let under: Option<Under> = .None
     if p.lcd && !p.c.record && group && s.opacity < 1.0 && s.blend == 0 && !masked && s.filters.is_empty() &&
-        !v.scene.items[ix].blend_backdrop && !p.text_mask && p.c.canvas.direct_clip().is_some() { under = .Some(keep_under(mut p.c.canvas)) }
+        !v.scene.items[ix].blend_backdrop && !p.text_mask && p.c.canvas.is_direct() && !beside_surface(mut p,v,ix) { under = .Some(keep_under(mut p.c.canvas)) }
     if under.is_some() { group = false }
     if group { p.c.push_layer(s.opacity, blend_mode(s.blend), []) }
     let filtered = s.filters.len() > 0
@@ -455,7 +476,11 @@ priv fn paint_inside(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32) {
         walk(mut p, mut db, v, b, .Foreground)
         walk(mut p, mut db, v, b, .Outlines)
     }
-    if clip { restore(mut p) }
+    if clip {
+        restore(mut p)
+        // Flashwright: any box that clips what's in it can have the handle of `resize`, which its round corners don't cut.
+        resize_handle(mut p, v, b)
+    }
     p.lcd = striped
 }
 
@@ -515,7 +540,11 @@ priv fn walk_block(mut p: Painter, mut db: fonts.FontDb, v: View, c: u32, phase:
     }
     if v.tree.boxes[c].first != NONE { walk(mut p, mut db, v, c, phase) }
     if phase is .Blocks && v.tree.boxes[c].kind is .Table { paint_collapsed(mut p, v, c) }
-    if clip { restore(mut p); p.lcd = striped }
+    if clip {
+        restore(mut p)
+        p.lcd = striped
+        if phase is .Foreground { resize_handle(mut p, v, c) }
+    }
     if phase is .Outlines { paint_outline(mut p, v, c) }
 }
 
@@ -688,7 +717,8 @@ priv fn backdrop(mut p: Painter,v: View,s: css.ComputedStyle,r: base.Rect) {
     if p.c.record || !sees(p,r) || p.c.canvas.pixels().px.len() > 64_000_000 { return }
     let filters = filters_of(p,v,s.backdrop_filters,r)
     save(mut p)
-    clip_box(mut p,radii(v.css,s,r,r))
+    // Flashwright: Chromium keeps the filtered part to whole pixels.
+    clip_box(mut p,radii(v.css,s,r,snap(r,v.scale)))
     // In a group of its own (`isolation`, an opacity) the canvas is clear where nothing was drawn. Laid over it, the
     // blurred copy would let the sharp original through.
     p.c.push_layer(s.opacity,if s.opacity >= 1.0 { .Copy } else { .SrcOver },move filters)
@@ -718,6 +748,6 @@ priv fn mask_box(mut p: Painter,mut db: fonts.FontDb,v: View,b: u32,s: css.Compu
     }
     p.c.push_layer(1.0,.DstIn,[])
     let border = v.tree.boxes[b].border
-    paint_layers(mut p,mut db,v,s.mask_layers,BgBox { r,border,padding: v.tree.boxes[b].padding,shape: radii(v.css,s,r,r) })
+    paint_layers(mut p,mut db,v,s.mask_layers,BgBox { r,border,padding: v.tree.boxes[b].padding,shape: radii(v.css,s,r,r), whole: border_box(v,b), line: v.tree.boxes[b].border })
     p.c.pop_layer()
 }

@@ -172,10 +172,10 @@ priv fn Ctx.ready_with(mut c: Ctx, mut p: Prep, s: css.Styles, mut db: fonts.Fon
 
 /// A sweep at thousandths of a CSS pixel shows two truncations in
 /// Chrome: the font cache key uses hundredths, then the platform face
-/// uses 26.6. Don't quantize the CSS size used for unitless leading.
+/// uses 26.6, at the size it's drawn: `fonts.unit_size`. Don't quantize the CSS size used for unitless leading.
 pub fn face_size(px: f32) -> f32 {
     let clamped = fmin(fmax(sane(px),0.0),10000.0)
-    ((clamped * 100.0).floor() * 64.0 / 100.0).floor() / 64.0
+    (clamped * 100.0).floor() / 100.0
 }
 
 /// Fill in the text style `i` with its font's metrics.
@@ -197,13 +197,6 @@ pub fn Ctx.ready_from(mut c:Ctx,mut db:fonts.FontDb,i:u32,t:css.TextStyle) {
     let face = if db.has_glyph(strut,32) { strut } else { pick_face(mut db,t,32) }
     let size = adjusted_size(mut db,t,strut,strut)
     let m = db.metrics(strut,size)
-    // The heights of the font go by the size before its last truncation: Lato is 14 above the line at 13.68px, not 13.
-    if t.adjust_ratio == -1.0 {
-        let tall = db.metrics(strut,(css_size * 100.0).floor() / 100.0)
-        m.ascent = tall.ascent
-        m.descent = tall.descent
-        m.line_gap = tall.line_gap
-    }
     let ascent = fonts.whole(sane(m.ascent))
     let descent = fonts.whole(sane(m.descent))
     let gap = fmax(sane(m.line_gap), 0.0)
@@ -224,7 +217,7 @@ pub fn Ctx.ready_from(mut c:Ctx,mut db:fonts.FontDb,i:u32,t:css.TextStyle) {
             .Px(p) => (fmax(sane(p * t.zoom), 0.0) * 64.0).round() / 64.0
         }
         normal_lh: t.line_height is .Normal, trims: !t.space_all
-        letter: sane(t.letter_spacing * t.zoom), word: sane(t.word_spacing * t.zoom), align: t.align, align_last: t.align_last, indent: t.indent
+        letter: spacing(t.letter_spacing * t.zoom), word: spacing(t.word_spacing * t.zoom), align: t.align, align_last: t.align_last, indent: t.indent
         transform: t.transform, casing: if t.transform is .None { 0 } else { unorm.case_language(t.lang) }, ws: t.white_space, balance:t.balance, pretty:t.pretty, word_break: t.word_break, overflow_wrap: t.overflow_wrap
         tab: fmax(sane(t.tab_size), 0.0), tab_px: t.tab_size_px, ruby_apart: t.ruby_apart, rtl: t.direction is .Rtl, mode: t.writing_mode
         collapse_borders: t.border_collapse is .Collapse, spacing: t.border_spacing, caption_bottom: t.caption_bottom
@@ -243,10 +236,21 @@ pub fn Ctx.ready_from(mut c:Ctx,mut db:fonts.FontDb,i:u32,t:css.TextStyle) {
 priv fn pick_face(mut db: fonts.FontDb, t: css.TextStyle, ch: u32) -> fonts.FaceId {
     let query = fonts.Query { families:t.families.clone(), weight:t.weight, slant:t.slant, stretch:t.stretch }
     let chosen = db.select_language(query,ch,t.lang)
-    db.css_instance(chosen, if t.optical_sizing { t.size * t.zoom } else { 0.0 }, t.variations)
+    css_face(mut db,t,chosen)
 }
 
-priv fn options(t: css.TextStyle, size: f32, rtl: bool) -> fonts.ShapeOptions {
+/// The face with the axes that a style asks of a variable font.
+pub fn css_face(mut db: fonts.FontDb, t: css.TextStyle, face: fonts.FaceId) -> fonts.FaceId {
+    db.css_instance(face, if t.optical_sizing { t.size * t.zoom } else { 0.0 }, t.variations)
+}
+
+priv fn options(t: css.TextStyle, size: f32, rtl: bool) -> fonts.ShapeOptions { shape_options(t,size,t.zoom,rtl) }
+
+/// Chromium cuts spacing to 65536ths of a pixel (TextRunLayoutUnit): that decides which way letters halfway between two pixels go.
+priv fn spacing(v: f32) -> f32 { (sane(v) * 65536.0).trunc() / 65536.0 }
+
+/// How a style wants its text shaped.
+pub fn shape_options(t: css.TextStyle, size: f32, zoom: f32, rtl: bool) -> fonts.ShapeOptions {
     // What `font-feature-settings` says about a feature comes last, and counts.
     let features: Vec<(str, u32)> = []
     // Spaced letters don't join, whatever `font-variant-ligatures` says.
@@ -255,7 +259,7 @@ priv fn options(t: css.TextStyle, size: f32, rtl: bool) -> fonts.ShapeOptions {
     // Punctuation and small kana have forms of their own for vertical lines.
     if vertical_mode(t.writing_mode) && !(t.orientation is .Sideways) { features.push(("vert",1)) }
     fonts.ShapeOptions {
-        size, rtl, lang: t.lang.clone(), letter_spacing: sane(t.letter_spacing * t.zoom), word_spacing: sane(t.word_spacing * t.zoom)
+        size, rtl, lang: t.lang.clone(), letter_spacing: spacing(t.letter_spacing * zoom), word_spacing: spacing(t.word_spacing * zoom)
         spacing_trim: !t.space_all, ligatures: t.ligatures && t.letter_spacing == 0.0, kerning: t.kerning, features: move features
     }
 }

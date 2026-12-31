@@ -8,7 +8,7 @@ priv fn paint_picture(mut p: Painter, mut db: fonts.FontDb, images: Images, ix: 
     match images.items[ix] {
         .Pixels(bm) => draw_bitmap(mut p.c.canvas, bm, dst, part, q, alpha)
         .Encoded(e) => {
-            decode_once(mut p, ix, e, dst, part)
+            decode_once(mut p, ix, e, dst, part, q)
             if p.cache.decoded.get_view(ix) is .Some(bm) { draw_bitmap(mut p.c.canvas, bm, dst, part, q, alpha) }
         }
         .Vector(d) => {
@@ -28,7 +28,9 @@ priv fn draw_bitmap(mut c: raster.Canvas, bm: raster.Bitmap, dst: base.Rect, par
 
 /// Decode an image the first time it's painted, at about the size it's needed. A bitmap with no
 /// pixels remembers a file that can't be decoded.
-priv fn decode_once(mut p: Painter, ix: u32, e: Encoded, dst: base.Rect, part: base.Rect) {
+priv fn decode_once(mut p: Painter, ix: u32, e: Encoded, dst: base.Rect, part: base.Rect, q: raster.Sampling) {
+    // Single pixels are taken from the whole picture.
+    if q is .Nearest { ensure_size(mut p.cache,ix,e,e.w.to_f32(),e.h.to_f32()); return }
     let k = scale_of(p.m)
     ensure_size(mut p.cache,ix,e,dst.w / part.w * k,dst.h / part.h * k)
 }
@@ -36,8 +38,8 @@ priv fn decode_once(mut p: Painter, ix: u32, e: Encoded, dst: base.Rect, part: b
 priv fn ensure_size(mut cache: Cache,ix: u32,e: Encoded,need_w: f32,need_h: f32) {
     if cache.decoded.get_view(ix) is .Some(had) {
         // Good enough, unless it was shrunk for a smaller use before.
-        let full = had.w >= e.w || had.h >= e.h || had.w == 0
-        if full || (had.w.to_f32() >= need_w * 0.99 && had.h.to_f32() >= need_h * 0.99) { return }
+        let copy = raster.picture_copy(e.w,e.h,need_w,need_h)
+        if had.w == 0 || (had.w >= copy.0 && had.h >= copy.1) { return }
     }
     // A URL may also occur at a different scale or earlier in stacking
     // order than planned. Never let speculative work affect its pixels.
@@ -85,6 +87,10 @@ priv fn fit_object(st: css.Styles, s: css.ComputedStyle, area: base.Rect, nat: l
     rect(area.x + st.resolve(s.object_position.0, area.w - size.w), area.y + st.resolve(s.object_position.1, area.h - size.h), size.w, size.h)
 }
 
+priv fn whole_size(r: base.Rect, scale: f32) -> base.Rect {
+    rect(r.x,r.y,std.f32.floor(r.w * scale + 0.5) / scale,std.f32.floor(r.h * scale + 0.5) / scale)
+}
+
 /// The content of an element whose inside CSS doesn't lay out.
 priv fn paint_replaced(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32) {
     if p.text_mask { return }
@@ -93,6 +99,8 @@ priv fn paint_replaced(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32) {
     if !visible(text_style(v,b)) && !(n.is_some() && n.ix < v.doc.nodes.len() &&
         v.doc.nodes[n.ix].ns is .Svg && v.doc.nodes[n.ix].name == base.atom.SVG) { return }
     let area = content_box(v, b)
+    // Flashwright: a video's size is rounded before its corner is, so that its pixels don't change as it moves.
+    if n.is_some() && v.doc.is_element(n,base.atom.VIDEO) { area = whole_size(area,v.scale) }
     // An anonymous image in a pseudo-element has no DOM node. CSS content
     // on an element also takes precedence over that node's normal picture.
     if v.tree.generated.lookup(b) is .Some(k) {
@@ -118,7 +126,13 @@ priv fn paint_replaced(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32) {
         let ix = i.to_owned()
         if ix < v.images.items.len() && !(v.images.items[ix] is .Broken) {
             paint_object(mut p, mut db, v, b, area, ix)
-            if name == base.atom.VIDEO { paint_media(mut p, mut db, v, n, area) }
+            if name == base.atom.VIDEO {
+                // Flashwright: over a picture that moves the controls are in a see-through layer, where text is grey.
+                let striped = p.lcd
+                if v.images.items[ix] is .Pixels(_) { p.lcd = false }
+                paint_media(mut p, mut db, v, b, area)
+                p.lcd = striped
+            }
             // Data that breaks off after a good header leaves an empty box, without the icon.
             return
         }
@@ -128,16 +142,19 @@ priv fn paint_replaced(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32) {
         paint_missing(mut p, mut db, v, b, area)
         return
     }
-    if name == base.atom.VIDEO || name == base.atom.AUDIO { paint_media(mut p, mut db, v, n, area); return }
+    if name == base.atom.VIDEO || name == base.atom.AUDIO { paint_media(mut p, mut db, v, b, area); return }
     paint_control(mut p, mut db, v, b, name)
 }
 
 /// Flashwright: the controls. One that the page has no player for, because it never had a source, shows them pale.
-priv fn paint_media(mut p: Painter, mut db: fonts.FontDb, v: View, n: base.NodeId, area: base.Rect) {
+priv fn paint_media(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32, area: base.Rect) {
+    let n = v.tree.boxes[b].node
     if v.images.away is .Some(k) && k == n.ix { paint_away(mut p, mut db, area) }
     if v.images.captions.get_view(n.ix) is .Some(c) { paint_captions(mut p, mut db, v.images, area, c) }
-    if v.images.players.get_view(n.ix) is .Some(m) { paint_player(mut p, mut db, area, m) }
-    else if v.doc.has_attr(n, base.atom.CONTROLS) { paint_player(mut p, mut db, area, Player { video: v.doc.at(n).name == base.atom.VIDEO, bare: !v.doc.has_attr(n, base.atom.POSTER) }) }
+    let m = Player { video: v.doc.at(n).name == base.atom.VIDEO, bare: !v.doc.has_attr(n, base.atom.POSTER) }
+    if v.images.players.lookup(n.ix) is .Some(known) { m = known } else if !v.doc.has_attr(n, base.atom.CONTROLS) { return }
+    m.dark = text_style(v, b).dark
+    paint_player(mut p, mut db, area, v.scale, m)
 }
 
 priv fn is_type(doc: dom.Document, n: base.NodeId, want: str) -> bool {
@@ -149,6 +166,8 @@ priv fn paint_object(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32, area
     let whole = border_box(v, b)
     let show = snap(area, v.scale)
     let fitted = fit_object(v.css, s, area, object_natural(v,b,ix,s))
+    let n = v.tree.boxes[b].node
+    if n.is_some() && v.doc.is_element(n,base.atom.VIDEO) { fitted = whole_size(fitted,v.scale) }
     let dst = snap(fitted,v.scale)
     let shape = shrink(radii(v.css, s, whole, snap(whole, v.scale)), edges_add(snapped_border(v, b), v.tree.boxes[b].padding))
     shape.r = show
@@ -171,14 +190,17 @@ priv fn paint_object(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32, area
 }
 
 priv fn sampling(v: View,b: u32) -> raster.Sampling {
-    if resolved(v.css,v.tree.boxes[b].style,css.prop.IMAGE_RENDERING) is .Some(x) {
-        if x is .Kw(css.kw.PIXELATED) | .Kw(css.kw.CRISP_EDGES) { return .Nearest }
-        return .Smooth
-    }
     let d = v.doc
     let n = v.tree.boxes[b].node
-    if n.is_none() { return .Smooth }
-    match prop(d,n,"image-rendering") { "pixelated" | "crisp-edges" => .Nearest, _ => .Smooth }
+    // The compositor draws videos and canvases, straight from their pixels. A poster is a picture like others.
+    let drawn: raster.Sampling = if n.is_some() && (d.is_element(n,base.atom.VIDEO) || d.is_element(n,base.atom.CANVAS)) &&
+        v.images.by_node.lookup(n.ix) is .Some(i) && i < v.images.items.len() && v.images.items[i] is .Pixels(_) { .Linear } else { .Picture }
+    if resolved(v.css,v.tree.boxes[b].style,css.prop.IMAGE_RENDERING) is .Some(x) {
+        if x is .Kw(css.kw.PIXELATED) | .Kw(css.kw.CRISP_EDGES) { return .Nearest }
+        return drawn
+    }
+    if n.is_none() { return drawn }
+    match prop(d,n,"image-rendering") { "pixelated" | "crisp-edges" => .Nearest, _ => drawn }
 }
 
 /// An `<img>` with nothing to show: a small icon and the alternative text.
@@ -198,7 +220,7 @@ priv fn paint_missing(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32, are
         y += 2.0
     }
     if (asked || !label.is_empty()) && area.right() - x >= 16.0 && area.bottom() - y >= 16.0 {
-        broken_icon(mut p, x, y)
+        broken_icon(mut p, snap(rect(x, y, 16.0, 16.0), v.scale))
         x += 16.0
     }
     if !label.is_empty() {
@@ -211,59 +233,30 @@ priv fn paint_missing(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32, are
         let sizes = layout.AltWords { gap: shape_line(mut db, ts, " ").width }
         for w in label.split_whitespace() { if words.len() < 512 { words.push(base.own(w)); sizes.words.push(shape_line(mut db, ts, w).width) } }
         let breaks = layout.alt_breaks(sizes, area.w)
+        // Flashwright: the lines of a link go on under the text, except of a picture that isn't in the line as text is.
+        let deco = if v.doc.has_attr(n, base.atom.ALT) && style(v, b).display is .Inline { decorations(v, v.tree.boxes[b].parent) } else { [] }
         for k in 0..breaks.len() {
             let to = if k + 1 < breaks.len() { breaks[k + 1] } else { words.len() }
             if breaks[k] < to {
                 let text = words[breaks[k]].clone()
                 for i in breaks[k] + 1..to { text.push(" "); text.push(words[i]) }
                 let line = shape_line(mut db, ts, text)
-                draw_label(mut p, mut db, line, label, if k == 0 { x } else { area.x }, y + k.to_f32() * height + half + m.ascent, ts.fill ?? ts.color)
+                let bytes = std.bytes.of_str(text)
+                let left = if k == 0 { x } else { area.x }
+                // The line starts on a whole pixel, as any other does; what is under the text doesn't.
+                let start = y + k.to_f32() * height
+                let top = fonts.whole(start) + half
+                let base = top + fonts.whole(m.ascent)
+                for i in 0..deco.len() { deco[i].drop = start + half - top }
+                for d in deco { if (d.d.lines & 1) != 0 { underline(mut p, mut db, v, line, bytes.view_of(), d, left, base, line.width, d.d.color, ts.skip_ink) } }
+                draw_label(mut p, mut db, line, label, left, base, ts.fill ?? ts.color)
+                for d in deco { if (d.d.lines & 4) != 0 {
+                    let t = deco_thickness(v, d)
+                    deco_line(mut p, v, d, left, strike_top(top, m.ascent, t), line.width, t, d.d.color, 0.0)
+                } }
             }
         }
     }
-    restore(mut p)
-}
-
-/// Chromium's sign for a missing picture: a landscape on a sheet of paper with a folded corner, torn across.
-/// A picture 16 pixels wide on every screen.
-priv fn broken_icon(mut p: Painter, x: f32, y: f32) {
-    let dst = rect(x, y, 16.0, 16.0)
-    if !sees(p, dst) { return }
-    let tile = Painter { c: Device { canvas: raster.Canvas.new(16,16) },cache: Cache.new(),m: base.IDENTITY,
-        cull: rect(0.0,0.0,16.0,16.0),states: [],depth: p.depth,text_mask: false }
-    // The tear is a gap: the page shows through it.
-    broken_half(mut tile, [(0.0,0.0),(16.0,0.0),(16.0,7.4),(6.1,16.0),(0.0,16.0)])
-    broken_half(mut tile, [(16.0,10.6),(16.0,16.0),(10.1,16.0)])
-    let bm = tile.c.canvas.finish()
-    if p.c.record { p.c.ops.push(.Bitmap(move bm,dst,1.0)) } else { draw_bitmap(mut p.c.canvas,bm,dst,rect(0.0,0.0,1.0,1.0),.Smooth,1.0) }
-}
-
-priv fn polygon(points: [(f32, f32)]) -> raster.Path {
-    let q = raster.Path.new()
-    for i in 0..points.len() { if i == 0 { q.move_to(points[i].0, points[i].1) } else { q.line_to(points[i].0, points[i].1) } }
-    q.close()
-    q
-}
-
-/// Colours from the top to the bottom of the icon.
-priv fn down_icon(stops: [(f32, base.Color)]) -> raster.Source {
-    .Linear { from: base.Point { x: 0.0, y: 0.0 }, to: base.Point { x: 0.0, y: 16.0 }, stops: [raster.Stop { at: s.0 / 16.0, color: s.1 } for s in stops], spread: .Pad }
-}
-
-priv fn broken_half(mut p: Painter, part: [(f32, f32)]) {
-    save(mut p)
-    p.c.clip_path(polygon(part), .NonZero)
-    p.c.fill(polygon([(0.0,0.0),(11.0,0.0),(16.0,4.5),(16.0,16.0),(0.0,16.0)]), .NonZero, down_icon([(0.5,rgb(163,163,163)),(15.5,rgb(131,131,132))]), .SrcOver)
-    let sky = down_icon([(1.5,rgb(241,246,254)),(2.5,rgb(218,230,251)),(3.5,rgb(206,222,249)),(7.5,rgb(200,217,245)),(11.0,rgb(192,209,240))])
-    p.c.fill(polygon([(1.0,1.0),(10.0,1.0),(10.0,5.0),(15.0,5.0),(15.0,15.0),(1.0,15.0)]), .NonZero, sky, .SrcOver)
-    p.c.fill(polygon([(10.0,5.0),(15.0,5.0),(15.0,6.0),(10.0,6.0)]), .NonZero, .Solid(rgb(233,240,251)), .SrcOver)
-    p.c.fill(polygon([(10.0,1.0),(11.0,1.0),(11.0,4.0),(10.0,4.0)]), .NonZero, .Solid(rgb(177,181,187)), .SrcOver)
-    p.c.fill(polygon([(11.0,2.0),(12.0,2.0),(12.0,4.0),(11.0,4.0)]), .NonZero, .Solid(rgb(202,202,202)), .SrcOver)
-    p.c.fill(polygon([(12.0,1.6),(14.6,4.0),(12.0,4.0)]), .NonZero, .Solid(base.WHITE), .SrcOver)
-    let cloud = polygon([(2.0,6.0),(3.0,4.7),(4.0,4.0),(4.7,3.1),(6.5,3.0),(7.2,4.0),(8.0,5.0),(8.0,6.0)])
-    p.c.fill(cloud, .NonZero, .Solid(base.WHITE), .SrcOver)
-    let hill = polygon([(1.0,14.7),(3.0,12.4),(4.2,11.1),(5.8,10.2),(7.6,9.8),(9.2,10.0),(10.6,10.7),(12.6,12.7),(15.0,14.8),(15.0,15.0),(1.0,15.0)])
-    p.c.fill(hill, .NonZero, .Solid(rgb(88, 174, 57)), .SrcOver)
     restore(mut p)
 }
 
@@ -294,7 +287,7 @@ pub fn Cache.prepare(mut cache: Cache,tree: layout.Tree,doc: dom.Document,styles
                     let dst = fit_object(styles,s,content_box(v,b),object_natural(v,b,i,s))
                     request_size(mut wanted,i,dst.w*k,dst.h*k)
                 }
-                let box = BgBox { r,border: bx.border,padding: bx.padding,shape: plain(r) }
+                let box = BgBox { r,border: bx.border,padding: bx.padding,shape: plain(r),whole: r,line: bx.border }
                 for l in s.bg_layers { request_tile(mut wanted,v,l,box,k) }
                 for l in s.mask_layers { request_tile(mut wanted,v,l,box,k) }
             }
@@ -320,12 +313,7 @@ priv fn request_size(mut wanted: Vec<base.Size>,i: u32,w: f32,h: f32) {
 
 priv fn request_tile(mut wanted: Vec<base.Size>,v: View,l: css.BgLayer,box: BgBox,k: f32) {
     if l.image is .Url(url) && v.images.find(url) is .Some(i) && i < wanted.len() && v.images.items[i] is .Encoded(_) {
-        let area = if l.fixed { rect(0.0,0.0,v.tree.viewport.w,v.tree.viewport.h) }
-            else if l.origin is .BorderBox { box.r }
-            else if l.origin is .ContentBox { inset(box.r,edges_add(box.border,box.padding)) }
-            else { inset(box.r,box.border) }
-        let size = layer_size(v.css,l,area,v.images.items[i].natural())
-        request_size(mut wanted,i,size.w*k,size.h*k)
+        if place_layer(v.css,l,box,v.images.items[i].natural(),v.tree.viewport,v.scale) is .Some(t) { request_size(mut wanted,i,t.tile.w*k,t.tile.h*k) }
     }
 }
 
@@ -342,6 +330,11 @@ pub fn picture_bitmap(mut db: fonts.FontDb, images: Images, ix: u32) -> Option<r
     let size = images.items[ix].natural()
     let w = if size.w > 0.0 { size.w } else { 300.0 }
     let h = if size.h > 0.0 { size.h } else if size.ratio > 0.0 { w / size.ratio } else { 150.0 }
+    vector_bitmap(mut db, images, ix, w, h)
+}
+
+/// Flashwright: an SVG image of any size, for WebGL.
+pub fn vector_bitmap(mut db: fonts.FontDb, images: Images, ix: u32, w: f32, h: f32) -> Option<raster.Bitmap> {
     let c = raster.Canvas.new(w.ceil().to_u32(), h.ceil().to_u32())
     if c.w == 0 || c.h == 0 { return .None }
     let dst = rect(0.0,0.0,w,h)

@@ -28,7 +28,10 @@ typedef struct { bool given; uint32_t v; } Constant; /* The bits, or the registe
 typedef struct Thread Thread;
 typedef int (SHADER_CALL *Code)(vf *frame, vf *consts, Thread *t);
 typedef void (SHADER_CALL *Called)(vf *area, const void *with, Thread *t);
-enum { RAN, GONE, STUCK }; /* What it returns: GONE when all lanes are discarded, STUCK after too many turns of a loop. */
+enum { RAN, GONE, STUCK }; /* What it returns: GONE when all lanes are discarded, STUCK after `MOST_TURNS` turns of a loop, minutes for one place of the canvas: it would never end. */
+#ifndef MOST_TURNS
+#define MOST_TURNS 0x40000000u /* Whole times 65536. */
+#endif
 typedef struct Stage {
     uint64_t hash;
     uint32_t *key, key_len;
@@ -64,6 +67,7 @@ typedef struct {
     uint32_t w, h, d, store, channels, srgb, kind, depth_bits;
     uint8_t *rgba; float *fp; float *depth; uint8_t *stencil;
     size_t nrgba, nfp, ndepth, nstencil;
+    uint8_t *split, *colors, *stencils; float *depths; /* With antialiasing, or NULL: `split` says which pixels have a colour for each sample. The others have four planes, one for each sample. */
 } Surface;
 typedef struct { uint32_t wrap[3], min, mag, mode, compare; float min_lod, max_lod; } Sampler;
 typedef struct {
@@ -88,12 +92,17 @@ typedef struct {
     uint32_t flags; int32_t viewport[4], scissor[4]; float near, far; uint32_t compare, src, dst, src_a, dst_a, eq, eq_a; float constant[4];
     uint32_t face; float factor, units; Side front, back;
 } State;
-enum { CLIP = 1, DEPTH = 2, WRITE_Z = 4, BLEND = 8, CULL = 16, CCW = 32, STENCIL = 64, OFFSET = 128, NO_RASTER = 256, MASK_SHIFT = 9 };
+enum { CLIP = 1, DEPTH = 2, WRITE_Z = 4, BLEND = 8, CULL = 16, CCW = 32, STENCIL = 64, OFFSET = 128, NO_RASTER = 256, MASK_SHIFT = 9, BY_ALPHA = 1 << 13, COVER_SHIFT = 14 };
 
-typedef struct {
+typedef struct Target {
     int w, h; uint32_t store, channels, srgb, depth_bits; bool flipped; /* The page's own buffer: its rows are the other way up in Chromium. */
     uint8_t *rgba; float *fp; float *depth; uint8_t *stencil;
+    bool many; uint8_t *split, *colors, *stencils; float *depths; /* As in `Surface`. `rgba` has the mean of a split pixel after each pass. */
+    bool off; uint32_t place; struct Target *also; /* Nothing goes to this colour; which output of the shader does; the next colour, which has nothing but itself. */
 } Target;
+enum { SAMPLES = 4, MOST_COLORS = 6 };
+/* From the middle of a pixel, in sixteenths. `y` is for rows from the top. */
+static const int SAMPLE_X[SAMPLES] = {-2, 6, -6, 2}, SAMPLE_Y[SAMPLES] = {-6, -2, 2, 6};
 
 enum { HEAD = 10, MOST_PARTS = 64 }; /* A vertex: x y z w in clip space, x y in sixteenths of a pixel, z, 1/w, point size, sides it is outside of; then its varyings. */
 enum { V_FX = 4, V_FY, V_Z, V_IW, V_SIZE, V_OUT };
@@ -106,8 +115,9 @@ typedef struct Draw {
     const struct Program *program; const State *s; const Target *t; const Stage *fs; vf *vs_consts, *fs_consts;
     const Unit *(*units)[4]; const vf *order;
     int clip[4], point_clip[4]; /* Left, bottom, right, top. */
+    bool plain; /* The shader gives every pixel the same colour, which replaces what is there: `solid` in tile.c. */
     bool late_z, probe, test_z, write_z, test_s, count; /* `late_z`: tests come after the shader; `probe`: but what is hidden already isn't shaded. */
-    uint32_t mask, blend, query;
+    uint32_t mask, blend, query; bool colors; const struct Draw *also; /* `colors`: it writes to any. `also`: the same draw for the next colour, whose target, mask, blend and at_color count. */
     uint32_t mode, first, count_, index, instances; const uint8_t *indices; size_t indices_len; const struct Fetch *fetch; bool restart;
     int32_t at_x, at_y, at_z, at_w, at_kill, at_front, at_px, at_py, at_depth, at_color[4]; /* Slots of the frame, or -1. */
 } Draw;
@@ -116,7 +126,7 @@ typedef struct Refs { struct Refs *next; uint32_t n; const Tri *tri[30]; } Refs;
 typedef struct { Refs *first, *last; } Bin;
 
 typedef struct { float a[MOST_PARTS + 1], x[MOST_PARTS + 1], y[MOST_PARTS + 1]; const Tri *tri; } Planes; /* The first is 1/w. */
-typedef struct { const Tri *tri; Planes *p; int x, y; uint32_t mask; } Quad;
+typedef struct { const Tri *tri; Planes *p; int x, y; uint32_t mask, cover; } Quad; /* `cover`: the mask of each sample, four bits each. */
 
 typedef struct Batch Batch;
 struct Thread {
@@ -127,6 +137,7 @@ struct Thread {
     size_t frame_slots;
     Planes planes[2]; int plane;
     Quad held; bool holds;
+    const Draw *solid_of; uint32_t solid; /* The colour of a plain draw. */
     uint32_t ticks;
     uint64_t *samples; /* By query of the batch. */
     Arena arena;
@@ -137,6 +148,7 @@ bool out_of_time(Batch *b);
 void stuck(Batch *b);
 void draw_tri(Thread *t, const Tri *tri, int tile_x, int tile_y);
 void flush_quads(Thread *t);
+void resolve(const Target *t, int tile_x, int tile_y);
 enum { TILE = 64 };
 void SHADER_CALL sample_call(vf *area, const Look *l, Thread *t);
 void sample_tables(void);

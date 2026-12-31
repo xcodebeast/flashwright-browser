@@ -178,10 +178,14 @@ priv fn share_width(v:Vec<Col>,i:u32,n:u32,width:f32) -> Vec<f32> {
         // Rounding must not leave less than nothing: a step that asks for nothing would divide by it.
         room = fmax(room - grow[k] * part[k],0.0)
     }
+    let grown:u64 = if room > 0.0 { if autos > 0.0 || auto_max > 0.0 { 2 } else if fixed_max > 0.0 { 1 } else { 0 } }
+        else if part[0] < 1.0 { 0 } else if part[1] < 1.0 { 1 } else { 2 }
+    let last = NONE
     let out:Vec<f32> = Vec.with_capacity(n.to_u64())
     for j in i..i + n {
         let x = v[j]
         let kind:u64 = if !x.percent.is_nan() { 0 } else if x.fixed { 1 } else { 2 }
+        if kind == grown && !x.merged { last = j - i }
         let full = if kind == 0 { fmax(x.percent * width,x.min) } else { fmax(x.max,x.min) }
         let size = x.min + (full - x.min) * part[kind]
         if room > 0.0 {
@@ -193,7 +197,21 @@ priv fn share_width(v:Vec<Col>,i:u32,n:u32,width:f32) -> Vec<f32> {
         }
         out.push(size)
     }
+    cut_shares(mut out,last)
     out
+}
+
+/// Browsers cut each share to a 64th of a pixel and give what is left over to the last column that grew. It decides whether a
+/// word that just fits its column stays on the line.
+priv fn cut_shares(mut sizes:Vec<f32>,last:u32) {
+    if last == NONE || sizes.len() < 2 { return }
+    let over:f32 = 0.0
+    for j in 0..sizes.len() {
+        let cut = (sizes[j] * 64.0 + 0.001).floor() / 64.0
+        over += sizes[j] - cut
+        sizes[j] = cut
+    }
+    sizes[last] = ((sizes[last] + over) * 64.0).round() / 64.0
 }
 
 /// Gaps beside and between the columns.
@@ -260,14 +278,17 @@ priv fn share_fixed(t:Table,width:f32) -> Vec<f32> {
     let room = width - lengths - extras
     let part = if percents > fmax(room,0.0) { fmax(room,0.0) / percents } else { 1.0 }
     room = fmax(room - percents * part,0.0)
+    let last = NONE
     let out:Vec<f32> = Vec.with_capacity(t.cols.len())
     for v in t.cols {
+        if if autos > 0.0 { v.percent.is_nan() && !v.fixed } else { percents <= 0.0 || !v.percent.is_nan() } { last = out.len().to_u32() }
         let size = if !v.percent.is_nan() { v.percent * width * part + v.extra } else if v.fixed { v.max } else { 0.0 }
         if autos > 0.0 { if v.percent.is_nan() && !v.fixed { size = room / autos } }
         else if lengths > 0.0 { if v.percent.is_nan() { size += room * v.max / lengths } }
         else if percents > 0.0 { size += room * v.percent * width / percents }
         out.push(size)
     }
+    cut_shares(mut out,last)
     out
 }
 
@@ -275,19 +296,6 @@ priv fn share_fixed(t:Table,width:f32) -> Vec<f32> {
 priv fn place_columns(mut t:Table,w:f32,fixed:bool) {
     let width = fmax(w - outer_gaps(t),0.0)
     let sizes = if fixed { share_fixed(t,width) } else { share_width(t.cols,0,t.cols.len().to_u32(),width) }
-    // Browsers cut each share to a 64th of a pixel and give what is left over to the last column. It decides whether a word
-    // that just fits its column stays on the line.
-    if !fixed && sizes.len() > 1 {
-        let used:f32 = 0.0
-        let total:f32 = 0.0
-        let last = sizes.len() - 1
-        for j in 0..last {
-            total += sizes[j]
-            sizes[j] = (sizes[j] * 64.0 + 0.001).floor() / 64.0
-            used += sizes[j]
-        }
-        sizes[last] = fmax(sizes[last] + total - used,0.0)
-    }
     let end:f32 = 0.0
     for j in 0..sizes.len() {
         let pos = if t.cols[j].merged { end } else { end + t.gap }
