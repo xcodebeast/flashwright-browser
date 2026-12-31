@@ -595,17 +595,25 @@ pub fn Host.paint(mut h: Host, clip: base.Rect, backdrop: base.Color) -> raster.
         c.fill_rect(base.Rect { x: 0.0, y: 0.0, w, h: height }, backdrop)
         return c.finish()
     }
-    h.prepare_pictures(clip)
+    h.prepare_pictures(clip,true)
     let out = paint_bands(mut h, clip, backdrop)
+    h.return_frames()
     h.clock.mark("paint")
     out
 }
 
 /// Shared by the screen and paged paint devices after layout.
-pub fn Host.prepare_pictures(mut h: Host, clip: base.Rect) {
+/// Flashwright: with `lend` the documents of the frames are painted along with the page, and `return_frames` has to follow.
+/// Otherwise each is a picture.
+pub fn Host.prepare_pictures(mut h: Host, clip: base.Rect, lend: bool = false) {
     tree_in_order(mut h)
-    paint_frames(mut h, clip)
+    paint_frames(mut h, clip, lend)
     h.paint_cache.scene_for(h.at, h.view.style_pass)
+    fill_pictures(mut h)
+}
+
+/// What the elements of the current document show.
+priv fn fill_pictures(mut h: Host) {
     h.clock.start()
     h.pictures.by_node.clear()
     h.pictures.players.clear()
@@ -662,8 +670,8 @@ pub fn Host.prepare_pictures(mut h: Host, clip: base.Rect) {
     h.clock.mark("image map")
 }
 
-/// Paint the frames of the current document that show in `clip`, each into a picture of its own.
-priv fn paint_frames(mut h: Host, clip: base.Rect) {
+/// Paint the frames of the current document that show in `clip`, each into a picture of its own, or have them ready for the page.
+priv fn paint_frames(mut h: Host, clip: base.Rect, lend: bool) {
     if h.view.frames.is_empty() { return }
     h.size_frames(true)
     let todo: Vec<(u32, u32)> = []
@@ -685,6 +693,12 @@ priv fn paint_frames(mut h: Host, clip: base.Rect) {
         // Scroll offsets belong to the frame's own document.
         area.x = h.view.scroll.x
         area.y = h.view.scroll.y
+        if lend && !sad {
+            let page = lend_frame(mut h, area)
+            h.enter(me)
+            show_frame(mut h, todo[i].0, .Page(page))
+            continue
+        }
         if !paintable(area, h.o.scale) {
             h.note("frame too big to paint")
             h.enter(me)
@@ -692,14 +706,49 @@ priv fn paint_frames(mut h: Host, clip: base.Rect) {
         }
         let map = if sad { failure_picture(area.w, area.h, h.o.scale) } else { h.paint(area, base.TRANSPARENT) }
         h.enter(me)
-        if h.view.frame_pictures.lookup(todo[i].0) is .Some(at) {
-            h.pictures.items[at] = .Pixels(move map)
-        } else {
-            let at = h.pictures.items.len().to_u32()
-            h.pictures.items.push(.Pixels(move map))
-            h.view.frame_pictures.insert(todo[i].0, at)
-        }
+        show_frame(mut h, todo[i].0, .Pixels(move map))
     }
+}
+
+priv fn show_frame(mut h: Host, node: u32, move p: paint.Picture) {
+    if h.view.frame_pictures.lookup(node) is .Some(at) { h.pictures.items[at] = move p; return }
+    h.view.frame_pictures.insert(node, h.pictures.items.len().to_u32())
+    h.pictures.items.push(move p)
+}
+
+/// Flashwright: hands the current document to the painter. Gives its place in `h.pictures.pages`.
+priv fn lend_frame(mut h: Host, part: base.Rect) -> u32 {
+    tree_in_order(mut h)
+    paint_frames(mut h, part, true)
+    fill_pictures(mut h)
+    paint_selection(mut h)
+    let at = h.pictures.pages.len().to_u32()
+    let shown = h.pictures.take_shown()
+    let none = empty_tree(h.view.size)
+    let tree = std.mem.replace(mut h.view.tree, move none)
+    let doc = std.mem.replace(mut h.doc, dom.Document.new())
+    let styles = std.mem.replace(mut h.view.styles, no_styles())
+    let selection = std.mem.replace(mut h.paint_cache.selection, Map.new())
+    h.pictures.pages.push(paint.FramePage {
+        tree: move tree, doc: move doc, styles: move styles, shown: move shown, scope: h.at, part
+        selection: move selection, caret: h.paint_cache.caret, field_range: h.paint_cache.field_range
+    })
+    h.paint_cache.caret = .None
+    h.paint_cache.field_range = .None
+    at
+}
+
+/// Gives every frame its document back. The document that is current stays so.
+pub fn Host.return_frames(mut h: Host) {
+    if h.pictures.pages.is_empty() { return }
+    let lent = std.mem.take(mut h.pictures.pages)
+    for f in move lent {
+        let at = f.scope
+        h.parked[at].doc = move f.doc
+        h.parked[at].view.tree = move f.tree
+        h.parked[at].view.styles = move f.styles
+    }
+    for i in 0..h.pictures.items.len() { if h.pictures.items[i] is .Page(_) { h.pictures.items[i] = .Broken } }
 }
 
 /// Forget the page and its frames, keeping system fonts and options: the start of a navigation.

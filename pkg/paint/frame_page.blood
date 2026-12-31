@@ -1,0 +1,80 @@
+/// Flashwright: a frame's document is painted with the page around it, through its transforms: its letters and lines are drawn at
+/// the size they show in, and nothing is shrunk afterwards.
+namespace paint
+
+/// The document of a frame, lent for as long as the page around it is painted.
+pub struct FramePage {
+    pub tree: layout.Tree
+    pub doc: dom.Document
+    pub styles: css.Styles
+    /// What its elements show, by index into the `items` of the page.
+    pub shown: Images
+    /// Its number for the fonts it declares.
+    pub scope: u32
+    /// The part that shows, in its own coordinates.
+    pub part: base.Rect
+    pub selection: Map<u32,(u32,u32)> = Map.new()
+    pub caret: Option<Caret> = .None
+    pub field_range: Option<FieldRange> = .None
+}
+
+/// Takes out what belongs to the document whose pictures were prepared last. `items` stay.
+pub fn Images.take_shown(mut im: Images) -> Images {
+    let out = Images.new()
+    std.mem.swap(mut out.by_node, mut im.by_node)
+    std.mem.swap(mut out.density, mut im.density)
+    std.mem.swap(mut out.editors, mut im.editors)
+    std.mem.swap(mut out.players, mut im.players)
+    std.mem.swap(mut out.captions, mut im.captions)
+    std.mem.swap(mut out.away, mut im.away)
+    std.mem.swap(mut out.menu, mut im.menu)
+    out
+}
+
+/// `at`: the frame's content box on whole pixels.
+priv fn paint_frame(mut p: Painter, mut db: fonts.FontDb, v: View, k: u32, at: base.Rect) {
+    if k >= v.images.pages.len() || !sees(p,at) || p.depth >= MAX_DEPTH { return }
+    let f: view FramePage = v.images.pages[k]
+    if f.tree.boxes.is_empty() || !valid_links(f.tree,f.doc,f.styles) { return }
+    let scene = build(f.tree,f.doc,f.styles)
+    let inner = View { tree: f.tree, doc: f.doc, css: f.styles, images: v.images, shown: f.shown, scene, scale: v.scale, dots: v.dots }
+    let around = db.document()
+    db.enter_document(f.scope)
+    let selection = std.mem.replace(mut p.cache.selection, f.selection.clone())
+    let (caret, range) = (p.cache.caret,p.cache.field_range)
+    p.cache.caret = f.caret
+    p.cache.field_range = f.field_range
+    let kept = std.mem.replace(mut p.kept, Map.new())
+    let surfaces = p.surfaces
+    p.surfaces = .None
+    let group = scene.page_blends && (scene.canvas_bg == NONE || style(inner,scene.canvas_bg).background.a < 255)
+    let striped = p.lcd
+    let plan = TextLayers {}
+    if p.lcd {
+        // What scrolls on a dense screen is a layer of its own, which only has the document's own background.
+        let rolls = f.tree.page.h > f.tree.viewport.h + 0.5 || f.tree.page.w > f.tree.viewport.w + 0.5
+        let bare = group || p.dense && (ground_stays(inner) || rolls && (scene.canvas_bg == NONE || style(inner,scene.canvas_bg).background.a < 255))
+        plan = plan_text_layers(mut db,inner,v.dots,p.dense,bare,p.cache.caret)
+        if !plan.items.is_empty() && plan.items[0] { p.lcd = false }
+    }
+    std.mem.swap(mut p.text_layers, mut plan)
+    p.depth += 1
+    save(mut p)
+    clip_rect(mut p,at)
+    concat(mut p,translate(at.x-f.part.x,at.y-f.part.y))
+    if group { p.c.push_ground() }
+    paint_canvas(mut p,mut db,inner,f.part)
+    paint_item(mut p,mut db,inner,0,0)
+    if f.shown.menu is .Some(m) { paint_menu(mut p,mut db,m) }
+    if group { p.c.pop_layer() }
+    restore(mut p)
+    p.depth -= 1
+    std.mem.swap(mut p.text_layers, mut plan)
+    p.lcd = striped
+    p.surfaces = surfaces
+    p.kept = move kept
+    p.cache.selection = move selection
+    p.cache.caret = caret
+    p.cache.field_range = range
+    db.enter_document(around)
+}
