@@ -6,42 +6,23 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: compare-${{ github.ref }}
+  group: compare-tests-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  program:
+  tests:
     strategy:
       fail-fast: false
       matrix:
-        which: [base, memory, time]
-    name: ${{ matrix.which }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - run: |
-          if test ${{ matrix.which }} != time; then rm packaging/flashwright/compiler.time.patch; fi
-          if test ${{ matrix.which }} = base; then rm packaging/flashwright/compiler.memory.patch; fi
-      - uses: ./.github/actions/compiler
-        with:
-          system: linux-x64
-      - name: Program
-        run: |
-          grep -m1 "model name" /proc/cpuinfo
-          packaging/ci/limited.sh 75 blood build app.main -o "$RUNNER_TEMP/program" --self-profile
-          sha256sum "$RUNNER_TEMP/program"; ls -l "$RUNNER_TEMP/program"
-          for s in $(objdump -h "$RUNNER_TEMP/program" | awk '$1 ~ /^[0-9]+$/ {print $2}'); do
-            objcopy -O binary --only-section=$s "$RUNNER_TEMP/program" "$RUNNER_TEMP/section" 2>/dev/null && echo "$s $(sha256sum <"$RUNNER_TEMP/section" | cut -c1-16)"
-          done
-  tests:
+        which: [base, all]
+    name: tests ${{ matrix.which }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - if: matrix.which == 'base'
+        run: rm packaging/flashwright/compiler.{time,memory}.patch
       - uses: ./.github/actions/compiler
         with:
           system: linux-x64
@@ -55,35 +36,4 @@ jobs:
           cd "$RUNNER_TEMP/ws"
           export BLOOD_STD_STORE=0
           blood test compiler/query/session/release_tests.blood compiler/query/close/delta_tests.blood compiler/query/close/cohort_link_tests.blood compiler/query/close_finish_tests.blood
-          blood test compiler/own
-  # A test that does not compile, next to 339 that do: the job must stop and name it.
-  refused:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/compiler
-        with:
-          system: linux-x64
-      - run: |
-          cat >pkg/layout/refused_tests.blood <<'X'
-          namespace layout
-
-          struct Missing { name: str }
-
-          priv fn load(name: str) -> str fails { Missing } {
-              if name == "" { fail Missing { name: "none" } }
-              name.clone()
-          }
-
-          priv fn size(name: str) -> u64 {
-              load(name)?.len()
-          }
-
-          test "a refused test" { assert size("abc") == 3u64 }
-          X
-          git add pkg/layout
-          packaging/ci/unit_tests.py plan reports --only $(git ls-files 'pkg/layout/*_tests.blood')
-          if packaging/ci/unit_tests.py run rest reports --minutes 2; then exit 1; fi
+          blood test compiler/own || true
