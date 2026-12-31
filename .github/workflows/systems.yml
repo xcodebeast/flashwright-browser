@@ -91,6 +91,43 @@ jobs:
               node packaging/flashwright/ci/wide.mjs "$@" 11 ;;
           esac
 
+  # Every test that failed in one of the runs, five times.
+  repeat:
+    needs: windows
+    strategy: { fail-fast: false, matrix: { runner: [ubuntu-24.04, windows-2025] } }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    env: { GH_TOKEN: "${{ github.token }}", PLAYWRIGHT_BROWSERS_PATH: "${{ github.workspace }}/browsers" }
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/checkout@v7
+        with: { persist-credentials: false }
+      - uses: actions/checkout@v7
+        with: { persist-credentials: false, repository: xcodebeast/flashwright, path: flashwright }
+      - uses: actions/setup-node@v7
+        with: { node-version: 26 }
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version-file: flashwright/.bun-version }
+      - run: |
+          if [[ $RUNNER_OS == Windows ]]; then gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n flashwright-browser-windows-x64 -D in
+          else
+            run=$(gh run list -R "$GITHUB_REPOSITORY" --workflow branch.yml --commit "$GITHUB_SHA" --json databaseId -q '.[0].databaseId')
+            until gh run download "$run" -R "$GITHUB_REPOSITORY" -n flashwright-browser-linux-x64 -D in; do sleep 60; done
+          fi
+          node packaging/flashwright/ci/install.mjs flashwright browsers in/*.zip
+          cd flashwright && bun ci && bun run build && bun run playwright install ${{ runner.os == 'Linux' && '--with-deps' || '' }} chromium ffmpeg
+      - working-directory: flashwright
+        env: { CI: '', FLASHWRIGHT_SESSION: '0', PWTEST_CHANNEL: flashwright-browser, PWTEST_KNOWN_FAILURES: run }
+        run: |
+          export PLAYWRIGHT_JSON_OUTPUT_FILE=$GITHUB_WORKSPACE/reports/repeat.json
+          node packages/playwright-test/cli.js test --config=tests/library/playwright.config.ts --project=chromium-library --project=chromium-page --reporter=json,dot --workers=2 --max-failures=0 --repeat-each=5 \
+            browsertype-connect.spec.ts:197 browsercontext-reuse.spec.ts chromium/chromium.spec.ts:650 chromium/chromium.spec.ts:784 connect-over-cdp.spec.ts:127 connect-over-cdp.spec.ts:170 oopif.spec.ts:243 \
+            library/debugger.spec.ts:67 flashwright-trace-video.spec.ts:26 inspector/pause.spec.ts trace-viewer.spec.ts:123 trace-viewer.spec.ts:2793 launcher.spec.ts:45 network-post-data.spec.ts:121 page-goto.spec.ts:815 \
+            page-network-response.spec.ts:331 page-request-fulfill.spec.ts:376 >tests.log 2>&1 || true
+          tail -c 3000 tests.log; test -s "$PLAYWRIGHT_JSON_OUTPUT_FILE"
+      - uses: actions/upload-artifact@v7
+        with: { name: "repeat-${{ matrix.runner }}", path: reports/, retention-days: 7 }
+
   compare:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
