@@ -41,12 +41,11 @@ priv fn keep_context(mut context: Context, folder: str) -> bool needs { std.sys.
     let lock = std.os.lock_file_blocking("$dir/Lock") catch { _ => return false }
     std.os.close_quiet(move lock)
     context.keep.dir = move dir
-    let (data, j) = kept_load(mut context.keep, "Cookies")
+    let j = kept_load(mut context.keep, "Cookies")
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let cookies: Vec<net.Cookie> = []
     for key in j.items.keys() {
-        let at = j.items.lookup(key) ?? continue
-        let text = std.text.from_utf8_lossy(data.view_range(at.at, at.at + at.size))
+        let text = if j.items.get_view(key) is .Some(t) { t.head.clone() } else { continue }
         let ck = cookie_of(std.json.Value.parse(text) ?? continue) ?? continue
         if ck.expires is .Some(end) && end > now { cookies.push(move ck) }
         context.keep.cookies.insert(key.clone(), move text)
@@ -56,22 +55,22 @@ priv fn keep_context(mut context: Context, folder: str) -> bool needs { std.sys.
     true
 }
 
-/// The file `name`, and what of it counts.
-priv fn kept_load(mut k: Kept, name: str) -> (std.bytes.Bytes, web.SiteJournal) needs { std.sys.Host, std.os.Libc } {
-    let lock = std.os.lock_file_blocking("${k.dir}/Lock") catch { _ => return (std.bytes.Bytes.new(), web.read_journal([])) }
+/// What counts in the file `name`.
+priv fn kept_load(mut k: Kept, name: str) -> net.Journal needs { std.sys.Host, std.os.Libc } {
+    let lock = std.os.lock_file_blocking("${k.dir}/Lock") catch { _ => return net.Journal {} }
     defer std.os.close_quiet(move lock)
     load_locked(mut k, name)
 }
 
 /// The same for who has the lock. What a killed browser left at the end of the file goes.
-priv fn load_locked(mut k: Kept, name: str) -> (std.bytes.Bytes, web.SiteJournal) needs { std.sys.Host, std.os.Libc } {
+priv fn load_locked(mut k: Kept, name: str) -> net.Journal needs { std.sys.Host, std.os.Libc } {
     let path = "${k.dir}/$name"
     let data = std.sys.Fs.read_regular_bounded_nofollow(path, 2 * KEPT_BYTES) ?? std.bytes.Bytes.new()
-    let j = web.read_journal(data)
+    let j = net.read_journal(data.view_of())
     if j.good < data.len() { let _ = try cut_file(path, j.good) }
     k.files.insert(base.own(name), KeptFile { size: j.good, base: j.live() })
     k.number = std.num.max(k.number, j.number)
-    (move data, move j)
+    move j
 }
 
 /// What is known of the file, for who has the lock and goes on writing. Another browser may have added to it or
@@ -93,7 +92,7 @@ priv fn kept_file(mut k: Kept, name: str) -> KeptFile needs { std.sys.Host, std.
 priv fn number_after(path: str, at: u64, end: u64) -> Option<u64> needs { std.sys.Fs } {
     let data = std.bytes.Bytes.new()
     read_part(path, at, end - at, mut data) catch { _ => return .None }
-    let j = web.read_journal(data)
+    let j = net.read_journal(data.view_of())
     if data.len() == end - at && j.good == data.len() { .Some(j.number) } else { .None }
 }
 
@@ -121,7 +120,7 @@ priv fn append_file(path: str, data: [u8]) -> u64 needs { std.sys.Fs } fails { s
 /// The file with nothing in it but what counts.
 priv fn tidy_file(path: str) -> KeptFile needs { std.sys.Fs } fails { std.sys.IoError } {
     let data = std.sys.Fs.read_regular_bounded_nofollow(path, 2 * KEPT_BYTES)?
-    let next = web.read_journal(data).rewrite(data)
+    let next = net.read_journal(data.view_of()).rewrite(data.view_of())
     std.sys.Fs.write_atomic(path, next)?
     KeptFile { size: next.len(), base: next.len() }
 }
@@ -134,7 +133,7 @@ priv fn kept_write(mut k: Kept, name: str, changes: Vec<(str, str)>) -> u64 need
     k.number = std.num.max(k.number + 1, std.sys.Clock.wall().ns.to_u64())
     let path = "${k.dir}/$name"
     let data = std.bytes.Bytes.new()
-    web.journal_push(mut data, k.number, changes)
+    net.journal_push(mut data, k.number, changes)
     if file.size + data.len() > KEPT_BYTES {
         file = tidy_file(path) ?? file
         k.files.insert(base.own(name), file)
@@ -154,19 +153,22 @@ priv fn kept_lost(mut k: Kept, name: str) needs { std.sys.Stdio } {
 
 /// A page read the file of a site: go on from what it found.
 priv fn kept_site_read(mut k: Kept, v: std.json.Value) needs { std.sys.Host, std.os.Libc } {
-    let name = "Sites/${web.site_file(j_str(v, "origin"))}"
+    let name = "Sites/${j_str(v, "file")}"
     let size = j_num(v, "size", 0.0).to_u64()
     // It may also have read while somebody wrote.
-    if j_num(v, "good", 0.0).to_u64() < size { let _ = kept_load(mut k, name) }
+    if j_num(v, "good", 0.0).to_u64() < size {
+        let lock = std.os.lock_file_blocking("${k.dir}/Lock") catch { _ => return }
+        defer std.os.close_quiet(move lock)
+        let _ = kept_file(mut k, name)
+    }
     else if !k.files.contains(name) { k.files.insert(move name, KeptFile { size, base: j_num(v, "live", 0.0).to_u64() }) }
 }
 
 priv fn kept_local_storage(mut k: Kept, origin: str) -> Map<str, str> needs { std.sys.Host, std.os.Libc } {
-    let (data, j) = kept_load(mut k, "Sites/${web.site_file(origin)}.local")
+    let j = kept_load(mut k, "Sites/${web.site_file(origin, "local")}")
     let out: Map<str, str> = Map.new()
     for key in j.items.keys() {
-        let at = j.items.lookup(key) ?? continue
-        if web.local_name(key) is .Some(name) { out.insert(name.clone(), std.text.from_utf8_lossy(data.view_range(at.at + 1, at.at + at.size))) }
+        if web.local_name(key) is .Some(name) && j.items.get_view(key) is .Some(text) && !text.head.is_empty() { out.insert(name.clone(), base.own(text.head[1..])) }
     }
     out
 }

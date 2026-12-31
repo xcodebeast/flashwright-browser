@@ -8,11 +8,12 @@ namespace web
 pub struct SharedState {
     /// Changes on their way to the front process.
     pub out: Vec<Vec<(str, str)>> = []
-    /// Where the context is kept, what this page has read of it, with the number of the last change in it, and
-    /// what of that the front process doesn't know yet.
+    /// Where the context is kept, the files of it that this page has opened, with the number of the last change in
+    /// each, what of that the front process doesn't know yet, and parts of the files that rows come from.
     priv folder: str = ""
     priv sites: Map<str, u64> = Map.new()
     pub read: Vec<SiteRead> = []
+    priv blocks: Map<u64, Vec<u8>> = Map.new()
     /// By origin and name: idb_shared.blood.
     priv databases: Map<str, SharedDb> = Map.new()
     /// Makes the names of cache entries.
@@ -26,26 +27,30 @@ pub fn Host.share_out(mut h: Host, move key: str, move body: str) {
 
 /// A change by another page.
 pub fn Host.receive_changes(mut h: Host, number: u64, changes: Vec<(str, str)>) {
-    if changes.is_empty() || !h.site_news(shared_origin(changes[0].0), number) { return }
+    if changes.is_empty() || !h.site_news(shared_file(changes[0].0), number) { return }
     h.tools.database_revision += 1
-    for c in changes { h.receive_shared(c.0, c.1) }
+    for c in changes {
+        let at = if c.0.starts_with("db\n") { c.1.len() } else { net.body_at(c.0, c.1) }
+        receive_shared(mut h, c.0, net.head_of(c.1, at), LateText { text: base.own(c.1[at..]) })
+    }
 }
 
-pub fn Host.receive_shared(mut h: Host, key: str, body: str) {
+/// A key with the head of its text, which is empty if it goes, and the body: net/journal.blood.
+priv fn receive_shared(mut h: Host, key: str, head: str, move body: LateText) {
     let at = key.find("\n") ?? return
     let rest = key[at + 1..]
     match key[..at] {
-        "worker" => receive_registration(mut h, rest, body)
-        "cache" => receive_cache(mut h, rest, body)
-        "file" => receive_file(mut h, rest, body)
-        "db" => receive_database(mut h, rest, body)
+        "worker" => receive_registration(mut h, rest, head)
+        "cache" => receive_cache(mut h, rest, head, move body)
+        "file" => receive_file(mut h, rest, head, move body)
+        "db" => receive_database(mut h, rest, head)
         _ => {}
     }
 }
 
 /// Unregister every service worker of an origin, as `unregister()` does.
 pub fn Page.clear_workers(mut p: Page, origin: str) {
-    p.host.open_site(origin)
+    p.host.open_site(origin, "worker")
     for i in 0..p.host.services.registrations.len() {
         let r: view Registration = p.host.services.registrations[i]
         if !r.removed && r.phase != "redundant" && r.origin == origin { service_remove(mut p.host, i.to_u32()) }
@@ -54,8 +59,8 @@ pub fn Page.clear_workers(mut p: Page, origin: str) {
 
 /// Take away all private files of an origin, here and in the other pages.
 pub fn Page.clear_files(mut p: Page, origin: str) {
-    p.host.open_site(origin)
-    receive_file(mut p.host, origin, "")
+    p.host.open_site(origin, "file")
+    receive_file(mut p.host, origin, "", LateText {})
     p.host.share_out("file\n$origin", "")
 }
 
@@ -72,6 +77,8 @@ priv struct WorkerImage {
     preload_value: str = "true"
     csp: Vec<str> = []
     csp_report: Vec<str> = []
+    imports: Vec<WorkerImport> = []
+    installed_ms: f64 = 0.0
 }
 
 priv fn worker_key(scope: str) -> str { "worker\n$scope" }
@@ -82,7 +89,7 @@ priv fn share_worker(mut h: Host, reg: u32) {
     let r: view Registration = h.services.registrations[reg]
     if r.phase != "activated" || r.removed { return }
     let image = WorkerImage { stamp: r.stamp.clone(), url: r.url.clone(), scope: r.scope.clone(), origin: r.origin.clone(), module: r.module,
-        source: r.source.clone(), claimed: r.claimed, preload: r.preload, preload_value: r.preload_value.clone() }
+        source: r.source.clone(), claimed: r.claimed, preload: r.preload, preload_value: r.preload_value.clone(), imports: r.imports.clone(), installed_ms: r.installed_ms }
     for p in r.csp {
         let parts: Vec<str> = []
         for rule in p.rules { parts.push(csp_text(rule)) }
@@ -124,9 +131,9 @@ priv fn receive_registration(mut h: Host, scope: str, body: str) {
     csp_parse(image.csp, false, mut policies)
     csp_parse(image.csp_report, true, mut policies)
     let reg = h.services.registrations.len().to_u32()
-    let WorkerImage { stamp, url, scope, origin, module, source, claimed, preload, preload_value, .. } = move image
+    let WorkerImage { stamp, url, scope, origin, module, source, claimed, preload, preload_value, imports, installed_ms, .. } = move image
     h.services.registrations.push(Registration { stamp: move stamp, url: move url, scope: move scope, origin: move origin, owner: NO_SLOT, module, csp: move policies,
-        phase: "activated", source: move source, claimed, preload, preload_value: move preload_value })
+        phase: "activated", source: move source, claimed, preload, preload_value: move preload_value, imports: move imports, installed_ms })
     if known != NO_SLOT && h.services.registrations[known].phase == "activated" { service_replaced(mut h, known, reg) }
     service_clients(mut h, reg)
 }
@@ -145,6 +152,7 @@ priv fn service_replaced(mut h: Host, old: u32, reg: u32) {
     retire_worker(mut h, ix)
 }
 
+/// A cached answer. What it holds follows on a line of its own, in base64.
 @derive(std.Json)
 priv struct EntryImage {
     url: str
@@ -157,7 +165,6 @@ priv struct EntryImage {
     kind: str
     fields: Vec<net.Header>
     present: bool
-    body: str
 }
 
 priv fn cache_key_text(origin: str, name: Vec<u16>) -> str {
@@ -182,9 +189,11 @@ priv fn share_entry(mut h: Host, id: u32, mut item: CacheItem) {
     item.stamp = "${std.perf.now_ns()}.${h.shared.serial}"
     let r: view SavedResponse = item.response
     let image = EntryImage { url: item.url.clone(), request: item.request.clone(), vary: item.vary.clone(), status: r.status, text: r.text.clone(), address: r.url.clone(),
-        redirected: r.redirected, kind: base.own(r.kind.text()), fields: r.fields.clone(), present: r.present, body: std.enc.base64_str(r.bytes, .Standard) }
+        redirected: r.redirected, kind: base.own(r.kind.text()), fields: r.fields.clone(), present: r.present }
     let key = "${cache_key_text(h.services.caches[id].origin, h.services.caches[id].name)}\n${item.stamp}"
-    h.share_out(move key, std.json.encode<EntryImage>(image))
+    let text = std.json.encode<EntryImage>(image)
+    if !r.bytes.is_empty() { text = "$text\n${std.enc.base64_str(r.bytes, .Standard)}" }
+    h.share_out(move key, move text)
 }
 
 priv fn share_entry_gone(mut h: Host, id: u32, stamp: str) {
@@ -193,7 +202,7 @@ priv fn share_entry_gone(mut h: Host, id: u32, stamp: str) {
     h.share_out(move key, "")
 }
 
-priv fn receive_cache(mut h: Host, rest: str, body: str) {
+priv fn receive_cache(mut h: Host, rest: str, image: str, move body: LateText) {
     let line = rest.find("\n") ?? rest.len()
     let head = rest[..line]
     let space = head.find(" ") ?? return
@@ -203,17 +212,15 @@ priv fn receive_cache(mut h: Host, rest: str, body: str) {
     for part in units.split(",") { if (try std.num.parse_u64(part)).ok() is .Some(n) { name.push(n.to_u16()) } }
     let id = h.services.caches.find_index({ c => c.live && c.origin == origin && c.name == name })
     if line == rest.len() {
-        if id is .Some(i) { if body.is_empty() { h.services.caches[i].live = false } }
-        else if !body.is_empty() { h.services.caches.push(ObjectCache { origin: move origin, name: move name }) }
+        if id is .Some(i) { if image.is_empty() { h.services.caches[i].live = false } }
+        else if !image.is_empty() { h.services.caches.push(ObjectCache { origin: move origin, name: move name }) }
         return
     }
     let i = id ?? return
     let stamp = base.own(rest[line + 1..])
     h.services.caches[i].entries.retain { e => e.stamp != stamp }
-    if body.is_empty() { return }
-    let image = std.json.decode<EntryImage>(body) ?? return
-    let EntryImage { url, request, vary, status, text, address, redirected, kind, fields, present, body } = move image
-    let bytes = std.enc.base64_decode_vec(body, .Standard) catch { std.Malformed { .. } => return }
-    h.services.caches[i].entries.push(CacheItem { url: move url, request: move request, vary: move vary, stamp: move stamp
-        response: SavedResponse { status, text: move text, url: move address, redirected, kind: ResponseType.parse(kind) ?? .Default, fields: move fields, present, bytes: move bytes } })
+    if image.is_empty() { return }
+    let EntryImage { url, request, vary, status, text, address, redirected, kind, fields, present } = std.json.decode<EntryImage>(image) ?? return
+    h.services.caches[i].entries.push(CacheItem { url: move url, request: move request, vary: move vary, stamp: move stamp, late: move body
+        response: SavedResponse { status, text: move text, url: move address, redirected, kind: ResponseType.parse(kind) ?? .Default, fields: move fields, present } })
 }

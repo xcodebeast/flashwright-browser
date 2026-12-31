@@ -15,8 +15,8 @@ priv struct SharedDb {
     bytes: u64 = 0
     revision: u64 = 0
 }
-priv struct SharedRows { next: u64 = 1, rows: std.BTreeMap<str, SharedRow> }
-priv struct SharedRow { text: str, revision: u64 }
+/// `file`: the one that the bodies of rows are in.
+priv struct SharedRows { next: u64 = 1, rows: std.BTreeMap<str, net.JournalRow>, file: u32 = 0 }
 
 @derive(std.Json)
 priv struct SavedDb { version: u64, stores: Vec<SavedStore> = [] }
@@ -67,7 +67,7 @@ priv fn change_database(mut d: SharedDb, parts: Vec<str>, body: str, revision: u
     }
     let gone: u64 = 0
     if parts.len() == 2 && body.is_empty() {
-        if d.stores.remove(parts[1]) is .Some(s) { s.rows.for_each { key, row => gone += key.len() + row.text.len() } }
+        if d.stores.remove(parts[1]) is .Some(s) { s.rows.for_each { key, row => gone += key.len() + row_size(row) } }
         d.bytes -= gone
         return
     }
@@ -80,10 +80,32 @@ priv fn change_database(mut d: SharedDb, parts: Vec<str>, body: str, revision: u
     let key = parts[2].clone()
     let size = if body.is_empty() { 0 } else { key.len() + body.len() }
     d.stores.with_value_mut(at, { mut s =>
-        let old = if body.is_empty() { s.rows.remove(key) } else { s.rows.replace(key.clone(), SharedRow { text: base.own(body), revision }) }
-        if old is .Some(row) { gone = key.len() + row.text.len() }
+        let old = if body.is_empty() { s.rows.remove(key) } else { s.rows.replace(key.clone(), net.JournalRow { text: base.own(body), revision }) }
+        if old is .Some(row) { gone = key.len() + row_size(row) }
     })
     d.bytes = d.bytes + size - gone
+}
+
+priv fn row_size(row: net.JournalRow) -> u64 { row.text.len() + row.body.size }
+
+/// The rows of a store as they are in a file. `table` is the key of the store without its "db".
+priv fn receive_rows(mut h: Host, table: str, file: u32, move rows: std.BTreeMap<str, net.JournalRow>) {
+    let line = table.find("\n") ?? return
+    let store = base.own(table[line + 1..])
+    let bytes: u64 = 0
+    rows.for_each { key, row => bytes += key.len() + row_size(row) }
+    let revision = h.tools.database_revision
+    let held = Option.Some(move rows)
+    let at = h.shared.databases.ensure(base.own(table[..line]), SharedDb {})
+    h.shared.databases.with_value_mut(at, { mut d =>
+        d.revision = revision
+        d.bytes += bytes
+        let i = d.stores.ensure(store.clone(), SharedRows { rows: std.BTreeMap.new() })
+        d.stores.with_value_mut(i, { mut s =>
+            s.file = file
+            if move std.mem.take(mut held) is .Some(all) { s.rows = move all }
+        })
+    })
 }
 
 priv fn db_origin(h: Host) -> str {
@@ -114,17 +136,23 @@ priv fn row_key(mut rt: js.Runtime, db: u32, store: u32, i: u64) -> js.Value fai
 }
 
 /// The text of a row that this page hasn't read yet.
-priv fn row_text(h: Host, db: u32, store: u32, i: u64) -> str {
+priv fn row_text(mut h: Host, db: u32, store: u32, i: u64) -> str {
     let d: view IDBDatabase = h.slots.idb_database.at[db]
     let key = std.enc.hex_str(d.stores[store].rows[i].bytes)
-    if h.shared.databases.get_view(d.shared) is .Some(known) && known.stores.get_view(d.stores[store].shared) is .Some(s) && s.rows.get_view(key) is .Some(row) { return row.text.clone() }
-    ""
+    let file: u32 = 0
+    let body = net.JournalSpan {}
+    if h.shared.databases.get_view(d.shared) is .Some(known) && known.stores.get_view(d.stores[store].shared) is .Some(s) && s.rows.get_view(key) is .Some(row) {
+        if !row.text.is_empty() { return row.text.clone() }
+        file = s.file
+        body = row.body
+    }
+    if body.size == 0 { "" } else { kept_row(mut h, file, body) }
 }
 
 priv fn row_value(mut rt: js.Runtime, db: u32, store: u32, i: u64) -> js.Value fails { js.Throw } {
     let known = rt.host.slots.idb_database.at[db].stores[store].rows[i].value
     if !known.is_empty() { return known }
-    let text = row_text(rt.host, db, store, i)
+    let text = row_text(mut rt.host, db, store, i)
     let value = live_row(mut rt, text)?
     rt.host.slots.idb_database.at[db].stores[store].rows[i].value = value
     value
@@ -258,7 +286,7 @@ priv fn undo_store(mut store: IdbStore, move undo: IdbUndo) {
 priv fn row_change(mut rt: js.Runtime, db: u32, store: u32, i: u64, start: str) -> Option<(str, str)> {
     let key = "$start\n${std.enc.hex_str(rt.host.slots.idb_database.at[db].stores[store].rows[i].bytes)}"
     let value = rt.host.slots.idb_database.at[db].stores[store].rows[i].value
-    let text = if value.is_empty() { row_text(rt.host, db, store, i) } else { (try pack_row(mut rt, value)).ok() ?? "" }
+    let text = if value.is_empty() { row_text(mut rt.host, db, store, i) } else { (try pack_row(mut rt, value)).ok() ?? "" }
     if text.is_empty() { rt.host.note("An IndexedDB value can't be kept"); return .None }
     .Some((move key, move text))
 }

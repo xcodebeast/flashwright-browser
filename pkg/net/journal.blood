@@ -1,0 +1,259 @@
+/// The files in which a profile keeps what sites stored: docs/PROFILES.md. Changes are only ever added at their
+/// end, so a browser that is killed leaves at most a last one that isn't whole, which nobody takes for one.
+/// A change is one or more keys with their texts, as in shared_state.blood, where an empty text takes away.
+/// Texts that a page needs only when it uses them stand behind all keys of a change, so that a file can be opened
+/// without reading them: a text is a head, and maybe a body.
+namespace net
+
+/// Of a change: how long it is from its number on, the checksum of that, and the number.
+priv const JOURNAL_HEAD: u64 = 16
+
+/// In the place of a key's length: what follows is how long the bodies of the change are together.
+priv const BODIES: u32 = 0xffff_ffff
+
+/// With a key's length: the length of a body follows that of the head.
+priv const HAS_BODY: u32 = 0x8000_0000
+
+/// How much a file that is written anew has in one change.
+priv const REWRITE_BYTES: u64 = 67_108_864
+
+/// Where a body is in the file.
+@derive(Copy)
+pub struct JournalSpan { pub at: u64 = 0, pub size: u64 = 0 }
+
+pub struct JournalText { pub head: str, pub body: JournalSpan = JournalSpan {} }
+
+/// A row of a database. `text` is empty as long as only its place in the file is known.
+pub struct JournalRow { pub text: str = "", pub body: JournalSpan = JournalSpan {}, pub revision: u64 = 0 }
+
+/// What of a file still counts.
+pub struct Journal {
+    /// In the order of their first writing.
+    pub items: Map<str, JournalText> = Map.new()
+    /// The rows of databases: by the key of their store, and in it by what their own key has behind that.
+    pub tables: Map<str, std.BTreeMap<str, JournalRow>> = Map.new()
+    /// Of the last change.
+    pub number: u64 = 0
+    /// How long the file is, and how much of it is whole.
+    pub size: u64 = 0
+    pub good: u64 = 0
+}
+
+pub fn is_row(key: str) -> bool {
+    if !key.starts_with("db\n") { return false }
+    let depth: u64 = 0
+    for i in 0..key.len() { if key.byte(i) == '\n' { depth += 1 } }
+    depth == 3
+}
+
+/// Whether `key` stands for all that is below it too. The names behind the last line break of others may hold
+/// line breaks of their own.
+pub fn has_below(key: str) -> bool {
+    if key.starts_with("db\n") { return !is_row(key) }
+    let depth: u64 = 0
+    for i in 0..key.len() { if key.byte(i) == '\n' { depth += 1 } }
+    if key.starts_with("cache\n") { return depth < 2 }
+    if key.starts_with("local") { return depth == 0 }
+    !key.starts_with("worker\n") && !key.starts_with("cookie\n")
+}
+
+/// Where the body of a text begins. What cached answers and files hold is behind the first line.
+pub fn body_at(key: str, text: str) -> u64 {
+    if is_row(key) { return 0 }
+    if !key.starts_with("cache\n") && !key.starts_with("file\n") { return text.len() }
+    let line = text.find("\n") ?? return text.len()
+    line + 1
+}
+
+/// The head of a text whose body begins at `at`.
+pub fn head_of(text: str, at: u64) -> str { if at == 0 || at == text.len() { base.own(text[..at]) } else { base.own(text[..at - 1]) } }
+
+priv struct JournalWriter { heads: std.bytes.Bytes, bodies: std.bytes.Bytes }
+
+priv fn new_writer() -> JournalWriter { JournalWriter { heads: std.bytes.Bytes.new(), bodies: std.bytes.Bytes.new() } }
+
+priv fn write_entry(mut w: JournalWriter, key: str, head: str, body: [u8]) {
+    let later = body.len() != 0
+    w.heads.push_u32_le(if later { key.len().to_u32() | HAS_BODY } else { key.len().to_u32() })
+    w.heads.push_u32_le(head.len().to_u32())
+    if later { w.heads.push_u32_le(body.len().to_u32()) }
+    w.heads.push_str(key)
+    w.heads.push_str(head)
+    w.bodies.push_bytes(body)
+}
+
+/// Add what `w` has to `out` as one change.
+priv fn write_change(mut w: JournalWriter, mut out: std.bytes.Bytes, number: u64) {
+    let at = out.len()
+    out.push_u64_le(0)
+    out.push_u64_le(number)
+    if !w.bodies.is_empty() {
+        out.push_u32_le(BODIES)
+        out.push_u32_le(w.bodies.len().to_u32())
+    }
+    out.push_bytes(w.heads.view_of())
+    out.push_bytes(w.bodies.view_of())
+    w.heads.clear()
+    w.bodies.clear()
+    let sum = std.hash.crc32c(out.view_range(at + 8, out.len()))
+    out.put_u32_le(at, (out.len() - at - 8).to_u32())
+    out.put_u32_le(at + 4, sum)
+}
+
+pub fn journal_push(mut out: std.bytes.Bytes, number: u64, changes: Vec<(str, str)>) {
+    let w = new_writer()
+    for c in changes {
+        let at = body_at(c.0, c.1)
+        write_entry(mut w, c.0, head_of(c.1, at), std.bytes.of_str(c.1[at..]))
+    }
+    write_change(mut w, mut out, number)
+}
+
+/// What a reader has to do next.
+pub enum JournalStep {
+    /// Go on with what the file has from `at` on: more than before if that hasn't moved.
+    More
+    /// Go on, with `trusted` set, if this is the checksum of that part of the file.
+    Check { from: u64, to: u64, sum: u32 }
+    End
+}
+
+/// Reads a journal in parts, without the bodies.
+pub struct JournalReader {
+    pub journal: Journal = Journal {}
+    pub at: u64 = 0
+    pub trusted: bool = false
+    /// Check every change, not only the last one of the file, which is the only one that a killed browser or a
+    /// power cut leaves in pieces.
+    pub strict: bool = false
+    pub has_bodies: bool = false
+    /// Of the change that is being read: its end or 0, its number, where its bodies begin, and the next of them.
+    priv end: u64 = 0
+    priv number: u64 = 0
+    priv bodies: u64 = 0
+    priv body: u64 = 0
+}
+
+pub fn new_journal_reader() -> JournalReader { JournalReader {} }
+
+/// Take in `data`, which the file of `size` bytes has at `at`.
+pub fn read_journal_part(mut r: JournalReader, data: [u8], size: u64) -> JournalStep {
+    r.journal.size = size
+    let from = r.at
+    loop {
+        let i = r.at - from
+        let left = if i < data.len() { data.len() - i } else { 0 }
+        if r.end == 0 {
+            if size - r.at < JOURNAL_HEAD { return .End }
+            if left < JOURNAL_HEAD { return .More }
+            let length = std.bytes.load_u32_le(data, i).to_u64()
+            if length < 8 || length > size - r.at - 8 { return .End }
+            let end = r.at + 8 + length
+            if !r.trusted && (r.strict || end == size) { return .Check { from: r.at + 8, to: end, sum: std.bytes.load_u32_le(data, i + 4) } }
+            r.trusted = false
+            r.number = std.bytes.load_u64_le(data, i + 8)
+            r.end = end
+            r.bodies = end
+            r.body = end
+            r.at += JOURNAL_HEAD
+            continue
+        }
+        if r.at == r.bodies {
+            r.journal.number = std.num.max(r.journal.number, r.number)
+            r.journal.good = r.end
+            r.at = r.end
+            r.end = 0
+            continue
+        }
+        if r.bodies - r.at < 8 { return .End }
+        if left < 8 { return .More }
+        let word = std.bytes.load_u32_le(data, i)
+        let head = std.bytes.load_u32_le(data, i + 4).to_u64()
+        if word == BODIES {
+            if head > r.bodies - r.at - 8 { return .End }
+            r.has_bodies = true
+            r.bodies = r.end - head
+            r.body = r.bodies
+            r.at += 8
+            continue
+        }
+        let later = word & HAS_BODY != 0
+        let key = (word & 0x7fff_ffff).to_u64()
+        let start: u64 = if later { 12 } else { 8 }
+        if start + key + head > r.bodies - r.at { return .End }
+        if left < start + key + head { return .More }
+        let span = JournalSpan { at: r.body, size: if later { std.bytes.load_u32_le(data, i + 8).to_u64() } else { 0 } }
+        if span.size > r.end - r.body { return .End }
+        let split = i + start + key
+        take_entry(mut r.journal, std.text.from_utf8_lossy(data[i + start..split]), std.text.from_utf8_lossy(data[split..split + head]), span)
+        r.body += span.size
+        r.at += start + key + head
+    }
+}
+
+priv fn take_entry(mut j: Journal, move key: str, move head: str, body: JournalSpan) {
+    if head.is_empty() && body.size == 0 { forget_entry(mut j, key); return }
+    if !is_row(key) { j.items.insert(move key, JournalText { head: move head, body }); return }
+    let line = key.rfind("\n") ?? 0
+    let at = j.tables.index_of_opt(key[..line]) ?? j.tables.ensure(base.own(key[..line]), std.BTreeMap.new())
+    j.tables.with_value_mut(at, { mut rows => rows.insert(base.own(key[line + 1..]), JournalRow { body }) })
+}
+
+priv fn forget_entry(mut j: Journal, key: str) {
+    if is_row(key) {
+        let line = key.rfind("\n") ?? 0
+        if j.tables.index_of_opt(key[..line]) is .Some(at) { j.tables.with_value_mut(at, { mut rows => { let _ = rows.remove(base.own(key[line + 1..])) } }) }
+        return
+    }
+    if !has_below(key) { let _ = j.items.shift_remove(key); return }
+    let below = "$key\n"
+    j.items.retain { k, _ => k != key && !k.starts_with(below) }
+    if key.starts_with("db\n") { j.tables.retain { k, _ => k != key && !k.starts_with(below) } }
+}
+
+/// What counts in a file that is all there.
+pub fn read_journal(data: [u8]) -> Journal {
+    let r = JournalReader { strict: true }
+    loop {
+        match read_journal_part(mut r, data[r.at..], data.len()) {
+            .More => {}
+            .Check { from, to, sum } => {
+                if std.hash.crc32c(data[from..to]) != sum { break }
+                r.trusted = true
+            }
+            .End => break
+        }
+    }
+    r.finish()
+}
+
+pub fn JournalReader.finish(move r: JournalReader) -> Journal {
+    let JournalReader { journal, .. } = move r
+    journal
+}
+
+/// How long the file would be with nothing in it but what counts.
+pub fn Journal.live(j: Journal) -> u64 {
+    let size = JOURNAL_HEAD
+    j.items.for_each { key, text => size += 12 + key.len() + text.head.len() + text.body.size }
+    j.tables.for_each { table, rows => rows.for_each { key, row => size += 13 + table.len() + key.len() + row.body.size } }
+    size
+}
+
+/// The file again, with nothing in it but what counts.
+pub fn Journal.rewrite(j: Journal, data: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(j.live() + JOURNAL_HEAD)
+    let w = new_writer()
+    j.items.for_each { key, text =>
+        write_entry(mut w, key, text.head, data[text.body.at..text.body.at + text.body.size])
+        if w.bodies.len() + w.heads.len() > REWRITE_BYTES { write_change(mut w, mut out, j.number) }
+    }
+    j.tables.for_each { table, rows => rows.for_each { key, row =>
+        write_entry(mut w, "$table\n$key", "", data[row.body.at..row.body.at + row.body.size])
+        if w.bodies.len() + w.heads.len() > REWRITE_BYTES { write_change(mut w, mut out, j.number) }
+    } }
+    if !w.heads.is_empty() { write_change(mut w, mut out, j.number) }
+    // Readers check the last change, so let that be a short one.
+    journal_push(mut out, j.number, [])
+    move out
+}
