@@ -69,6 +69,9 @@ $all = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=${pid}" | Where-
 ConvertTo-Json -Compress -Depth 3 -InputObject $all`], { encoding: 'utf8' }));
 }
 
+/** What the descriptors of every child of `pid` lead to. Linux. */
+const descriptors = (pid) => fs.readdirSync(`/proc/${pid}/task`).flatMap((t) => fs.readFileSync(`/proc/${pid}/task/${t}/children`, 'utf8').split(' ').filter(Boolean)).flatMap((p) => fs.readdirSync(`/proc/${p}/fd`).flatMap((n) => { try { return [fs.readlinkSync(`/proc/${p}/fd/${n}`)]; } catch { return []; } }));
+
 const secret = { GITHUB_TOKEN: 'secret-1', AWS_SECRET_ACCESS_KEY: 'secret-2', LC_BW_SESSION: 'secret-3', LD_SDK_KEY: 'secret-4', HTTPS_PROXY: 'http://me:secret-5@127.0.0.1', BLOOD_BROWSER_TOKEN_FILE: '/secret-6' };
 const useful = { TZ: 'Asia/Tokyo', LANG: 'C.UTF-8', HOME: process.env.HOME ?? '/', FAKETIME: '@2020-01-01' };
 const server = http.createServer((q, r) => { r.setHeader('content-type', 'text/html'); r.end('<!doctype html><title>small</title><p>x'); }).listen(0);
@@ -87,6 +90,10 @@ for (const all of pages) {
   assert.deepEqual(env, useful);
 }
 console.log(`page-env: ${pages.length} page processes got only ${pages[0].map((e) => e.split('=')[0]).join(', ')}`);
+if (process.platform === 'linux') {
+  const pipe = [3, 4].map((n) => fs.readlinkSync(`/proc/${rich.pid}/fd/${n}`)), theirs = descriptors(rich.pid);
+  assert.ok(!pipe.some((p) => theirs.includes(p)), `page processes don't have the pipe of the client: ${theirs}`);
+}
 rich.stop();
 
 const full = await start(process.env, url), small = await start({ ONLY: 'this' }, url);

@@ -1,4 +1,5 @@
 // Flashwright: the calls of `Sys` that Windows has no equal of go by names of our own. Here they are the system's; see windows.c.
+#include <fcntl.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -18,3 +19,5 @@ int32_t fwb_limit(int32_t what, const struct rlimit *limit) { return setrlimit(w
 int32_t fwb_kill(int32_t pid, int32_t signal) { return kill(pid, signal); }
 int32_t fwb_wait(int32_t pid, int32_t *status, int32_t options) { return waitpid(pid, status, options); }
 int32_t fwb_wire(void) { return 0; }
+// Programs we start don't get this one.
+void fwb_keep(int32_t fd) { fcntl(fd, F_SETFD, FD_CLOEXEC); }
