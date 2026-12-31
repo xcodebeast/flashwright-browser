@@ -618,11 +618,11 @@ static void on_message(Port *p, Page *from, Msg *m) {
 }
 
 // Pages.
-static void on_door(Port *p, bool *ended) {
+static void on_door(Port *p) {
     static Stream s;
-    int fd = -1, got = receive(&s, 0, &fd);
+    int fd = -1;
+    receive(&s, 0, &fd);
     s.at = s.len; // what is said there means nothing
-    if (got < 0) *ended = true;
     if (fd < 0) return;
     int domain = 0, type = 0, count = 0;
     socklen_t n = sizeof(int);
@@ -661,7 +661,7 @@ int32_t fww_serve(void) {
     struct { int32_t scale; char why[200]; } answer = { p.d ? scale_of(p.d) : 1000, "" };
     if (why) snprintf(answer.why, sizeof answer.why, "%s", why);
     if (send(0, &answer, 4 + strlen(answer.why), MSG_NOSIGNAL) < 0 || why) return 1;
-    for (bool ended = false; !ended;) {
+    for (int door = 0;;) {
         while (XPending(p.d)) {
             XEvent e;
             XNextEvent(p.d, &e);
@@ -673,7 +673,7 @@ int32_t fww_serve(void) {
         XFlush(p.d);
         if (XPending(p.d)) continue; // came while drawing
         if (!p.lettered && p.wins && p.wins->image) { learn_letters(&p); continue; }
-        struct pollfd on[4 + MOST_PAGES] = { { 0, POLLIN, 0 }, { browser, POLLIN, 0 }, { XConnectionNumber(p.d), POLLIN, 0 }, { p.asking ? p.answer : -1, POLLIN, 0 } };
+        struct pollfd on[4 + MOST_PAGES] = { { door, POLLIN, 0 }, { browser, POLLIN, 0 }, { XConnectionNumber(p.d), POLLIN, 0 }, { p.asking ? p.answer : -1, POLLIN, 0 } };
         Page *of[MOST_PAGES];
         int n = 0;
         for (Page *g = p.pages; g; g = g->next, n++) { of[n] = g; on[4 + n] = (struct pollfd){ g->fd, g->out.first ? POLLIN | POLLOUT : POLLIN, 0 }; }
@@ -684,7 +684,9 @@ int32_t fww_serve(void) {
             if (on[4 + i].revents & POLLOUT) { if (!send_queued(&of[i]->out, of[i]->fd)) of[i]->gone = true; if (!of[i]->out.first) of[i]->owed = 0; }
             if (on[4 + i].revents & ~POLLOUT) on_page(&p, of[i]);
         }
-        if (on[0].revents) on_door(&p, &ended);
+        if (on[0].revents & POLLIN) on_door(&p);
+        // Every page has the door and could shut it, so its end only says something where the kernel can't tell of the browser's.
+        if (on[0].revents & ~POLLIN) { if (browser < 0) break; door = -1; }
     }
     stop_asking(&p);
     return 0;

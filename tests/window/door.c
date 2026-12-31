@@ -117,6 +117,7 @@ int main(int argc, char **argv) {
     m = msg_for(IN_COPY, 1); put_text(m, "stolen", 6); raw(bad, m);
     m = msg_for(IN_ASK, 1); put(m, "\7", 1); put_text(m, "--exec", 6); put_text(m, "$(id)", 5); raw(bad, m);
     raw(bad, msg_for(200, 1));
+    if (send(DOOR, "", 0, 0) || send(DOOR, "no page", 7, 0) < 0) return 3;
     fill(px, 100, 0, 0xff, 0);
     fww_picture(good, 1, W, H, 20, 30, 10, 10, 0, 0, 0, px, 400);
     CHECK("the process and the other page go on", becomes(25, 35, 0xff00) && processes() == 1);
@@ -146,7 +147,9 @@ int main(int argc, char **argv) {
     CHECK("60 pictures", becomes(1000, 600, 0x3b3b3b));
     printf("     %.2f ms of the page for each of 1280x720\n", spent / 60);
 
-    CHECK("one process", processes() == 1);
+    shutdown(DOOR, SHUT_RDWR);
+    usleep(100000);
+    CHECK("one process, also after a page shut the door", processes() == 1);
     if (system("kill -9 $(ps -eo pid,comm | awk '$2==\"browser-windows\"{print $1}')")) {}
     Msg *a = await(good, OUT_CLOSE, 2000), *b = await(good, OUT_CLOSE, 2000);
     CHECK("without the process every window counts as closed", a && b);
