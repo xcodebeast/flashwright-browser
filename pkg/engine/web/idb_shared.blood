@@ -15,8 +15,22 @@ priv struct SharedDb {
     bytes: u64 = 0
     revision: u64 = 0
 }
-/// `file`: the one that the bodies of rows are in.
-priv struct SharedRows { next: u64 = 1, rows: std.BTreeMap<str, net.JournalRow>, file: u32 = 0 }
+/// `kept`: the rows as they were in `file` when it was opened. `rows`: what came since, by the key in hexadecimal.
+priv struct SharedRows { next: u64 = 1, rows: std.BTreeMap<str, SharedRow>, kept: net.JournalRows, file: u32 = 0 }
+/// The text is empty where a kept row has gone.
+priv struct SharedRow { text: str, revision: u64 }
+
+priv fn no_rows() -> SharedRows { SharedRows { rows: std.BTreeMap.new(), kept: net.new_journal_rows() } }
+
+/// What a change of a row takes from the bytes of its database.
+priv fn row_bytes(s: SharedRows, key: str) -> u64 {
+    if s.rows.get_view(key) is .Some(row) { return if row.text.is_empty() { 0 } else { key.len() + row.text.len() } }
+    if kept_span(s, key) is .Some(body) { key.len() + body.size } else { 0 }
+}
+priv fn kept_span(s: SharedRows, key: str) -> Option<net.JournalSpan> {
+    if s.kept.len() == 0 { return .None }
+    s.kept.find(std.enc.hex_decode_vec(key) ?? [])
+}
 
 @derive(std.Json)
 priv struct SavedDb { version: u64, stores: Vec<SavedStore> = [] }
@@ -67,11 +81,17 @@ priv fn change_database(mut d: SharedDb, parts: Vec<str>, body: str, revision: u
     }
     let gone: u64 = 0
     if parts.len() == 2 && body.is_empty() {
-        if d.stores.remove(parts[1]) is .Some(s) { s.rows.for_each { key, row => gone += key.len() + row_size(row) } }
+        if d.stores.remove(parts[1]) is .Some(s) {
+            gone = s.kept.bytes()
+            s.rows.for_each { key, row =>
+                if kept_span(s, key) is .Some(body) { gone -= key.len() + body.size }
+                if !row.text.is_empty() { gone += key.len() + row.text.len() }
+            }
+        }
         d.bytes -= gone
         return
     }
-    let at = d.stores.ensure(parts[1].clone(), SharedRows { rows: std.BTreeMap.new() })
+    let at = d.stores.ensure(parts[1].clone(), no_rows())
     if parts.len() == 2 {
         let next = std.num.parse_u64(body) ?? 1
         d.stores.with_value_mut(at, { mut s => s.next = next })
@@ -80,30 +100,28 @@ priv fn change_database(mut d: SharedDb, parts: Vec<str>, body: str, revision: u
     let key = parts[2].clone()
     let size = if body.is_empty() { 0 } else { key.len() + body.len() }
     d.stores.with_value_mut(at, { mut s =>
-        let old = if body.is_empty() { s.rows.remove(key) } else { s.rows.replace(key.clone(), net.JournalRow { text: base.own(body), revision }) }
-        if old is .Some(row) { gone = key.len() + row_size(row) }
+        gone = row_bytes(s, key)
+        if body.is_empty() && kept_span(s, key) is .None { let _ = s.rows.remove(key) }
+        else { s.rows.insert(key.clone(), SharedRow { text: base.own(body), revision }) }
     })
     d.bytes = d.bytes + size - gone
 }
 
-priv fn row_size(row: net.JournalRow) -> u64 { row.text.len() + row.body.size }
-
 /// The rows of a store as they are in a file. `table` is the key of the store without its "db".
-priv fn receive_rows(mut h: Host, table: str, file: u32, move rows: std.BTreeMap<str, net.JournalRow>) {
+priv fn receive_rows(mut h: Host, table: str, file: u32, move rows: net.JournalRows) {
     let line = table.find("\n") ?? return
     let store = base.own(table[line + 1..])
-    let bytes: u64 = 0
-    rows.for_each { key, row => bytes += key.len() + row_size(row) }
+    let bytes = rows.bytes()
     let revision = h.tools.database_revision
     let held = Option.Some(move rows)
     let at = h.shared.databases.ensure(base.own(table[..line]), SharedDb {})
     h.shared.databases.with_value_mut(at, { mut d =>
         d.revision = revision
         d.bytes += bytes
-        let i = d.stores.ensure(store.clone(), SharedRows { rows: std.BTreeMap.new() })
+        let i = d.stores.ensure(store.clone(), no_rows())
         d.stores.with_value_mut(i, { mut s =>
             s.file = file
-            if move std.mem.take(mut held) is .Some(all) { s.rows = move all }
+            if move std.mem.take(mut held) is .Some(all) { s.kept = move all }
         })
     })
 }
@@ -138,13 +156,12 @@ priv fn row_key(mut rt: js.Runtime, db: u32, store: u32, i: u64) -> js.Value fai
 /// The text of a row that this page hasn't read yet.
 priv fn row_text(mut h: Host, db: u32, store: u32, i: u64) -> str {
     let d: view IDBDatabase = h.slots.idb_database.at[db]
-    let key = std.enc.hex_str(d.stores[store].rows[i].bytes)
     let file: u32 = 0
     let body = net.JournalSpan {}
-    if h.shared.databases.get_view(d.shared) is .Some(known) && known.stores.get_view(d.stores[store].shared) is .Some(s) && s.rows.get_view(key) is .Some(row) {
-        if !row.text.is_empty() { return row.text.clone() }
+    if h.shared.databases.get_view(d.shared) is .Some(known) && known.stores.get_view(d.stores[store].shared) is .Some(s) {
+        if !s.rows.is_empty() && s.rows.get_view(std.enc.hex_str(d.stores[store].rows[i].bytes)) is .Some(row) { return row.text.clone() }
         file = s.file
-        body = row.body
+        body = s.kept.find(d.stores[store].rows[i].bytes) ?? body
     }
     if body.size == 0 { "" } else { kept_row(mut h, file, body) }
 }
@@ -166,10 +183,25 @@ priv fn shared_rows(h: Host, database: str, store: str, move old: Vec<IdbRow>, s
     let .Some(d) = h.shared.databases.get_view(database) else { return rows }
     let .Some(s) = d.stores.get_view(store) else { return rows }
     old.reverse()
-    s.rows.for_each { key, row =>
-        let bytes = std.enc.hex_decode_vec(key) ?? []
+    let news: Vec<(Vec<u8>, u64, bool)> = []
+    s.rows.for_each { key, row => news.push((std.enc.hex_decode_vec(key) ?? [], row.revision, row.text.is_empty())) }
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < s.kept.len() || k < news.len() {
+        let order: i16 = if k == news.len() { -1 } else if i == s.kept.len() { 1 } else { key_order(s.kept.key(i), news[k].0) }
+        // What came since counts.
+        if order == 0 { i += 1; continue }
+        let bytes: Vec<u8> = []
+        let revision: u64 = 0
+        if order < 0 { bytes = s.kept.key(i).to_vec(); i += 1 }
+        else {
+            bytes = std.mem.take(mut news[k].0)
+            revision = news[k].1
+            k += 1
+            if news[k - 1].2 { continue }
+        }
         while !old.is_empty() && key_order(old[old.len() - 1].bytes, bytes) < 0 { old.truncate(old.len() - 1) }
-        let same = row.revision <= seen && !old.is_empty() && key_order(old[old.len() - 1].bytes, bytes) == 0
+        let same = revision <= seen && !old.is_empty() && key_order(old[old.len() - 1].bytes, bytes) == 0
         if same { rows.push(old.pop() ?? unread_row([])) }
         else { rows.push(unread_row(move bytes)) }
     }

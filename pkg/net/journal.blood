@@ -23,15 +23,12 @@ pub struct JournalSpan { pub at: u64 = 0, pub size: u64 = 0 }
 
 pub struct JournalText { pub head: str, pub body: JournalSpan = JournalSpan {} }
 
-/// A row of a database. `text` is empty as long as only its place in the file is known.
-pub struct JournalRow { pub text: str = "", pub body: JournalSpan = JournalSpan {}, pub revision: u64 = 0 }
-
 /// What of a file still counts.
 pub struct Journal {
     /// In the order of their first writing.
     pub items: Map<str, JournalText> = Map.new()
-    /// The rows of databases: by the key of their store, and in it by what their own key has behind that.
-    pub tables: Map<str, std.BTreeMap<str, JournalRow>> = Map.new()
+    /// The rows of databases, by the key of their store.
+    pub tables: Map<str, JournalRows> = Map.new()
     /// Of the last change.
     pub number: u64 = 0
     /// How long the file is, and how much of it is whole.
@@ -132,9 +129,12 @@ pub struct JournalReader {
     priv number: u64 = 0
     priv bodies: u64 = 0
     priv body: u64 = 0
+    /// The start of the keys in `table`, or empty: rows mostly come many at a time.
+    priv start: std.bytes.Bytes
+    priv table: u64 = 0
 }
 
-pub fn new_journal_reader() -> JournalReader { JournalReader {} }
+pub fn new_journal_reader() -> JournalReader { JournalReader { start: std.bytes.Bytes.new() } }
 
 /// Take in `data`, which the file of `size` bytes has at `at`.
 pub fn read_journal_part(mut r: JournalReader, data: [u8], size: u64) -> JournalStep {
@@ -185,26 +185,37 @@ pub fn read_journal_part(mut r: JournalReader, data: [u8], size: u64) -> Journal
         let span = JournalSpan { at: r.body, size: if later { std.bytes.load_u32_le(data, i + 8).to_u64() } else { 0 } }
         if span.size > r.end - r.body { return .End }
         let split = i + start + key
-        take_entry(mut r.journal, std.text.from_utf8_lossy(data[i + start..split]), std.text.from_utf8_lossy(data[split..split + head]), span)
+        if head != 0 || !next_row(mut r, data[i + start..split], span) {
+            r.start.clear()
+            take_entry(mut r, std.text.from_utf8_lossy(data[i + start..split]), std.text.from_utf8_lossy(data[split..split + head]), span)
+        }
         r.body += span.size
         r.at += start + key + head
     }
 }
 
-priv fn take_entry(mut j: Journal, move key: str, move head: str, body: JournalSpan) {
-    if head.is_empty() && body.size == 0 { forget_entry(mut j, key); return }
-    if !is_row(key) { j.items.insert(move key, JournalText { head: move head, body }); return }
-    let line = key.rfind("\n") ?? 0
-    let at = j.tables.index_of_opt(key[..line]) ?? j.tables.ensure(base.own(key[..line]), std.BTreeMap.new())
-    j.tables.with_value_mut(at, { mut rows => rows.insert(base.own(key[line + 1..]), JournalRow { body }) })
+/// A row of the same store as the entry before.
+priv fn next_row(mut r: JournalReader, key: [u8], body: JournalSpan) -> bool {
+    let start = r.start.len()
+    if start == 0 || key.len() <= start || key[..start] != r.start.view_of() { return false }
+    let taken = false
+    r.journal.tables.with_value_mut(r.table, { mut rows => taken = put_row(mut rows, key[start..], body) })
+    taken
+}
+
+priv fn take_entry(mut r: JournalReader, move key: str, move head: str, body: JournalSpan) {
+    if is_row(key) {
+        let line = key.rfind("\n") ?? 0
+        if body.size == 0 && !r.journal.tables.contains(key[..line]) { return }
+        r.table = r.journal.tables.ensure(base.own(key[..line]), new_journal_rows())
+        r.start.push_str(key[..line + 1])
+        let _ = next_row(mut r, std.bytes.of_str(key), body)
+    }
+    else if head.is_empty() && body.size == 0 { forget_entry(mut r.journal, key) }
+    else { r.journal.items.insert(move key, JournalText { head: move head, body }) }
 }
 
 priv fn forget_entry(mut j: Journal, key: str) {
-    if is_row(key) {
-        let line = key.rfind("\n") ?? 0
-        if j.tables.index_of_opt(key[..line]) is .Some(at) { j.tables.with_value_mut(at, { mut rows => { let _ = rows.remove(base.own(key[line + 1..])) } }) }
-        return
-    }
     if !has_below(key) { let _ = j.items.shift_remove(key); return }
     let below = "$key\n"
     j.items.retain { k, _ => k != key && !k.starts_with(below) }
@@ -213,7 +224,8 @@ priv fn forget_entry(mut j: Journal, key: str) {
 
 /// What counts in a file that is all there.
 pub fn read_journal(data: [u8]) -> Journal {
-    let r = JournalReader { strict: true }
+    let r = new_journal_reader()
+    r.strict = true
     loop {
         match read_journal_part(mut r, data[r.at..], data.len()) {
             .More => {}
@@ -229,6 +241,7 @@ pub fn read_journal(data: [u8]) -> Journal {
 
 pub fn JournalReader.finish(move r: JournalReader) -> Journal {
     let JournalReader { journal, .. } = move r
+    for i in 0..journal.tables.len() { journal.tables.with_value_mut(i, { mut rows => settle_rows(mut rows) }) }
     journal
 }
 
@@ -236,7 +249,7 @@ pub fn JournalReader.finish(move r: JournalReader) -> Journal {
 pub fn Journal.live(j: Journal) -> u64 {
     let size = JOURNAL_HEAD
     j.items.for_each { key, text => size += 12 + key.len() + text.head.len() + text.body.size }
-    j.tables.for_each { table, rows => rows.for_each { key, row => size += 13 + table.len() + key.len() + row.body.size } }
+    j.tables.for_each { table, rows => size += (13 + table.len()) * rows.len() + rows.bytes() }
     size
 }
 
@@ -248,10 +261,13 @@ pub fn Journal.rewrite(j: Journal, data: [u8]) -> std.bytes.Bytes {
         write_entry(mut w, key, text.head, data[text.body.at..text.body.at + text.body.size])
         if w.bodies.len() + w.heads.len() > REWRITE_BYTES { write_change(mut w, mut out, j.number) }
     }
-    j.tables.for_each { table, rows => rows.for_each { key, row =>
-        write_entry(mut w, "$table\n$key", "", data[row.body.at..row.body.at + row.body.size])
-        if w.bodies.len() + w.heads.len() > REWRITE_BYTES { write_change(mut w, mut out, j.number) }
-    } }
+    j.tables.for_each { table, rows =>
+        for i in 0..rows.len() {
+            let body = rows.body(i)
+            write_entry(mut w, "$table\n${std.enc.hex_str(rows.key(i))}", "", data[body.at..body.at + body.size])
+            if w.bodies.len() + w.heads.len() > REWRITE_BYTES { write_change(mut w, mut out, j.number) }
+        }
+    }
     if !w.heads.is_empty() { write_change(mut w, mut out, j.number) }
     // Readers check the last change, so let that be a short one.
     journal_push(mut out, j.number, [])
