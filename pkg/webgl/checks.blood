@@ -31,7 +31,7 @@ priv fn early(mut g: Context, name: str, a: Args) -> Option<Reply> {
         }
         "renderbufferStorage" | "renderbufferStorageMultisample" => {
             let format = u[if name == "renderbufferStorage" { 1 } else { 2 }]
-            if u[0] != 36161 { 1280 } else if g.frames.render == 0 { 1282 } else if !storable(g,format) { 1280 }
+            if u[0] != 36161 { 1280 } else if g.frames.render == 0 { 1282 } else if name != "renderbufferStorage" && u[1].to_i32() < 0 { 1281 } else if !storable(g,format) { 1280 }
                 else if format == 34041 && name != "renderbufferStorage" { 1282 } else { 0 }
         }
         "getRenderbufferParameter" => if u[0] != 36161 || !(u[1] >= 36162 && u[1] <= 36164 || u[1] >= 36176 && u[1] <= 36181 || two && u[1] == 36011) { 1280 } else { 0 }
@@ -44,9 +44,24 @@ priv fn early(mut g: Context, name: str, a: Args) -> Option<Reply> {
         "drawBuffers" => draw_buffers(g,a)
         "readBuffer" => if !(u[0] is 0 | 1029 || u[0] >= 36064 && u[0] < 36080) { 1280 } else if (u[0] >= 36064) != (g.frames.read != 0) && u[0] != 0 || u[0] >= 36064+MOST_COLORS { 1282 } else { 0 }
         "invalidateFramebuffer" | "invalidateSubFramebuffer" => invalidates(g,name,a)
-        "readPixels" | "blitFramebuffer" => if (name == "readPixels" || (u[8] & 16384) != 0) && !legible(g) { 1282 } else { 0 }
+        "readPixels" => if !legible(g) || torn(g,g.other[2]) { 1282 } else { 0 }
+        "blitFramebuffer" => blits(g,a)
         "deleteProgram" => { if a.id[0] == 0 { return .Some(.Void) }; 0 }
-        "linkProgram" => { let s = g.streams[g.feedback]; if s.active && a.id[0] == g.program { 1282 } else { 0 } }
+        "linkProgram" => {
+            for s in g.streams { if s.active && s.program == a.id[0] { return .Some(error(mut g,1282)) } }
+            0
+        }
+        "bufferData" | "bufferSubData" | "getBufferSubData" => {
+            let i = bound_buffer(g,u[0])
+            if i >= g.buffers.len() { 0 } else if torn(g,i) || name == "getBufferSubData" && fed(g,i) { 1282 } else { 0 }
+        }
+        "copyBufferSubData" => {
+            let from = bound_buffer(g,u[0])
+            let to = bound_buffer(g,u[1])
+            if from >= g.buffers.len() || to >= g.buffers.len() || from == 0 || to == 0 { 0 }
+                else if torn(g,from) || torn(g,to) || (g.buffers[from].target == 34963) != (g.buffers[to].target == 34963) { 1282 } else { 0 }
+        }
+        "drawElements" | "drawElementsInstanced" | "drawRangeElements" => { let s = g.streams[g.feedback]; if s.active && !s.paused { 1282 } else { 0 } }
         "useProgram" => { let s = g.streams[g.feedback]; if s.active && !s.paused { 1282 } else { 0 } }
         _ => 0
     }
@@ -215,6 +230,7 @@ priv fn uploads(g: Context, name: str, a: Args) -> u32 {
             if !known { return 1280 }
         }
     } else {
+        if torn(g,g.other[3]) { return 1282 }
         let f = if sub { at+2+on(three) } else { at+3+on(three) }
         let code = agrees(g,if sub { 0 } else { u[2] },u[f],u[f+1],a.source)
         if code != 0 { return code }
@@ -351,6 +367,7 @@ priv fn unready(g: Context) -> u32 {
 }
 /// The same, when it is known that the framebuffer is complete: while the interpreter draws, its attachments are elsewhere.
 priv fn unfit(g: Context) -> u32 {
+    if g.settings.two && knotted(g) { return 1282 }
     let v: view Vao = g.vaos[g.vao]
     for a in v.attrs { if a.enabled && a.buffer == 0 { return 1282 } }
     if !g.programs[g.program].linked { return 1282 }

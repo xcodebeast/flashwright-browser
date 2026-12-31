@@ -10,6 +10,8 @@ priv struct Feedback {
     mode: u32 = 0
     bindings: [Range;4] = [Range {};4]
     cursor: [u32;4] = [0;4]
+    /// Flashwright: what it began with.
+    program: u32 = 0
 }
 priv struct Stream { on: bool, words: Vec<u32> = [] }
 
@@ -84,7 +86,14 @@ priv fn feedback_call(mut g: Context, name: str, a: Args) -> Reply {
     }
     if name == "beginTransformFeedback" {
         if k != 0 && k != 1 && k != 4 { return error(mut g,1280) }
-        if stream.active || g.programs[g.program].outputs.is_empty() || stream.bindings[0].buffer == 0 { return error(mut g,1282) }
+        if stream.active || g.programs[g.program].outputs.is_empty() { return error(mut g,1282) }
+        let n = if g.programs[g.program].separate { g.programs[g.program].outputs.len().to_u32() } else { 1 }
+        for j in 0u32..std.num.min(n,4) {
+            let b = stream.bindings[j].buffer
+            if b == 0 { return error(mut g,1282) }
+            for l in 0u32..j { if stream.bindings[l].buffer == b { return error(mut g,1282) } }
+        }
+        stream.program = g.program
         stream.active = true
         stream.paused = false
         stream.mode = k
@@ -96,12 +105,41 @@ priv fn feedback_call(mut g: Context, name: str, a: Args) -> Reply {
             stream.paused = false
         } else {
             let pause = name == "pauseTransformFeedback"
-            if stream.paused == pause { return error(mut g,1282) }
+            if stream.paused == pause || !pause && stream.program != g.program { return error(mut g,1282) }
             stream.paused = pause
         }
     }
     g.streams[i] = stream
     .Void
+}
+/// Flashwright: whether the buffer takes results of the transform feedback and is bound for something else, too.
+priv fn torn(g: Context, id: u32) -> bool {
+    if id == 0 { return false }
+    let n: u32 = 0
+    for b in g.streams[g.feedback].bindings { if b.buffer == id { n += 1 } }
+    if n == 0 { return false }
+    if n > 1 || id == g.array || id == g.ubo || id == g.vaos[g.vao].index { return true }
+    for j in 0u32..4 { if g.other[j] == id { return true } }
+    for b in g.bindings { if b.buffer == id { return true } }
+    for a in g.vaos[g.vao].attrs { if a.buffer == id { return true } }
+    false
+}
+/// Whether an active transform feedback writes to the buffer.
+priv fn fed(g: Context, id: u32) -> bool {
+    let s = g.streams[g.feedback]
+    if !s.active || id == 0 { return false }
+    for b in s.bindings { if b.buffer == id { return true } }
+    false
+}
+/// Whether a draw would read from what takes its results, or write to it some other way.
+priv fn knotted(g: Context) -> bool {
+    let s = g.streams[g.feedback]
+    let bound = s.bindings
+    if bound[0].buffer|bound[1].buffer|bound[2].buffer|bound[3].buffer == 0 { return false }
+    if s.active && !s.paused { for b in bound { if torn(g,b.buffer) { return true } } }
+    for a in g.vaos[g.vao].attrs { if a.enabled && torn(g,a.buffer) { return true } }
+    for b in g.programs[g.program].blocks { if b.binding < 24 && torn(g,g.bindings[b.binding].buffer) { return true } }
+    false
 }
 priv fn capture(mut out: Stream, p: Program, m: Machine) {
     for entry in p.outputs {
