@@ -8,17 +8,19 @@ priv fn load_storage(mut p: web.Page, origin: str, items: std.json.Value) {
 }
 
 
-priv fn storage_change_frame(origin: str, key: Option<str>, old: Option<str>, value: Option<str>, url: str, notify: bool = true) -> str {
+priv fn storage_change_frame(origin: str, key: Option<str>, old: Option<str>, value: Option<str>, url: str, notify: bool = true, number: u64 = 0) -> str {
     let key_json = if key is .Some(v) { q(v) } else { "null" }
     let old_json = if old is .Some(v) { q(v) } else { "null" }
     let value_json = if value is .Some(v) { q(v) } else { "null" }
-    "{\"op\":\"storage_change\",\"origin\":${q(origin)},\"key\":$key_json,\"old\":$old_json,\"value\":$value_json,\"url\":${q(url)},\"notify\":$notify}"
+    let counted = if number == 0 { "" } else { ",\"number\":\"$number\"" }
+    "{\"op\":\"storage_change\",\"origin\":${q(origin)},\"key\":$key_json,\"old\":$old_json,\"value\":$value_json,\"url\":${q(url)},\"notify\":$notify$counted}"
 }
 
 priv fn storage_change_value(v: std.json.Value) -> Option<str> { if v.is_null() { .None } else { .Some(v.as_str() ?? "") } }
 
 /// Give every page the merged jar in context order, including the sender.
 priv fn share_cookies(mut f: Front, ctx: u64) needs { std.sys.Poll, Sys } {
+    if f.contexts[ctx].keep.dir != "" { f.contexts[ctx].keep.unsaved = true }
     let msg = "{\"op\":\"cookies\",\"list\":${f.contexts[ctx].cookies}}"
     let id = f.contexts[ctx].id.clone()
     for i in 0..f.targets.len() {
@@ -104,46 +106,53 @@ priv fn storage_command(mut f: Front, s: u32, method: str, params: std.json.Valu
     }
 }
 
-priv fn database_frame(item: web.DatabaseImage) -> str {
-    "{\"op\":\"database\",\"origin\":${q(item.origin)},\"name\":${q(item.name)},\"body\":${q(item.body)}}"
-}
-
-priv fn database_image(v: std.json.Value) -> web.DatabaseImage {
-    web.DatabaseImage { origin: j_str(v, "origin"), name: j_str(v, "name"), body: j_str(v, "body") }
-}
-
-priv fn publish_databases(mut c: Cdp, mut p: web.Page) {
-    for item in mut p.host.tools.databases {
-        if !item.dirty { continue }
-        c.tell_front(database_frame(item))
-        item.dirty = false
-    }
-    p.host.tools.databases.retain { v => !v.body.is_empty() }
-}
-
-/// Sent before the first navigation. Keep the per-origin contents opaque
-/// to the front process, which only shares them with the same context.
-priv fn send_databases(mut f: Front, ctx: u64, t: u64) needs { std.sys.Poll, Sys } {
-    for i in 0..f.contexts[ctx].databases.len() {
-        let msg = database_frame(f.contexts[ctx].databases[i])
-        control(mut f, t, msg)
-    }
-}
-
-priv fn share_database(mut f: Front, ctx: u64, from: u64, v: std.json.Value) needs { std.sys.Poll, Sys } {
-    if !web.replace_image(mut f.contexts[ctx].databases, database_image(v)) { return }
-    let msg = v.encode()
-    for i in 0..f.targets.len() {
-        if i != from && f.targets[i].live && f.targets[i].ctx == f.contexts[ctx].id { control(mut f, i, msg) }
-    }
-}
-
 /// Publish before replying to evaluate: a restore target may be closed
 /// as soon as the caller gets its promise result.
 priv fn publish_storage(mut c: Cdp, mut p: web.Page) {
+    let list: Vec<str> = []
     for note in p.host.take_storage_mutations() {
-        if note.remove_first { c.tell_front(storage_change_frame(note.origin,note.key.clone(),.None,.None,note.url)) }
-        c.tell_front(storage_change_frame(note.origin,note.key.clone(),.None,note.value.clone(),note.url))
+        if note.remove_first { list.push(storage_change_frame(note.origin,note.key.clone(),.None,.None,note.url)) }
+        list.push(storage_change_frame(note.origin,note.key.clone(),.None,note.value.clone(),note.url))
+    }
+    if !list.is_empty() { c.tell_front("{\"op\":\"storage_changes\",\"list\":[${std.text.join(list,",")}]}") }
+}
+
+/// Merge what a page did to `localStorage`, keep it if the context is kept, and tell every page.
+priv fn storage_changes(mut f: Front, ctx: u64, t: u64, list: std.json.Value) needs { std.sys.Host, std.os.Libc, Sys } {
+    let i: u64 = 0
+    while i < list.len() {
+        // Those of one origin in a row are one change of its file.
+        let origin = ""
+        let run: Vec<(std.json.Value, Option<str>)> = []
+        let kept: Vec<(str, str)> = []
+        while i < list.len() {
+            let v = if list.at_view(i) is .Some(x) { x.to_owned() } else { break }
+            let of = j_str(v,"origin")
+            if !run.is_empty() && of != origin { break }
+            i += 1
+            if of.is_empty() || of == "null" { continue }
+            if run.is_empty() && f.contexts[ctx].keep.dir != "" && !f.contexts[ctx].storage.contains(of) {
+                let items = f.contexts[ctx].keep.local_storage(of)
+                f.contexts[ctx].storage.insert(of.clone(),move items)
+            }
+            origin = move of
+            let old = merge_storage_change(mut f.contexts[ctx],v)
+            let value = storage_change_value(j_at(v,"value"))
+            kept.push((web.local_key(storage_change_value(j_at(v,"key"))),if value is .Some(text) { web.local_text(text) } else { "" }))
+            run.push((move v,move old))
+        }
+        if run.is_empty() { continue }
+        let number: u64 = if f.contexts[ctx].keep.dir != "" { f.contexts[ctx].keep.write("Sites/${web.site_file(origin)}.local",kept) } else { 0 }
+        let from = host_of(f,t)
+        for step in run {
+            let v: view std.json.Value = step.0
+            for i in 0..f.targets.len() {
+                if (f.targets[i].fd >= 0 || f.targets[i].waiting) && f.targets[i].ctx == f.contexts[ctx].id {
+                    let msg = storage_change_frame(origin,storage_change_value(j_at(v,"key")),step.1.clone(),storage_change_value(j_at(v,"value")),j_str(v,"url"),i != from,number)
+                    to_page(mut f,i,FRAME_CTL,0,msg)
+                }
+            }
+        }
     }
 }
 

@@ -1,0 +1,139 @@
+/// A page of a context that is kept in a folder reads what a site stored when it first needs it, and from then
+/// on takes part in what the pages share: docs/PROFILES.md. The front process wrote it (kept_context.blood).
+namespace web
+
+/// What a page found in the file of a site, for the front process, which goes on with it.
+pub struct SiteRead {
+    pub origin: str
+    /// How long the file is, how much of it is whole, and how much of that still counts.
+    pub size: u64
+    pub good: u64
+    pub live: u64
+}
+
+/// The name of the file for what an origin stored.
+pub fn site_file(origin: str) -> str {
+    let name = ""
+    for i in 0..origin.len() {
+        let b = origin.byte(i)
+        if b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '.' || b == '-' { name.push(origin[i..i + 1]) }
+        else { name.push("%${std.enc.hex_str([b])}") }
+    }
+    if name.len() > 200 { std.enc.hex_32(std.hash.blake3(origin)) } else { name }
+}
+
+/// Whose a key of shared_state.blood is.
+pub fn shared_origin(key: str) -> str {
+    let at = key.find("\n") ?? return ""
+    let rest = key[at + 1..]
+    if key[..at] == "worker" { return fetch_origin(rest) }
+    let line = rest.find("\n") ?? rest.len()
+    base.own(rest[..rest[..line].find(" ") ?? line])
+}
+
+/// Keep to a folder what the pages of this context share.
+pub fn Page.keep_in(mut p: Page, folder: str) { p.host.shared.folder = base.own(folder) }
+
+/// Whether a change that another page made is news here: number `number` of this origin's.
+priv fn Host.site_news(h: Host, origin: str, number: u64) -> bool {
+    if h.shared.folder.is_empty() { return true }
+    let .Some(seen) = h.shared.sites.lookup(origin) else { return false }
+    number > seen
+}
+
+/// Call before anything is done with what an origin has stored, apart from `localStorage`.
+pub fn Host.open_site(mut h: Host, origin: str) {
+    if h.shared.folder.is_empty() || h.shared.sites.contains(origin) || !origin.contains("://") || origin == "://" { return }
+    let data = read_site(mut h, site_file(origin))
+    let j = read_journal(data)
+    h.shared.sites.insert(base.own(origin), j.number)
+    if data.is_empty() { return }
+    h.shared.read.push(SiteRead { origin: base.own(origin), size: data.len(), good: j.good, live: j.live() })
+    h.tools.database_revision += 1
+    let known = h.services.registrations.len()
+    for key in j.items.keys() {
+        let at = j.items.lookup(key) ?? continue
+        h.receive_shared(key, std.text.from_utf8_lossy(data[at.at..at.at + at.size]))
+    }
+    for key in j.rows.keys() {
+        let at = j.rows.lookup(key) ?? continue
+        h.receive_shared(key, std.text.from_utf8_lossy(data[at.at..at.at + at.size]))
+    }
+    for i in known..h.services.registrations.len() { h.services.registrations[i].aged = true }
+}
+
+priv fn open_own_site(mut rt: js.Runtime) {
+    if rt.host.shared.folder.is_empty() { return }
+    let origin = WindowOrWorkerGlobalScope_origin(rt)
+    if origin != "null" && !rt.host.view.opaque_origin { rt.host.open_site(origin) }
+}
+
+/// The `localStorage` that a context kept of an origin.
+priv fn kept_local(mut h: Host, origin: str) -> StorageData {
+    let data = read_site(mut h, "${site_file(origin)}.local")
+    let j = read_journal(data)
+    let out = StorageData { seen: j.number }
+    for key in j.items.keys() {
+        let at = j.items.lookup(key) ?? continue
+        let .Some(name) = local_name(key) else { continue }
+        let value = std.text.from_utf8_lossy(data[at.at + 1..at.at + at.size])
+        out.bytes += storage_size(name) + storage_size(value)
+        out.items.insert(move name, move value)
+    }
+    out.confirmed = out.items.len()
+    out
+}
+
+/// How the file of an origin's `localStorage` names a key, or all of them, and writes a value: an empty text
+/// would take the key away.
+pub fn local_key(name: Option<str>) -> str { if name is .Some(n) { "local\n$n" } else { "local" } }
+pub fn local_name(key: str) -> Option<str> { if key.starts_with("local\n") { .Some(base.own(key[6..])) } else { .None } }
+pub fn local_text(value: str) -> str { "=$value" }
+
+priv fn read_site(mut h: Host, name: str) -> Vec<u8> {
+    if h.io.waker.is_none() { return [] }
+    let id = h.io.local_id()
+    h.io.send(.ReadFile { id, path: "${h.shared.folder}/$name" })
+    let until = now() + 10_000_000_000
+    loop {
+        let .Some(e) = h.io.next_until(until) else { return [] }
+        if event_id(e) != id.raw { h.backlog.push(move e); continue }
+        if move e is .Done { bytes, .. } { return bytes }
+        return []
+    }
+}
+
+/// A worker that comes from the folder may have a newer script by now. Ask for it when the first page is the
+/// worker's, as Chromium does after every navigation.
+priv fn check_aged_worker(mut h: Host, reg: u32) {
+    if !h.services.registrations[reg].aged { return }
+    h.services.registrations[reg].aged = false
+    if h.services.registrations.len() >= 128 { return }
+    let old: view Registration = h.services.registrations[reg]
+    let next = Registration { url: old.url.clone(), scope: old.scope.clone(), origin: old.origin.clone(), owner: h.at, module: old.module, newer_than: reg }
+    h.services.registrations.push(move next)
+    service_ask(mut h, h.services.registrations.len().to_u32() - 1)
+}
+
+/// Whether what came for such a question ends it: the script is the same or can't be had, and nobody asked.
+priv fn aged_worker_stays(mut h: Host, reg: u32, ev: net.Event) -> bool {
+    let old = h.services.registrations[reg].newer_than
+    if old == NO_SLOT { return false }
+    let stays = match ev {
+        .Head { head, .. } => head.status < 200 || head.status >= 300 || head.redirected || head.opaque || !worker_javascript(mime_essence(header(head, "content-type")))
+        .Done { bytes, .. } => {
+            let all = h.services.registrations[reg].incoming.clone()
+            for b in bytes { all.push(b) }
+            h.services.registrations[old].removed || fetch_utf8(all) == h.services.registrations[old].source
+        }
+        .Failed { .. } => true
+        _ => false
+    }
+    if stays {
+        h.services.registrations[reg].phase = "redundant"
+        h.services.registrations[reg].removed = true
+        h.services.registrations[reg].incoming = []
+    }
+    if stays || ev is .Done { h.services.registrations[reg].newer_than = NO_SLOT }
+    stays
+}
