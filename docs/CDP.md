@@ -102,6 +102,23 @@ fuzz seed. This also checks alternating existing contexts on one PID,
 replacement and the opt-out. For split headers, large commands and the
 dialog-to-retirement write barrier run `python3 tests/cdp/page-wire.py BIN` on Linux.
 
+### The environment of page processes
+
+A page process gets only the variables it uses, by exact name. The front process keeps the rest, such as a build server's tokens.
+
+| For | Variables |
+|---|---|
+| Time zone, fonts, caches | `TZ`, `TZDIR`, `HOME`, `XDG_CACHE_HOME`, `XDG_DATA_HOME`, `FONTCONFIG_FILE`, `TMPDIR` |
+| C library and loader | `LANG`, `LANGUAGE`, `LC_ALL`, `LC_COLLATE`, `LC_CTYPE`, `LC_MESSAGES`, `LC_NUMERIC`, `LC_TIME`, `LOCPATH`, `GLIBC_TUNABLES`, `MALLOC_ARENA_MAX`, `LD_LIBRARY_PATH`, `LD_PRELOAD`, `DYLD_LIBRARY_PATH`, `DYLD_FALLBACK_LIBRARY_PATH`, `DYLD_INSERT_LIBRARIES` |
+| Windows | `SystemRoot`, `SystemDrive`, `windir`, `TEMP`, `TMP`, `USERPROFILE`, `LOCALAPPDATA` |
+| A window on the desktop | `DISPLAY`, `XAUTHORITY`, `XLOCALEDIR`, `XCURSOR_THEME`, `XCURSOR_SIZE`, `XCURSOR_PATH` |
+| Blood's own switches | `BLOOD_JS_CACHE`, `BLOOD_REPLAY_TASKS`, `BLOOD_THREADS`, `BLOOD_BACKTRACE`, `BLOOD_RT_*`, `BLOOD_PROFILE_*` |
+
+- `launch({ env })` sets the environment of the front process, and the same list decides what reaches a page process. If another one has to, for example for a library in `LD_PRELOAD`, name it: `BLOOD_BROWSER_PAGE_ENV=FAKETIME,ASAN_OPTIONS`.
+- Proxy variables (`HTTPS_PROXY` and so on) and `SSL_CERT_FILE` aren't in the list because the browser doesn't read them. Use the `proxy` option, `--proxy-server` or the system's certificates. A proxy's address can hold a password.
+- The MCP server gives page processes no variables at all.
+- This keeps secrets out of a page process's memory. It isn't a sandbox: whoever takes over a page process can still read the front process's variables from `/proc` on Linux.
+
 ### Long-lived pages
 
 Blood keeps [DOM nodes](../pkg/dom/dom.blood) in an arena for the life of
