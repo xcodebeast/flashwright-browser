@@ -45,7 +45,33 @@ priv struct LayerPlan {
     last: Stretch = Stretch {}
 }
 
-/// `bare`: the page has a dark scheme asked of it but neither takes it nor has a background.
+/// Whether the page's background is in a layer that doesn't scroll, with the page see-through above it
+/// (LayoutBox::ComputeBackgroundPaintLocation). On screens with few pixels Chromium draws it into the page for the text's sake.
+priv fn ground_stays(v: View) -> bool {
+    if v.scene.canvas_bg == NONE { return false }
+    let s = style(v,v.scene.canvas_bg)
+    // Without a picture there are no layers, but it's said to be fixed all the same.
+    if s.bg_layers.is_empty() { return s.background.a == 0 && layer_value(v.css,v.tree.boxes[v.scene.canvas_bg].style,css.prop.BACKGROUND_ATTACHMENT,0) is .Some(.Kw(css.kw.FIXED)) }
+    let n = s.bg_layers.len()
+    for i in 0..n { if s.bg_layers[i].fixed && (!(s.bg_layers[i].image is .None) || i+1 < n || s.background.a == 0) { return true } }
+    false
+}
+
+/// The same for a box that scrolls: a plain colour goes along with what's in it, nothing else does.
+priv fn ground_scrolls(v: View, b: u32) -> bool {
+    let s = style(v,b)
+    let ix = v.tree.boxes[b].style
+    for i in 0..s.bg_layers.len() {
+        if !(s.bg_layers[i].image is .None) && !(layer_value(v.css,ix,css.prop.BACKGROUND_ATTACHMENT,i) is .Some(.Kw(css.kw.LOCAL))) { return false }
+    }
+    for sh in s.box_shadows { if sh.inset { return false } }
+    let p = v.tree.boxes[b].padding
+    if layer_value(v.css,ix,css.prop.BACKGROUND_CLIP,0) is .Some(.Kw(css.kw.CONTENT_BOX)) && (p.t != 0.0 || p.r != 0.0 || p.b != 0.0 || p.l != 0.0) { return false }
+    !(resolved(v.css,ix,css.prop.BORDER_IMAGE_SOURCE) is .Some(.Url(_)) | .Some(.Fn { .. }))
+}
+
+/// `bare`: the page has nothing opaque of its own under it, like one that a dark scheme is asked of but that neither takes it
+/// nor has a background.
 priv fn plan_text_layers(mut db: fonts.FontDb, v: View, ratio: f32, dense: bool, bare: bool, focus: Option<Caret>) -> TextLayers {
     let caret: Option<Blinking> = if focus is .Some(c) { blinking(mut db,v,c) } else { .None }
     let rolls = v.tree.page.h > v.tree.viewport.h + 0.5 || v.tree.page.w > v.tree.viewport.w + 0.5
@@ -129,13 +155,17 @@ priv fn plan_item(mut plan: LayerPlan, mut db: fonts.FontDb, v: View, ix: u32, u
         let k = plan.boxes[ix][i]
         let up = v.tree.boxes[k].parent
         let into = if k == b || up == NONE || v.scene.layer[up] != ix { at } else { plan.of[up].to_u64() }
-        if port_of(v,k,plan.dense) {
+        let port = port_of(v,k,plan.dense)
+        if port {
             into = plan.layers.len()
             plan.layers.push(PageLayer { area: border_box(v,k), pinned: plan.layers[at].pinned, group: into })
             plan.ports.push(k)
         }
         plan.of[k] = into.to_u32()
-        if (below == 0 || k != b) && (whole || into != at) { note_solid(mut plan.layers[into],v,k) }
+        if port {
+            // Its colour is under all that scrolls: round corners only cut what shows.
+            if scrolls(v,k) && style(v,k).background.a == 255 && ground_scrolls(v,k) { plan.layers[into].solid = border_box(v,k) }
+        } else if (below == 0 || k != b) && (whole || into != at) { note_solid(mut plan.layers[into],v,k) }
     }
     if whole {
         if own { plan_after_own(mut plan,v,ix,at) }
@@ -286,8 +316,20 @@ priv fn scrolls(v: View, b: u32) -> bool {
 /// Whether the content of a box is in a layer that scrolls. `rolls`: it's known to have more than it shows. On screens with few pixels that's not worth grey text.
 priv fn port_of(v: View, b: u32, dense: bool, rolls: bool = false) -> bool {
     let k = v.tree.boxes[b].kind
-    if k is .Text | .Inline | .Break || !rolls && !scrolls(v,b) { return false }
-    dense || style(v,b).background.a == 255
+    if k is .Text | .Inline | .Break { return false }
+    if !rolls && !scrolls(v,b) { return dense && holds_scroll(v,b) }
+    dense || style(v,b).background.a == 255 && ground_scrolls(v,b)
+}
+
+/// Whether a box could scroll and says what happens at its end. Chromium has it ready for that on dense screens.
+priv fn holds_scroll(v: View, b: u32) -> bool {
+    if b == 0 || v.tree.boxes[b].style == NONE || b == v.scene.viewport_overflow { return false }
+    let s = style(v,b)
+    if !(s.overflow_x is .Auto | .Scroll) && !(s.overflow_y is .Auto | .Scroll) || !clips(v,b) { return false }
+    for key in [css.prop.OVERSCROLL_BEHAVIOR_X,css.prop.OVERSCROLL_BEHAVIOR_Y] {
+        if resolved(v.css,v.tree.boxes[b].style,key) is .Some(x) && !(x is .Kw(css.kw.AUTO)) { return true }
+    }
+    false
 }
 
 priv fn in_port(v: View, b: u32) -> bool {
@@ -304,8 +346,8 @@ priv fn in_port(v: View, b: u32) -> bool {
 /// Take a box's background into what's known to be opaque.
 priv fn note_solid(mut l: PageLayer, v: View, b: u32) {
     if v.tree.boxes[b].style == NONE || v.tree.boxes[b].kind is .Text | .Inline | .Break { return }
-    // What the theme draws isn't known to be opaque.
-    if native_frame(v,b) { return }
+    // What the theme draws isn't known to be opaque, and the page's own background is counted already.
+    if native_frame(v,b) || b == v.scene.canvas_bg { return }
     let s = style(v,b)
     // Around a shadow Chromium cuts the box out first, and doesn't look past that.
     for sh in s.box_shadows { if !sh.inset && (sh.dx != 0.0 || sh.dy != 0.0 || sh.blur != 0.0 || sh.spread != 0.0) { return } }
