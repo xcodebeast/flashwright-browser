@@ -8,7 +8,8 @@ priv const FIRST_LOOK_NS: u64 = 500_000_000
 priv const NEXT_LOOK_NS: u64 = 20_000_000
 /// `LookOut.next`: a task has just begun. It asks for the time only once it has run for a while.
 priv const LOOK_LATER: u64 = 1
-/// How long a frame of another origin may keep the client waiting. In Chromium it has a process of its own.
+/// How long a frame of another origin may keep the client waiting (in Chromium it has a process of its own), and a page that is
+/// asked or told that it goes.
 priv const GUEST_WAIT_NS: u64 = 10_000_000_000
 
 /// For a command to a page whose script still runs: how long the script may go on, in ns. `NO_HURRY` when the command waits.
@@ -20,6 +21,8 @@ pub struct LookOut {
     pub judge: Option<WireJudge> = .None
     /// When to look next, or 0 for never.
     pub next: u64 = 0
+    /// Nobody has looked during this task.
+    priv fresh: bool = true
     /// When the task has to end.
     priv until: u64 = NO_HURRY
     /// It was ended.
@@ -31,11 +34,12 @@ pub struct LookOut {
     pub at: u64 = 0
 }
 
-/// A task begins, or code of the client's.
-fn LookOut.begin(mut l: LookOut) {
+/// A task begins, or code of the client's. `leaving`: the page's handlers for when it goes.
+fn LookOut.begin(mut l: LookOut, leaving: bool = false) {
     if l.judge.is_none() { return }
     l.next = LOOK_LATER
-    l.until = NO_HURRY
+    l.fresh = true
+    l.until = if leaving { now() + GUEST_WAIT_NS } else { NO_HURRY }
     l.cut = false
 }
 
@@ -45,12 +49,12 @@ fn LookOut.end(mut l: LookOut) { l.next = 0 }
 pub fn look_out(mut h: Host, t: u64) -> bool {
     if at_desk(h) { return false }
     if h.tools.look.next == LOOK_LATER { h.tools.look.next = t + FIRST_LOOK_NS; return false }
-    let first = h.tools.look.until == NO_HURRY
     h.tools.look.next = t + NEXT_LOOK_NS
     let .Some(judge) = h.tools.look.judge else { return false }
     let mine: u64 = if h.tools.look.going { 0 } else { NO_HURRY }
     if h.tools.out is .Some(s) { s.tx.rouse() } else { return false }
-    if first {
+    if h.tools.look.fresh {
+        h.tools.look.fresh = false
         for i in (h.tools.look.at + 1)..h.tools.look.queued.len() { mine = std.num.min(mine, wait_for(h, judge, h.tools.look.queued[i])) }
         for f in h.tools.wire { mine = std.num.min(mine, wait_for(h, judge, f)) }
     }
@@ -78,11 +82,11 @@ priv fn wait_for(h: Host, judge: WireJudge, f: [u8]) -> u64 {
     if f.is_empty() { return 0 }
     let ask = judge.patience
     let ns = ask(h, f)
-    if ns == NO_HURRY && elsewhere(h) { GUEST_WAIT_NS } else { ns }
+    if ns == NO_HURRY && is_guest(h) { GUEST_WAIT_NS } else { ns }
 }
 
 /// Whether the current document is a frame of another origin than the page.
-priv fn elsewhere(h: Host) -> bool {
+priv fn is_guest(h: Host) -> bool {
     if h.view.parent == NO_SLOT { return false }
     if h.view.opaque_origin { return true }
     let top = frame_top(h, h.at)
