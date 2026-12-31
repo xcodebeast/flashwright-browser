@@ -196,15 +196,30 @@ jobs:
           path: compiler-cache
           key: ${{ steps.compiler.outputs.cache-primary-key }}
       - uses: actions/cache/restore@v5
+        id: ir
+        with:
+          path: ir
+          key: ir-windows-x64-${{ hashFiles('pkg/**', 'packaging/flashwright/compiler.patch', 'workspace.blood', 'package.lock') }}
+      - uses: actions/cache/restore@v5
+        if: steps.ir.outputs.cache-hit != 'true'
         with:
           path: .blood
           key: systems-windows-x64-${{ github.sha }}
           restore-keys: systems-windows-x64-
-      - name: Build
+      - name: Compile
+        if: steps.ir.outputs.cache-hit != 'true'
         timeout-minutes: 80
         run: |
           time blood build app.main --emit-ir --target x86_64-pc-windows-msvc -o ir --all-errors --self-profile
-          grep -v '^[0-9]' ir/MANIFEST.txt | cut -c1-400
+          rm -rf ir/native/*/vendor
+      - uses: actions/cache/save@v5
+        if: steps.ir.outputs.cache-hit != 'true'
+        with:
+          path: ir
+          key: ${{ steps.ir.outputs.cache-primary-key }}
+      - name: Build
+        timeout-minutes: 30
+        run: |
           time packaging/windows/build-x64.sh ir program.exe
           packaging/flashwright/package.sh program.exe windows-x64 out
       - uses: actions/cache/save@v5
@@ -248,7 +263,7 @@ jobs:
     uses: ./.github/workflows/systems-tests.yml
     with: { system: windows-x64, runner: windows-2025 }
 
-  # What a build for every x86-64 processor costs against main's, which needs AVX2. Only with [baseline] in the message.
+  # What a build for every x86-64 processor costs against the usual one, which needs AVX2. Only with [baseline] in the message.
   baseline:
     if: ${{ contains(github.event.head_commit.message, '[baseline]') }}
     runs-on: ubuntu-24.04
@@ -298,6 +313,8 @@ jobs:
       - name: Build
         timeout-minutes: 60
         run: |
+          # install.sh gives a compile without saved work too little time.
+          blood build app.main -o "$RUNNER_TEMP/program" --all-errors
           ./install.sh build --prefix "$RUNNER_TEMP/stage"
           mkdir baseline && cp "$RUNNER_TEMP/stage/bin/blood-browser" baseline/
       - uses: actions/upload-artifact@v7
@@ -313,13 +330,14 @@ jobs:
       - name: Speed
         run: |
           (cd flashwright && bun ci && bun run build) >build.log 2>&1 || { tail -30 build.log; exit 1; }
-          run=$(gh run list -R "$GITHUB_REPOSITORY" --workflow build.yml --branch main --status success --limit 1 --json databaseId -q '.[0].databaseId')
-          gh run download "$run" -R "$GITHUB_REPOSITORY" -n flashwright-browser-linux-x64 -D in
-          unzip -q in/*.zip -d main
+          for run in $(gh run list -R "$GITHUB_REPOSITORY" --workflow branch.yml --branch "$GITHUB_REF_NAME" --limit 20 --json databaseId -q '.[].databaseId'); do
+            gh run download "$run" -R "$GITHUB_REPOSITORY" -n flashwright-browser-linux-x64 -D in && break
+          done
+          unzip -q in/*.zip -d usual
           chmod +x baseline/blood-browser
-          ls -l main/flashwright-browser/flashwright-browser baseline/blood-browser
+          ls -l usual/flashwright-browser/flashwright-browser baseline/blood-browser
           lscpu | grep 'Model name'
-          node packaging/flashwright/ci/speed.mjs flashwright main/flashwright-browser/flashwright-browser baseline/blood-browser
+          node packaging/flashwright/ci/speed.mjs flashwright usual/flashwright-browser/flashwright-browser baseline/blood-browser
 
   compare:
     needs: [mac-tests, linux-tests, windows-tests]

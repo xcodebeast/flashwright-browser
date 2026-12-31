@@ -23,7 +23,7 @@ while IFS= read -r line; do
   case "$line" in
     'native-cflags: '*) flags=${line#native-cflags: };;
     'native-src: '*) src=${line#native-src: }; src=${src%% *}
-      ls "$root"/pkg/{app,webgl,media}/c/"${src##*/}" >/dev/null 2>&1 && continue # Flashwright: below.
+      if [[ $src == native/*/c/* ]]; then continue; fi # Flashwright: ours, below.
       "$CC" -c $flags "$src" -o "$obj/native-${src##*/}.o";;
   esac
 done < MANIFEST.txt
