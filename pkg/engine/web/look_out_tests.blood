@@ -1,0 +1,78 @@
+namespace web
+
+priv fn tenths(_h: Host, f: [u8]) -> u64 { if f[0] == 99 { NO_HURRY } else { f[0].to_u64() * 100_000_000 } }
+
+/// A client's page without a limit for its tasks. The first byte of a command says after how many tenths of a second a script has to end.
+priv fn driven_page(out: std.sync.Channel<Vec<u8>>) -> Page fails { std.sys.IoError } {
+    let p = Page.open(net.Handle.offline()?, PageOptions { visuals: false, scripts: true, settle_ms: std.u64.MAX })
+    p.host.tools.connect(out.sink(), .None)
+    p.host.tools.look.judge = .Some(WireJudge { patience: tenths })
+    let _ = p.set_content("<script>L=[];onerror=m=>{L.push(m)};onunhandledrejection=()=>L.push('rejected');spend=ms=>{let end=performance.now()+ms;while(performance.now()<end);}</script>", "https://long.test/")
+    p
+}
+
+priv fn turns(mut p: Page, ms: u64) -> u64 {
+    let start = now()
+    while now() - start < ms * 1_000_000 { let _ = p.pump(now() + 5_000_000) }
+    (now() - start) / 1_000_000
+}
+
+test "a client's page may take as long as it likes, and commands that wait don't end its script" {
+    let out = std.sync.Channel.unbounded<Vec<u8>>()
+    defer out.release()
+    let p = driven_page(out)?
+    defer p.close()
+    p.host.tools.wire.push([99])
+    // Longer than until the first look, in a task and in the jobs after one.
+    let _ = p.evaluate("setTimeout(()=>{spend(700);L.push('timer');Promise.resolve().then(()=>{spend(300);L.push('job')})},1);0")?
+    let _ = turns(mut p, 30)
+    assert p.evaluate("L.join()")? == "\"timer,job\""
+    assert p.host.tools.wire.len() == 1
+}
+
+test "a script that never ends does for a command that can't wait, without an error, and the page goes on" {
+    for script in ["setTimeout(()=>{while(true);},1);0", "setTimeout(()=>{const f=()=>Promise.resolve().then(f);f()},1);0", "setTimeout(()=>{for(;;)try{while(true);}catch{}},1);0"] {
+        let out = std.sync.Channel.unbounded<Vec<u8>>()
+        defer out.release()
+        let p = driven_page(out)?
+        defer p.close()
+        p.host.tools.wire.push([2])
+        let _ = p.evaluate(script)?
+        let took = turns(mut p, 30)
+        // Half a second until the first look, and what the command gives.
+        assert took >= 690 && took < 3000
+        assert p.host.tools.look.going
+        p.host.tools.wire.clear()
+        let _ = p.evaluate("setTimeout(()=>L.push('later'),1);0")?
+        let _ = turns(mut p, 30)
+        assert p.evaluate("L.join()")? == "\"later\""
+        assert p.host.tools.events.is_empty()
+    }
+}
+
+test "while the client is on its way elsewhere, the page's other scripts end soon as well" {
+    let out = std.sync.Channel.unbounded<Vec<u8>>()
+    defer out.release()
+    let p = driven_page(out)?
+    defer p.close()
+    p.host.tools.look.going = true
+    let _ = p.evaluate("setTimeout(()=>{while(true);},1);0")?
+    assert turns(mut p, 30) < 2000
+}
+
+test "a frame of another origin lets go for any command, but not at once" {
+    let out = std.sync.Channel.unbounded<Vec<u8>>()
+    defer out.release()
+    let p = driven_page(out)?
+    defer p.close()
+    let judge = p.host.tools.look.judge ?? return
+    assert wait_for(p.host, judge, [99]) == NO_HURRY && wait_for(p.host, judge, [0]) == 0 && wait_for(p.host, judge, []) == 0
+    let _ = p.evaluate("document.body.innerHTML='<iframe sandbox=allow-scripts srcdoc=x></iframe>';0")?
+    let _ = turns(mut p, 30)
+    for d in 1..p.host.documents() {
+        p.host.enter(d)
+        assert wait_for(p.host, judge, [99]) == GUEST_WAIT_NS && wait_for(p.host, judge, [0]) == 0
+    }
+    assert p.host.documents() > 1
+    p.host.enter(p.top)
+}

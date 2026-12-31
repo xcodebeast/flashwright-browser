@@ -1,0 +1,36 @@
+/// Flashwright: how long a script that runs may go on for a command that has come meanwhile, as measured in Chromium 159 with pages
+/// whose script never ends (`web/look_out.blood` asks).
+namespace app
+
+/// Chromium closes a page whose handlers haven't answered by then.
+priv const CLOSE_NS: u64 = 500_000_000
+/// Going to the same origin or loading again waits for the script in Chromium, forever if need be. Here it waits long enough for
+/// any script that ends in reasonable time.
+priv const LEAVE_NS: u64 = 10_000_000_000
+
+fn patience_for(h: web.Host, f: [u8]) -> u64 {
+    if f.len() < 5 || !(f[0] == FRAME_CDP || f[0] == FRAME_CTL) { return web.NO_HURRY }
+    let session = std.bytes.load_u32_le(f, 1)
+    if f[0] == FRAME_CTL {
+        // Another window lives in this process, or it would have ended.
+        return if has_text(f, b"\"close_window\"") && h.running_in(session) { 0 } else { web.NO_HURRY }
+    }
+    if !has_text(f, b"\"Page.") && !has_text(f, b"\"Runtime.terminateExecution\"") { return web.NO_HURRY }
+    let v = std.json.decode_value_bytes(f[5..], 512) ?? return web.NO_HURRY
+    match j_str(v, "method") {
+        "Runtime.terminateExecution" => 0
+        "Page.close" => CLOSE_NS
+        "Page.reload" | "Page.navigateToHistoryEntry" => LEAVE_NS
+        "Page.navigate" => {
+            let params = j_at(v, "params")
+            let .Some(at) = h.tools.sessions.find_index({ s => s.ix == session }) else { return LEAVE_NS }
+            let window = h.tools.sessions[at].window
+            let frame = j_str(params, "frameId")
+            let whole = frame == "" || h.tools.names.lookup(window) == .Some(frame)
+            if whole && h.running_in(window) && h.is_foreign(j_str(params, "url")) { 0 } else { LEAVE_NS }
+        }
+        _ => web.NO_HURRY
+    }
+}
+
+priv fn has_text(f: [u8], text: [u8]) -> bool { std.bytes.find(f, 5, f.len(), text) < f.len() }
