@@ -23,6 +23,8 @@ priv struct PageLayer {
     group: u64
     text: bool = false
     grey: bool = false
+    /// It's said to move soon, and text that moves is grey whatever is behind it.
+    moves: bool = false
 }
 
 priv struct LayerPlan {
@@ -36,6 +38,7 @@ priv struct LayerPlan {
     rolls: bool
     caret: Option<Blinking>
     late: Vec<u32> = []
+    last: Stretch = Stretch {}
 }
 
 /// `bare`: the page has a dark scheme asked of it but neither takes it nor has a background.
@@ -55,12 +58,14 @@ priv fn plan_text_layers(mut db: fonts.FontDb, v: View, dense: bool, bare: bool,
     for b in v.scene.order { if v.scene.layer[b] != NONE { plan.boxes[v.scene.layer[b]].push(b) } }
     plan_item(mut plan,mut db,v,0,0,0)
     let out = TextLayers {}
-    for i in 0..v.scene.items.len() { out.items.push(plan.layers[plan.of[v.scene.items[i].box]].grey) }
-    for b in plan.ports { out.ports.insert(b,plan.layers[plan.of[b]].grey) }
-    for b in plan.late { out.late.insert(b,plan.layers[plan.of[b]].grey) }
+    for i in 0..v.scene.items.len() { out.items.push(shows_grey(plan,v.scene.items[i].box)) }
+    for b in plan.ports { out.ports.insert(b,shows_grey(plan,b)) }
+    for b in plan.late { out.late.insert(b,shows_grey(plan,b)) }
     // Of a scrolled box that is an item too, only the content is in the layer it scrolls.
     out
 }
+
+priv fn shows_grey(plan: LayerPlan, b: u32) -> bool { plan.layers[plan.of[b]].grey || plan.layers[plan.of[b]].moves }
 
 priv fn plan_item(mut plan: LayerPlan, mut db: fonts.FontDb, v: View, ix: u32, under: u64, depth: u32) {
     if depth >= MAX_DEPTH { return }
@@ -71,14 +76,14 @@ priv fn plan_item(mut plan: LayerPlan, mut db: fonts.FontDb, v: View, ix: u32, u
         if moves_alone(v,ix,plan.rolls) {
             at = plan.layers.len()
             let pinned = plan.layers[under].pinned || plan.rolls && style(v,b).position is .Fixed | .Sticky
-            plan.layers.push(PageLayer { area: reach, pinned, group: at, grey: hints_transform(v,b) })
+            plan.layers.push(PageLayer { area: reach, pinned, group: at, moves: hints_transform(v,b) })
         } else {
             let own = part_alone(plan,mut db,v,ix,reach)
             at = layer_above(mut plan,v,under,own)
             // What needn't be painted together with the layer can stay out of it.
-            if at == under && (style(v,b).position is .Sticky || v.scene.items[ix].changes_canvas) && spoils_text(plan,plan.layers[under],own) {
+            if at == under && spoils_text(plan,plan.layers[under],own) && starts_chunk(plan,v,ix,reach) {
                 at = plan.layers.len()
-                plan.layers.push(PageLayer { area: reach, pinned: plan.layers[under].pinned, group: plan.layers[under].group })
+                plan.layers.push(PageLayer { area: reach, pinned: plan.layers[under].pinned, group: plan.layers[under].group, moves: plan.layers[under].moves })
             }
         }
     }
@@ -95,6 +100,8 @@ priv fn plan_item(mut plan: LayerPlan, mut db: fonts.FontDb, v: View, ix: u32, u
         if plan.layers.len() > known { at = layer_above(mut plan,v,at,PageLayer { area: drawn_part(plan,v,ix,false), group: 0 }) }
         plan.of[b] = at.to_u32()
     }
+    // On dense screens nothing is kept apart for its text.
+    let whole = plan.dense || plan.caret is .Some(c) && v.scene.layer[c.box] == ix
     for i in 0..count {
         let k = plan.boxes[ix][i]
         let up = v.tree.boxes[k].parent
@@ -105,10 +112,12 @@ priv fn plan_item(mut plan: LayerPlan, mut db: fonts.FontDb, v: View, ix: u32, u
             plan.ports.push(k)
         }
         plan.of[k] = into.to_u32()
-        if below == 0 || k != b { note_solid(mut plan.layers[into],v,k) }
+        if (below == 0 || k != b) && (whole || into != at) { note_solid(mut plan.layers[into],v,k) }
     }
-    plan_after_caret(mut plan,v,ix,at)
-    for i in 0..count { note_text(mut plan,mut db,v,plan.boxes[ix][i]) }
+    if whole {
+        plan_after_caret(mut plan,v,ix,at)
+        for i in 0..count { note_text(mut plan,mut db,v,plan.boxes[ix][i]) }
+    } else { plan_chunks(mut plan,mut db,v,ix,at) }
     for i in below..kids.len() {
         let k = kids[i]
         let up = v.tree.boxes[v.scene.items[k].box].parent
@@ -159,7 +168,7 @@ priv fn layer_above(mut plan: LayerPlan, v: View, under: u64, own: PageLayer) ->
         }
         if !overlaps(there,here) { continue }
         let new = plan.layers.len()
-        plan.layers.push(PageLayer { area: reach, pinned, group })
+        plan.layers.push(PageLayer { area: reach, pinned, group, moves: plan.layers[under].moves })
         return new
     }
     plan.layers[under].area = join(plan.layers[under].area,reach)
