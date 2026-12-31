@@ -45,14 +45,18 @@ priv fn ceil_px(v: i64) -> i64 { v + 65535 >> 16 }
 @inline
 priv fn pin(v: i64, lo: i64, hi: i64) -> i64 { if v < lo { lo } else if v > hi { hi } else { v } }
 
+/// `a / b` for `a` below 2^53, where the quotient of floats never rounds up to a whole number: dividing integers of 64 bits takes many times as long.
+@inline(always)
+fn whole_part(a: i64, b: i64) -> i64 { (a.to_f64() / b.to_f64()).to_i64() }
+
 @inline
-priv fn inverse(v: i64) -> i64 { if v == 0 { 0 } else { 4194304 / v } }
+priv fn inverse(v: i64) -> i64 { if v == 0 { 0 } else { whole_part(4194304, v) } }
 
 /// `a / b` of two 26.6 numbers.
 priv fn slope_of(a: i64, b: i64) -> i64 {
     let n = i64_abs(b)
     if n >= 8 && n < 1024 && i64_abs(a) < 4096 { return a * (if b < 0 { 0 - inverse(n) } else { inverse(n) }) >> 6 }
-    pin(a * ONE / b, 0 - MOST, MOST)
+    pin(whole_part(a * ONE, b), 0 - MOST, MOST)
 }
 
 priv fn Rim.lay(mut r: Rim, x0: i64, y0: i64, x1: i64, y1: i64, slope: i64, steep: i64) -> bool {
@@ -116,7 +120,7 @@ priv fn Rim.turn_cubic(mut r: Rim) -> bool {
         let ty = quarter(ny)
         if r.last.y < ty { ty = r.last.y; r.count = 0 }
         let h = ty - r.sy >> 10
-        let slope = if h == 0 { MOST } else { pin((nx - r.at.x >> 10) * ONE / h, 0 - MOST, MOST) }
+        let slope = if h == 0 { MOST } else { pin(whole_part((nx - r.at.x >> 10) * ONE, h), 0 - MOST, MOST) }
         let done = h != 0 && r.lay(r.at.x, r.sy, nx, ty, slope, i64_abs(slope >> 10))
         r.at = Two { x: nx, y: ny }
         r.sy = ty
@@ -350,17 +354,17 @@ priv fn smooth(r: Rim, next: Rim) -> bool {
     i64_abs(next.dx - r.dx) <= ONE && next.ly - next.uy >= ONE
 }
 
-priv fn Scan.rim(s: Scan, i: u64) -> Rim {
-    if i < s.rims.len() { s.rims[i] } else { Rim { x: NEVER, ux: NEVER, uy: NEVER, ly: NEVER } }
-}
+/// Where the `i`th side starts, once they are in order.
+@inline
+priv fn Scan.rim_top(s: Scan, i: u64) -> i64 { if i < s.turns.len() { s.rims[s.turns[i]].uy } else { NEVER } }
 
 priv fn Scan.both_smooth(s: Scan, l: Rim, r: Rim, next: u64, stop: i64) -> bool {
-    let a = s.rim(next)
-    if a.uy >= stop { return false }
+    if s.rim_top(next) >= stop { return false }
+    let a: view Rim = s.rims[s.turns[next]]
     if l.ly + ONE < r.ly { return smooth(l, a) }
     if l.ly > r.ly + ONE { return smooth(r, a) }
-    let b = s.rim(next + 1)
-    if b.uy >= stop { return false }
+    if s.rim_top(next + 1) >= stop { return false }
+    let b: view Rim = s.rims[s.turns[next + 1]]
     if b.ux < a.ux { smooth(l, b) && smooth(r, a) } else { smooth(l, a) && smooth(r, b) }
 }
 
@@ -405,10 +409,22 @@ fn Scan.sort_rims(mut s: Scan) {
     }
 }
 
+/// `turns` gets the order that `sort_rims` makes. A side is too long to move around.
+priv fn Scan.order_rims(mut s: Scan) {
+    s.turns.clear()
+    if s.rims.len() > 48 { s.sort_rims() }
+    for i in 0..s.rims.len() {
+        s.turns.push(i.to_u32())
+        let j = i
+        while j > 0 && rim_before(s.rims[i], s.rims[s.turns[j - 1]]) { s.turns[j] = s.turns[j - 1]; j -= 1 }
+        s.turns[j] = i.to_u32()
+    }
+}
+
 /// Fills `cells` from `rims`. The box is the outline's, in whole pixels.
 fn Scan.walk_convex(mut s: Scan, x0: i64, y0: i64, x1: i64, y1: i64) {
     if s.rims.len() < 2 { return }
-    s.sort_rims()
+    s.order_rims()
     let stop = y1 << 16
     let (lo, hi) = (x0 << 16, x1 << 16)
     let wide = x1 - x0
@@ -416,22 +432,22 @@ fn Scan.walk_convex(mut s: Scan, x0: i64, y0: i64, x1: i64, y1: i64) {
     pen.row = s.trail_row(wide + 4)
     defer { s.trail = std.mem.take(mut pen.row) }
     pen.lo = wide + 4
-    let l = s.rims[0]
-    let r = s.rims[1]
+    let l = s.rims[s.turns[0]]
+    let r = s.rims[s.turns[1]]
     let next: u64 = 2
     let y = i64_max(l.uy, r.uy)
     loop {
         while l.ly <= y || r.ly <= y {
             while l.ly <= y {
                 if l.turn() { continue }
-                if s.rim(next).uy >= stop { s.finish_row(mut pen); return }
-                l = s.rim(next)
+                if s.rim_top(next) >= stop { s.finish_row(mut pen); return }
+                l = s.rims[s.turns[next]]
                 next += 1
             }
             while r.ly <= y {
                 if r.turn() { continue }
-                if s.rim(next).uy >= stop { s.finish_row(mut pen); return }
-                r = s.rim(next)
+                if s.rim_top(next) >= stop { s.finish_row(mut pen); return }
+                r = s.rims[s.turns[next]]
                 next += 1
             }
             y = i64_max(y, i64_max(l.uy, r.uy))
