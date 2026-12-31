@@ -1,0 +1,27 @@
+namespace net
+
+test "a page opens a file without reading its bodies, and reads them from it after another one took its place" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let file = std.fs_ops.TempFile.create("kept")?
+        defer file.remove()
+        let long = "x".repeat(40_000)
+        let data = std.bytes.Bytes.new()
+        for i in 0..50 { journal_push(mut data, i + 1, [("cache\nhttps://a.test 1\n$i", "head $i\n$i $long"), ("cache\nhttps://a.test 1\nshort $i", "head")]) }
+        std.sys.Fs.write_atomic(file.path(), data)?
+        let path = base.own(file.path())
+        let ok = with_io(net.Config {}, { move h =>
+            let id = h.local_id()
+            h.send(.OpenKept { id, path: path.clone() })
+            let good = false
+            if move h.next(5_000_000_000) is .Some(.Kept { file, journal, .. }) {
+                let _ = try std.sys.Fs.write_atomic(path, std.bytes.of_str("another file"))
+                let span = if journal.items.get_view("cache\nhttps://a.test 1\n37") is .Some(t) { t.body } else { net.JournalSpan {} }
+                h.send(.ReadKept { id, file, span })
+                good = journal.items.len() == 100 && journal.number == 50 && h.next(5_000_000_000) is .Some(.Done { bytes, .. }) && bytes == std.bytes.of_str("37 $long")
+            }
+            h.close()
+            good
+        })
+        assert ok
+    }
+}
