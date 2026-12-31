@@ -78,4 +78,11 @@ for (const n of ['water', 'primer', 'blueprint', 'shoelace']) add('second', `${n
 for (const [n, l] of [['quasar', ['kit', 'form', 'table', 'form-dark']], ['naive', ['kit', 'form', 'table', 'kit-dark']], ['carbon', ['kit', 'form', 'data', 'kit-dark']]]) for (const v of l) { const [view, dark] = v.split('-'); add('second', `${n}-${v}`, `/${n}.html?view=${view}${dark ? '&dark' : ''}`, { wait: 500, dark: !!dark }); }
 for (const n of ['uikit.html', 'spectre.html', 'quasar.html?view=form', 'carbon.html?view=kit']) add('second', n.split(/\W/)[0] + '-phone', '/' + n, { ...phone, device: true, wait: 400 });
 for (const n of ['primer.html', 'shoelace.html', 'naive.html?view=form']) add('second', n.split(/\W/)[0] + '@2', '/' + n, { dsf: 2, device: true, wait: 400 });
+// A third set, from after the second one's fixes.
+for (const n of ['tabler', 'govuk', 'patternfly', 'adminlte', 'slds', '98', 'nes', 'beer', 'tachyons', 'boot-lux', 'boot-cyborg', 'boot-sketchy', 'boot-materia']) page('third', n, { full: true, wait: 300 });
+for (const n of ['sakura', 'simple', 'mvp', 'new', 'picnic']) add('third', `classless-${n}`, `/classless.html?css=${n}`, { full: true });
+for (const n of ['tabler', 'patternfly', 'beer']) add('third', `${n}-dark`, `/${n}.html?dark`, { full: true, dark: true, wait: 300 });
+views('third', '/third.html', ['d3', 'mermaid', 'quill', 'leaflet', 'swiper', 'nivo', 'daypicker', 'grommet', 'bootstrap', 'tiptap', 'cytoscape', 'gantt', 'reveal'], { wait: 700 });
+for (const n of ['tabler.html', 'govuk.html', 'classless.html?css=simple']) add('third', n.split(/\W/)[0] + '-phone', '/' + n, { ...phone, device: true, wait: 300 });
+for (const n of ['patternfly.html', 'adminlte.html', 'third.html?view=d3']) add('third', n.split(/\W/)[0] + '@2', '/' + n, { dsf: 2, device: true, wait: 700 });
 export default cases;
