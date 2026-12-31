@@ -1,6 +1,22 @@
 /// Flashwright: give back the documents of frames that have gone on or gone away, as soon as a collection
-/// shows that nothing holds on to them, and what they held in the heaps of others.
+/// shows that nothing holds on to them, and what they held in the heaps of others. What heaps hold of each other goes
+/// the same way while their documents live: `release_stand_ins`.
 namespace web
+
+/// More than any page needs at a time, and a page that has fewer isn't looked through until a client asks.
+priv const MAX_STAND_INS: u64 = 524_288
+priv const FIRST_RELEASE: u64 = 8192
+
+priv fn live_refs(b: FrameBridge) -> u64 { b.refs.len() - b.free_refs.len() }
+
+priv fn new_ref(mut b: FrameBridge, r: PeerRef) -> u32 {
+    if (try b.free_refs.pop()) is .Ok(i) { b.refs[i] = r; return i }
+    b.refs.push(r)
+    b.refs.len().to_u32() - 1
+}
+
+/// Object `key` stands for nothing any more.
+priv fn forget_ref(mut b: FrameBridge, key: u64) { if b.wrappers.remove(key) is .Some(i) { b.free_refs.push(i) } }
 
 /// One stand-in: document `at` has it for object `ix` of document `of`.
 @derive(Copy)
@@ -76,12 +92,10 @@ priv fn lent_only_to(all: Vec<Held>, d: u32, gone: Set<u32>) -> Vec<u64> {
 priv fn drop_stand_in(mut p: Page, x: Held) {
     let key = (x.at, peer_key(x.of, x.ix))
     let _ = p.host.html_api.bridge.imports.remove(key)
-    let _ = p.host.html_api.bridge.wrappers.remove(peer_key(x.at, x.value.ix()))
+    forget_ref(mut p.host.html_api.bridge, peer_key(x.at, x.value.ix()))
     let .Some(r) = p.host.html_api.bridge.import_roots.remove(key) else { return }
     let realm = frame_view(p.host, x.at).scripts.realm
     if realm == NO_SLOT || realm >= p.runtimes.len_linear() { return }
-    let target = p.runtimes[realm].hidden(x.value, 0)
-    if target.is_object() { let _ = p.host.html_api.bridge.targets.remove(peer_key(x.at, target.ix())) }
     p.runtimes[realm].unroot(r)
 }
 
@@ -103,17 +117,95 @@ priv fn forget_lent(mut p: Page, d: u32) {
         let key = (x.at, peer_key(x.of, x.ix))
         let _ = p.host.html_api.bridge.imports.remove(key)
         let _ = p.host.html_api.bridge.import_roots.remove(key)
-        if x.value.is_object() { let _ = p.host.html_api.bridge.wrappers.remove(peer_key(d, x.value.ix())) }
+        if x.value.is_object() { forget_ref(mut p.host.html_api.bridge, peer_key(d, x.value.ix())) }
     }
     let realm = frame_view(p.host, d).scripts.realm
     for i in 0..p.host.html_api.bridge.twins.len() {
         let t = p.host.html_api.bridge.twins[i]
         if t.there != d || realm == NO_SLOT || realm >= p.runtimes.len_linear() { continue }
         let o = p.runtimes[realm].rooted(t.root)
-        let _ = p.host.html_api.bridge.wrappers.remove(peer_key(d, o.ix()))
+        forget_ref(mut p.host.html_api.bridge, peer_key(d, o.ix()))
     }
     p.host.html_api.bridge.twins.retain { t => t.there != d }
     let own: Vec<u64> = []
     p.host.html_api.bridge.exported.for_each { key, _ => if (key >> 32).to_u32() == d { own.push(key) } }
     for key in own { let _ = p.host.html_api.bridge.exported.remove(key) }
+}
+
+/// What keeps a stand-in in the heap that has it. An observer that works for one elsewhere has a root of its own.
+priv fn stand_in_root(h: Host, x: Held) -> Option<js.Root> {
+    if x.value.is_object() { return h.html_api.bridge.import_roots.lookup((x.at, peer_key(x.of, x.ix))) }
+    for t in h.html_api.bridge.twins { if t.there == x.at && t.doc == x.of && t.ix == x.ix { return .Some(t.root) } }
+    .None
+}
+
+/// Release what heaps hold of each other and no script can get at, circles through several of them too: an observer
+/// here of an element there, whose callback has that element. Marks each heap as if the others held nothing of it, then
+/// again with what turned out to be in use. Only between tasks.
+pub fn Page.release_stand_ins(mut p: Page) {
+    let all = stand_ins(p.host)
+    let used: Vec<bool> = Vec.filled(all.len(), false)
+    let roots: Vec<js.Root> = []
+    let look: Set<u32> = Set.new()
+    for i in 0..all.len() {
+        let x = all[i]
+        // Windows and locations are few, and nothing in their heap is kept for them.
+        let root: Option<js.Root> = if x.ix == 0 || x.ix == FAR_LOCATION { .None } else { stand_in_root(p.host, x) }
+        roots.push(root ?? js.Root { ix: NO_SLOT })
+        if root is .None { used[i] = true } else { let _ = look.insert(x.at) }
+    }
+    while !look.is_empty() {
+        let d = look.items()[0]
+        let _ = look.remove(d)
+        let which: Vec<u64> = []
+        let watched: Vec<js.Root> = []
+        for i in 0..all.len() { if all[i].at == d && !used[i] { which.push(i); watched.push(roots[i]) } }
+        if watched.is_empty() { continue }
+        let lent: Vec<js.Root> = []
+        for key in unused_exports(p.host, all, used) {
+            if (key >> 32).to_u32() == d && p.host.html_api.bridge.exported.lookup(key) is .Some(r) { lent.push(r) }
+        }
+        let found: Vec<bool> = Vec.filled(which.len(), true)
+        if p.open_heap(d) is .Some(h) {
+            p.runtimes[h.ix].kept_clear()
+            found = p.runtimes[h.ix].reaches(watched, lent)
+            p.close_heap(h)
+        }
+        for i in 0..which.len() {
+            if !found[i] { continue }
+            used[which[i]] = true
+            // What it stands for is in use, and so is what that holds.
+            let _ = look.insert(all[which[i]].of)
+        }
+    }
+    let ends = unused_exports(p.host, all, used)
+    for i in 0..all.len() {
+        if used[i] { continue }
+        let x = all[i]
+        if x.value.is_object() { drop_stand_in(mut p, x) } else { drop_twin(mut p, x, roots[i]) }
+    }
+    for key in ends {
+        let realm = frame_view(p.host, (key >> 32).to_u32()).scripts.realm
+        let .Some(r) = p.host.html_api.bridge.exported.remove(key) else { continue }
+        if realm < p.runtimes.len_linear() { p.runtimes[realm].unroot(r) }
+    }
+    p.host.html_api.bridge.release_at = p.host.html_api.bridge.free_refs.len() + std.num.max(FIRST_RELEASE, live_refs(p.host.html_api.bridge) * 2)
+}
+
+/// The objects that only stand-ins without use stand for, by `peer_key`.
+priv fn unused_exports(h: Host, all: Vec<Held>, used: Vec<bool>) -> Vec<u64> {
+    let wanted: Set<u64> = Set.new()
+    for i in 0..all.len() { if used[i] { let _ = wanted.insert(peer_key(all[i].of, all[i].ix)) } }
+    let out: Vec<u64> = []
+    h.html_api.bridge.exported.for_each { key, _ => if !wanted.contains(key) { out.push(key) } }
+    out
+}
+
+priv fn drop_twin(mut p: Page, x: Held, root: js.Root) {
+    p.host.html_api.bridge.twins.retain { t => !(t.there == x.at && t.doc == x.of && t.ix == x.ix) }
+    let realm = frame_view(p.host, x.at).scripts.realm
+    if realm >= p.runtimes.len_linear() { return }
+    let o = p.runtimes[realm].rooted(root)
+    forget_ref(mut p.host.html_api.bridge, peer_key(x.at, o.ix()))
+    p.runtimes[realm].unroot(root)
 }

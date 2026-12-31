@@ -1,5 +1,4 @@
-/// Page JS has one agent. A read/modify/write sequence is indivisible
-/// provided it calls no script between reading and writing the bytes.
+/// Flashwright: memory can be shared with other threads (shared.blood), so each of these is one instruction of the processor.
 namespace js
 
 priv fn install_atomics(mut rt: Runtime) {
@@ -50,9 +49,12 @@ priv fn atomic_call(mut rt: Runtime, id: u32, a: Args) -> Value fails { Throw } 
     let width = WIDTHS[kind]
     let pos = index * width
     if id == 10 {
-        let n = if arg.is_undefined() { std.u64.MAX } else { rt.to_length(arg)? }
+        let n = if arg.is_undefined() { std.u64.MAX } else {
+            let given = rt.to_integer(arg)?
+            if given <= 0.0 { 0 } else if given >= 1.0e18 { std.u64.MAX } else { given.to_u64() }
+        }
         if !shared { return Value.int(0) }
-        return notify_waiters(mut rt, shared_owner(rt, buffer), rt.hidden(v, 1).as_num().to_u64() + pos, n)?
+        return Value.uint(notify_bytes(mut rt, buffer, rt.hidden(v, 1).as_num().to_u64() + pos, n))
     }
     let value = if id == 1 { UNDEFINED } else if is_big_type(kind) { to_big(mut rt, arg, false)? } else { Value.num(rt.to_integer(arg)?) }
     let x = if id == 1 { 0 } else { encode_element(mut rt, kind, value)? }
@@ -60,68 +62,23 @@ priv fn atomic_call(mut rt: Runtime, id: u32, a: Args) -> Value fails { Throw } 
     let timeout = if id >= 11 { rt.to_number(rt.arg(a, 3))? } else { 0.0 }
     let .Some(span) = view_span(rt, v) else { fail rt.type_error("Invalid view") }
     if pos + width > span.bytes { fail rt.range_error("Invalid index after resize") }
-    let old = read_bits(rt, span, pos, width, true)
     let mask = std.u64.MAX >> (64 - width * 8)
-    if id == 11 { fail rt.type_error("Cannot block the page agent") }
+    let at = span.off + pos
+    if id == 11 {
+        let ns = if timeout.is_nan() || timeout >= 1.0e12 { NO_TIMEOUT } else { (std.f64.max(timeout, 0.0) * 1.0e6).to_u64() }
+        return rt.str(WAIT_NAMES[wait_bytes(mut rt, buffer, at, width, x & mask, ns)?])
+    }
     if id == 12 {
+        let status = wait_later(mut rt, buffer, at, width, x & mask, timeout)?
         let result = rt.new_object()
         let async_key = rt.key("async")
-        let same = (x & mask) == old
-        let sleep = same && !(timeout <= 0.0)
-        rt.define(result, async_key, Value.bool(sleep))
-        let status = if sleep { queue_waiter(mut rt, shared_owner(rt, buffer), span.off + pos, timeout) }
-            else { rt.str(if same { "timed-out" } else { "not-equal" }) }
+        rt.define(result, async_key, Value.bool(status.is_object()))
         rt.define(result, js.sym.VALUE, status)
         return result
     }
-    if id != 1 {
-        let bits = match id {
-            3 => old.wrapping_add(x), 4 => old.wrapping_sub(x)
-            5 => old & x, 6 => old | x, 7 => old ^ x
-            9 => if old == (x & mask) { y } else { old }
-            _ => x
-        }
-        write_bits(mut rt, span, pos, width, true, bits)
+    let old = if id == 1 { std.sync.atomic_bytes(rt.buffers[span.index], at, width) } else {
+        let op: std.sync.AtomicOp = match id { 3 => .Add, 4 => .Sub, 5 => .And, 6 => .Or, 7 => .Xor, 9 => .Swap, _ => .Set }
+        std.sync.atomic_update(mut rt.buffers[span.index], at, width, op, if id == 9 { y } else { x }, x)
     }
     if id == 2 { value } else { decode_element(mut rt, kind, old) }
-}
-
-/// Pending waits are traced through the shared buffer. Without a host
-/// timer pump, finite timeouts are observed on the next notification.
-priv fn queue_waiter(mut rt: Runtime, buffer: Value, pos: u64, timeout: f64) -> Value {
-    let queue = rt.hidden(buffer, 3)
-    if queue.is_undefined() { queue = rt.new_array([]); rt.set_hidden(buffer, 3, queue) }
-    let promise = rt.new_promise()
-    let deadline = if timeout.is_nan() { js.num.INF } else { rt.host.io.now_ms() + timeout }
-    rt.array_push(queue, Value.uint(pos))
-    rt.array_push(queue, Value.num(deadline))
-    rt.array_push(queue, promise)
-    promise
-}
-
-priv fn notify_waiters(mut rt: Runtime, buffer: Value, pos: u64, count: u64) -> Value fails { Throw } {
-    let queue = rt.hidden(buffer, 3)
-    if queue.is_undefined() { return Value.int(0) }
-    let pending = rt.new_array([])
-    rt.set_hidden(buffer, 3, pending)
-    let now = rt.host.io.now_ms()
-    let woken: u64 = 0
-    let i: u32 = 0
-    while i < rt.array_len(queue.ix()) {
-        let slot = rt.get(queue, Key.index(i))?
-        let deadline = rt.get(queue, Key.index(i + 1))?
-        let promise = rt.get(queue, Key.index(i + 2))?
-        let expired = deadline.as_num() <= now
-        if expired || (woken < count && slot.as_num() == pos.to_f64()) {
-            let text = rt.str(if expired { "timed-out" } else { "ok" })
-            rt.resolve(promise, text)
-            if !expired { woken += 1 }
-        } else {
-            rt.array_push(pending, slot)
-            rt.array_push(pending, deadline)
-            rt.array_push(pending, promise)
-        }
-        i += 3
-    }
-    Value.uint(woken)
 }

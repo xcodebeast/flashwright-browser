@@ -1,0 +1,49 @@
+/// Flashwright: WebAssembly's side of shared memory: js/shared.blood.
+namespace js.wasm
+
+/// What a `WebAssembly.Memory` is besides its bytes, to make one in another heap.
+@derive(Copy)
+pub struct MemoryShape { priv limits: Limits }
+
+/// How many bytes the shared memory in buffer `index` may ever have, if it's one.
+pub fn memory_room(rt: js.Runtime, index: u32) -> Option<u64> {
+    for m in rt.wasm.mem { if m.index == index && m.limits.shared { return .Some(std.num.min(m.limits.max, 32767) * PAGE) } }
+    .None
+}
+
+/// `memory.buffer`. Shared memory that has grown, here or on another thread, shows in a new object.
+priv fn memory_buffer(mut rt: js.Runtime, i: u32) -> js.Value {
+    if !rt.wasm.mem[i].limits.shared { return rt.wasm.mem[i].buffer }
+    let n = rt.buffer_len(rt.wasm.mem[i].index)
+    if rt.wasm.mem[i].seen != 0 && rt.wasm.mem[i].seen != n {
+        let old = rt.wasm.mem[i].buffer
+        rt.wasm.mem[i].buffer = js.alias_buffer(mut rt, old)
+    }
+    rt.wasm.mem[i].seen = n
+    rt.wasm.mem[i].buffer
+}
+
+/// `memory.grow` where another thread may do the same.
+priv fn grow_shared(mut rt: js.Runtime, i: u32, n: u64) -> u64 {
+    loop {
+        let old = pages(rt, i)
+        if old + n > std.num.min(rt.wasm.mem[i].limits.max, 32767) { return std.u64.MAX }
+        if js.grow_lent(rt, rt.wasm.mem[i].index, old * PAGE, (old + n) * PAGE) { return old }
+    }
+}
+
+/// The shape and the buffer of memory `v`, or nothing if it's something else.
+pub fn memory_shape(rt: js.Runtime, v: js.Value) -> Option<(MemoryShape, js.Value)> {
+    if !rt.is_state(v, 802) { return .None }
+    let m: view Mem = rt.wasm.mem[rt.hidden(v, 1).ix()]
+    if m.limits.shared { .Some((MemoryShape { limits: m.limits }, m.buffer)) } else { .None }
+}
+
+/// A `WebAssembly.Memory` of this heap over a buffer that came from another.
+pub fn memory_adopt(mut rt: js.Runtime, shape: MemoryShape, buffer: js.Value) -> js.Value fails { js.Throw } {
+    account(mut rt, 96)?
+    let i = rt.wasm.mem.len().to_u32()
+    let obj = wrapper(mut rt, 2, i)
+    rt.wasm.mem.push(Mem { limits: shape.limits, obj, buffer, index: rt.hidden(buffer, 0).ix() })
+    obj
+}

@@ -36,3 +36,29 @@ test "a page that watches the documents of its frames doesn't keep them" {
     p.collect_garbage(p.top)
     assert p.evaluate("refs.map(r=>+!!r.deref()).join('')")? == "\"0000\""
 }
+
+test "observers of a frame's elements go with these, though their callbacks hold them, and what is in use stays" {
+    let p = input_page("<iframe id=f srcdoc='<p>0'></iframe><script>var gone=[],kept=[],seen=''</script>")?
+    defer p.close()
+    let _ = p.evaluate("""
+        (()=>{const d=document.querySelector('#f').contentDocument;
+        const kinds=[f=>new MutationObserver(f),f=>new ResizeObserver(f),f=>new IntersectionObserver(f)];
+        const watch=(list,make,e,tag)=>{const o=make(()=>{seen+=e.id+tag});o.observe(e,{childList:true});list.push(new WeakRef(o),new WeakRef(e))};
+        kinds.forEach((make,i)=>{const a=d.createElement('div'),b=d.createElement('div');a.id='a';b.id='b';d.body.append(a,b);watch(gone,make,a,i);watch(kept,make,b,i);a.remove()})})();1
+        """)?
+    p.release_stand_ins()
+    for doc in 0..p.host.documents() { p.collect_garbage(doc) }
+    assert p.evaluate("gone.map(r=>+!!r.deref()).join('')")? == "\"000000\""
+    assert p.evaluate("kept.map(r=>+!!r.deref()).join('')")? == "\"111111\""
+    let handles = p.host.html_api.bridge.refs.len()
+    let _ = p.evaluate("seen='';document.querySelector('#f').contentDocument.querySelector('#b').append('x');1")?
+    assert p.evaluate("seen")? == "\"b0\""
+    let _ = p.evaluate("""
+        (async()=>{const d=document.querySelector('#f').contentDocument.body,far=new MutationObserver(l=>seen+='far'+l.length),own=new MutationObserver(l=>seen+='own'+l.length);
+        own.observe(document.body,{attributes:true});far.observe(d,{attributes:true});seen='';
+        d.title='1';seen+=far.takeRecords().length;d.title='2';document.body.title='3';await 0;seen+='.';far.disconnect();own.disconnect()})();1
+        """)?
+    assert p.evaluate("seen")? == "\"1far1own1.\""
+    // Places are used again.
+    assert p.host.html_api.bridge.refs.len() <= handles + 2
+}
