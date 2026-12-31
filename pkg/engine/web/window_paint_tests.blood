@@ -1,0 +1,116 @@
+namespace web
+
+priv const SHOWN: base.Rect = base.Rect { x: 0.0, y: 0.0, w: 400.0, h: 300.0 }
+
+priv const MANY_THINGS: str = """
+<!doctype html><style>
+body{margin:0;font:14px sans-serif;height:900px} #top{position:fixed;top:0;left:0;width:400px;height:24px;background:#245;color:#fff}
+#list{position:absolute;left:10px;top:40px;width:150px;height:120px;overflow:auto;border-radius:8px;border:1px solid #888;background:#fff}
+#list div{height:20px;border-bottom:1px solid #ddd} #list div:nth-child(3n){background:#eef} #list b{opacity:.5}
+#card{position:absolute;left:180px;top:40px;width:90px;height:50px;border-radius:12px;background:linear-gradient(#fda,#adf);box-shadow:0 3px 9px #0008}
+#group{position:absolute;left:180px;top:110px;opacity:.6;background:#cfc;width:90px} #dim{position:absolute;left:290px;top:40px;filter:blur(2px);width:80px;height:40px;background:#d33}
+#glass{position:absolute;left:300px;top:60px;width:60px;height:50px;backdrop-filter:blur(3px);border:1px solid #000}
+#turned{position:absolute;left:300px;top:130px;transform:rotate(20deg);background:#ff8;width:60px} canvas{position:absolute;left:290px;top:190px}
+iframe{position:absolute;left:10px;top:180px;width:150px;height:90px;border:1px solid #000} #field{position:absolute;left:180px;top:150px;width:90px}
+#far{position:absolute;top:310px;left:10px} svg{position:absolute;left:180px;top:190px}
+</style><div id=list></div><div id=card>card</div><div id=group>a group <i>of two</i></div><div id=dim>blurred</div><div id=glass></div>
+<div id=turned>turned</div><canvas id=c width=80 height=60></canvas><iframe id=f srcdoc='<body style="margin:4px;font:13px sans-serif;height:400px"><p id=w>words</p><p>and more of them</p><ul><li>one<li>two<li>three<li>four</ul>'></iframe>
+<input id=field value=text><svg width=90 height=70><path id=line d='M5 5L60 40L20 60' stroke=#080 stroke-width=4 fill=none /></svg><p id=far>down here</p><div id=top>fixed head</div>
+<script>for(let i=0;i<30;i++){let d=document.createElement('div');d.innerHTML='row '+i*i+' <b>'+i*7+'</b>';list.append(d)}
+var g=c.getContext('2d');g.fillStyle='#39c';g.fillRect(5,5,30,30)</script>
+"""
+
+/// How a page of its own gets there, how many of the 120000 pixels may be painted for it at most, and whether something moves.
+priv const DOINGS: [(str, i64, bool); 21] = [
+    ("card.textContent='other'", 6000, false)
+    ("card.style.background='#fed'", 14000, false)
+    ("list.scrollTop=21", 8000, true)
+    ("list.scrollTop=60", 11000, true)
+    ("list.scrollTop=0", 12000, true)
+    ("list.children[2].style.color='red'", 4000, false)
+    ("group.style.opacity=.3", 4000, false)
+    ("group.firstElementChild.textContent='of three'", 4000, false)
+    ("dim.textContent='x'", 12000, false)
+    ("dim.style.left='280px'", 14000, false)
+    ("turned.textContent='round'", 9000, false)
+    ("g.fillRect(40,20,20,20)", 7000, false)
+    ("f.contentDocument.getElementById('w').textContent='others'", 5000, false)
+    ("f.contentWindow.scrollTo(0,30)", 18000, false)
+    ("field.focus()", 6000, false)
+    ("field.value='text of a person'", 6000, false)
+    ("line.setAttribute('stroke','#c0c')", 9000, false)
+    ("document.scrollingElement.scrollTop=40", 60000, true)
+    ("card.remove()", 25000, false)
+    ("document.scrollingElement.scrollTop=0", 60000, true)
+    ("document.body.style.background='#eee'", 120000, false)
+]
+
+priv fn many_things(ratio: f32) -> Page fails { std.sys.IoError } {
+    let p = Page.open(net.Handle.offline()?, PageOptions { visuals: true, scripts: true, width: 400.0, height: 300.0, scale: ratio, ratio, lcd_text: true })
+    p.set_content(MANY_THINGS, "https://a.test/")
+    let _ = try p.wait(.Load, 200)
+    p
+}
+
+priv fn in_view(p: Page) -> base.Rect { base.Rect { x: p.host.view.scroll.x, y: p.host.view.scroll.y, ..SHOWN } }
+
+/// Brings `map` up to date as a window does. Returns what was painted for it, in pixels, and whether something moved.
+priv fn update(mut p: Page, mut last: Option<Look>, mut map: raster.Bitmap) -> (i64, bool) {
+    p.host.enter(p.top)
+    p.host.ensure_layout()
+    p.host.tools.window.watching = true
+    let clip = in_view(p)
+    let look = look_at(mut p.host, clip, base.WHITE)
+    let c = what_changed(std.mem.replace(mut last, .None), look)
+    last = .Some(move look)
+    if !c.moved.is_empty() { map.shift(c.moved, c.dx, c.dy) }
+    let sum: i64 = 0
+    let scale = p.host.o.scale
+    for a in c.parts {
+        sum += a.pixels()
+        let o = p.host.paint_options(part_of(clip, scale, a), scale, base.WHITE)
+        map.put(paint.render_with(mut p.host.paint_cache, p.host.view.tree, p.host.doc, p.host.view.styles, mut p.host.db, p.host.pictures, o), a.x0, a.y0)
+    }
+    p.host.tools.window.watching = false
+    (sum, !c.moved.is_empty())
+}
+
+/// The pixel where two pictures differ the most, and by how much.
+priv fn difference(a: raster.Bitmap, b: raster.Bitmap) -> (u64, u64, u32) {
+    let worst = (0u64, 0u64, 0u32)
+    for i in 0..a.px.len() {
+        let d = if a.px[i] > b.px[i] { a.px[i] - b.px[i] } else { b.px[i] - a.px[i] }
+        if d.to_u32() > worst.2 { worst = (i / 4 % a.w.to_u64(), i / 4 / a.w.to_u64(), d.to_u32()) }
+    }
+    worst
+}
+
+priv fn check_parts(ratio: f32) fails { std.sys.IoError, ScriptError } {
+    let p = many_things(ratio)?
+    defer p.close()
+    // The same page, always painted whole.
+    let q = many_things(ratio)?
+    defer q.close()
+    let last: Option<Look> = .None
+    let map = raster.Bitmap.new((400.0 * ratio).to_u32(), (300.0 * ratio).to_u32())
+    let _ = update(mut p, mut last, mut map)
+    assert update(mut p, mut last, mut map) == (0, false)
+    let wrong = ""
+    for d in DOINGS {
+        let _ = p.evaluate(d.0)?
+        let _ = q.evaluate(d.0)?
+        let (painted, moved) = update(mut p, mut last, mut map)
+        q.host.enter(q.top)
+        q.host.ensure_layout()
+        let whole = q.host.paint(in_view(q), base.WHITE)
+        let (x, y, most) = difference(map, whole)
+        // Rounding may differ in the last bit where something was moved.
+        if most > 1 { wrong.push_str("${d.0}: $x, $y differs by $most\n") }
+        if painted == 0 || painted.to_f32() > d.1.to_f32() * ratio * ratio || moved != d.2 { wrong.push_str("${d.0}: painted $painted, moved $moved\n") }
+    }
+    assert wrong == ""
+}
+
+test "a picture painted in parts is the same as one painted whole" { check_parts(1.0)? }
+
+test "and so it is on a screen with more pixels" { check_parts(1.5)? }

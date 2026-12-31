@@ -25,13 +25,13 @@ priv struct Shown {
     fitted: Option<(i32, i32)> = .None
     // Pictures: what the last one showed, when it was done, how long it took, and how many before it were the same.
     marks: u64 = 0
-    hash: u64 = 0
+    look: Option<web.Look> = .None
     at: u64 = 0
     took: u64 = 0
     same: u64 = 0
     /// Something has run since.
     stirred: bool = true
-    look: u64 = 0
+    again: u64 = 0
     /// When the last command of a client came.
     asked: u64 = 0
     /// The mouse buttons as the page knows them.
@@ -66,11 +66,11 @@ priv fn window_tick(mut c: Cdp, mut p: web.Page) -> u64 needs { std.tasks.Tasks 
     if !c.config.window.on || c.extension_worker { return std.u64.MAX }
     if c.shown.is_none() { open_window(mut c, mut p) }
     let .Some(s) = move std.mem.replace(mut c.shown, .None) else { return std.u64.MAX }
-    if std.perf.now_ns() < s.look { s.stirred = true }
-    s.look = window_turn(mut c, mut p, mut s)
-    let look = s.look
+    if std.perf.now_ns() < s.again { s.stirred = true }
+    s.again = window_turn(mut c, mut p, mut s)
+    let again = s.again
     c.shown = .Some(move s)
-    look
+    again
 }
 
 priv fn open_window(mut c: Cdp, mut p: web.Page) {
@@ -142,6 +142,7 @@ priv fn fit_window(c: Cdp, p: web.Page, mut s: Shown) {
     to_window(p, move b)
 }
 
+/// Paints what has changed since the last picture and sends it to the window.
 priv fn show_page(mut c: Cdp, mut p: web.Page, mut s: Shown) needs { std.tasks.Tasks } {
     p.host.enter(p.top)
     p.host.ensure_layout()
@@ -150,23 +151,35 @@ priv fn show_page(mut c: Cdp, mut p: web.Page, mut s: Shown) needs { std.tasks.T
     let bars = p.bars()
     let was = p.host.o.scale
     p.host.o.scale = k
+    p.host.tools.window.watching = true
     let clip = base.Rect { x: p.host.view.scroll.x, y: p.host.view.scroll.y, w: size.w, h: size.h }
-    let shot = try screenshot(mut p, clip, false)
+    let look = web.look_at(mut p.host, clip, base.WHITE)
+    let over = raster.Canvas.noting(look.w, look.h)
+    over = draw_over(mut p.host.db, move over, k, bars, s.list)
+    look.notes.append(over.take_notes())
+    let change = web.what_changed(std.mem.replace(mut s.look, .None), look)
+    let (w, h) = (look.w, look.h)
+    s.look = .Some(move look)
+    if change.is_empty() { s.same += 1 } else { s.same = 0 }
+    if !change.moved.is_empty() {
+        p.host.io.send(.Picture { window: s.id, whole: (w, h), at: sides(change.moved), by: (change.dx, change.dy), more: !change.parts.is_empty(), pixels: [] })
+    }
+    for i in 0..change.parts.len() {
+        let a = change.parts[i]
+        let canvas = raster.Canvas.over(paint_part(mut p, web.part_of(clip, k, a)))
+        if !bars.is_empty() || s.list.is_some() {
+            canvas.concat(base.Affine { e: 0.0 - a.x0.to_f32(), f: 0.0 - a.y0.to_f32(), ..base.IDENTITY })
+            canvas = draw_over(mut p.host.db, move canvas, k, bars, s.list)
+        }
+        let raster.Bitmap { px, .. } = canvas.finish()
+        p.host.io.send(.Picture { window: s.id, whole: (w, h), at: sides(a), by: (0, 0), more: i + 1 < change.parts.len(), pixels: move px })
+    }
+    p.host.tools.window.watching = false
     p.host.o.scale = was
-    let .Ok(plain) = move shot else { return }
-    if bars.is_empty() && s.list.is_none() { send_picture(p, mut s, move plain); return }
-    let full = draw_over(mut p.host.db, move plain, k, bars, s.list)
-    send_picture(p, mut s, move full)
 }
 
-priv fn send_picture(p: web.Page, mut s: Shown, move m: raster.Bitmap) {
-    let raster.Bitmap { w, h, px } = move m
-    let hash = std.bytes.load_u64_le(std.hash.blake3(px), 0) ^ w.to_u64()
-    if hash == s.hash { s.same += 1; return }
-    s.hash = hash
-    s.same = 0
-    p.host.io.send(.Picture { window: s.id, w, h, pixels: move px })
-}
+/// Left, top, width and height.
+priv fn sides(a: raster.Area) -> [i32; 4] { [a.x0, a.y0, a.x1 - a.x0, a.y1 - a.y0] }
 
 priv fn client_asked(mut c: Cdp) {
     let .Some(s) = move std.mem.replace(mut c.shown, .None) else { return }
@@ -266,7 +279,7 @@ priv fn window_placed(mut c: Cdp, mut p: web.Page, mut s: Shown, mut r: Reading)
     let k = window_scale(c)
     s.placed = true
     s.state = v[6].to_u8()
-    s.hash = 0
+    s.look = .None
     p.host.tools.window_x = v[0]
     p.host.tools.window_y = v[1]
     p.host.tools.outer_size = .Some(base.Size { w: v[2].to_f32() / k, h: v[3].to_f32() / k })

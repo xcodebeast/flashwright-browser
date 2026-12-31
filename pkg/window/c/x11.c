@@ -40,6 +40,7 @@ typedef struct Win {
     // The picture as the page last gave it, shared with the page's side.
     uint32_t *px; int pw, ph;
     int x0, y0, x1, y1;                // what of it isn't on the screen yet
+    bool unfinished;                   // more of it is on its way
     // What the X server reads.
     XImage *image; XShm shm; bool shared, busy;
     int clicks; unsigned click_button; Time click_time; int click_x, click_y;
@@ -192,6 +193,7 @@ static bool make_image(Port *p, Win *w, int pw, int ph) {
 static void show(Port *p, Win *w) {
     if (!w->mapped || w->busy) return;
     pthread_mutex_lock(&p->lock);
+    if (w->unfinished) { pthread_mutex_unlock(&p->lock); return; }
     int x0 = w->x0, y0 = w->y0, x1 = w->x1, y1 = w->y1, pw = w->pw, ph = w->ph;
     bool any = w->px && x1 > x0 && y1 > y0;
     if (any && (!w->image || w->image->width != pw || w->image->height != ph)) {
@@ -544,33 +546,38 @@ void fww_send(uint64_t h, const uint8_t *data, size_t len) {
     pthread_mutex_unlock(&p->lock);
     wake(p);
 }
-// Takes the picture of a window, RGBA. Only what differs from the last one goes to the screen.
-void fww_picture(uint64_t h, uint32_t id, uint32_t w, uint32_t height, const uint8_t *rgba, size_t len) {
+// Shows `rgba` in a part of a window's picture, or without it moves there what was dx, dy before. Only what differs goes to the screen.
+void fww_picture(uint64_t h, uint32_t id, uint32_t all_w, uint32_t all_h, int32_t x, int32_t y, int32_t w, int32_t height, int32_t dx, int32_t dy, int32_t more, const uint8_t *rgba, size_t len) {
     Port *p = (Port *)(uintptr_t)h;
-    if (!w || !height || w > 16384 || height > 16384 || len < (size_t)w * height * 4) return;
+    if (!all_w || !all_h || all_w > 16384 || all_h > 16384 || x < 0 || y < 0 || w <= 0 || height <= 0 || w > (int)all_w - x || height > (int)all_h - y) return;
+    bool moves = !len;
+    if (moves ? x - dx < 0 || y - dy < 0 || x - dx + w > (int)all_w || y - dy + height > (int)all_h : len < (size_t)w * height * 4) return;
     uint32_t *line = need(malloc((size_t)w * 4));
     pthread_mutex_lock(&p->lock);
     Win *win = win_by(p, id);
     if (win) {
-        bool whole = !win->px || win->pw != (int)w || win->ph != (int)height;
-        if (whole) { free(win->px); win->px = need(malloc((size_t)w * height * 4)); win->pw = w; win->ph = height; win->x0 = win->y0 = 1 << 30; win->x1 = win->y1 = 0; grow(win, 0, 0, w, height); }
-        for (uint32_t y = 0; y < height; y++) {
-            const uint8_t *from = rgba + (size_t)y * w * 4;
-            uint32_t *to = win->px + (size_t)y * w;
-            for (uint32_t x = 0; x < w; x++) line[x] = 0xff000000u | (uint32_t)from[x * 4] << 16 | (uint32_t)from[x * 4 + 1] << 8 | from[x * 4 + 2];
-            if (!whole) {
-                if (!memcmp(line, to, (size_t)w * 4)) continue;
-                uint32_t a = 0, b = w;
-                while (line[a] == to[a]) a++;
-                while (line[b - 1] == to[b - 1]) b--;
-                grow(win, a, y, b, y + 1);
+        bool whole = !win->px || win->pw != (int)all_w || win->ph != (int)all_h;
+        if (whole) { free(win->px); win->px = need(calloc((size_t)all_w * all_h, 4)); win->pw = all_w; win->ph = all_h; win->x0 = win->y0 = 1 << 30; win->x1 = win->y1 = 0; grow(win, 0, 0, all_w, all_h); }
+        for (int k = 0; k < height; k++) {
+            int row = y + (moves && dy > 0 ? height - 1 - k : k);
+            uint32_t *to = win->px + (size_t)row * all_w + x;
+            if (moves) memcpy(line, win->px + (size_t)(row - dy) * all_w + (x - dx), (size_t)w * 4);
+            else {
+                const uint8_t *from = rgba + (size_t)k * w * 4;
+                for (int i = 0; i < w; i++) line[i] = 0xff000000u | (uint32_t)from[i * 4] << 16 | (uint32_t)from[i * 4 + 1] << 8 | from[i * 4 + 2];
             }
+            if (!memcmp(line, to, (size_t)w * 4)) continue;
+            int a = 0, b = w;
+            while (line[a] == to[a]) a++;
+            while (line[b - 1] == to[b - 1]) b--;
+            grow(win, x + a, row, x + b, row + 1);
             memcpy(to, line, (size_t)w * 4);
         }
+        win->unfinished = more;
     }
     pthread_mutex_unlock(&p->lock);
     free(line);
-    wake(p);
+    if (!more) wake(p);
 }
 int64_t fww_next(uint64_t h) {
     Port *p = (Port *)(uintptr_t)h;

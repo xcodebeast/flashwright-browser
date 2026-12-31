@@ -1,0 +1,249 @@
+/// Flashwright: what differs between two pictures, from their notes.
+namespace raster
+
+/// How to turn the last picture into the next.
+pub struct Changes {
+    /// First, what the last picture shows moves by `dx`, `dy` to fill this part.
+    pub moved: Area = Area {}
+    pub dx: i32 = 0
+    pub dy: i32 = 0
+    /// Then these are painted.
+    pub parts: Vec<Area> = []
+}
+
+pub fn Changes.is_empty(c: Changes) -> bool { c.moved.is_empty() && c.parts.is_empty() }
+
+/// Painting has a cost for each part, whatever its size: about that of these many pixels.
+priv const PART_COST: i64 = 40_000
+/// Changes smaller than this are painted without a look for something that moved.
+priv const WORTH_MOVING: i64 = 60_000
+/// So many steps in a row show that something is the same elsewhere.
+priv const STRETCH: u64 = 6
+
+/// `w`, `h`: the size of both pictures.
+pub fn changes(old: Notes, new: Notes, w: u32, h: u32) -> Changes {
+    let all = Area { x0: 0, y0: 0, x1: w.to_i32(), y1: h.to_i32() }
+    if old.lost || new.lost { return Changes { parts: [all] } }
+    let still = compare(old, new, 0, 0, all)
+    let boxes = still.boxes(old, new, 0, 0, all)
+    for a in new.fresh { boxes.push(a) }
+    let parts = gather(boxes, new.whole, all)
+    let cost = cost_of(parts)
+    if cost < WORTH_MOVING { return Changes { parts } }
+    let .Some(m) = find_move(old, new, still) else { return Changes { parts } }
+    let (dx, dy, within) = m
+    let to = within.meet(within.moved(dx, dy)).meet(all)
+    if to.is_empty() || new.whole.any({ a => !a.meet(to).is_empty() }) || old.whole.any({ a => !a.moved(dx, dy).meet(to).is_empty() }) { return Changes { parts } }
+    let rest = compare(old, new, dx, dy, to).boxes(old, new, dx, dy, to)
+    let around = [
+        Area { y1: to.y0, ..all }, Area { y0: to.y1, ..all }, Area { x0: 0, y0: to.y0, x1: to.x0, y1: to.y1 }
+        Area { x0: to.x1, y0: to.y0, x1: all.x1, y1: to.y1 }
+    ]
+    for a in around {
+        if a.is_empty() { continue }
+        for b in compare(old, new, 0, 0, a).boxes(old, new, 0, 0, a) { rest.push(b) }
+    }
+    for a in new.fresh { rest.push(a) }
+    let fewer = gather(rest, new.whole, all)
+    if cost_of(fewer) * 3 > cost * 2 { return Changes { parts } }
+    Changes { moved: to, dx, dy, parts: fewer }
+}
+
+priv fn cost_of(parts: Vec<Area>) -> i64 {
+    let sum: i64 = 0
+    for a in parts { sum += a.pixels() + PART_COST }
+    sum
+}
+
+/// Whether each step of both lists has its like in the other, in the same order.
+priv struct Pairing { old: Vec<bool>, new: Vec<bool> }
+
+/// Compares what happens to the pixels of `area`, the old steps moved by `dx`, `dy`.
+priv fn compare(old: Notes, new: Notes, dx: i32, dy: i32, area: Area) -> Pairing {
+    let a: Vec<u64> = Vec.with_capacity(old.steps.len())
+    for s in old.steps { a.push(s.print(old.clips, dx, dy, area)) }
+    let b: Vec<u64> = Vec.with_capacity(new.steps.len())
+    for s in new.steps { b.push(s.print(new.clips, 0, 0, area)) }
+    let out = Pairing { old: Vec.filled(a.len(), false), new: Vec.filled(b.len(), false) }
+    let most = std.num.min(a.len(), b.len())
+    let front: u64 = 0
+    while front < most && a[front] == b[front] { out.old[front] = true; out.new[front] = true; front += 1 }
+    let back: u64 = 0
+    while back < most - front && a[a.len() - 1 - back] == b[b.len() - 1 - back] {
+        out.old[a.len() - 1 - back] = true
+        out.new[b.len() - 1 - back] = true
+        back += 1
+    }
+    // Between them each step gets the next old one that is alike, by a chain of those for each print.
+    let none = 0xffff_ffffu32
+    let end = a.len() - back
+    let first: Map<u64, u32> = Map.new()
+    let next: Vec<u32> = Vec.filled(end - front, none)
+    for k in 0..end - front {
+        let i = end - 1 - k
+        if a[i] == 0 { out.old[i] = true; continue }
+        next[i - front] = first.lookup(a[i]) ?? none
+        first.insert(a[i], i.to_u32())
+    }
+    let pairs: Vec<(u32, u32)> = []
+    for j in front..b.len() - back {
+        if b[j] == 0 { out.new[j] = true; continue }
+        let i = first.lookup(b[j]) ?? none
+        if i == none { continue }
+        pairs.push((i, j.to_u32()))
+        first.insert(b[j], next[i.to_u64() - front])
+    }
+    // The longest series of them that is in order on both sides.
+    let tails: Vec<u32> = []
+    let before: Vec<u32> = Vec.with_capacity(pairs.len())
+    for k in 0..pairs.len() {
+        let (lo, hi) = (0u64, tails.len())
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if pairs[tails[mid]].0 < pairs[k].0 { lo = mid + 1 } else { hi = mid }
+        }
+        before.push(if lo == 0 { none } else { tails[lo - 1] })
+        if lo == tails.len() { tails.push(k.to_u32()) } else { tails[lo] = k.to_u32() }
+    }
+    let at = if tails.is_empty() { none } else { tails[tails.len() - 1] }
+    while at != none {
+        out.old[pairs[at].0] = true
+        out.new[pairs[at].1] = true
+        at = before[at]
+    }
+    out
+}
+
+/// The pixels of `area` that the steps without a like touch.
+priv fn Pairing.boxes(p: Pairing, old: Notes, new: Notes, dx: i32, dy: i32, area: Area) -> Vec<Area> {
+    let out: Vec<Area> = []
+    for i in 0..p.old.len() { if !p.old[i] { out.push(old.steps[i].box.moved(dx, dy).meet(area)) } }
+    for i in 0..p.new.len() { if !p.new[i] { out.push(new.steps[i].box.meet(area)) } }
+    out
+}
+
+/// By how much most of what changed has moved, and the clip that it moved in.
+priv fn find_move(old: Notes, new: Notes, p: Pairing) -> Option<(i32, i32, Area)> {
+    // Letters repeat, so a step counts with those that follow it. Those that aren't alone don't tell where they went.
+    let places: Map<u64, u32> = Map.new()
+    let twice = 0xffff_ffffu32
+    for i in 0..old.steps.len() {
+        if old.steps[i].group { continue }
+        let h = old.stretch_from(i)
+        places.insert(h, if places.contains(h) { twice } else { i.to_u32() })
+    }
+    let seen: Map<u64, u32> = Map.new()
+    let votes: Map<u64, (u32, i32, i32)> = Map.new()
+    let moves: Vec<(u32, u32)> = []
+    for j in 0..new.steps.len() {
+        if p.new[j] || new.steps[j].group { continue }
+        let h = new.stretch_from(j)
+        let i = places.lookup(h) ?? twice
+        if i == twice || seen.contains(h) { continue }
+        seen.insert(h, 1)
+        let (dx, dy) = (new.steps[j].x - old.steps[i].x, new.steps[j].y - old.steps[i].y)
+        if dx == 0 && dy == 0 { continue }
+        let key = whole_pair(dx, dy)
+        let had = votes.lookup(key) ?? (0, dx, dy)
+        votes.insert(key, (had.0 + 1, dx, dy))
+        moves.push((i, j.to_u32()))
+    }
+    let best = (0u32, 0i32, 0i32)
+    votes.for_each { _, v => if v.0 > best.0 { best = v } }
+    if best.0 == 0 { return .None }
+    // The clip that stayed while they moved. Without one, wherever they were or are.
+    let clips: Map<u64, (u32, Area)> = Map.new()
+    let around = Area {}
+    let within = (0u32, Area {})
+    for m in moves {
+        let (s, t) = (old.steps[m.0], new.steps[m.1])
+        if t.x - s.x != best.1 || t.y - s.y != best.2 { continue }
+        around = around.join(s.box).join(t.box)
+        let k = new.clips[t.clip]
+        if old.clips[s.clip].area != k.area { continue }
+        let key = fold(whole_pair(k.area.x0, k.area.y0), whole_pair(k.area.x1, k.area.y1))
+        let n = (clips.lookup(key) ?? (0, Area {})).0 + 1
+        let area = if k.core.is_empty() { k.area } else { k.core }
+        clips.insert(key, (n, area))
+        if n > within.0 { within = (n, area) }
+    }
+    .Some((best.1, best.2, if within.0 == 0 { around } else { within.1 }))
+}
+
+/// A step and those after it: what they draw, and where, seen from the first.
+priv fn Notes.stretch_from(n: Notes, i: u64) -> u64 {
+    let first = n.steps[i]
+    let h = first.what
+    for k in i + 1..std.num.min(i + STRETCH, n.steps.len()) {
+        let s = n.steps[k]
+        h = fold(fold(h, s.what), if s.group { 0 } else { whole_pair(s.x - first.x, s.y - first.y) })
+    }
+    h
+}
+
+/// Few rectangles over all of `boxes`. None cuts through one of `whole`.
+priv fn gather(boxes: Vec<Area>, whole: Vec<Area>, all: Area) -> Vec<Area> {
+    let out: Vec<Area> = []
+    for b in boxes {
+        let a = b.meet(all)
+        if a.is_empty() { continue }
+        let best = (std.i64.MAX, 0u64)
+        for i in 0..out.len() {
+            let more = out[i].join(a).pixels() - out[i].pixels()
+            if more < best.0 { best = (more, i) }
+        }
+        if best.0 <= PART_COST / 4 || out.len() >= 8 { out[best.1] = out[best.1].join(a) } else { out.push(a) }
+    }
+    let again = true
+    while again {
+        again = false
+        for w in whole {
+            let a = w.meet(all)
+            for i in 0..out.len() {
+                if !out[i].meet(a).is_empty() && !out[i].holds(a) { out[i] = out[i].join(a); again = true }
+            }
+        }
+        let i: u64 = 0
+        while i < out.len() {
+            let k = i + 1
+            while k < out.len() {
+                let one = out[i].join(out[k])
+                if one.pixels() <= out[i].pixels() + out[k].pixels() + PART_COST {
+                    out[i] = one
+                    out[k] = out[out.len() - 1]
+                    out.truncate(out.len() - 1)
+                    again = true
+                    k = i + 1
+                } else { k += 1 }
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+/// Moves pixels inside a bitmap so that `to` shows what was `dx`, `dy` before it.
+pub fn Bitmap.shift(mut b: Bitmap, to: Area, dx: i32, dy: i32) {
+    let whole = Area { x0: 0, y0: 0, x1: b.w.to_i32(), y1: b.h.to_i32() }
+    let a = to.meet(whole).meet(whole.moved(dx, dy))
+    if a.is_empty() { return }
+    let n = (a.x1 - a.x0).to_u64() * 4
+    let row = Vec.filled<u8>(n, 0)
+    for k in 0..a.y1 - a.y0 {
+        let y = if dy > 0 { a.y1 - 1 - k } else { a.y0 + k }
+        let from = ((y - dy).to_u64() * b.w.to_u64() + (a.x0 - dx).to_u64()) * 4
+        let at = (y.to_u64() * b.w.to_u64() + a.x0.to_u64()) * 4
+        let _ = std.slice.copy_from(mut row[0..n], b.px[from..from + n])
+        let _ = std.slice.copy_from(mut b.px[at..at + n], row[0..n])
+    }
+}
+
+/// Puts a picture into this one, its corner at `x`, `y`.
+pub fn Bitmap.put(mut b: Bitmap, part: Bitmap, x: i32, y: i32) {
+    if x < 0 || y < 0 || x.to_u32() + part.w > b.w || y.to_u32() + part.h > b.h { return }
+    let n = part.w.to_u64() * 4
+    for k in 0..part.h.to_u64() {
+        let at = ((y.to_u64() + k) * b.w.to_u64() + x.to_u64()) * 4
+        let _ = std.slice.copy_from(mut b.px[at..at + n], part.px[k * n..k * n + n])
+    }
+}

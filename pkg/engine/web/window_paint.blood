@@ -1,0 +1,73 @@
+/// Flashwright: paints what has changed since the last picture, for windows. A page is first gone through without painting.
+namespace web
+
+/// What a picture was painted from, and its size in pixels.
+pub struct Look { pub notes: raster.Notes, pub scale: f32, pub w: u32, pub h: u32 }
+
+/// Goes through what `clip` shows and leaves its pictures ready for `paint_part`. Needs a fresh layout.
+pub fn look_at(mut h: Host, clip: base.Rect, backdrop: base.Color) -> Look {
+    let scale = h.o.scale
+    let (w, height) = (pixels_of(clip.w, scale), pixels_of(clip.h, scale))
+    for round in 0..3 {
+        h.prepare_pictures(clip)
+        paint_selection(mut h)
+        let o = h.paint_options(clip, scale, backdrop)
+        o.notes = true
+        let _ = paint.render_with(mut h.paint_cache, h.view.tree, h.doc, h.view.styles, mut h.db, h.pictures, o)
+        if round > 0 { h.paint_cache.notes.lose() }
+        // A font that was missing changes what is noted. The frames have already told what is new in them.
+        if !h.repaint_for_fonts() { break }
+    }
+    Look { notes: std.mem.replace(mut h.paint_cache.notes, raster.Notes {}), scale, w, h: height }
+}
+
+priv fn pixels_of(length: f32, scale: f32) -> u32 { std.num.max(std.f32.ceil(length * scale - 0.01).to_u32(), 1) }
+
+/// The part of a page that these pixels of a picture of `clip` show.
+pub fn part_of(clip: base.Rect, scale: f32, a: raster.Area) -> base.Rect {
+    let (x, y) = (fonts.whole(clip.x * scale), fonts.whole(clip.y * scale))
+    base.Rect { x: (x + a.x0.to_f32()) / scale, y: (y + a.y0.to_f32()) / scale, w: (a.x1 - a.x0).to_f32() / scale, h: (a.y1 - a.y0).to_f32() / scale }
+}
+
+pub fn what_changed(old: Option<Look>, new: Look) -> raster.Changes {
+    if old is .Some(o) && o.scale == new.scale && o.w == new.w && o.h == new.h { return raster.changes(o.notes, new.notes, new.w, new.h) }
+    raster.Changes { parts: [raster.Area { x1: new.w.to_i32(), y1: new.h.to_i32() }] }
+}
+
+/// Brings the picture of the frame at `node` of document `parent` up to date, whose document is entered. False when that has to be
+/// painted in another way.
+priv fn refresh_frame(mut h: Host, parent: u32, node: u32, area: base.Rect) -> bool {
+    if h.view.styles.pool.is_empty() || pixels_of(area.w, h.o.scale).to_u64() * pixels_of(area.h, h.o.scale).to_u64() > 67108864 { return false }
+    let me = h.at
+    let look = look_at(mut h, area, base.TRANSPARENT)
+    let old = std.mem.replace(mut h.view.look, .None)
+    h.enter(parent)
+    let known = h.view.frame_pictures.lookup(node)
+    h.enter(me)
+    let (w, height) = (look.w, look.h)
+    let map = raster.Bitmap { w: 0, h: 0, px: [] }
+    if known is .Some(at) {
+        match move std.mem.replace(mut h.pictures.items[at], .Broken) {
+            .Pixels(had) => map = move had
+            _ => {}
+        }
+    }
+    if map.w != w || map.h != height { old = .None; map = raster.Bitmap.new(w, height) }
+    let c = what_changed(old, look)
+    if !c.moved.is_empty() { map.shift(c.moved, c.dx, c.dy) }
+    for a in c.parts {
+        let o = h.paint_options(part_of(area, h.o.scale, a), h.o.scale, base.TRANSPARENT)
+        map.put(paint.render_with(mut h.paint_cache, h.view.tree, h.doc, h.view.styles, mut h.db, h.pictures, o), a.x0, a.y0)
+    }
+    h.view.look = .Some(move look)
+    let parts = c.parts.clone()
+    if !c.moved.is_empty() { parts.push(c.moved) }
+    let at = known ?? h.pictures.items.len().to_u32()
+    if known.is_none() {
+        h.pictures.items.push(.Pixels(move map))
+        h.enter(parent)
+        h.view.frame_pictures.insert(node, at)
+    } else { h.pictures.items[at] = .Pixels(move map) }
+    h.pictures.parts.insert(at, move parts)
+    true
+}
