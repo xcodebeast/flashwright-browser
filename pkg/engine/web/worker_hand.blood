@@ -32,14 +32,14 @@ priv linear struct Hand {
     doc: u32
     tasks: std.sync.Sink<Errand>
     back: std.sync.Channel<Errand>
-    loans: std.sync.Sink<Vec<Host>>
+    loans: std.sync.Sink<Vec<std.Kept<Host>>>
     wants: std.sync.Shared<std.sync.Atomic<u32>>
     stop: std.sync.Shared<std.sync.Atomic<u32>>
     /// An empty heap, for `Page.runtimes` while the thread has the real one.
     spare: Vec<std.Kept<js.Runtime>>
     /// The thread runs a script and the page goes on without it. This is what its state goes there in.
     away: bool = false
-    carrier: Vec<Host> = Vec.new_linear<Host>()
+    carrier: Vec<std.Kept<Host>> = Vec.new_linear<std.Kept<Host>>()
     /// The request that the script waits for, if it does, and how long.
     wait: u64 = 0
     until: u64 = 0
@@ -55,7 +55,7 @@ priv fn close_hand(move x: Hand) {
     wants.release_atomic()
     stop.release_atomic()
     spare.drain_with { move rt => std.Kept.open(move rt).close() }
-    carrier.drain_with { move h => h.close() }
+    carrier.drain_with { move h => std.Kept.open(move h).close() }
 }
 
 priv fn hand_at(p: Page, heap: u32) -> u32 {
@@ -92,18 +92,18 @@ priv fn hand_for(mut p: Page, ix: u32) -> u32 {
         .Ok(rt) => spare.push_linear(std.Kept.new(move rt))
         .Err(_) => { spare.drain_with { move rt => std.Kept.open(move rt).close() }; return NO_SLOT }
     }
-    let carrier = Vec.new_linear<Host>()
+    let carrier = Vec.new_linear<std.Kept<Host>>()
     match move (try Host.offline()) {
-        .Ok(h) => carrier.push_linear(move h)
+        .Ok(h) => carrier.push_linear(std.Kept.new(move h))
         .Err(_) => {
             spare.drain_with { move rt => std.Kept.open(move rt).close() }
-            carrier.drain_with { move h => h.close() }
+            carrier.drain_with { move h => std.Kept.open(move h).close() }
             return NO_SLOT
         }
     }
     let tasks: std.sync.Channel<Errand> = std.sync.Channel.new(1)
     let back: std.sync.Channel<Errand> = std.sync.Channel.new(1)
-    let loans: std.sync.Channel<Vec<Host>> = std.sync.Channel.new(1)
+    let loans: std.sync.Channel<Vec<std.Kept<Host>>> = std.sync.Channel.new(1)
     let wants = std.sync.Shared.new_atomic(0u32)
     let stop = std.sync.Shared.new_atomic(0u32)
     p.hands.push_linear(Hand { heap: ix, doc: p.host.at, tasks: tasks.sink(), back: move back, loans: loans.sink(), wants: wants.share(), stop: stop.share(), spare: move spare })
@@ -165,7 +165,7 @@ priv fn await_hand(mut p: Page, hand: u32, frame: bool) -> bool {
         release_held(mut p.host, p.hands[hand].doc)
     }
     heap.drain_with { move rt => std.Kept.open(move rt).close() }
-    state.drain_with { move h => h.close() }
+    state.drain_with { move h => std.Kept.open(move h).close() }
     ok
 }
 
@@ -180,14 +180,14 @@ priv fn lend_now(mut p: Page, hand: u32) {
     let back = p.host.at
     p.host.enter(p.hands[hand].doc)
     p.hands[hand].wants.with { a => a.store(0, .SeqCst) }
-    let state = Vec.new_linear<Host>()
+    let state = Vec.new_linear<std.Kept<Host>>()
     frame_exchange(mut state, mut p.hands[hand].carrier)
     lend_host(mut state[0], mut p.host)
     match move p.hands[hand].loans.send(move state) {
         .Ok(_) => {}
         .Err(e) => match move e {
-            .Full { item } => item.drain_with { move h => h.close() }
-            .Closed { item } => item.drain_with { move h => h.close() }
+            .Full { item } => item.drain_with { move h => std.Kept.open(move h).close() }
+            .Closed { item } => item.drain_with { move h => std.Kept.open(move h).close() }
         }
     }
     let _ = await_hand(mut p, hand, true)

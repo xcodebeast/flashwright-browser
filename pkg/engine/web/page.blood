@@ -2,7 +2,7 @@
 namespace web
 
 /// `top` is the document of the window a client acts on: 0 but for popups in this process.
-pub linear struct Page { pub offices: Vec<ThreadOffice> = Vec.new_linear<ThreadOffice>(), priv hands: Vec<Hand> = Vec.new_linear<Hand>(), priv serving: bool = false, priv served: bool = false, priv saved: Vec<Frozen> = Vec.new_linear<Frozen>(), priv frozen: Vec<Frozen> = Vec.new_linear<Frozen>(), pub sync_hook: Option<SyncHook> = .None, pub top: u32 = 0, pub host: Host, pub runtimes: Vec<std.Kept<js.Runtime>>, priv seed: WindowSeed = WindowSeed.empty(), priv active: Vec<std.Kept<js.Runtime>> = Vec.new_linear<std.Kept<js.Runtime>>(), priv hops: u32 = 0, pub action_deadline: u64 = std.u64.MAX }
+pub linear struct Page { pub offices: Vec<ThreadOffice> = Vec.new_linear<ThreadOffice>(), priv hands: Vec<Hand> = Vec.new_linear<Hand>(), priv serving: bool = false, priv served: bool = false, priv saved: Vec<Frozen> = Vec.new_linear<Frozen>(), priv frozen: Vec<Frozen> = Vec.new_linear<Frozen>(), pub sync_hook: Option<SyncHook> = .None, pub top: u32 = 0, pub host: std.Kept<Host>, pub runtimes: Vec<std.Kept<js.Runtime>>, priv seed: WindowSeed = WindowSeed.empty(), priv active: Vec<std.Kept<js.Runtime>> = Vec.new_linear<std.Kept<js.Runtime>>(), priv hops: u32 = 0, pub action_deadline: u64 = std.u64.MAX }
 
 /// What to wait for after `goto`.
 pub enum Wait {
@@ -50,7 +50,7 @@ pub fn Page.open(move io: net.Handle, move o: PageOptions) -> Page {
     // Give navigation priority over the synchronous directory walk on
     // the same I/O thread. A failed navigation needs no system fonts.
     h.font.enabled = h.o.visuals
-    Page { host: move h, runtimes: Vec.new_linear<std.Kept<js.Runtime>>() }
+    Page { host: std.Kept.new(move h), runtimes: Vec.new_linear<std.Kept<js.Runtime>>() }
 }
 
 /// Return the borrowed script trees and successful new parses. No script
@@ -80,11 +80,11 @@ pub fn Page.release_io(move p: Page) -> net.Handle {
     runtimes.drain_with { move rt => std.Kept.open(move rt).close() }
     active.drain_with { move rt => std.Kept.open(move rt).close() }
     storage_flush(host)
-    let Host { io, tools, gl_pool, desk, .. } = move host
+    let Host { io, tools, gl_pool, desk, .. } = std.Kept.open(move host)
     close_desk(move desk)
     if move gl_pool is .Some(pool) { pool.close() }
     Tools.close(move tools)
-    std.Kept.open(move io)
+    move io
 }
 
 fn now() -> u64 { std.perf.now_ns() }
@@ -112,6 +112,20 @@ pub fn Page.pump_ready(mut p: Page, until: u64) -> u64 {
     let _ = p.pump(until)
     p.host.tools.outside = false
     p.host.tools.wake
+}
+
+/// Flashwright: another number whenever a document came, went, or moved in its history. 0 while one of them loads or somebody has other
+/// windows: whoever follows the page then has to look after every task.
+pub fn Page.history_mark(p: Page) -> u64 {
+    if p.host.at != p.top || p.host.unsettled || !p.host.tops.is_empty() || p.host.documents() > 16 { return 0 }
+    let n = p.host.documents().to_u64() << 40
+    for d in 0u32..p.host.documents() {
+        let v: view View = frame_view(p.host, d)
+        if v.gone || v.retired { continue }
+        if v.phase is .Requested | .Loading | .Interactive { return 0 }
+        n += v.scripts.moves.to_u64() + v.scripts.opens.to_u64()
+    }
+    n
 }
 
 priv fn pump_one(mut p: Page, until: u64) -> bool {
