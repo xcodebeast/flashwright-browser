@@ -31,8 +31,7 @@ if ! test -x "$name/blood"; then
     git -C "$work/src" apply "$root"/packaging/flashwright/compiler*.patch
     cp -R "$root"/packaging/flashwright/std/. "$work/src/std/"
     (cd "$work/src" && sh tools/stage-bootstrap-ws.sh "$work/ws")
-    (cd "$work/ws" && "$installed/blood" build blood.drive.main -o "$work/blood")
-    strip "$work/blood" 2>/dev/null || true
+    (cd "$work/ws" && BLOOD_KEEP_SYMS=1 "$installed/blood" build blood.drive.main -o "$work/blood")
     test "$(uname -s)" != Darwin || codesign --force --sign - --timestamp=none "$work/blood"
     (cd "$work/ws" && BLOOD_STD_STORE=0 "$work/blood" test std/mem/kept_tests.blood std/sync/shared_block_tests.blood)
     # The library that comes with the release can only be read by the release's own compiler.
