@@ -1,8 +1,8 @@
 diff --git a/compiler/query/close.blood b/compiler/query/close.blood
-index 187a0d6..fb0e5df 100644
+index 187a0d6..c3f69f4 100644
 --- a/compiler/query/close.blood
 +++ b/compiler/query/close.blood
-@@ -93,6 +93,34 @@ struct CloseCone {
+@@ -93,6 +93,42 @@ struct CloseCone {
  pub struct PredecodedUnit {
      body: InstanceBody
      calls: Vec<UnitCall>
@@ -15,7 +15,13 @@ index 187a0d6..fb0e5df 100644
 +/// A unit lists every type its own types reach. In a program whose functions share one large state that is thousands of
 +/// keys, the same ones in each of its units. A close reads them as one set: the first unit, in the order of the finish
 +/// (`hash_before`), decides a key's place. So a unit after it can go without.
-+struct ClosedNominals { first: Map<blood.Hash, blood.Hash> = Map.new() }
++///
++/// The first `whole` keys all stay. That is what a program of ordinary size has: its lists are saved whole, and a close
++/// after an edit finds the changed unit's list in them. One with shortened lists closes all of its units again.
++struct ClosedNominals { first: Map<blood.Hash, blood.Hash> = Map.new(), listed: u64 = 0, whole: u64 = CLOSE_WHOLE_NOMINALS }
++
++/// About 100 MB of keys.
++const CLOSE_WHOLE_NOMINALS: u64 = 500_000
 +
 +fn ClosedNominals.keep_first(mut seen: ClosedNominals, mut unit: PredecodedUnit) {
 +    let ids = move unit.nominal_ids
@@ -27,9 +33,11 @@ index 187a0d6..fb0e5df 100644
 +    for key in move keys {
 +        let id = ids[at]
 +        at += 1
++        seen.listed += 1
 +        if id is .Some(h) {
-+            if seen.first.get_cloned(h) is .Some(owner) && !blood.hash_before(unit.body.id, owner) { continue }
-+            seen.first.insert(h, unit.body.id)
++            let owner = seen.first.get_cloned(h)
++            if owner is .None || blood.hash_before(unit.body.id, owner ?? unit.body.id) { seen.first.insert(h, unit.body.id) }
++            else if seen.listed > seen.whole { continue }
 +        }
 +        kept.push(move key)
 +    }
@@ -189,7 +197,7 @@ index 2f2d268..6de262b 100644
  }
  
 diff --git a/compiler/query/session/release_tests.blood b/compiler/query/session/release_tests.blood
-index bcf2324..21aa1df 100644
+index bcf2324..458d741 100644
 --- a/compiler/query/session/release_tests.blood
 +++ b/compiler/query/session/release_tests.blood
 @@ -238,7 +238,8 @@ priv fn wave_close(mut cs: QuerySession, link: blood_core.Product, inputs: LinkI
@@ -197,22 +205,20 @@ index bcf2324..21aa1df 100644
      let skipped: u64 = 0
      for _ in 0..8 {
 -        let pre = if predecode { predecode_close_units(mut cs.reader.wave, keys.view_of())? } else { ClosePredecoded {} }
-+        let nominals = ClosedNominals {}
++        let nominals = ClosedNominals { whole: 0 }
 +        let pre = if predecode { predecode_close_units(mut cs.reader.wave, keys.view_of(), mut nominals)? } else { ClosePredecoded {} }
          recorder.settled = move cs.reader.wave.computed
          recorder.pinned = move cs.reader.wave.parameters
          recorder.memo = move cs.reader.wave.memo
-@@ -295,10 +296,10 @@ test "a close from pool-decoded bodies matches the serial close, and an undecoda
-             let sum = "0"
+@@ -296,9 +297,9 @@ test "a close from pool-decoded bodies matches the serial close, and an undecoda
              let helpers = ""
              for i in 0..CLOSE_PREDECODE_PAR_MIN + 6 {
--                sum = "$sum + z$i()"
+                 sum = "$sum + z$i()"
 -                helpers = "${helpers}fn z$i() -> u64 { $i }\n"
-+                sum = "$sum + z$i(s)"
-+                helpers = "${helpers}fn z$i(s: Shared) -> u64 { s.part.n + $i }\n"
++                helpers = "${helpers}fn z$i() -> u64 { let p = Pair { a: $i, b: 1 }; p.a + p.b }\n"
              }
 -            let src = "pub fn main() -> u64 { $sum }\n$helpers"
-+            let src = "pub fn main() -> u64 { let s = Shared { part: Part { n: 1 } }; $sum }\nstruct Shared { part: Part }\nstruct Part { n: u64 }\n$helpers"
++            let src = "pub fn main() -> u64 { $sum }\nstruct Pair { a: u64, b: u64 }\n$helpers"
  
              let cs = real_check(src, request.clone())?
              defer cs.close()
@@ -221,14 +227,14 @@ index bcf2324..21aa1df 100644
              let closed = cs.closed(root)?
              let keys: Vec<DevKey> = [row.key for row in link.units]
 -            let pre = predecode_close_units(mut cs.reader.wave, keys.view_of())?
-+            let pre_nominals = ClosedNominals {}
++            let pre_nominals = ClosedNominals { whole: 0 }
 +            let pre = predecode_close_units(mut cs.reader.wave, keys.view_of(), mut pre_nominals)?
              for key in keys { assert pre.index.contains(key) }
              assert pre.slots.len() == keys.len()
              // A body leaves its slot once: a second visit, like an unindexed key, reads as before.
              let probe = ClosePredecoded {}
 -            let taken = predecode_close_units(mut cs.reader.wave, keys.view_of())?
-+            let taken_nominals = ClosedNominals {}
++            let taken_nominals = ClosedNominals { whole: 0 }
 +            let taken = predecode_close_units(mut cs.reader.wave, keys.view_of(), mut taken_nominals)?
              assert taken.take(keys[0]) is .Some(_)
              assert taken.take(keys[0]) is .None && taken.index.contains(keys[0])
@@ -237,12 +243,12 @@ index bcf2324..21aa1df 100644
              assert [u.id for u in fast.units] == [u.id for u in serial.units]
              assert [u.content_digest for u in fast.units] == [u.content_digest for u in serial.units]
              assert [u.content_digest for u in closed.units] == [u.content_digest for u in serial.units]
-+            // Every helper lists both structs. Pool-decoded bodies keep a key only until an earlier unit has it.
++            // Every helper lists the struct. Pool-decoded bodies keep a key only until an earlier unit has it.
 +            let listed = 0u64
 +            for u in serial.units { listed += u.unit.nominals.len() }
 +            let kept = 0u64
 +            for u in fast.units { kept += u.unit.nominals.len() }
-+            assert kept >= 2 && kept < listed / 2
++            assert kept >= 1 && kept < listed / 2
              assert fast.nominal_order == serial.nominal_order && fast.consts.len() == serial.consts.len()
              assert fast.def_rows.len() == serial.def_rows.len() && fast.rt_by_name.len() == serial.rt_by_name.len()
              assert [n.node for n in fast.graph_nodes] == [n.node for n in serial.graph_nodes]
@@ -251,7 +257,7 @@ index bcf2324..21aa1df 100644
              }
              cs.reader.wave.computed.insert(inst, garbled)
 -            let pre_bad = predecode_close_units(mut cs.reader.wave, keys.view_of())?
-+            let pre_bad_nominals = ClosedNominals {}
++            let pre_bad_nominals = ClosedNominals { whole: 0 }
 +            let pre_bad = predecode_close_units(mut cs.reader.wave, keys.view_of(), mut pre_bad_nominals)?
              assert !pre_bad.index.contains(first) && pre_bad.index.len() == keys.len() - 1
              assert fails_inconsistent(try wave_close(mut cs, root, link, false))
@@ -261,7 +267,7 @@ index bcf2324..21aa1df 100644
              }
              cs.reader.wave.computed.insert(inst, refused_rows)
 -            let pre_refused = predecode_close_units(mut cs.reader.wave, keys.view_of())?
-+            let pre_refused_nominals = ClosedNominals {}
++            let pre_refused_nominals = ClosedNominals { whole: 0 }
 +            let pre_refused = predecode_close_units(mut cs.reader.wave, keys.view_of(), mut pre_refused_nominals)?
              assert !pre_refused.index.contains(first)
              assert (try wave_close(mut cs, root, link, false)) is .Err(.MissingFacet)
