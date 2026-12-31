@@ -14,14 +14,30 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  linux-x64:
+  # Temporary: what takes the time and the memory.
+  measure:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: program, run: 'blood build app.main -o /tmp/program --all-errors --self-profile' }
+          - { name: program-2-workers, jobs: 2, run: 'blood build app.main -o /tmp/program --all-errors --self-profile' }
+          - { name: program-1-worker, jobs: 1, run: 'blood build app.main -o /tmp/program --all-errors --self-profile' }
+          - { name: web-file, run: 'blood test pkg/engine/web/html_tests.blood --self-profile' }
+          - { name: web-file-2-workers, jobs: 2, run: 'blood test pkg/engine/web/html_tests.blood --self-profile' }
+          - { name: web-file-1-worker, jobs: 1, run: 'blood test pkg/engine/web/html_tests.blood --self-profile' }
+          - { name: app, run: 'blood test pkg/app --self-profile' }
+          - { name: js, run: 'blood test pkg/engine/js --self-profile' }
+          - { name: layout, run: 'blood test pkg/layout --self-profile' }
+          - { name: small, run: 'blood test pkg/css pkg/fonts pkg/raster pkg/paint pkg/netio pkg/html --self-profile' }
+    name: ${{ matrix.name }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 210
+    timeout-minutes: 100
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-          fetch-depth: 0
+          fetch-depth: 1
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -72,64 +88,19 @@ jobs:
             .media/prefix
             .media/stamps
           key: ${{ steps.media.outputs.cache-primary-key }}
-      # What the compiler already worked out for this branch, or for another one.
-      - uses: actions/cache/restore@v5
-        with:
-          path: .blood
-          key: store-${{ github.ref_name }}-${{ github.sha }}
-          restore-keys: |
-            store-${{ github.ref_name }}-
-            store-
-      # Without a check before it: that does most of the same work, and what changed in tests is compiled below.
-      # Two builds that started from saved work never finished, so such a one that takes too long starts over without it.
-      # Without saved work it can take an hour. A run that was stopped early has saved next to nothing.
-      - name: Compile
-        run: |
-          build() { blood build app.main -o "$RUNNER_TEMP/program" --all-errors --self-profile; }
-          export -f build
-          (sleep 25m; echo "Still compiling:"; ps aux --sort=-%cpu | head -6 | cut -c1-300; free -m) &
-          watch=$!
-          code=0
-          limit=0 size=$(du -sm .blood 2>/dev/null | cut -f1 || true)
-          echo "Saved work: ${size:-0} MB"
-          if test "${size:-0}" -gt 500; then limit=40m; else rm -rf .blood; fi
-          timeout $limit bash -c build || code=$?
-          kill $watch 2>/dev/null || true
-          if test $code = 124; then
-            while pgrep -x blood >/dev/null; do sleep 1; done
-            rm -rf .blood
-            build
-          else exit $code; fi
-      # After errors, so that the next run only compiles what changed. Otherwise the last step but one saves it: these fill the cache.
-      - uses: actions/cache/save@v5
-        if: failure()
-        with:
-          path: .blood
-          key: store-${{ github.ref_name }}-${{ github.sha }}
-      - name: Build
-        run: |
-          ./install.sh build --prefix "$RUNNER_TEMP/stage"
-          "$RUNNER_TEMP/stage/bin/blood-browser" version
-          node tests/smoke/smoke.mjs "$RUNNER_TEMP/stage/bin/blood-browser" --js
-          packaging/flashwright/package.sh "$RUNNER_TEMP/stage/bin/blood-browser" linux-x64 out
-      - uses: actions/upload-artifact@v7
-        with:
-          name: flashwright-browser-linux-x64
-          path: out/
-          retention-days: 7
-      - uses: actions/cache/save@v5
-        if: ${{ !cancelled() && hashFiles('.blood/**') != '' }}
-        with:
-          path: .blood
-          key: store-${{ github.ref_name }}-${{ github.sha }}-${{ github.run_attempt }}
-      - name: Unit tests
+      - name: Measure
+        timeout-minutes: 80
         env:
-          MESSAGE: ${{ github.event.head_commit.message }}
+          RUN: ${{ matrix.run }}
+          WORKERS: ${{ matrix.jobs }}
+          BLOOD_TEST_PROFILE: 1
         run: |
-          if [[ "$MESSAGE" == *"[all tests]"* ]]; then
-            blood test --all-reaching --slowest 30
-            exit
-          fi
-          mapfile -t files < <(git diff --name-only --diff-filter=AM origin/main...HEAD -- '*_tests.blood')
-          # This one looks at code beside it: whether every field of `Host` is lent.
-          blood test pkg/engine/web/host_lend_tests.blood pkg/engine/js/{lib_weak,perf_ic_gc,pressure,collection_pressure,checkpoint}_tests.blood "${files[@]}"
+          if test -n "$WORKERS"; then export BLOOD_JOBS=$WORKERS; fi
+          (while sleep 20; do
+            read -r free swap < <(awk '/^MemAvailable/{a=$2}/^SwapTotal/{t=$2}/^SwapFree/{f=$2}END{print int(a/1024), int((t-f)/1024)}' /proc/meminfo)
+            echo "@ $SECONDS s free=$free swap=$swap in=$(awk '/^pswpin/{print int($2/256)}' /proc/vmstat) $(ps -eo rss,pcpu,nlwp,comm --sort=-rss --no-headers | head -2 | awk '{printf "%s:%d MB %s%% %s threads  ",$4,$1/1024,$2,$3}')"
+          done) &
+          code=0
+          eval "/usr/bin/time -v $RUN" || code=$?
+          du -sm .blood; du -m -d 2 .blood | sort -rn | head -8
+          exit $code
