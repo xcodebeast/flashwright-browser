@@ -1,4 +1,4 @@
-// MediaRecorder: Opus with VP8 or H.264, in WebM, Matroska or MP4, and the two encoders calls use too.
+// MediaRecorder: Opus with VP8, VP9 or H.264, in WebM, Matroska or MP4, and the two encoders calls use too.
 #include "fwm.h"
 #include <math.h>
 #include <libavformat/avformat.h>
@@ -111,10 +111,10 @@ typedef struct Recording {
     AVFormatContext *fmt;
     AVIOContext *io;
     Voice *voice;
-    Vp8 *vp8;
+    Encoder *vpx;
     H264 *h264;
     Mp4 *mp4;
-    uint8_t file, profile; // of H.264, 0 for VP8
+    uint8_t file, profile; // of H.264; 0 for VP8 and 9 for VP9
     uint8_t *planes; // room for a picture on its way to H.264
     int w, h;
     int64_t sound_ms_x48; // samples written, at 48 kHz
@@ -149,7 +149,7 @@ static bool start(Recording *r, double ms, const uint8_t *sets, size_t sets_len)
     r->base = ms;
     if (r->file == FILE_MP4) {
         r->mp4 = mp4_new((Mp4Setup){.w = r->video ? r->w : 0, .h = r->h, .channels = r->audio ? r->channels >= 2 ? 2 : 1 : 0, .delay = r->audio ? voice_delay(r->voice) : 0,
-            .inside = r->inside, .sets = (uint8_t *)sets, .sets_len = sets_len});
+            .nine = r->profile == 9, .inside = r->inside, .sets = (uint8_t *)sets, .sets_len = sets_len});
         return r->header = true;
     }
     if (avformat_alloc_output_context2(&r->fmt, NULL, r->file == FILE_MATROSKA ? "matroska" : "webm", NULL) < 0) return false;
@@ -174,8 +174,10 @@ static bool start(Recording *r, double ms, const uint8_t *sets, size_t sets_len)
     if (r->video) {
         AVStream *s = avformat_new_stream(r->fmt, NULL);
         s->time_base = (AVRational){1, 1000};
-        s->codecpar->codec_type = AVMEDIA_TYPE_VIDEO; s->codecpar->codec_id = r->profile ? AV_CODEC_ID_H264 : AV_CODEC_ID_VP8;
+        s->codecpar->codec_type = AVMEDIA_TYPE_VIDEO; s->codecpar->codec_id = !r->profile ? AV_CODEC_ID_VP8 : r->profile == 9 ? AV_CODEC_ID_VP9 : AV_CODEC_ID_H264;
         s->codecpar->width = r->w; s->codecpar->height = r->h;
+        // H.264 says it by itself.
+        if (r->vpx) { s->codecpar->color_range = AVCOL_RANGE_JPEG; s->codecpar->color_primaries = AVCOL_PRI_BT709; s->codecpar->color_trc = AVCOL_TRC_IEC61966_2_1; s->codecpar->color_space = AVCOL_SPC_BT709; }
         if (sets_len) {
             s->codecpar->extradata = av_mallocz(sets_len + AV_INPUT_BUFFER_PADDING_SIZE);
             if (!s->codecpar->extradata) abort();
@@ -209,8 +211,9 @@ static void sound_packet(void *to, const uint8_t *data, size_t len) {
     if (r->video && !r->header) return; // sound before the first picture has no place in the file yet
     if (start(r, ms, NULL, 0)) write_packet(r, true, data, len, ms, true);
 }
-static void video_packet(void *to, const uint8_t *data, size_t len, bool key) {
+static void vpx_packet(void *to, const uint8_t *data, size_t len, bool key, int layer) {
     Recording *r = to;
+    (void)layer;
     if (start(r, r->now, NULL, 0)) write_packet(r, false, data, len, r->now, key);
 }
 static void h264_packet(void *to, const uint8_t *data, size_t len, bool key, int layer, const uint8_t *sets, size_t sets_len) {
@@ -218,7 +221,11 @@ static void h264_packet(void *to, const uint8_t *data, size_t len, bool key, int
     (void)layer;
     if (start(r, r->now, sets, sets_len)) write_packet(r, false, data, len, r->now, key);
 }
-// As Chromium sets it up: made for 60 pictures a second, whatever comes.
+// Both as Chromium sets them up: made for 60 pictures a second, whatever comes.
+static bool encode_vpx(Recording *r, const uint8_t *rgba, bool key) {
+    if (!r->vpx) r->vpx = encoder_new((EncoderSetup){.nine = r->profile == 9, .mode = ENCODER_VARIABLE, .layers = 1, .w = r->w, .h = r->h, .bits = r->bits_video, .pace = 16667});
+    return r->vpx && encoder_encode(r->vpx, &(EncoderPicture){.data = rgba, .key = key, .quantizer = 64, .at = llround(r->now * 1000), .lasts = 16667}, vpx_packet, r);
+}
 static bool encode_h264(Recording *r, const uint8_t *rgba, bool key) {
     int w = r->w, h = r->h, half = (w + 1) / 2;
     size_t luma = (size_t)w * h, chroma = (size_t)half * ((h + 1) / 2);
@@ -241,7 +248,7 @@ static void end(Recording *r) {
     if (r->fmt) { avformat_free_context(r->fmt); r->fmt = NULL; }
     r->header = false;
 }
-static void drop(Recording *r) { end(r); voice_free(r->voice); vp8_free(r->vp8); h264_free(r->h264); free(r->planes); free(r->chunk.p); free(r); }
+static void drop(Recording *r) { end(r); voice_free(r->voice); encoder_free(r->vpx); h264_free(r->h264); free(r->planes); free(r->chunk.p); free(r); }
 
 // Encoding runs on the I/O thread: a 640x480 picture takes about a millisecond.
 void recorders_message(Recorders *c, uint8_t op, uint32_t id, In in) {
@@ -270,15 +277,11 @@ void recorders_message(Recorders *c, uint8_t op, uint32_t id, In in) {
         double ms = in_f64(&in);
         int w = in_u32(&in), h = in_u32(&in);
         if (w <= 0 || h <= 0 || (size_t)(in.end - in.p) < (size_t)w * h * 4) return;
-        if (r->w != w || r->h != h) { vp8_free(r->vp8); r->vp8 = NULL; h264_free(r->h264); r->h264 = NULL; }
+        if (r->w != w || r->h != h) { encoder_free(r->vpx); r->vpx = NULL; h264_free(r->h264); r->h264 = NULL; }
         r->w = w; r->h = h; r->now = ms;
         bool key = r->pictures++ % 101 == 0; // as Chromium asks for one
         if (r->failed) return;
-        if (r->profile) r->failed = !encode_h264(r, in.p, key);
-        else {
-            if (!r->vp8) r->vp8 = vp8_new(w, h, r->bits_video / 1000);
-            if (r->vp8) vp8_encode(r->vp8, in.p, ms, key, video_packet, r); else r->failed = true;
-        }
+        r->failed = !(r->profile && r->profile != 9 ? encode_h264 : encode_vpx)(r, in.p, key);
         if (r->failed) { Out o; out_begin(&o, OUT_REC_FAILED, id); out_send(c->port, &o); }
     } else if (op == IN_REC_FLUSH) {
         uint8_t why = in_u8(&in); // 0: a slice is over, 1: the recording is, 2: the page asks
