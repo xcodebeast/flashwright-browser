@@ -576,15 +576,11 @@ priv fn paint_words(mut p:Painter,mut db:fonts.FontDb,v:View,f:u32,l:u32,block:u
     }
     let begins = near.is_empty() || near[0].0 == f
     let ends = near.is_empty() || near[near.len() - 1].0 == f
-    if ts.shadows.len() > 0 { text_shadows(mut p, mut db, v, ts, run, deco, x, y, fr) }
-    for i in 0..deco.len() {
-        if !begins { break }
-        let d = deco[deco.len() - 1 - i]
-        if (d.d.lines & 1) != 0 { underline(mut p, mut db, v, run, v.tree.text.view_of()[said.0..said.1], d, deco_x, y, deco_w, d.d.color, ts.skip_ink, near) }
-        if (d.d.lines & 2) != 0 {
-            let t = deco_thickness(v, d)
-            gapped_line(mut p, mut db, v, run, v.tree.text.view_of()[said.0..said.1], d, deco_x, y, deco_w, 0.0 - fr.ascent - line_height_px(t, v.scale), t, d.d.color, ts.skip_ink, 0.0 - 1.0, near)
-        }
+    if ts.shadows.len() > 0 { text_shadows(mut p, mut db, ts, run, x, y) }
+    let bars = TextBars { x: deco_x, y, w: deco_w, top, fr, said }
+    if begins && deco.len() > 0 {
+        bar_shadows(mut p, mut db, v, ts, run, deco, bars, near, 3)
+        for i in 0..deco.len() { text_bars(mut p, mut db, v, ts, run, deco[deco.len() - 1 - i], bars, near, 3, .None) }
     }
     if ts.stroke_width > 0.0 && ts.stroke_order == 0 { stroke_text(mut p,mut db,run,x,y,ts) }
     if p.c.record {
@@ -629,13 +625,56 @@ priv fn paint_words(mut p:Painter,mut db:fonts.FontDb,v:View,f:u32,l:u32,block:u
         draw_run(mut p,mut db,run,x,y,fg)
         restore(mut p)
     }
-    for i in 0..deco.len() {
-        if !ends { break }
-        let d = deco[deco.len() - 1 - i]
-        if (d.d.lines & 4) != 0 {
+    if ends && deco.len() > 0 {
+        bar_shadows(mut p, mut db, v, ts, run, deco, bars, near, 4)
+        for i in 0..deco.len() { text_bars(mut p, mut db, v, ts, run, deco[deco.len() - 1 - i], bars, near, 4, .None) }
+    }
+}
+
+/// Where the lines of a piece of text go: the baseline, how far they reach, and the top of the letters.
+@derive(Copy)
+priv struct TextBars { x: f32, y: f32, w: f32, top: f32, fr: layout.Frag, said: (u32, u32) }
+
+/// Those of `lines` that `d` has. A shadow draws them in its own colour.
+priv fn text_bars(mut p: Painter, mut db: fonts.FontDb, v: View, ts: css.TextStyle, run: fonts.Run, d: DecoLine, b: TextBars, near: Vec<(u32, f32)>, lines: u32, shade: Option<base.Color>) {
+    let color = shade ?? d.d.color
+    let has = d.d.lines.to_u32() & lines
+    let t = deco_thickness(v, d)
+    let text: [u8] = v.tree.text.view_of()[b.said.0..b.said.1]
+    if has & 1 != 0 { underline(mut p, mut db, v, run, text, d, b.x, b.y, b.w, color, ts.skip_ink, near) }
+    if has & 2 != 0 { gapped_line(mut p, mut db, v, run, text, d, b.x, b.y, b.w, 0.0 - b.fr.ascent - line_height_px(t, v.scale), t, color, ts.skip_ink, 0.0 - 1.0, near) }
+    if has & 4 != 0 { deco_line(mut p, v, d, b.x, strike_top(b.top, strike_ascent(mut db, v, ts, d, b), t), b.w, t, color, 0.0) }
+}
+
+priv fn strike_ascent(mut db: fonts.FontDb, v: View, ts: css.TextStyle, d: DecoLine, b: TextBars) -> f32 {
+    if d.size == ts.size { b.fr.ascent } else { primary_metrics(mut db, v.css.texts[d.text]).ascent }
+}
+
+/// The lines throw the shadows of the text too, right before they are drawn: one through the letters onto them
+/// (TextDecorationPainter::PaintLineThroughDecorations).
+priv fn bar_shadows(mut p: Painter, mut db: fonts.FontDb, v: View, ts: css.TextStyle, run: fonts.Run, deco: Vec<DecoLine>, b: TextBars, near: Vec<(u32, f32)>, lines: u32) {
+    let i = ts.shadows.len()
+    while i > 0 {
+        i -= 1
+        let sh = ts.shadows[i]
+        if sh.color.a == 0 { continue }
+        let at = b
+        at.x += sh.dx
+        at.y += sh.dy
+        at.top += sh.dy
+        let there: Vec<(u32, f32)> = []
+        for n in near { there.push((n.0, n.1 + sh.dx)) }
+        for d in deco {
+            if sh.blur <= 0.0 { text_bars(mut p, mut db, v, ts, run, d, at, there, lines, .Some(sh.color)); continue }
+            let has = d.d.lines.to_u32() & lines
+            if has == 0 { continue }
             let t = deco_thickness(v, d)
-            let ascent = if d.size == ts.size { fr.ascent } else { primary_metrics(mut db,v.css.texts[d.text]).ascent }
-            deco_line(mut p, v, d, deco_x, strike_top(top,ascent,t), deco_w, t, d.d.color, 0.0)
+            let q = raster.Path.new()
+            let high = line_height_px(t, v.scale)
+            if has & 1 != 0 { q.rect(rect(at.x, at.y + d.drop + underline_gap(v, d, t), at.w, high)) }
+            if has & 2 != 0 { q.rect(rect(at.x, at.y - b.fr.ascent - high, at.w, high)) }
+            if has & 4 != 0 { q.rect(rect(at.x, strike_top(at.top, strike_ascent(mut db, v, ts, d, b), t), at.w, high)) }
+            p.c.shadow(q, sh.blur / 2.0, sh.color)
         }
     }
 }
@@ -831,8 +870,7 @@ priv fn wave_tiles(mut p: Painter, area: base.Rect, from: f32, wave: f32, cp: f3
 }
 
 /// The first shadow is on top, so they go down in reverse.
-priv fn text_shadows(mut p: Painter, mut db: fonts.FontDb, v: View, ts: css.TextStyle, run: fonts.Run, deco: Vec<DecoLine>, x: f32, y: f32, fr: layout.Frag) {
-    let said = said_at(v, fr)
+priv fn text_shadows(mut p: Painter, mut db: fonts.FontDb, ts: css.TextStyle, run: fonts.Run, x: f32, y: f32) {
     let i = ts.shadows.len()
     while i > 0 {
         i -= 1
@@ -840,18 +878,7 @@ priv fn text_shadows(mut p: Painter, mut db: fonts.FontDb, v: View, ts: css.Text
         if sh.color.a == 0 { continue }
         if sh.blur <= 0.0 {
             draw_run(mut p, mut db, run, x + sh.dx, y + sh.dy, sh.color)
-            for d in deco { if (d.d.lines & 1) != 0 { underline(mut p, mut db, v, run, v.tree.text.view_of()[said.0..said.1], d, x + sh.dx, y + sh.dy, fr.w, sh.color, ts.skip_ink) } }
-            continue
-        }
-        soft_run(mut p, mut db, run, x + sh.dx, y + sh.dy, sh)
-        for d in deco {
-            if (d.d.lines & 1) != 0 {
-                let t = deco_thickness(v, d)
-                let q = raster.Path.new()
-                q.rect(rect(x + sh.dx, y + sh.dy + underline_gap(v, d, t), fr.w, line_height_px(t, v.scale)))
-                p.c.shadow(q, sh.blur / 2.0, sh.color)
-            }
-        }
+        } else { soft_run(mut p, mut db, run, x + sh.dx, y + sh.dy, sh) }
     }
 }
 
