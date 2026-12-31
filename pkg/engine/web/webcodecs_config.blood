@@ -7,13 +7,12 @@ namespace web
 priv fn video_codec(name: str) -> Option<CodecId> {
     if name == "vp8" { return .Some(.Vp8) }
     if !name.contains(".") || mse.parse_type("video/mp4; codecs=\"$name\"").is_none() { return .None }
-    match name[..name.find(".") ?? name.len()] { "avc1" | "avc3" => .Some(.H264), "vp09" => .Some(.Vp9), "av01" => .Some(.Av1), _ => .None }
+    match name[..name.find(".") ?? name.len()] { "vp09" => .Some(.Vp9), "av01" => .Some(.Av1), _ => .None }
 }
 priv fn audio_codec(name: str) -> Option<CodecId> {
     match name {
         "opus" => .Some(.Opus), "vorbis" => .Some(.Vorbis), "flac" | "fLaC" => .Some(.Flac)
         "mp3" | "mp4a.6B" | "mp4a.69" | "mp4a.6b" => .Some(.Mp3)
-        "mp4a.40.2" | "mp4a.40.02" | "mp4a.40.5" | "mp4a.40.05" | "mp4a.40.29" | "mp4a.66" | "mp4a.67" | "mp4a.68" => .Some(.Aac)
         "pcm-u8" => .Some(.PcmU8), "pcm-s16" => .Some(.PcmS16), "pcm-s24" => .Some(.PcmS24), "pcm-s32" => .Some(.PcmS32), "pcm-f32" => .Some(.PcmF32)
         "ulaw" => .Some(.Ulaw), "alaw" => .Some(.Alaw)
         _ => .None
@@ -74,15 +73,17 @@ priv fn coder_open(mut rt: js.Runtime, c: Handle, o: CoderOpen, move s: CoderSet
 }
 priv fn codec_place(c: CodecId) -> u32 {
     match c {
-        .H264 => 0, .Vp8 => 1, .Vp9 => 2, .Av1 => 3, .Aac => 4, .Mp3 => 5, .Opus => 6, .Vorbis => 7, .Flac => 8
-        .PcmU8 => 9, .PcmS16 => 10, .PcmS24 => 11, .PcmS32 => 12, .PcmF32 => 13, .Ulaw => 14, .Alaw => 15
+        .Vp8 => 0, .Vp9 => 1, .Av1 => 2, .Mp3 => 3, .Opus => 4, .Vorbis => 5, .Flac => 6
+        .PcmU8 => 7, .PcmS16 => 8, .PcmS24 => 9, .PcmS32 => 10, .PcmF32 => 11, .Ulaw => 12, .Alaw => 13
     }
 }
 priv const NO_CONFIG: str = "Unsupported configuration. Check isConfigSupported() and separately verify the description (if required) prior to calling configure()."
 
-/// Chromium tells names it doesn't know from codecs it doesn't have.
-priv fn refuse_codec(mut rt: js.Runtime, c: Handle, name: str) {
+/// Chromium tells names it doesn't know from codecs it doesn't have, which H.264 and AAC are without Google's licences.
+priv fn refuse_codec(mut rt: js.Runtime, c: Handle, name: str, described: bool) {
     let family = name[..name.find(".") ?? name.len()]
+    let words: Option<str> = match family { "avc1" | "avc3" => .Some("H.264"), "hev1" | "hvc1" => .Some("HEVC"), _ => .None }
+    if described && name.contains(".") && words is .Some(w) { fail_later(mut rt, c, "NotSupportedError", "$w decoding is not supported."); return }
     let known = name == "vp8" || family is "ac-3" | "ec-3" || name.contains(".") && family is "avc1" | "avc3" | "hev1" | "hvc1" | "dvh1" | "dvhe" | "vp09" | "av01" | "mp4a" | "mp4v"
     if known { fail_later(mut rt, c, "OperationError", NO_CONFIG) } else { fail_later(mut rt, c, "NotSupportedError", "Unknown or ambiguous codec name.") }
 }
@@ -94,19 +95,12 @@ pub fn VideoDecoder_configure(mut rt: js.Runtime, this: Handle, config: VideoDec
     let extra = description_of(mut rt, config.description, "VideoDecoderConfig")?
     configured(mut rt, this)
     let codec = video_codec(name)
-    if codec is .None || config.hardware_acceleration is .PreferHardware { refuse_codec(mut rt, this, name); return }
+    if codec is .None || config.hardware_acceleration is .PreferHardware { refuse_codec(mut rt, this, name, extra is .Some(b) && !b.is_empty()); return }
     let id = codec ?? .Vp8
-    let avc = extra.is_some()
-    let bytes = extra ?? []
-    let lengths: u32 = 0
-    if id is .H264 && avc {
-        if bytes.len() < 7 || bytes[0] != 1 { fail_later(mut rt, this, "NotSupportedError", "Failed to parse avcC."); return }
-        lengths = (bytes[4] & 3).to_u32() + 1
-    }
-    edit_coder(mut rt.host, this) { mut d => d.codec = id; d.avc = avc; d.lengths = lengths }
+    edit_coder(mut rt.host, this) { mut d => d.codec = id }
     let color: Option<FrameColor> = if config.color_space is .Some(c) { .Some(whole_color(color_from(c))) } else { .None }
     let aspect: Option<(u32, u32)> = if config.display_aspect_width is .Some(w) { .Some((w, config.display_aspect_height ?? 1)) } else { .None }
-    let o = CoderOpen { kind: 0, codec: id, a: config.coded_width ?? 0, b: config.coded_height ?? 0, flags: if config.optimize_for_latency ?? false { 1 } else { 0 }, extra: if id is .H264 { move bytes } else { [] } }
+    let o = CoderOpen { kind: 0, codec: id, a: config.coded_width ?? 0, b: config.coded_height ?? 0, flags: if config.optimize_for_latency ?? false { 1 } else { 0 } }
     coder_open(mut rt, this, o, CoderSetup { color, aspect, turn: quarter_turns(config.rotation), flip: config.flip })
 }
 /// Chromium has no use for a color space that lacks something.
@@ -123,7 +117,7 @@ pub fn AudioDecoder_configure(mut rt: js.Runtime, this: Handle, config: AudioDec
     let name = check_hearing(mut rt, config)?
     let extra = description_of(mut rt, config.description, "AudioDecoderConfig")?
     configured(mut rt, this)
-    let .Some(codec) = audio_codec(name) else { refuse_codec(mut rt, this, name); return }
+    let .Some(codec) = audio_codec(name) else { refuse_codec(mut rt, this, name, false); return }
     if codec is .Flac | .Vorbis && extra is .None { fail_later(mut rt, this, "NotSupportedError", "Invalid config; description is required."); return }
     rt.host.slots.video_decoder.at[this.ix].codec = codec
     coder_open(mut rt, this, CoderOpen { kind: 1, codec, a: config.sample_rate, b: config.number_of_channels, extra: extra ?? [] }, CoderSetup {})
@@ -142,13 +136,10 @@ pub fn VideoDecoder_decode(mut rt: js.Runtime, this: Handle, chunk: Handle) fail
     need_state(mut rt, this, "decode", true)?
     let (ts, lasts, key) = (rt.host.slots.encoded_video_chunk.at[chunk.ix].ts, rt.host.slots.encoded_video_chunk.at[chunk.ix].lasts, rt.host.slots.encoded_video_chunk.at[chunk.ix].key)
     let data = rt.host.slots.encoded_video_chunk.at[chunk.ix].data.clone()
-    let (fresh, codec, lengths, avc) = (rt.host.slots.video_decoder.at[this.ix].fresh, rt.host.slots.video_decoder.at[this.ix].codec, rt.host.slots.video_decoder.at[this.ix].lengths, rt.host.slots.video_decoder.at[this.ix].avc)
-    if fresh {
+    if rt.host.slots.video_decoder.at[this.ix].fresh {
         let want = "A key frame is required after configure() or flush()."
         if !key { fail dom_error(mut rt, "DataError", want) }
-        if !stands_alone(codec, data, lengths) {
-            fail dom_error(mut rt, "DataError", if codec is .H264 && !avc { "$want If you're using AVC formatted H.264 you must fill out the description field in the VideoDecoderConfig." } else { "An EncodedVideoChunk was marked as type `key` but wasn't a key frame. $want" })
-        }
+        if !stands_alone(rt.host.slots.video_decoder.at[this.ix].codec, data) { fail dom_error(mut rt, "DataError", "An EncodedVideoChunk was marked as type `key` but wasn't a key frame. $want") }
         rt.host.slots.video_decoder.at[this.ix].fresh = false
     }
     send_packet(mut rt, this, ts, lasts, key, data)
@@ -163,7 +154,7 @@ pub fn AudioDecoder_decode(mut rt: js.Runtime, this: Handle, chunk: Handle) fail
 }
 
 /// Whether a packet is a key frame, by its own words.
-priv fn stands_alone(codec: CodecId, b: [u8], lengths: u32) -> bool {
+priv fn stands_alone(codec: CodecId, b: [u8]) -> bool {
     match codec {
         .Vp8 => b.len() > 3 && b[0] & 1 == 0
         .Vp9 => {
@@ -173,7 +164,6 @@ priv fn stands_alone(codec: CodecId, b: [u8], lengths: u32) -> bool {
             b[0] & both == 0
         }
         .Av1 => av1_key(b)
-        .H264 => h264_key(b, lengths)
         _ => true
     }
 }
@@ -198,26 +188,6 @@ priv fn av1_key(b: [u8]) -> bool {
         }
         if kind is 3 | 6 { return i < b.len() && b[i] & 0x80 == 0 && (b[i] >> 5) & 3 == 0 }
         i += n
-    }
-    false
-}
-/// Whether there's an IDR picture. `lengths` is 0 for parts behind start codes. True for what can't be read: the decoder says so.
-priv fn h264_key(b: [u8], lengths: u32) -> bool {
-    let i: u64 = 0
-    if lengths > 0 {
-        while i < b.len() {
-            if i + lengths.to_u64() > b.len() { return true }
-            let n: u64 = 0
-            for k in 0..lengths.to_u64() { n = n << 8 | b[i + k].to_u64() }
-            i += lengths.to_u64()
-            if n == 0 || i + n > b.len() { return true }
-            if b[i] & 31 == 5 { return true }
-            i += n
-        }
-        return false
-    }
-    while i + 3 < b.len() {
-        if b[i] == 0 && b[i + 1] == 0 && b[i + 2] == 1 { if b[i + 3] & 31 == 5 { return true }; i += 3 } else { i += 1 }
     }
     false
 }
