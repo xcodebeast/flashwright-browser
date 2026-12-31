@@ -6,6 +6,14 @@
 // usage: node tests/smoke/depth.mjs path/to/blood-browser [stack in kB]
 import fs from 'node:fs'; import os from 'node:os'; import http from 'node:http'; import net from 'node:net'; import path from 'node:path'; import { spawn } from 'node:child_process'; import { fileURLToPath } from 'node:url';
 
+const WEBGL = `const g = document.createElement('canvas').getContext('webgl'), p = g.createProgram(), o = new Uint8Array(4);
+for (const [kind, text] of [[g.VERTEX_SHADER, 'attribute vec2 a; void main() { gl_Position = vec4(a, 0, 1); }'], [g.FRAGMENT_SHADER, 'precision highp float; void main() { gl_FragColor = vec4(gl_FragCoord.x / 300., 1, 0, 1); }']]) {
+  const s = g.createShader(kind); g.shaderSource(s, text); g.compileShader(s); g.attachShader(p, s);
+}
+g.linkProgram(p); g.useProgram(p); g.bindBuffer(g.ARRAY_BUFFER, g.createBuffer()); g.bufferData(g.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), g.STATIC_DRAW);
+g.enableVertexAttribArray(0); g.vertexAttribPointer(0, 2, g.FLOAT, false, 0, 0);
+function draw() { g.clear(g.COLOR_BUFFER_BIT); g.drawArrays(g.TRIANGLES, 0, 3); g.readPixels(150, 75, 1, 1, g.RGBA, g.UNSIGNED_BYTE, o); return o.join(); }
+draw()`;
 export const DEEP = `<!doctype html><title>deep</title><style>.a:has(.b) i{color:red}div{display:flow-root}</style><body><iframe id=fr></iframe><div id=box></div><script>
 var out = [], nest = '<div class=a>'.repeat(300) + '<i class=b>x</i>', data = '[' .repeat(400) + ']'.repeat(400), sum = '(1+'.repeat(300) + '1' + ')'.repeat(300);
 // What the deepest one calls. Each may run out of room in turn, which it has to say with an exception.
@@ -132,8 +140,10 @@ export async function depth(bin, check, { stack = 6144 } = {}) {
       const open = async (url) => { const { result } = await send('Target.createTarget', { url }); return (await send('Target.attachToTarget', { targetId: result.targetId, flatten: true })).result.sessionId; };
       const ask = async (s, expression) => { const r = await send('Runtime.evaluate', { expression, returnByValue: true }, s); return r.result?.result?.value ?? JSON.stringify(r); };
       const ready = async (s, title) => { let t; for (let i = 0; i < 300; i++) { t = await ask(s, 'document.title'); if (t === title || /closed|no answer/.test(t)) break; await new Promise((r) => setTimeout(r, 100)); } return t; };
+      // Flashwright: the first drawing starts a thread that draws the next ones, or an interpreter on processors without AVX2.
+      const drawing = await open('about:blank'), drawn = [await ask(drawing, WEBGL)]; for (let i = 0; i < 3; i++) { await new Promise((r) => setTimeout(r, 300)); drawn.push(await ask(drawing, 'draw()')); }
       const blank = await ask(await open('about:blank'), OWN), a = await open(`${base}/deep`); await ready(a, 'deep done'); const first = await ask(a, EXPRESSION), own = await ask(a, OWN), b = await open(`${base}/next`), next = await ready(b, 'next'); ws.close();
-      return [['an empty page', blank, 'RangeErrortrue'], ['deep page', first, want], ["a client's script", own, 'RangeErrortrue'], ['the next page', next, 'next']];
+      return [['WebGL', drawn.join(' '), Array(4).fill('128,255,0,255').join(' ')], ['an empty page', blank, 'RangeErrortrue'], ['deep page', first, want], ["a client's script", own, 'RangeErrortrue'], ['the next page', next, 'next']];
     }),
     () => mode('serve --webdriver', ['serve', '--webdriver', '--host', '127.0.0.1'], async (at) => {
       const s = `${at}/session/${(await json(`${at}/session`, { capabilities: {} })).value.sessionId}`, ask = async (script) => { const r = await json(`${s}/execute/sync`, { script: `return ${script}`, args: [] }); return typeof r.value === 'string' ? r.value : JSON.stringify(r); };

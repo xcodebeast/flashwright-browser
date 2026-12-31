@@ -1,0 +1,178 @@
+diff --git i/compiler/own/types/memo.blood w/compiler/own/types/memo.blood
+index 6f0ee82..9340545 100644
+--- i/compiler/own/types/memo.blood
++++ w/compiler/own/types/memo.blood
+@@ -430,14 +430,16 @@ priv enum OpenKindKey {
+ /// wrappers (so branch pops must evict
+ /// `OpenKindCache`), failing closed with `Feature.Budget` rather than hanging or masking an
+ /// unresolved walk behind another refusal.
+-priv const MAX_KIND_WALK_STEPS: u64 = 65536u64
++/// Flashwright: a page's state takes more than 65,536. A refused type is walked again for every path to it.
++priv const MAX_KIND_WALK_STEPS: u64 = 1048576u64
+ 
+ /// Queries that reuse the call-local `OpenKindCache` and `MAX_KIND_WALK_STEPS` budget.
+-/// `TypeQ.Kind`, `TypeQ.Reference`, and `TypeQ.HasClosure` are pure monotone max walks
+-/// without early stop (`stop > max value`), so cached open entries never skip a later field's
+-/// value or `Unsupported` refusal.
+ @inline
+-priv fn uses_open_cache(q: TypeQ) -> bool { q is TypeQ.Kind || q is TypeQ.HasClosure || q is TypeQ.Reference }
++priv fn uses_open_cache(q: TypeQ) -> bool {
++    // Flashwright: every query whose answer is the highest value of anything the type reaches. One that stops early stops
++    // at its highest value, which then holds for everything the walk is inside of.
++    !(q is TypeQ.Packet | TypeQ.OwnsElements | TypeQ.Portable | TypeQ.Shareable | TypeQ.Scoped)
++}
+ 
+ /// Owner-ordered Pareto-undominated entries on `(owner, guards, height)` per `OpenKindKey`.
+ /// Each `buckets[owner]` is a superset of the keys currently holding an entry owned by that stack
+@@ -521,7 +523,11 @@ priv fn open_kind_put(mut open: OpenKindCache, key: OpenKindKey, depth: u32, siz
+         }
+     }
+     if dominated { return }
+-    let push_bucket = !had_owner
++    open_kind_insert(mut open, key, next, !had_owner)
++}
++
++priv fn open_kind_insert(mut open: OpenKindCache, key: OpenKindKey, next: OpenKindEntry, push_bucket: bool) {
++    let (owner, guards, height) = (next.owner, next.guards, next.height)
+     if open.entries.remove(key) is .Some(list) {
+         let n = list.len()
+         let kept: Vec<OpenKindEntry> = Vec.with_capacity(n + 1u64)
+@@ -550,10 +556,42 @@ priv fn open_kind_put(mut open: OpenKindCache, key: OpenKindKey, depth: u32, siz
+     }
+ }
+ 
++/// Flashwright: frame `saved` of a nominal has been walked, with the result `out`. The entries that depend on it are of
++/// types which it reaches and which reach it, so all of them reach the same and have the same answer. When it depends on
++/// no frame below, that answer is `out`, for all of them and for good. Otherwise they go on as entries of what it depends
++/// on: all that they reach has been seen in this walk, and counts there. Without this each type in a cycle walked all of
++/// it, and again for every way to it. A page's state is such a cycle, of more than a thousand types.
++priv fn open_kind_settle(mut open: OpenKindCache, mut m: TypeMemo, types: blood.Types, env: blood.Sigs, q: TypeQ, saved: u64, out: Walked, anc: AncMask) {
++    if saved >= open.buckets.len() { return }
++    let keys = std.mem.take(mut open.buckets[saved])
++    for k in keys {
++        let .Some(list) = open.entries.remove(k) else { continue }
++        let first = list.len()
++        while first > 0u64 && list[first - 1u64].owner >= saved { first = first - 1u64 }
++        let moved: Vec<OpenKindEntry> = []
++        for i in first..list.len() { moved.push(list[i]) }
++        list.truncate(first)
++        if list.len() > 0u64 { open.entries.insert(k, move list) }
++        if anc_is_empty(anc) {
++            let height = 0u32
++            for e in moved { height = std.num.max<u32>(height, e.height) }
++            if moved.len() > 0u64 {
++                if k is OpenKindKey.Node { key } { tm_keep(mut m, types, env, q, key, 0u32, 0u64, Walked { value: out.value, low: std.u64.MAX, high: height }) }
++            }
++            continue
++        }
++        for e in moved {
++            let below = anc_or(anc_clear(e.anc, saved), anc)
++            let w = Walked { value: std.num.max<u8>(e.value, out.value), low: std.num.min<u64>(e.low, out.low), high: e.height }
++            open_kind_put(mut open, k, 0u32, saved, e.guards, w, below)
++        }
++    }
++}
++
+ /// Internal recursive walk for `tm_walk_basic`; `q` must not be a crossing query (`Portable`, `Shareable`, `Scoped`).
+ priv fn walk_basic_in(g: TypeGrants, types: blood.Types, env: blood.Sigs, node: u32, q: TypeQ, mut m: TypeMemo, mut stack: Vec<StackFrame>, mut open: OpenKindCache, home: u32, t: blood.TyId, guards: u32, depth: u32) -> Walked fails { blood.Unsupported } {
+     if depth >= MAX_TYPE_DEPTH { fail own_gap(g.def_hash, node, if q is TypeQ.Reference { blood.Feature.Region } else { blood.Feature.Budget }) }
+-    if uses_open_cache(q) {
++    if q is TypeQ.Kind | TypeQ.HasClosure | TypeQ.Reference {
+         if open.steps >= MAX_KIND_WALK_STEPS { fail own_gap(g.def_hash, node, blood.Feature.Budget) }
+         open.steps += 1u64
+     }
+@@ -827,7 +865,7 @@ priv fn tm_walk_nominal(ctx: BasicWalkCtx, mut m: TypeMemo, mut stack: Vec<Stack
+     if uses_open_cache(q) {
+         let nom_anc = anc_clear(open.cur_anc, saved)
+         open.cur_anc = anc_or(prev_anc, nom_anc)
+-        open_kind_evict(mut open, saved)
++        open_kind_settle(mut open, mut m, ctx.types, ctx.env, q, saved, out, nom_anc)
+         open_kind_put(mut open, OpenKindKey.Frame { id }, depth, saved, guards, out, nom_anc)
+     }
+     out
+diff --git i/compiler/own/types_cycles_tests.blood w/compiler/own/types_cycles_tests.blood
+new file mode 100644
+index 0000000..ffbf1f6
+--- /dev/null
++++ w/compiler/own/types_cycles_tests.blood
+@@ -0,0 +1,80 @@
++/// Flashwright: answers for types that hold each other (`open_kind_settle`). Three tests in types_p1_tests.blood expect that
++/// only the type that was asked for keeps its answer, or that the walk gives up.
++namespace blood.own;
++
++test "own types: in cyclic graphs a shared memo answers for every type what the type reaches" {
++    let dh = blood.zero_hash()
++    let seed = 12345u64
++    for _round in 0..300u64 {
++        // Structs that hold each other: by value only later ones, through a buffer any.
++        let rows = 14u64
++        let sigs: Vec<blood.Sig> = []
++        let edges: Vec<Vec<Option<u32>>> = []
++        let names: Vec<str> = []
++        let reach: Vec<Vec<bool>> = []
++        let own: Vec<(u8, u8, u8, u8)> = []
++        for i in 0..rows {
++            let nodes: Vec<blood.TyNode> = []
++            let fields: Vec<blood.SigField> = []
++            let targets: Vec<Option<u32>> = [Option<u32>.None]
++            let to: Vec<bool> = Vec.filled(rows, false)
++            let (kind, closure, reference, text) = (0u8, 0u8, 0u8, 0u8)
++            for f in 0..4u64 {
++                seed = (seed.wrapping_mul(6364136223846793005u64)).wrapping_add(1442695040888963407u64)
++                let pick = (seed >> 33u64) % 40u64
++                let at = nodes.len()
++                if pick < 14u64 {
++                    let j = (seed >> 45u64) % rows
++                    targets.push(Option.Some(j.to_u32()))
++                    nodes.push(blood.TyNode.Named { slot: p1_slot((targets.len() - 1u64).to_u16()), args: [] })
++                    to[j] = true
++                    if j <= i {
++                        nodes.push(blood.TyNode.Buf { elem: blood.Ordinal.of(at) })
++                        kind = std.num.max<u8>(kind, 1u8)
++                    }
++                } else if pick == 14u64 {
++                    nodes.push(blood.TyNode.Int { signed: false, bits: 8 })
++                    nodes.push(blood.TyNode.Mut { elem: blood.Ordinal.of(at) })
++                    kind = 2u8
++                    reference = 1u8
++                } else if pick == 15u64 {
++                    nodes.push(blood.TyNode.Int { signed: false, bits: 8 })
++                    nodes.push(blood.TyNode.Closure { params: [], ret: blood.Ordinal.of(at), forwards_fails: false })
++                    closure = 1u8
++                    reference = 1u8
++                } else if pick == 16u64 {
++                    nodes.push(blood.TyNode.Str)
++                    kind = std.num.max<u8>(kind, 1u8)
++                    text = 1u8
++                } else { nodes.push(blood.TyNode.Int { signed: false, bits: 64 }) }
++                fields.push(p1_field("f$f", blood.Ordinal.of(nodes.len() - 1u64)))
++            }
++            sigs.push(p1_struct_sig(blood.NominalOrigin { a: 90u64, b: i + 1u64 }, move nodes, [], move fields, false))
++            edges.push(move targets)
++            names.push("p.R$i")
++            to[i] = true
++            reach.push(move to)
++            own.push((kind, closure, reference, text))
++        }
++        for k in 0..rows { for i in 0..rows { if reach[i][k] { for j in 0..rows { if reach[k][j] { reach[i][j] = true } } } } }
++        let env = p1_env(move sigs, move edges, move names)
++        let body: Vec<blood.TyNode> = []
++        for i in 0..rows { body.push(blood.TyNode.Named { slot: p1_slot(i.to_u16()), args: [] }) }
++        let types = blood.Types { nodes: move body }
++        let g = type_grants(dh, types, env, [], [])
++        let memo = type_memo_new()
++        let st: Vec<StackFrame> = [StackFrame { id: 0u32, q: CrossingQ.Portable, guards: 0u32 }]
++        for i in 0..rows {
++            let want = (0u8, 0u8, 0u8, 0u8)
++            for j in 0..rows {
++                if !reach[i][j] { continue }
++                want = (std.num.max<u8>(want.0, own[j].0), std.num.max<u8>(want.1, own[j].1), std.num.max<u8>(want.2, own[j].2), std.num.max<u8>(want.3, own[j].3))
++            }
++            let ty: blood.TyId = blood.Ordinal.of(i)
++            assert tm_walk_basic(g, types, env, 0u32, TypeQ.Kind, mut memo, mut st, 0u32, ty, 0u32, 0u32)?.value == want.0
++            assert tm_walk_basic(g, types, env, 0u32, TypeQ.HasClosure, mut memo, mut st, 0u32, ty, 0u32, 0u32)?.value == want.1
++            assert tm_walk_basic(g, types, env, 0u32, TypeQ.Reference, mut memo, mut st, 0u32, ty, 0u32, 0u32)?.value == want.2
++            assert tm_walk_basic(g, types, env, 0u32, TypeQ.HasStr, mut memo, mut st, 0u32, ty, 0u32, 0u32)?.value == want.3
++        }
++    }
++}

@@ -15,8 +15,10 @@ obj=$(mktemp -d "${TMPDIR:-/tmp}/blood-win-obj.XXXXXX")
 trap 'rm -rf "$obj"' EXIT
 cflags=$(sed -n 's/^cflags: //p' MANIFEST.txt)
 mapfile -t shards < <(sed -n 's/^\([0-9][0-9][0-9][0-9]-[^ ]*\.ll\) [0-9].*/\1/p' MANIFEST.txt)
-export CC cflags obj
-printf '%s\0' "${shards[@]}" | xargs -0 -r -n1 -P "$JOBS" sh -c 'set -f; exec "$CC" -c $cflags "$1" -o "$obj/$1.o"' sh
+# Flashwright: with the slowest loops for AVX2 too.
+twice=$root/packaging/flashwright/avx2/twice.py
+export CC cflags obj twice
+printf '%s\0' "${shards[@]}" | xargs -0 -r -n1 -P "$JOBS" sh -c 'set -f; in=$1; if python3 "$twice" "$1" "$obj/$1"; then in=$obj/$1; else test $? = 3 || exit; fi; exec "$CC" -c $cflags "$in" -o "$obj/$1.o"' sh
 # Compile the generated native sources using their manifest flags.
 flags="-O3 -fms-runtime-lib=dll --target=x86_64-pc-windows-msvc"
 while IFS= read -r line; do
@@ -29,7 +31,7 @@ while IFS= read -r line; do
 done < MANIFEST.txt
 # Flashwright: our own C needs the headers of mingw-w64, and media.sh's libraries.
 for src in "$root"/pkg/app/c/windows.c "$root"/pkg/{loops,webgl,media}/c/*.c "$root"/pkg/window/c/none.c; do
-  "$CC" --target=x86_64-w64-windows-gnu -std=gnu11 -O2 -march=x86-64-v3 -D_GNU_SOURCE -DJUICE_STATIC -I"$root/pkg/media/vendor/include" -c "$src" -o "$obj/fw-$(basename "$(dirname "$(dirname "$src")")")-${src##*/}.o"
+  "$CC" --target=x86_64-w64-windows-gnu -std=gnu11 -O2 -D_GNU_SOURCE -DJUICE_STATIC -I"$root/pkg/media/vendor/include" -c "$src" -o "$obj/fw-$(basename "$(dirname "$(dirname "$src")")")-${src##*/}.o"
 done
 "$trip-gcc" -c "$root/packaging/windows/stack-probe.S" -o "$obj/stack-probe.o"
 "$trip-gcc" -O2 -c "$root/packaging/windows/roots.c" -o "$obj/roots.o"
