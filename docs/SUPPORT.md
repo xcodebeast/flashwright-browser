@@ -7,7 +7,7 @@ The website's landing page is built from the two lists below, so keep each item 
 - **JavaScript.** Modern syntax with modules, promises, async functions and generators.
 - **Pages.** HTML, CSS with flexbox, grid, tables, 3D transforms and vertical text, web fonts, images and SVG.
 - **Output.** PNG and JPEG screenshots, Markdown, HTML, text, links, metadata, tables, PDF and structured extraction.
-- **Audio and video.** Files, streams from scripts (hls.js, dash.js, Shaka), Web Audio, calls, recordings and WebCodecs, with H.264, VP8, VP9, AV1, AAC, MP3, Opus, Vorbis and FLAC. Nothing comes out of a speaker.
+- **Audio and video.** Files, streams from scripts (hls.js, dash.js, Shaka), subtitles, Web Audio, calls, recordings and WebCodecs, with H.264, VP8, VP9, AV1, AAC, MP3, Opus, Vorbis and FLAC. Nothing comes out of a speaker.
 - **Actions.** Click, type, press, hover, select, scroll, wait and run scripts before reading a page.
 - **Network.** HTTP and HTTPS, cookies, compression, and HTTP, HTTPS and SOCKS5 proxies.
 - **Playwright and Puppeteer.** Common scripts run unmodified over the Chrome DevTools Protocol, with isolated script worlds, workers, popups and downloads.
@@ -25,7 +25,7 @@ The website's landing page is built from the two lists below, so keep each item 
 - **All of WebDriver.** Some of the standard's own tests that Chrome passes still fail here.
 - **Live service tests.** Hosted model providers and paid search APIs were tested with local responses only.
 - **All of DevTools.** Traces contain fewer events than Chrome’s, and JavaScript coverage works by function, not by block.
-- **All of media.** Encrypted media, subtitles, picture-in-picture, HLS without a script, HEVC and `ImageDecoder` aren't there. Calls and recordings use VP8 and Opus only.
+- **All of media.** Encrypted media, HLS without a script and HEVC aren't there. Calls and recordings use VP8 and Opus only, and `VideoEncoder` writes VP8 and VP9.
 - **Stealth.** Pages that block automated browsers will block this one.
 - **An audit.** Blood is pre-alpha and its TLS code hasn't been audited, so don't rely on it for secrets.
 - **Long WebGL draws.** What a page draws waits until something looks at it (a paint, `readPixels`, a query) and is then drawn together by compiled shaders on up to four threads (`pkg/webgl/c`). One such batch may take **10 seconds**; one that takes longer reports `OUT_OF_MEMORY` and one console warning per context, because its framebuffer may contain partial geometry. On the command line and on x64 processors without AVX2, shaders are interpreted, and each draw is limited to **1.2 seconds** while a context has used less than **2.4 seconds** drawing time, then to **350 ms**, plus an instruction budget.
