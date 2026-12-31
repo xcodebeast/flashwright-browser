@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // wide.mjs FLASHWRIGHT PROGRAM_A PROGRAM_B [ROUNDS [PATTERN]]: what two builds take for many small jobs of every part of the browser, by turns.
-// It finds the loops that one of them runs slower. Medians in milliseconds, and the ratio of the best halves.
+// It finds the loops that one of them runs slower. The best times in milliseconds, which other work on the machine
+// disturbs least, and the ratio of the best and of the median ones.
 import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -55,9 +56,23 @@ const jobs = {
   'base64 and text': run(() => { const b = new TextEncoder().encode('Grüße, 世界 '.repeat(30000)); let t = ''; for (let i = 0; i < b.length; i += 8192) t += String.fromCharCode(...b.subarray(i, i + 8192)); return atob(btoa(t)).length + new TextDecoder().decode(b).length; }),
   'digests and ciphers': run(async () => { const b = new Uint8Array(2e6), k = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt']); let n = 0; for (const h of ['SHA-1', 'SHA-256', 'SHA-512']) n += (await crypto.subtle.digest(h, b)).byteLength; return n + (await crypto.subtle.encrypt({ name: 'AES-GCM', iv: new Uint8Array(12) }, k, b)).byteLength; }),
   'gzip': run(async () => { const b = new TextEncoder().encode('some text that repeats, more or less 123 '.repeat(20000)); const pipe = async (x, s) => new Uint8Array(await new Response(new Blob([x]).stream().pipeThrough(s)).arrayBuffer()); return (await pipe(await pipe(b, new CompressionStream('gzip')), new DecompressionStream('gzip'))).length; }),
-  'wasm': run((bytes) => { const f = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array(bytes))).exports.f; return f(2e6); }, [0, 97, 115, 109, 1, 0, 0, 0, 1, 6, 1, 96, 1, 127, 1, 127, 3, 2, 1, 0, 7, 5, 1, 1, 102, 0, 0, 10, 28, 1, 26, 1, 1, 127, 3, 64, 32, 1, 65, 31, 108, 32, 0, 106, 33, 1, 32, 0, 65, 1, 107, 34, 0, 13, 0, 11, 32, 1, 11]),
-  // f(n): v = splat(1); n times v = swizzle(v, v) + shuffle(v, v) * v (as f32x4 and i32x4); lane 0.
-  'wasm vectors': run((bytes) => { const f = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array(bytes))).exports.f; return f(3e5); }, [0, 97, 115, 109, 1, 0, 0, 0, 1, 6, 1, 96, 1, 127, 1, 127, 3, 2, 1, 0, 7, 5, 1, 1, 102, 0, 0, 10, 71, 1, 69, 1, 1, 123, 65, 1, 253, 17, 33, 1, 3, 64, 32, 1, 32, 1, 253, 14, 32, 1, 32, 1, 253, 13, 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12, 32, 1, 253, 181, 1, 253, 174, 1, 33, 1, 32, 0, 65, 1, 107, 34, 0, 13, 0, 11, 32, 1, 253, 27, 0, 11]),
+  'wasm': run((bytes) => { const f = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array(bytes))).exports.f; return f(2e6); }, [0, 97, 115, 109, 1, 0, 0, 0, 1, 6, 1, 96, 1, 127, 1, 127, 3, 2, 1, 0, 7, 5, 1, 1, 102, 0, 0, 10, 30, 1, 28, 1, 1, 127, 3, 64, 32, 1, 65, 31, 108, 32, 0, 106, 33, 1, 32, 0, 65, 1, 107, 34, 0, 13, 0, 11, 32, 1, 11]),
+  // f(n): v = splat(1); n times v = swizzle(v, v) + shuffle(v, v) * v (as i32x4); lane 0.
+  'wasm vectors': run((bytes) => { const f = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array(bytes))).exports.f; return f(3e5); }, [0, 97, 115, 109, 1, 0, 0, 0, 1, 6, 1, 96, 1, 127, 1, 127, 3, 2, 1, 0, 7, 5, 1, 1, 102, 0, 0, 10, 67, 1, 65, 1, 1, 123, 65, 1, 253, 17, 33, 1, 3, 64, 32, 1, 32, 1, 253, 14, 32, 1, 32, 1, 253, 13, 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12, 32, 1, 253, 181, 1, 253, 174, 1, 33, 1, 32, 0, 65, 1, 107, 34, 0, 13, 0, 11, 32, 1, 253, 27, 0, 11]),
+  // Triangles with a varying, a texture, blending and a depth test. The answer is a sum over all pixels.
+  'webgl': run(() => {
+    const c = document.createElement('canvas'); c.width = c.height = 256; const g = c.getContext('webgl2', { antialias: false }), p = g.createProgram();
+    for (const [kind, text] of [[g.VERTEX_SHADER, 'in vec3 a;out vec2 v;uniform float t;void main(){v=a.xy*.5+.5;gl_Position=vec4(a.x*cos(t)-a.y*sin(t),a.y,a.z,1);}'], [g.FRAGMENT_SHADER, 'precision highp float;in vec2 v;uniform sampler2D s;uniform float t;out vec4 o;void main(){vec4 c=texture(s,v*3.);float k=0.;for(int i=0;i<8;i++)k+=floor(v.x*float(i)*8.)*.02;ivec2 q=ivec2(v*64.);o=vec4(c.rg*clamp(k+t*.1,0.,1.),float((q.x^q.y)&15)/15.,.6);}']]) {
+      const s = g.createShader(kind); g.shaderSource(s, '#version 300 es\n' + text); g.compileShader(s); g.attachShader(p, s);
+    }
+    g.linkProgram(p); g.useProgram(p); g.bindBuffer(g.ARRAY_BUFFER, g.createBuffer()); g.bufferData(g.ARRAY_BUFFER, new Float32Array([-1, -1, 0, 1, -1, .5, 0, 1, -.5]), g.STATIC_DRAW);
+    g.enableVertexAttribArray(0); g.vertexAttribPointer(0, 3, g.FLOAT, false, 0, 0); g.bindTexture(g.TEXTURE_2D, g.createTexture());
+    g.texImage2D(g.TEXTURE_2D, 0, g.RGBA, 16, 16, 0, g.RGBA, g.UNSIGNED_BYTE, Uint8Array.from({ length: 1024 }, (_, i) => i * 37)); g.generateMipmap(g.TEXTURE_2D);
+    g.enable(g.BLEND); g.blendFunc(g.SRC_ALPHA, g.ONE_MINUS_SRC_ALPHA); g.enable(g.DEPTH_TEST); g.depthFunc(g.LEQUAL);
+    for (let i = 0; i < 6; i++) { g.uniform1f(g.getUniformLocation(p, 't'), i); g.drawArrays(g.TRIANGLES, 0, 3); }
+    const out = new Uint8Array(262144); g.readPixels(0, 0, 256, 256, g.RGBA, g.UNSIGNED_BYTE, out);
+    return `${g.getError()} ${out.reduce((n, x, i) => (Math.imul(n, 31) + x) | 0, 0)} ${out.filter((x) => x).length}`;
+  }),
   'parse html': run((t) => { let n = 0; for (let i = 0; i < 4; i++) { const d = new DOMParser().parseFromString(`<table>${t}</table>`, 'text/html'); n += d.querySelectorAll('td:nth-child(2) b').length; } return n; }, table),
   'layout': run((t) => { document.body.innerHTML = `<style>td{padding:3px;border:1px solid}</style><table>${t}</table>`; let n = 0; for (let i = 0; i < 8; i++) { document.body.style.width = 500 + i * 20 + 'px'; n += document.body.offsetHeight; } return n; }, table),
 };
@@ -81,8 +96,8 @@ for (const name of names) {
   }
   if (said[0] !== said[1]) notes.add(`${name}: different results`);
   const [x, y] = times.map((t) => (t[name] ?? []).toSorted((p, q) => p - q)); if (!x.length || !y.length) continue;
-  const mid = (l) => l[l.length >> 1], best = (l) => { const h = l.slice(0, Math.ceil(l.length / 2)); return h.reduce((p, q) => p + q) / h.length; };
-  console.log(`${name.padEnd(28)} ${mid(x).toFixed(1).padStart(8)} ${mid(y).toFixed(1).padStart(8)} ${(best(y) / best(x)).toFixed(2)}x`);
+  const at = (l, k) => l[Math.floor(l.length * k)];
+  console.log(`${name.padEnd(28)} ${at(x, 0).toFixed(1).padStart(8)} ${at(y, 0).toFixed(1).padStart(8)} ${(at(y, 0) / at(x, 0)).toFixed(2)}x ${(at(y, .5) / at(x, .5)).toFixed(2)}x`);
 }
 for (const n of notes) console.log(n);
 await Promise.all(open.map((x) => x.close()));
