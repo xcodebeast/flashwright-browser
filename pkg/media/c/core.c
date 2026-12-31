@@ -1,8 +1,10 @@
 #include "fwm.h"
 #ifdef _WIN32
 #include <winsock2.h>
-// Of packaging/windows/processes.c. A poller of Windows waits for sockets only.
+// Of pkg/app. A poller of Windows waits for sockets only, and for those Blood has a descriptor for.
 extern int32_t fwb_pair(uint64_t pair[2]);
+extern int32_t fwb_adopt(uint64_t sock);
+extern int32_t fwb_release(int32_t fd);
 #else
 #include <fcntl.h>
 #include <unistd.h>
@@ -90,6 +92,7 @@ uint64_t fwm_open(void) {
     if (!p) return 0;
 #ifdef _WIN32
     if (fwb_pair(p->socks)) { free(p); return 0; }
+    p->fds[0] = fwb_adopt(p->socks[0]);
 #else
     if (pipe(p->fds)) { free(p); return 0; }
     for (int i = 0; i < 2; i++) { fcntl(p->fds[i], F_SETFL, O_NONBLOCK); fcntl(p->fds[i], F_SETFD, FD_CLOEXEC); }
@@ -98,11 +101,6 @@ uint64_t fwm_open(void) {
     pthread_cond_init(&p->idle, NULL);
     return (uint64_t)(uintptr_t)p;
 }
-#ifdef _WIN32
-// Blood keeps a table of descriptors there: the one it gives our socket stays with the port, and Blood closes it.
-uint64_t fwm_socket(uint64_t h) { return ((Port *)(uintptr_t)h)->socks[0]; }
-void fwm_keep(uint64_t h, int32_t fd) { ((Port *)(uintptr_t)h)->fds[0] = fd; }
-#endif
 int32_t fwm_descriptor(uint64_t h) { return ((Port *)(uintptr_t)h)->fds[0]; }
 void fwm_send(uint64_t h, const uint8_t *data, size_t len) {
     Port *p = (Port *)(uintptr_t)h;
@@ -152,6 +150,7 @@ void fwm_close(uint64_t h) {
     if (p->recorders) recorders_free(p->recorders);
     while (p->first) { Msg *m = p->first; p->first = m->next; free(m->data); free(m); }
 #ifdef _WIN32
+    if (p->fds[0] >= 0) fwb_release(p->fds[0]);
     closesocket(p->socks[1]);
 #else
     close(p->fds[0]); close(p->fds[1]);
