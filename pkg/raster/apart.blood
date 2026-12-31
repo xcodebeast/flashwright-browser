@@ -11,8 +11,13 @@ priv const BATCH_COVERAGE: u64 = 32768
 /// A path, or letters in one colour.
 @derive(Copy)
 priv struct Item { m: base.Affine, clip: Clip, color: base.Color, rule: FillRule, blend: Blend, line: u32, verbs: u32, pts: u32, letters: u32 }
+/// `mask` counts the masks the thread got since it has the picture.
 @derive(Copy)
-priv struct Letter { x: i32, y: i32, w: u32, h: u32 }
+priv struct Letter { x: i32, y: i32, mask: u32 }
+@derive(Copy)
+priv struct MaskBox { x: i32, y: i32, w: u32, h: u32, at: u64 }
+/// The masks that the thread has. Most letters are drawn many times, so each is sent once.
+priv struct Masks { list: Vec<MaskBox> = [], cov: Vec<u8> = [] }
 
 /// What is drawn next, in order.
 pub struct Batch {
@@ -21,6 +26,7 @@ pub struct Batch {
     priv pts: Vec<base.Point> = []
     priv lines: Vec<Stroke> = []
     priv letters: Vec<Letter> = []
+    priv masks: Vec<MaskBox> = []
     priv cov: Vec<u8> = []
     /// A shape counts twice as much as a word.
     priv work: u32 = 0
@@ -45,12 +51,16 @@ pub fn Batch.begin_letters(mut b: Batch, c: Canvas, color: base.Color) {
     b.work += 1
     b.items.push(Item { m: c.m, clip: c.clip, color, rule: .NonZero, blend: .SrcOver, line: NO_LINE, verbs: 0, pts: 0, letters: 0 })
 }
-pub fn Batch.letter(mut b: Batch, m: Mask, x: i32, y: i32) {
-    let n = m.w.to_u64() * m.h.to_u64()
-    if n == 0 || m.a.len() < n { return }
-    b.cov.push_bytes(m.a[0..n])
-    b.letters.push(Letter { x: x.wrapping_add(m.x), y: y.wrapping_add(m.y), w: m.w, h: m.h })
+/// `mask` is the number of masks sent before that of this letter, since the thread took the picture.
+pub fn Batch.letter(mut b: Batch, mask: u32, x: i32, y: i32) {
+    b.letters.push(Letter { x, y, mask })
     b.items[b.items.len() - 1].letters += 1
+}
+pub fn Batch.mask(mut b: Batch, m: Mask) {
+    let n = m.w.to_u64() * m.h.to_u64()
+    let whole = m.a.len() >= n
+    b.masks.push(MaskBox { x: m.x, y: m.y, w: if whole { m.w } else { 0 }, h: m.h, at: b.cov.len() })
+    if whole { b.cov.push_bytes(m.a[0..n]) }
 }
 /// Its memory stays, for what comes next.
 priv fn Batch.clear(mut b: Batch) {
@@ -59,6 +69,7 @@ priv fn Batch.clear(mut b: Batch) {
     b.pts.clear()
     b.lines.clear()
     b.letters.clear()
+    b.masks.clear()
     b.cov.clear()
     b.work = 0
 }
@@ -74,23 +85,22 @@ pub fn Canvas.is_plain(c: Canvas) -> bool { c.half.is_empty() && c.layers.is_emp
 
 pub fn Canvas.is_masked(c: Canvas) -> bool { c.clip.mask != NO_MASK }
 
-priv fn draw_batch(mut c: Canvas, b: Batch) {
+priv fn draw_batch(mut c: Canvas, b: Batch, mut k: Masks) {
     let p = Path.new()
-    let k = Mask { x: 0, y: 0, w: 0, h: 0, a: [] }
-    let (v, q, l, a) = (0u64, 0u64, 0u64, 0u64)
+    let (v, q, l) = (0u64, 0u64, 0u64)
+    let before = k.cov.len()
+    k.cov.push_bytes(b.cov)
+    for m in b.masks { k.list.push(MaskBox { at: before + m.at, ..m }) }
     for i in b.items {
         c.m = i.m
         c.clip = i.clip
-        for _ in 0..i.letters {
-            let g = b.letters[l]
-            let n = g.w.to_u64() * g.h.to_u64()
-            k.a.clear()
-            k.a.push_bytes(b.cov[a..a + n])
-            k.w = g.w
-            k.h = g.h
-            c.draw_coverage(k,g.x,g.y,i.color)
-            l += 1
-            a += n
+        if i.letters > 0 {
+            let px = premul(i.color)
+            for g in b.letters[l..l + i.letters.to_u64()] {
+                let m = k.list[g.mask]
+                c.cover_box(k.cov[m.at..m.at + m.w.to_u64() * m.h.to_u64()], g.x.wrapping_add(m.x), g.y.wrapping_add(m.y), m.w, m.h, px, 264)
+            }
+            l += i.letters.to_u64()
         }
         if i.verbs == 0 { continue }
         p.verbs.clear()
@@ -171,16 +181,21 @@ pub fn serve_beside<R>(server: Server, body: () -> R) -> R needs { std.tasks.Tas
 priv fn serve(steps: std.sync.Channel<Step>, back: std.sync.Sink<Bitmap>, used: std.sync.Sink<Batch>) {
     if move back.send(no_image()) is .Err(_) { return }
     let c = Canvas.new(0, 0)
+    let masks = Masks {}
     loop {
         let step = steps.recv() catch { std.sync.ChannelClosed {} => break }
         match move step {
             .Take(bm) => { c.w = bm.w; c.h = bm.h; c.bm = move bm }
             .Draw(b) => {
-                draw_batch(mut c, b)
+                draw_batch(mut c, b, mut masks)
                 b.clear()
                 let _ = used.try_send(move b)
             }
-            .Give => { if move back.send(std.mem.replace(mut c.bm, no_image())) is .Err(_) { break } }
+            .Give => {
+                masks.list.clear()
+                if masks.cov.len() > 1 << 20 { masks.cov = [] } else { masks.cov.clear() }
+                if move back.send(std.mem.replace(mut c.bm, no_image())) is .Err(_) { break }
+            }
         }
     }
 }
@@ -197,6 +212,7 @@ test "what a thread beside draws is what is drawn here" {
         bend.cubic_to(80.0, 0.0, 10.0, 70.0, 100.0, 60.0)
         let line = Stroke { width: 3.5, cap: .Round, dash: [9.0, 6.0] }
         let mask = Mask { x: 1, y: -2, w: 3, h: 2, a: [255, 90, 0, 30, 200, 255] }
+        let other = Mask { x: -1, y: 0, w: 2, h: 3, a: [40, 255, 0, 128, 255, 7] }
         let same = serve_beside(server, { =>
             let _ = try pool.back.recv()
             let bm = no_image()
@@ -216,7 +232,8 @@ test "what a thread beside draws is what is drawn here" {
                     1 => { here.stroke(bend, line, .Solid(color), .SrcOver); b.path(there, bend, .NonZero, .Some(line), color, .SrcOver) }
                     _ => {
                         b.begin_letters(there, color)
-                        for k in 0..3i32 { here.draw_coverage(mask, 20 + k * 5, 40, color); b.letter(mask, 20 + k * 5, 40) }
+                        if i == 2 { b.mask(other); b.mask(mask) }
+                        for k in 0..3i32 { here.draw_coverage(if k == 1 { other } else { mask }, 20 + k * 5, 40, color); b.letter(if k == 1 { 0 } else { 1 }, 20 + k * 5, 40) }
                     }
                 }
                 here.restore()
