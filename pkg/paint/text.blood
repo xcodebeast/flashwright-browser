@@ -565,13 +565,25 @@ priv fn paint_words(mut p:Painter,mut db:fonts.FontDb,v:View,f:u32,l:u32,block:u
         }
     }
     let said = said_at(v, fr)
+    // Flashwright: runs in several fonts make one piece of text, which has one line under it.
+    let near: Vec<(u32, f32)> = if deco.is_empty() || !(ts.writing_mode is .HorizontalTb) { [] } else { one_piece(v, f, l, x - fr.x) }
+    let (deco_x, deco_w) = (x, fr.w)
+    if !near.is_empty() {
+        deco_x = std.f32.INFINITY
+        let right = 0.0 - std.f32.INFINITY
+        for n in near { deco_x = min2(deco_x, n.1); right = max2(right, n.1 + v.tree.frags[n.0].w) }
+        deco_w = right - deco_x
+    }
+    let begins = near.is_empty() || near[0].0 == f
+    let ends = near.is_empty() || near[near.len() - 1].0 == f
     if ts.shadows.len() > 0 { text_shadows(mut p, mut db, v, ts, run, deco, x, y, fr) }
     for i in 0..deco.len() {
+        if !begins { break }
         let d = deco[deco.len() - 1 - i]
-        if (d.d.lines & 1) != 0 { underline(mut p, mut db, v, run, v.tree.text.view_of()[said.0..said.1], d, x, y, fr.w, d.d.color, ts.skip_ink) }
+        if (d.d.lines & 1) != 0 { underline(mut p, mut db, v, run, v.tree.text.view_of()[said.0..said.1], d, deco_x, y, deco_w, d.d.color, ts.skip_ink, near) }
         if (d.d.lines & 2) != 0 {
             let t = deco_thickness(v, d)
-            gapped_line(mut p, mut db, v, run, v.tree.text.view_of()[said.0..said.1], d, x, y, fr.w, 0.0 - fr.ascent - line_height_px(t, v.scale), t, d.d.color, ts.skip_ink, 0.0 - 1.0)
+            gapped_line(mut p, mut db, v, run, v.tree.text.view_of()[said.0..said.1], d, deco_x, y, deco_w, 0.0 - fr.ascent - line_height_px(t, v.scale), t, d.d.color, ts.skip_ink, 0.0 - 1.0, near)
         }
     }
     if ts.stroke_width > 0.0 && ts.stroke_order == 0 { stroke_text(mut p,mut db,run,x,y,ts) }
@@ -618,13 +630,31 @@ priv fn paint_words(mut p:Painter,mut db:fonts.FontDb,v:View,f:u32,l:u32,block:u
         restore(mut p)
     }
     for i in 0..deco.len() {
+        if !ends { break }
         let d = deco[deco.len() - 1 - i]
         if (d.d.lines & 4) != 0 {
             let t = deco_thickness(v, d)
             let ascent = if d.size == ts.size { fr.ascent } else { primary_metrics(mut db,v.css.texts[d.text]).ascent }
-            deco_line(mut p, v, d, x, strike_top(top,ascent,t), fr.w, t, d.d.color, 0.0)
+            deco_line(mut p, v, d, deco_x, strike_top(top,ascent,t), deco_w, t, d.d.color, 0.0)
         }
     }
+}
+
+/// The pieces of a line that say one text in several fonts, and where each starts, when `f` is one of them.
+priv fn one_piece(v: View, f: u32, l: u32, dx: f32) -> Vec<(u32, f32)> {
+    let line = v.tree.lines[l]
+    let from = f
+    let to = f + 1
+    while from > line.from && goes_on(v.tree.frags[from - 1], v.tree.frags[from]) { from -= 1 }
+    while to < line.to && goes_on(v.tree.frags[to - 1], v.tree.frags[to]) { to += 1 }
+    if to - from < 2 { return [] }
+    let out: Vec<(u32, f32)> = []
+    for i in from..to { out.push((i, dx + v.tree.frags[i].x)) }
+    out
+}
+
+priv fn goes_on(a: layout.Frag, b: layout.Frag) -> bool {
+    a.run != NONE && b.run != NONE && a.box == b.box && a.y == b.y && min2((a.x + a.w - b.x).abs(), (b.x + b.w - a.x).abs()) < 0.02
 }
 
 priv fn line_height_px(t: f32, scale: f32) -> f32 { max2(std.f32.floor(t * scale), 1.0) / scale }
@@ -642,13 +672,14 @@ priv fn said_at(v: View, fr: layout.Frag) -> (u32, u32) {
     if fr.text_from <= fr.text_to && fr.text_to <= v.tree.text.len() { (fr.text_from, fr.text_to) } else { (0, 0) }
 }
 
-priv fn underline(mut p: Painter, mut db: fonts.FontDb, v: View, run: fonts.Run, text: [u8], d: DecoLine, x: f32, y: f32, w: f32, color: base.Color, skip: css.SkipInk) {
+priv fn underline(mut p: Painter, mut db: fonts.FontDb, v: View, run: fonts.Run, text: [u8], d: DecoLine, x: f32, y: f32, w: f32, color: base.Color, skip: css.SkipInk, near: Vec<(u32, f32)> = []) {
     let t = deco_thickness(v, d)
-    gapped_line(mut p, mut db, v, run, text, d, x, y, w, d.drop + underline_gap(v, d, t), t, color, skip, 1.0)
+    gapped_line(mut p, mut db, v, run, text, d, x, y, w, d.drop + underline_gap(v, d, t), t, color, skip, 1.0, near)
 }
 
 /// Flashwright: a line `off` below the baseline `y`, or above it, with room for the glyphs that cross it. See `deco_line` for `side`.
-priv fn gapped_line(mut p: Painter, mut db: fonts.FontDb, v: View, run: fonts.Run, text: [u8], d: DecoLine, x: f32, y: f32, w: f32, off: f32, t: f32, color: base.Color, skip: css.SkipInk, side: f32) {
+/// `near`: the pieces it goes under, when `run` isn't the only one.
+priv fn gapped_line(mut p: Painter, mut db: fonts.FontDb, v: View, run: fonts.Run, text: [u8], d: DecoLine, x: f32, y: f32, w: f32, off: f32, t: f32, color: base.Color, skip: css.SkipInk, side: f32, near: Vec<(u32, f32)> = []) {
     let top = y + off
     if color.a == 0 { return }
     // What the gaps are measured on is the line itself, before it goes to whole pixels.
@@ -668,7 +699,15 @@ priv fn gapped_line(mut p: Painter, mut db: fonts.FontDb, v: View, run: fonts.Ru
         }
         .Solid => {}
     }
-    let gaps: Vec<(f32, f32)> = if !(skip is .None) { ink_gaps(mut p.cache.glyphs, mut db, run, text, skip is .All, x * v.scale, band.0, band.1, px, v.scale, v.dots) } else { [] }
+    let gaps: Vec<(f32, f32)> = if !(skip is .None) && near.is_empty() { ink_gaps(mut p.cache.glyphs, mut db, run, text, skip is .All, x * v.scale, band.0, band.1, px, v.scale, v.dots) } else { [] }
+    if !(skip is .None) {
+        for n in near {
+            let fr = v.tree.frags[n.0]
+            let said = said_at(v, fr)
+            gaps.append_move(ink_gaps(mut p.cache.glyphs, mut db, v.tree.runs[fr.run], v.tree.text.view_of()[said.0..said.1], skip is .All, n.1 * v.scale, band.0, band.1, px, v.scale, v.dots))
+        }
+        if near.len() > 0 { gaps.sort_by() { a, b => a.0.cmp_total(b.0) } }
+    }
     if gaps.len() == 0 { deco_line(mut p, v, d, x, top, w, t, color, side); return }
     // Paint the pieces between descenders. Patterned lines keep their phase, so clip those instead.
     let reach = max2(band.1 - band.0, px) / v.scale
