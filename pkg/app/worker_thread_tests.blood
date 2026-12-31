@@ -11,6 +11,9 @@ priv fn with_worker(source: str, body: (mut web.Page) -> bool) -> bool needs { s
         .Ok(h) => move h
         .Err(e) => { waker.release(); let _ = try std.sys.Poll.close(mut poller); fail e }
     }
+    // As if there were a network, whose answers the test gives or not.
+    let none = std.mem.replace(mut io.waker, .Some(waker.share()))
+    if move none is .Some(w) { w.release() }
     let out: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
     let seats: std.sync.Channel<web.Seat> = std.sync.Channel.unbounded()
     let p = web.Page.open(move io, web.PageOptions { scripts: true, visuals: false })
@@ -90,6 +93,23 @@ test "a whole response that a client gives a worker's synchronous request at onc
             p.host.backlog.push(.Head { id, head: net.Head { status: 200, status_text: "OK", url: "https://page.test/a", redirected: false, headers: [], protocol: "h2" } })
             p.host.backlog.push(.Done { id, bytes: std.bytes.of_str("whole") })
             comes_true(mut p, "said.length==1") && says(mut p, "said[0]") == "\"200whole\""
+        })?
+    }
+}
+
+test "a page can be left at once while its worker waits in importScripts" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert with_worker("importScripts('https://page.test/never.js')", { mut p =>
+            for _ in 0..2000 {
+                if !p.host.loads.is_empty() { break }
+                let _ = p.pump(std.perf.now_ns() + 10_000_000)
+            }
+            let waits = !p.host.loads.is_empty()
+            let from = std.perf.now_ns()
+            p.fresh_document("about:blank")
+            let _ = p.set_content("<title>next</title>", "about:blank")
+            // The script itself may take minutes.
+            waits && says(mut p, "document.title") == "\"next\"" && std.perf.now_ns() - from < 3_000_000_000
         })?
     }
 }
