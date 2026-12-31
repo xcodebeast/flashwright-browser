@@ -24,6 +24,10 @@ priv fn cv_transferable(rt: js.Runtime, r: Ref) fails { NotFound } {
     if r.cls == CLS_IMAGE_BITMAP {
         let b: view ImageBitmap = rt.host.slots.image_bitmap.at[r.ix]
         if b.tainted || b.bm.w == 0 { fail NotFound {} }
+    } else if r.cls == CLS_VIDEO_FRAME {
+        if !rt.host.slots.video_frame.at[r.ix].open { fail NotFound {} }
+    } else if r.cls == CLS_AUDIO_DATA {
+        if !rt.host.slots.audio_data.at[r.ix].open { fail NotFound {} }
     } else {
         let c: view OffscreenCanvas = rt.host.slots.offscreen_canvas.at[r.ix]
         if c.detached || c.context.is_object() { fail NotFound {} }
@@ -31,7 +35,15 @@ priv fn cv_transferable(rt: js.Runtime, r: Ref) fails { NotFound } {
 }
 
 priv fn cv_transfer_target(mut rt: js.Runtime, r: Ref) -> js.Value fails { js.Throw } {
-    cv_transferable(rt,r) catch { NotFound {} => fail clone_error(mut rt) }
+    cv_transferable(rt,r) catch { NotFound {} => fail closed_clone(mut rt,r.cls) }
+    if r.cls == CLS_VIDEO_FRAME {
+        let slot = add_video_frame(mut rt,VideoFrame {})
+        return wrap_video_frame(mut rt,slot)
+    }
+    if r.cls == CLS_AUDIO_DATA {
+        let slot = add_audio_data(mut rt,AudioData {})
+        return wrap_audio_data(mut rt,slot)
+    }
     if r.cls == CLS_IMAGE_BITMAP {
         let slot = add_image_bitmap(mut rt,ImageBitmap {})
         return wrap_image_bitmap(mut rt,slot)
@@ -45,6 +57,12 @@ priv fn cv_detach(mut rt: js.Runtime, r: Ref, value: js.Value) {
     if r.cls == CLS_IMAGE_BITMAP {
         let b = std.mem.replace(mut rt.host.slots.image_bitmap.at[r.ix], ImageBitmap {})
         rt.host.slots.image_bitmap.at[dst.ix] = move b
+    } else if r.cls == CLS_VIDEO_FRAME {
+        let f = frame_taken(mut rt,r.ix)
+        rt.host.slots.video_frame.at[dst.ix] = move f
+    } else if r.cls == CLS_AUDIO_DATA {
+        let a = sound_taken(mut rt,r.ix)
+        rt.host.slots.audio_data.at[dst.ix] = move a
     } else {
         let c = std.mem.replace(mut rt.host.slots.offscreen_canvas.at[r.ix], OffscreenCanvas { detached:true })
         if c.placeholder is .Some(k) {
@@ -52,5 +70,43 @@ priv fn cv_detach(mut rt: js.Runtime, r: Ref, value: js.Value) {
             let _ = rt.root(value)
         }
         rt.host.slots.offscreen_canvas.at[dst.ix] = move c
+    }
+}
+
+/// Flashwright: what `transfer` takes besides buffers, ports and streams.
+priv fn movable_media(cls: u16) -> bool { cls is CLS_IMAGE_BITMAP | CLS_OFFSCREEN_CANVAS | CLS_VIDEO_FRAME | CLS_AUDIO_DATA }
+priv fn closed_clone(mut rt: js.Runtime, cls: u16) -> js.Throw {
+    if cls == CLS_VIDEO_FRAME { return dom_error(mut rt,"DataCloneError","A VideoFrame could not be cloned because it was closed.") }
+    if cls == CLS_AUDIO_DATA { return dom_error(mut rt,"DataCloneError","AudioData could not be cloned because it was closed.") }
+    clone_error(mut rt)
+}
+/// The objects of WebCodecs. Undefined for others.
+priv fn codec_clone(mut rt: js.Runtime, r: Ref) -> js.Value fails { js.Throw } {
+    match r.cls {
+        CLS_VIDEO_FRAME => {
+            if !rt.host.slots.video_frame.at[r.ix].open { fail closed_clone(mut rt,r.cls) }
+            let f = rt.host.slots.video_frame.at[r.ix].clone()
+            let h = new_frame(mut rt,move f)
+            wrap_video_frame(mut rt,h)
+        }
+        CLS_AUDIO_DATA => {
+            if !rt.host.slots.audio_data.at[r.ix].open { fail closed_clone(mut rt,r.cls) }
+            let a = rt.host.slots.audio_data.at[r.ix].clone()
+            let h = new_audio_data(mut rt,move a)
+            wrap_audio_data(mut rt,h)
+        }
+        CLS_ENCODED_VIDEO_CHUNK => {
+            let c = rt.host.slots.encoded_video_chunk.at[r.ix].clone()
+            rt.charge(c.data.len())
+            let h = add_encoded_video_chunk(mut rt,move c)
+            wrap_encoded_video_chunk(mut rt,h)
+        }
+        CLS_ENCODED_AUDIO_CHUNK => {
+            let c = rt.host.slots.encoded_audio_chunk.at[r.ix].clone()
+            rt.charge(c.data.len())
+            let h = add_encoded_audio_chunk(mut rt,move c)
+            wrap_encoded_audio_chunk(mut rt,h)
+        }
+        _ => js.UNDEFINED
     }
 }

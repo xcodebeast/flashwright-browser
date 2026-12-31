@@ -1,0 +1,243 @@
+/// Flashwright: the encoders of WebCodecs: VP8 for pictures and Opus for sound.
+namespace web
+
+priv fn check_encoder(mut rt: js.Runtime, c: VideoEncoderConfig) -> str fails { js.Throw } {
+    let name = checked_codec(mut rt, c.codec)?
+    if c.width == 0 || c.height == 0 { fail rt.type_error("Invalid size; height and width must be greater than zero.") }
+    if c.display_width.is_some() != c.display_height.is_some() { fail rt.type_error("Invalid display size; both height and width must be set together.") }
+    if c.display_width == .Some(0) || c.display_height == .Some(0) { fail rt.type_error("Invalid display size; height and width must be greater than zero.") }
+    if c.bitrate == .Some(0) { fail rt.type_error("Bitrate must be greater than zero.") }
+    name
+}
+priv fn can_encode(name: str, c: VideoEncoderConfig) -> bool {
+    name == "vp8" && c.width <= 16383 && c.height <= 16383 && c.alpha is .Discard && !(c.hardware_acceleration is .PreferHardware) && !(c.bitrate_mode is .Quantizer) &&
+        (c.framerate ?? 30.0) > 0.0 && (c.scalability_mode is .None || c.scalability_mode == .Some("L1T1"))
+}
+pub fn VideoEncoder_is_config_supported(mut rt: js.Runtime, config: VideoEncoderConfig) -> js.Value fails { js.Throw } {
+    let name = check_encoder(mut rt, config)?
+    let o = rt.new_object()
+    let keep = rt.root(o)
+    defer rt.unroot(keep)
+    win_text(mut rt, o, "alpha", config.alpha.text())
+    if config.avc.is_object() {
+        let format = rt.get_str(config.avc, "format")?
+        let word = if format.is_undefined() { "avc" } else { rt.to_text(format)? }
+        if !(word is "avc" | "annexb") { fail rt.type_error("Failed to read the 'format' property from 'AvcEncoderConfig': The provided value '$word' is not a valid enum value of type AvcBitstreamFormat.") }
+        let avc = rt.new_object()
+        win_put(mut rt, o, "avc", avc)
+        win_text(mut rt, avc, "format", word)
+    }
+    if config.bitrate is .Some(b) { put_num(mut rt, o, "bitrate", b.to_f64()) }
+    win_text(mut rt, o, "bitrateMode", config.bitrate_mode.text())
+    win_text(mut rt, o, "codec", config.codec)
+    win_text(mut rt, o, "contentHint", config.content_hint)
+    put_some(mut rt, o, "displayHeight", config.display_height)
+    put_some(mut rt, o, "displayWidth", config.display_width)
+    if config.framerate is .Some(f) { put_num(mut rt, o, "framerate", f) }
+    win_text(mut rt, o, "hardwareAcceleration", config.hardware_acceleration.text())
+    put_num(mut rt, o, "height", config.height.to_f64())
+    win_text(mut rt, o, "latencyMode", config.latency_mode.text())
+    if config.scalability_mode is .Some(m) { win_text(mut rt, o, "scalabilityMode", m) }
+    put_num(mut rt, o, "width", config.width.to_f64())
+    support(mut rt, o, can_encode(name, config))
+}
+pub fn VideoEncoder_configure(mut rt: js.Runtime, this: Handle, config: VideoEncoderConfig) fails { js.Throw } {
+    let name = check_encoder(mut rt, config)?
+    need_state(mut rt, this, "configure", false)?
+    configured(mut rt, this)
+    let (w, h) = (config.width, config.height)
+    if !can_encode(name, config) {
+        let why = if name != "vp8" { "Unsupported codec type." } else if w > 16383 { "Invalid width; expected range from 1 to 16383, received $w." }
+            else if h > 16383 { "Invalid height; expected range from 1 to 16383, received $h." } else { NO_ENCODER }
+        fail_later(mut rt, this, "NotSupportedError", why)
+        return
+    }
+    rt.host.slots.video_decoder.at[this.ix].w = w
+    rt.host.slots.video_decoder.at[this.ix].h = h
+    // A tenth of a bit for a pixel, when the script leaves it to us.
+    let bits = config.bitrate ?? std.num.max(100_000, (w.to_f64() * h.to_f64() * std.f64.min(config.framerate ?? 30.0, 240.0) / 10.0).to_u64())
+    let show: Option<(u32, u32)> = if config.display_width is .Some(x) { .Some((x, config.display_height ?? 1)) } else { .None }
+    let setup = CoderSetup { codec: name, w, h, show, hardware: config.hardware_acceleration, layers: config.scalability_mode.is_some() }
+    coder_open(mut rt, this, CoderOpen { kind: 2, a: w, b: h, bits: std.num.min(bits, 400_000_000).to_u32() }, move setup)
+}
+priv const NO_ENCODER: str = "Unsupported configuration. Check isConfigSupported() prior to calling configure()."
+
+pub fn VideoEncoder_encode(mut rt: js.Runtime, this: Handle, frame: Handle, options: VideoEncoderEncodeOptions) fails { js.Throw } {
+    need_state(mut rt, this, "encode", true)?
+    if !rt.host.slots.video_frame.at[frame.ix].open { fail rt.type_error("Cannot encode closed input.") }
+    let b = wire_begin(TO_CODER_DATA, coder_wire(mut rt, this))
+    let (w, h) = (rt.host.slots.video_decoder.at[this.ix].w, rt.host.slots.video_decoder.at[this.ix].h)
+    let color = push_picture(mut b, rt.host.slots.video_frame.at[frame.ix], options.key_frame ?? false, w, h)
+    // The C side may not have come to this setup yet.
+    let ahead = rt.host.slots.video_decoder.at[this.ix].coming.len()
+    if ahead > 0 { rt.host.slots.video_decoder.at[this.ix].coming[ahead - 1].color = .Some(color) } else { rt.host.slots.video_decoder.at[this.ix].now.color = .Some(color) }
+    rt.host.slots.video_decoder.at[this.ix].queue += 1
+    coder_send(mut rt, this, move b)
+}
+/// The picture as the encoder takes it, and what its numbers mean.
+priv fn push_picture(mut b: std.bytes.Bytes, f: VideoFrame, key: bool, w: u32, h: u32) -> FrameColor {
+    b.push_u64_le(f.ts.to_u64())
+    b.push_u64_le(if f.lasts is .Some(d) { d + 1 } else { 0 })
+    b.push_byte(if key { 1 } else { 0 })
+    // Pictures that are as the encoder wants them already keep their numbers.
+    let plain = f.format is .I420 && f.turn == 0 && !f.flip && f.w == w && f.h == h && f.seen.w == w && f.seen.h == h
+    b.push_byte(if plain { 1 } else { 0 })
+    if plain { b.push_bytes(f.data) } else { b.push_bytes(scaled_rgba(f, w, h)) }
+    if plain { f.color } else { FrameColor { primaries: .Some(.Bt709), transfer: .Some(.Iec6196621), matrix: .Some(.Bt709), full: .Some(true) } }
+}
+priv fn scaled_rgba(f: VideoFrame, w: u32, h: u32) -> Vec<u8> {
+    let bm = frame_bitmap(f)
+    if bm.w == w && bm.h == h { return move bm.px }
+    let to = raster.Canvas.new(w, h)
+    if to.w == 0 { return Vec.filled(w.to_u64() * h.to_u64() * 4, 0) }
+    to.image(bm, base.Rect { x: 0.0, y: 0.0, w: bm.w.to_f32(), h: bm.h.to_f32() }, base.Rect { x: 0.0, y: 0.0, w: w.to_f32(), h: h.to_f32() }, .Smooth, 1.0, .SrcOver)
+    let out = to.finish()
+    move out.px
+}
+
+/// A packet, and with the first one how to decode it.
+priv fn coder_chunk(mut rt: js.Runtime, c: Handle, mut w: WireIn) {
+    let ts = w.u64().to_i64()
+    let long = w.u64()
+    let key = w.u8() != 0
+    let first = w.u8() != 0
+    let head = w.blob()
+    let data = w.rest()
+    rt.charge(data.len())
+    let picture = coder_class(rt, c) == CLS_VIDEO_ENCODER
+    let lasts: Option<u64> = if long == 0 { .None } else { .Some(long - 1) }
+    let v = if picture {
+        let k = add_encoded_video_chunk(mut rt, EncodedVideoChunk { key, ts, lasts, data: move data })
+        wrap_encoded_video_chunk(mut rt, k)
+    } else {
+        let k = add_encoded_audio_chunk(mut rt, EncodedAudioChunk { key, ts, lasts, data: move data })
+        wrap_encoded_audio_chunk(mut rt, k)
+    }
+    let keep = rt.root(v)
+    let meta = rt.new_object()
+    let keep_meta = rt.root(meta)
+    if first {
+        let o = rt.new_object()
+        win_put(mut rt, meta, "decoderConfig", o)
+        if picture { describe_picture(mut rt, c, o) } else { describe_sound(mut rt, c, o, move head) }
+    }
+    if picture && rt.host.slots.video_decoder.at[c.ix].now.layers {
+        let svc = rt.new_object()
+        win_put(mut rt, meta, "svc", svc)
+        put_num(mut rt, svc, "temporalLayerId", 0.0)
+    }
+    let f = rt.host.slots.video_decoder.at[c.ix].output
+    let _ = rt.call(f, js.UNDEFINED, [v, meta]) catch { js.Throw { v: e } => { report_script_error(mut rt, e, NO_SLOT); js.UNDEFINED } }
+    rt.unroot(keep_meta)
+    rt.unroot(keep)
+}
+priv fn describe_picture(mut rt: js.Runtime, c: Handle, o: js.Value) {
+    let s: view CoderSetup = rt.host.slots.video_decoder.at[c.ix].now
+    let codec = s.codec.clone()
+    let (w, h, show, color, hardware) = (s.w, s.h, s.show, s.color ?? video_color(), s.hardware)
+    win_text(mut rt, o, "codec", codec)
+    put_num(mut rt, o, "codedHeight", h.to_f64())
+    put_num(mut rt, o, "codedWidth", w.to_f64())
+    let space = space_object(mut rt, color)
+    win_put(mut rt, o, "colorSpace", space)
+    if show is .Some(d) {
+        put_num(mut rt, o, "displayAspectHeight", d.1.to_f64())
+        put_num(mut rt, o, "displayAspectWidth", d.0.to_f64())
+    }
+    put_flag(mut rt, o, "flip", false)
+    win_text(mut rt, o, "hardwareAcceleration", hardware.text())
+    put_num(mut rt, o, "rotation", 0.0)
+}
+priv fn describe_sound(mut rt: js.Runtime, c: Handle, o: js.Value, move head: Vec<u8>) {
+    win_text(mut rt, o, "codec", "opus")
+    let _ = try put_buffer(mut rt, o, "description", move head)
+    put_num(mut rt, o, "numberOfChannels", rt.host.slots.video_decoder.at[c.ix].h.to_f64())
+    put_num(mut rt, o, "sampleRate", 48000.0)
+}
+
+// ---- Sound
+
+priv fn check_speaking(mut rt: js.Runtime, c: AudioEncoderConfig) -> str fails { js.Throw } {
+    let name = checked_codec(mut rt, c.codec)?
+    if c.sample_rate == 0 { fail rt.type_error("Invalid sample rate; sample rate must be non-zero, received 0.") }
+    if c.number_of_channels == 0 { fail rt.type_error("Invalid channel count; channel count must be non-zero, received 0.") }
+    if name != "opus" { return name }
+    if c.bitrate is .Some(b) {
+        if b < 6000 { fail rt.type_error("Opus bitrate is too low; expected at least 6000, received $b.") }
+        if b > 510_000 { fail rt.type_error("Opus bitrate is too high; expected at most 510000, received $b.") }
+    }
+    if c.opus is .Some(o) {
+        if o.frame_duration < 2500 || o.frame_duration > 120_000 { fail rt.type_error("The Opus frameDuration provided (${o.frame_duration}) is outside the range [2500, 120000].") }
+        if o.complexity is .Some(x) && x > 10 { fail rt.type_error("The Opus complexity provided ($x) is greater than the maximum bound (10).") }
+        if o.packetlossperc > 100 { fail rt.type_error("The Opus packetlossperc provided (${o.packetlossperc}) is greater than the maximum bound (100).") }
+        if o.format is .Ogg { fail dom_error(mut rt, "NotSupportedError", "Opus Ogg format is unsupported") }
+    }
+    name
+}
+priv fn can_speak(name: str, c: AudioEncoderConfig) -> bool {
+    let size: u64 = if c.opus is .Some(o) { o.frame_duration } else { 20_000 }
+    name == "opus" && c.number_of_channels <= 2 && c.sample_rate >= 3000 && c.sample_rate <= 384_000 && size is 2_500 | 5_000 | 10_000 | 20_000 | 40_000 | 60_000 | 80_000 | 100_000 | 120_000
+}
+pub fn AudioEncoder_is_config_supported(mut rt: js.Runtime, config: AudioEncoderConfig) -> js.Value fails { js.Throw } {
+    let name = check_speaking(mut rt, config)?
+    let o = rt.new_object()
+    let keep = rt.root(o)
+    defer rt.unroot(keep)
+    if config.bitrate is .Some(b) { put_num(mut rt, o, "bitrate", b.to_f64()) }
+    win_text(mut rt, o, "bitrateMode", config.bitrate_mode.text())
+    win_text(mut rt, o, "codec", config.codec)
+    put_num(mut rt, o, "numberOfChannels", config.number_of_channels.to_f64())
+    if config.opus is .Some(x) {
+        let q = rt.new_object()
+        win_put(mut rt, o, "opus", q)
+        win_text(mut rt, q, "application", x.application.text())
+        put_num(mut rt, q, "complexity", (x.complexity ?? OPUS_EFFORT).to_f64())
+        win_text(mut rt, q, "format", x.format.text())
+        put_num(mut rt, q, "frameDuration", x.frame_duration.to_f64())
+        put_num(mut rt, q, "packetlossperc", x.packetlossperc.to_f64())
+        win_text(mut rt, q, "signal", x.signal.text())
+        put_flag(mut rt, q, "usedtx", x.usedtx)
+        put_flag(mut rt, q, "useinbandfec", x.useinbandfec)
+    }
+    put_num(mut rt, o, "sampleRate", config.sample_rate.to_f64())
+    support(mut rt, o, can_speak(name, config))
+}
+priv const OPUS_EFFORT: u32 = 9
+pub fn AudioEncoder_configure(mut rt: js.Runtime, this: Handle, config: AudioEncoderConfig) fails { js.Throw } {
+    let name = check_speaking(mut rt, config)?
+    need_state(mut rt, this, "configure", false)?
+    configured(mut rt, this)
+    if !can_speak(name, config) {
+        let why = if name != "opus" { "Unsupported codec type." } else if config.number_of_channels > 2 { "Too many channels for Opus encoder; expected at most 2, received ${config.number_of_channels}." } else { NO_ENCODER }
+        fail_later(mut rt, this, "NotSupportedError", why)
+        return
+    }
+    rt.host.slots.video_decoder.at[this.ix].w = config.sample_rate
+    rt.host.slots.video_decoder.at[this.ix].h = config.number_of_channels
+    let flags: u8 = if config.bitrate_mode is .Variable { 4 } else { 0 }
+    let open = CoderOpen { kind: 3, codec: .Opus, a: config.sample_rate, b: config.number_of_channels, bits: (config.bitrate ?? 0).to_u32(), size: 960, effort: OPUS_EFFORT.to_u8() }
+    if config.opus is .Some(o) {
+        flags |= match o.application { .Voip => 2, .Lowdelay => 1, .Audio => 0 }
+        if o.useinbandfec { flags |= 8 }
+        if o.usedtx { flags |= 16 }
+        open.size = (o.frame_duration * 48 / 1000).to_u32()
+        open.effort = (o.complexity ?? OPUS_EFFORT).to_u8()
+        open.loss = o.packetlossperc.to_u8()
+    }
+    open.flags = flags
+    coder_open(mut rt, this, open, CoderSetup {})
+}
+pub fn AudioEncoder_encode(mut rt: js.Runtime, this: Handle, data: Handle) fails { js.Throw } {
+    need_state(mut rt, this, "encode", true)?
+    let a: view AudioData = rt.host.slots.audio_data.at[data.ix]
+    if !a.open { fail rt.type_error("Cannot encode closed input.") }
+    let fits = a.rate.to_u32() == rt.host.slots.video_decoder.at[this.ix].w && a.channels == rt.host.slots.video_decoder.at[this.ix].h
+    let ts = a.ts
+    if !fits { fail_later(mut rt, this, "EncodingError", "Input audio buffer is incompatible with codec parameters"); return }
+    let samples = sound_plane(rt.host.slots.audio_data.at[data.ix], .F32, 0, 0, rt.host.slots.audio_data.at[data.ix].frames)
+    let b = wire_begin(TO_CODER_DATA, coder_wire(mut rt, this))
+    b.push_u64_le(ts.to_u64())
+    b.push_bytes(samples)
+    rt.host.slots.video_decoder.at[this.ix].queue += 1
+    coder_send(mut rt, this, move b)
+}

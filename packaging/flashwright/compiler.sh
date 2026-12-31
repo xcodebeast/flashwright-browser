@@ -3,9 +3,12 @@
 #
 # The released compiler refuses every closure over a value behind which it counts more than 4,096 types, and a page's state has
 # reached that: https://github.com/anomalyco/blood/issues/12246. The patch also has two fixes for Intel Macs from after that release:
-# e83dea25 (trap sites the assembler takes) and d4c1d378 (`stat` with the layout the library reads). And it adds a
-# function to the library, std.os.from_win32_socket, which gives a socket of C's a descriptor on Windows.
-# Remove this once the pinned release has all four.
+# e83dea25 (trap sites the assembler takes) and d4c1d378 (`stat` with the layout the library reads). Remove those three parts once
+# the pinned release has them.
+#
+# It adds a function to the library, std.os.from_win32_socket, which gives a socket of C's a descriptor on Windows. And it lets
+# function pointers go to another thread. They are addresses of code, and a script's heap is full of them, so
+# with the patch a worker's heap can (pkg/engine/web/worker_desk.blood). Closures may not.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 version=$(sed -n 's/.*toolchain: "\([0-9.]*\)".*/\1/p' "$root/workspace.blood")

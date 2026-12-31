@@ -1,0 +1,234 @@
+/// The controls of `<video>` and `<audio>`: where their parts are and how they look, as in Chromium's
+/// `mediaControls.css`. Everything here is in CSS px from the corner of the element's content box.
+namespace paint
+
+@derive(Copy, Eq, Show)
+pub enum PlayerPart { Nothing, Panel, Play, Timeline, Volume, Mute, Full, More }
+
+pub struct Player {
+    pub video: bool = false
+    /// It has something to play. Without it the controls are pale.
+    pub source: bool = false
+    pub sound: bool = false
+    pub paused: bool = true
+    pub muted: bool = false
+    /// It is what fills the screen.
+    pub full: bool = false
+    /// The slider beside the sound button is out.
+    pub open: bool = false
+    pub volume: f32 = 1.0
+    pub now: f64 = 0.0
+    pub end: f64 = std.f64.NAN
+    /// The end of what is buffered around `now`.
+    pub loaded: f64 = 0.0
+    /// 1 for plain sight, 0 once a playing video has hidden them.
+    pub shown: f32 = 1.0
+    pub hover: PlayerPart = .Nothing
+    /// The part that Tab went to.
+    pub ring: PlayerPart = .Nothing
+}
+
+pub struct PlayerPlaces {
+    /// What can be hit, the last one on top.
+    pub parts: Vec<(PlayerPart, base.Rect)> = []
+    pub now: Option<base.Point> = .None
+    pub end: Option<base.Point> = .None
+}
+
+pub fn PlayerPlaces.of(p: PlayerPlaces, part: PlayerPart) -> Option<base.Rect> {
+    for x in p.parts { if x.0 == part { return .Some(x.1) } }
+    .None
+}
+pub fn PlayerPlaces.at(p: PlayerPlaces, x: f32, y: f32) -> PlayerPart {
+    let found: PlayerPart = .Nothing
+    for t in p.parts { if x >= t.1.x && x < t.1.right() && y >= t.1.y && y < t.1.bottom() { found = t.0 } }
+    found
+}
+/// The line that a slider's knob, 12 px wide, goes along.
+pub fn player_rail(part: PlayerPart, r: base.Rect, video: bool) -> base.Rect {
+    if part is .Volume { return rect(r.x,r.y + r.h / 2.0 - 2.0,r.w,4.0) }
+    let y = if video { r.y } else { r.y + r.h / 2.0 - 2.0 }
+    rect(r.x + 16.0,y,max2(r.w - 32.0,12.0),4.0)
+}
+
+/// A time as the controls write it: `0:07`, `12:34`, `1:02:03`.
+pub fn player_time(t: f64) -> str {
+    let s: u64 = if t.is_finite() { t.abs().to_u64() } else { 0 }
+    if s >= 3600 { "${s / 3600}:${two_digits(s / 60 % 60)}:${two_digits(s % 60)}" } else { "${s / 60}:${two_digits(s % 60)}" }
+}
+priv fn two_digits(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+priv fn player_end(p: Player) -> str {
+    // A video that has no source yet says nothing of its length.
+    if p.end.is_infinite() || p.video && !p.source { "" } else { "/ ${player_time(p.end)}" }
+}
+
+priv fn player_run(mut db: fonts.FontDb, text: str) -> fonts.Run {
+    let face = db.select_language(fonts.Query { families: ["Roboto","Arial","sans-serif"] },'0',"")
+    db.shape(text,face,fonts.ShapeOptions { size: 14.0 })
+}
+
+/// Lay the parts out in a content box of `w` by `h`. What doesn't fit goes, the lengths first.
+pub fn player_places(mut db: fonts.FontDb, p: Player, w: f32, h: f32) -> PlayerPlaces {
+    let out = PlayerPlaces {}
+    let now = player_run(mut db,player_time(p.now)).width
+    let last = player_end(p)
+    let end = if last.is_empty() { 0.0 } else { player_run(mut db,last).width }
+    let used: f32 = if p.video { 100.0 } else { 64.0 }
+    let fits: [bool; 5] = [false; 5]
+    let wants: [f32; 5] = [32.0,32.0,if p.video { 32.0 } else { 0.0 },now + 16.0,if last.is_empty() { 0.0 } else { end + 16.0 }]
+    for i in 0..5 {
+        if wants[i] > 0.0 && used + wants[i] <= w { fits[i] = true; used += wants[i] }
+    }
+    if p.video { player_rows(mut out,p,w,h,fits,now) } else { player_pill(mut out,p,w,h,fits,now,end) }
+    out
+}
+
+/// A video's: buttons in a row, the timeline under them.
+priv fn player_rows(mut out: PlayerPlaces, p: Player, w: f32, h: f32, fits: [bool; 5], now: f32) {
+    let y = h - 72.0
+    out.parts.push((.Panel,rect(0.0,y,w,72.0)))
+    if fits[0] { out.parts.push((.Play,rect(0.0,y,48.0,48.0))) }
+    if fits[3] { out.now = .Some(base.Point { x: 48.0, y: y + 29.0 }) }
+    if fits[4] { out.end = .Some(base.Point { x: 52.0 + now, y: y + 29.0 }) }
+    let x = w - 48.0
+    out.parts.push((.More,rect(x,y,48.0,48.0)))
+    if fits[2] { x -= 48.0; out.parts.push((.Full,rect(x,y,48.0,48.0))) }
+    if fits[1] {
+        x -= 48.0
+        out.parts.push((.Mute,rect(x,y,48.0,48.0)))
+        if p.open { out.parts.push((.Volume,rect(x - 52.0,y,52.0,48.0))) }
+    }
+    out.parts.push((.Timeline,rect(0.0,h - 24.0,w,24.0)))
+}
+
+/// A sound's: everything in one row, which the timeline fills up.
+priv fn player_pill(mut out: PlayerPlaces, p: Player, w: f32, h: f32, fits: [bool; 5], now: f32, end: f32) {
+    out.parts.push((.Panel,rect(0.0,0.0,w,h)))
+    let y = (if h > 54.0 { h - 54.0 } else { (h - 54.0) / 2.0 }) + 11.0
+    // Too narrow a box shows the end of the row.
+    let x = min2(w - 68.0,0.0) + 10.0
+    if fits[0] { out.parts.push((.Play,rect(x,y,32.0,32.0))); x += 32.0 }
+    if fits[3] { out.now = .Some(base.Point { x: x + 5.0, y: y + 21.0 }); x += 5.0 + now }
+    if fits[4] { out.end = .Some(base.Point { x: x + 4.0, y: y + 21.0 }); x += 4.0 + end }
+    let right = w - 42.0 - (if fits[1] { 32.0 } else { 0.0 }) - (if fits[1] && p.open { 68.0 } else { 0.0 })
+    let line = max2(right - x,32.0)
+    out.parts.push((.Timeline,rect(x,y,line,32.0)))
+    x += line
+    if fits[1] {
+        if p.open { out.parts.push((.Volume,rect(x + 16.0,y,52.0,32.0))); x += 68.0 }
+        out.parts.push((.Mute,rect(x,y,32.0,32.0)))
+        x += 32.0
+    }
+    out.parts.push((.More,rect(x,y,32.0,32.0)))
+}
+
+/// How dark the shade under a video's controls is, every 6 px from the bottom.
+priv const SHADE: [f32; 20] = [1.0,0.988,0.969,0.941,0.898,0.839,0.773,0.694,0.608,0.518,0.431,0.341,0.259,0.188,0.125,0.078,0.043,0.016,0.004,0.0]
+
+/// The icons are Material's, on a grid of 24 and drawn at 20 px.
+priv fn player_icon(p: Player, part: PlayerPart) -> str {
+    match part {
+        .Play => if p.paused { "M8 5v14l11-7z" } else { "M6 19h4V5H6v14zm8-14v14h4V5h-4z" }
+        .Mute => if p.muted || p.volume == 0.0 {
+            "M16.5 12c0-1.77-1.02-3.29-2.5-4.03v2.21l2.45 2.45c.03-.2.05-.41.05-.63zm2.5 0c0 .94-.2 1.82-.54 2.64l1.51 1.51C20.63 14.91 21 13.5 21 12c0-4.28-2.99-7.86-7-8.77v2.06c2.89.86 5 3.54 5 6.71zM4.27 3L3 4.27 7.73 9H3v6h4l5 5v-6.73l4.25 4.25c-.67.52-1.42.93-2.25 1.18v2.06c1.38-.31 2.63-.95 3.69-1.81L19.73 21 21 19.73l-9-9L4.27 3zM12 4L9.91 6.09 12 8.18V4z"
+        } else { "M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z" }
+        .Full => if p.full { "M5 16h3v3h2v-5H5v2zm3-8H5v2h5V5H8v3zm6 11h2v-3h3v-2h-5v5zm2-11V5h-2v5h5V8h-3z" } else { "M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z" }
+        .More => "M12 8c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm0 2c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm0 6c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z"
+        _ => ""
+    }
+}
+
+/// Whether a part does anything, and so shows in full.
+pub fn player_works(p: Player, part: PlayerPart) -> bool {
+    match part {
+        .Play | .Timeline | .Full => p.source
+        .Mute | .Volume => p.source && p.sound
+        .More => p.source || !p.video
+        _ => false
+    }
+}
+
+priv fn paint_player(mut p: Painter, mut db: fonts.FontDb, area: base.Rect, m: Player) {
+    if area.is_empty() || m.shown <= 0.0 { return }
+    let at = player_places(mut db,m,area.w,area.h)
+    save(mut p)
+    clip_rect(mut p,area)
+    if m.shown < 1.0 { p.c.push_layer(m.shown,.SrcOver,[]) }
+    let ink = if m.video { base.WHITE } else { base.BLACK }
+    if m.video {
+        if !m.source { p.c.fill_rect(area,rgb(51,51,51)) }
+        let stops: Vec<raster.Stop> = []
+        for i in 0..SHADE.len() { stops.push(raster.Stop { at: i.to_f32() / (SHADE.len() - 1).to_f32(), color: with_alpha(base.BLACK,SHADE[i]) }) }
+        let q = raster.Path.new()
+        let high = min2(area.h,114.0)
+        q.rect(rect(area.x,area.bottom() - high,area.w,high))
+        p.c.fill(q,.NonZero,.Linear { from: base.Point { x: 0.0, y: area.bottom() }, to: base.Point { x: 0.0, y: area.bottom() - 114.0 }, stops: move stops, spread: .Pad },.SrcOver)
+    } else {
+        let high = min2(area.h,54.0)
+        fill_box(mut p,rounded(rect(area.x,area.bottom() - high,area.w,high),high / 2.0),rgb(241,243,244))
+    }
+    let lit = if m.video { base.Color { a: 179, ..HOVER } } else { HOVER }
+    if m.open && at.of(.Mute) is .Some(r) {
+        // A video's buttons are bigger than what lights up under the pointer.
+        let rim: f32 = if m.video { 6.0 } else { 0.0 }
+        let pill = rect(area.x + r.x - 68.0,area.y + r.y + rim,r.w + 68.0 - rim / 1.5,r.h - 2.0 * rim)
+        fill_box(mut p,rounded(pill,pill.h / 2.0),lit)
+    }
+    for t in at.parts {
+        let r = t.1.offset(area.x,area.y)
+        if t.0 == m.ring {
+            // Dark on the edge and white around that, to stand out from any picture.
+            let edge = rounded(grow(r,2.0),4.0)
+            fill_ring(mut p,edge,shrink(edge,even_edges(1.0)),base.WHITE,true)
+            let inner = rounded(grow(r,1.0),3.0)
+            fill_ring(mut p,inner,shrink(inner,even_edges(2.0)),rgb(16,16,16),true)
+        }
+        match t.0 {
+            .Timeline | .Volume => player_slider(mut p,m,t.0,r,ink)
+            .Nothing | .Panel => {}
+            _ => {
+                if (t.0 == m.hover || t.0 == m.ring) && !(t.0 is .Mute) {
+                    let spot = if m.video { grow(r,-6.0) } else { r }
+                    fill_box(mut p,rounded(spot,spot.w / 2.0),lit)
+                }
+                let place = base.Affine { a: 20.0 / 24.0, d: 20.0 / 24.0, e: r.x + r.w / 2.0 - 10.0, f: r.y + r.h / 2.0 - 10.0, ..base.IDENTITY }
+                let color = if player_works(m,t.0) { ink } else { with_alpha(ink,0.3) }
+                p.c.fill(raster.parse_svg_path(player_icon(m,t.0)).transformed(place),.NonZero,.Solid(color),.SrcOver)
+            }
+        }
+    }
+    let color = if m.video { base.WHITE } else { with_alpha(base.BLACK,0.87) }
+    if at.now is .Some(o) { player_text(mut p,mut db,player_time(m.now),area.x + o.x,area.y + o.y,color) }
+    if at.end is .Some(o) { player_text(mut p,mut db,player_end(m),area.x + o.x,area.y + o.y,color) }
+    if m.shown < 1.0 { p.c.pop_layer() }
+    restore(mut p)
+}
+
+priv const HOVER: base.Color = base.Color { r: 32, g: 33, b: 36, a: 15 }
+
+priv fn player_text(mut p: Painter, mut db: fonts.FontDb, text: str, x: f32, y: f32, color: base.Color) {
+    let run = player_run(mut db,text)
+    draw_label(mut p,mut db,run,text,x,y,color)
+}
+
+priv fn player_slider(mut p: Painter, m: Player, part: PlayerPart, r: base.Rect, ink: base.Color) {
+    let rail = player_rail(part,r,m.video)
+    fill_box(mut p,rounded(rail,2.0),with_alpha(ink,if m.video { 0.3 } else { 0.2 }))
+    let long = m.end.is_finite() && m.end > 0.0
+    if part is .Volume {
+        let loud = if m.muted { 0.0 } else { m.volume }
+        fill_box(mut p,rounded(rect(rail.x,rail.y,rail.w * loud,4.0),2.0),with_alpha(ink,0.54))
+        if part == m.hover || part == m.ring { player_knob(mut p,m,rail,loud) }
+        return
+    }
+    if !long { return }
+    let done = rail.w * (m.now / m.end).to_f32()
+    let have = rail.w * clamp3((m.loaded / m.end).to_f32(),0.0,1.0)
+    if have > done { fill_box(mut p,rounded(rect(rail.x,rail.y,have,4.0),2.0),with_alpha(ink,0.54)) }
+    if done > 0.0 { fill_box(mut p,rounded(rect(rail.x,rail.y,done,4.0),2.0),ink) }
+    if part == m.hover || part == m.ring { player_knob(mut p,m,rail,(m.now / m.end).to_f32()) }
+}
+/// Only under the pointer, and with the focus.
+priv fn player_knob(mut p: Painter, m: Player, rail: base.Rect, t: f32) {
+    fill_box(mut p,rounded(rect(rail.x + t * (rail.w - 12.0),rail.y - 4.0,12.0,12.0),6.0),if m.video { base.WHITE } else { with_alpha(base.BLACK,0.87) })
+}

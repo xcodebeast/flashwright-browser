@@ -1,0 +1,398 @@
+/// ISO base media files in fragments, as MSE takes them.
+namespace mse
+
+priv const FTYP: u32 = 0x66747970
+priv const MOOV: u32 = 0x6d6f6f76
+priv const MVHD: u32 = 0x6d766864
+priv const MVEX: u32 = 0x6d766578
+priv const MEHD: u32 = 0x6d656864
+priv const TREX: u32 = 0x74726578
+priv const TRAK: u32 = 0x7472616b
+priv const TKHD: u32 = 0x746b6864
+priv const EDTS: u32 = 0x65647473
+priv const ELST: u32 = 0x656c7374
+priv const MDIA: u32 = 0x6d646961
+priv const MDHD: u32 = 0x6d646864
+priv const HDLR: u32 = 0x68646c72
+priv const MINF: u32 = 0x6d696e66
+priv const STBL: u32 = 0x7374626c
+priv const STSD: u32 = 0x73747364
+priv const MOOF: u32 = 0x6d6f6f66
+priv const TRAF: u32 = 0x74726166
+priv const TFHD: u32 = 0x74666864
+priv const TFDT: u32 = 0x74666474
+priv const TRUN: u32 = 0x7472756e
+priv const VIDE: u32 = 0x76696465
+priv const SOUN: u32 = 0x736f756e
+priv const AVC1: u32 = 0x61766331
+priv const AVC3: u32 = 0x61766333
+priv const AVCC: u32 = 0x61766343
+priv const VP09: u32 = 0x76703039
+priv const AV01: u32 = 0x61763031
+priv const AV1C: u32 = 0x61763143
+priv const PASP: u32 = 0x70617370
+priv const MP4A: u32 = 0x6d703461
+priv const ESDS: u32 = 0x65736473
+priv const OPUS: u32 = 0x4f707573
+priv const DOPS: u32 = 0x644f7073
+priv const FLAC: u32 = 0x664c6143
+priv const DFLA: u32 = 0x64664c61
+
+struct Mp4Track {
+    info: Track
+    scale: u64
+    /// What the edit list moves its times by.
+    shift: i64 = 0
+    /// How many bytes tell the length of a unit of H.264.
+    unit: u64 = 0
+    /// Where the next fragment goes on when it doesn't say.
+    next: i64 = 0
+    dur: u32 = 0
+    size: u32 = 0
+    flags: u32 = 0
+}
+struct Sample { track: u64, from: u64, size: u64, pts: i64, dts: i64, dur: i64, key: bool }
+
+pub struct Mp4 {
+    priv tracks: Vec<Mp4Track> = []
+    /// Until this much is here, counted from the start of the `moof`, looking again is useless.
+    pub need: u64 = 0
+}
+
+@derive(Copy)
+struct Part { kind: u32, from: u64, to: u64 }
+/// What a box contains. A size that doesn't fit is an error.
+priv fn parts(b: [u8], from: u64) -> Vec<Part> fails { Bad } {
+    let out: Vec<Part> = []
+    let at = from
+    while at + 8 <= b.len() {
+        let c = Cut { b, at }
+        let size = c.num(4)
+        let kind = c.u32()
+        let head: u64 = 8
+        if size == 1 { size = c.num(8); head = 16 } else if size == 0 { size = b.len() - at }
+        if c.bad || size < head || size > b.len() - at { fail Bad {} }
+        out.push(Part { kind, from: at + head, to: at + size })
+        at += size
+    }
+    move out
+}
+priv fn part(b: [u8], list: [Part], kind: u32) -> [u8] {
+    for p in list { if p.kind == kind { return b[p.from..p.to] } }
+    b[0..0]
+}
+
+fn Mp4.step(mut m: Mp4, b: [u8], expect: [Codec], mut out: Vec<Found>) -> u64 fails { Bad } {
+    if b.len() < 8 { return 0 }
+    let c = Cut { b }
+    let size = c.num(4)
+    let kind = c.u32()
+    if size == 1 { size = c.num(8); if c.bad { return 0 } }
+    if size < 8 || size > 0x7fff_ffff { fail Bad {} }
+    if kind == MOOV {
+        if b.len() < size { return 0 }
+        m.start(b[8..size], expect, mut out)?
+    } else if kind == MOOF {
+        if m.tracks.is_empty() { fail Bad {} }
+        if b.len() < std.num.max(size, m.need) { return 0 }
+        let before = m.tracks.map({ t => t.next })
+        let list = m.samples(b[..size])?
+        let end = size
+        for s in list { end = std.num.max(end, s.from + s.size) }
+        m.need = end
+        if b.len() < end {
+            for i in 0..before.len() { m.tracks[i].next = before[i] }
+            return 0
+        }
+        m.need = 0
+        let packets: Vec<Packet> = []
+        for s in list {
+            let info: view Track = m.tracks[s.track].info
+            let data = b[s.from..s.from + s.size]
+            let key = s.key
+            if info.codec is .H264 {
+                let .Some(found) = h264_key(data, m.tracks[s.track].unit) else { fail Bad { why: "Failed to prepare video sample for decode" } }
+                key = found ?? key
+            }
+            packets.push(Packet { track: info.id, pts: s.pts, dts: s.dts, dur: s.dur, key: key || !info.codec.is_video(), data: data.to_vec() })
+        }
+        if !packets.is_empty() { out.push(.Packets(move packets)) }
+    }
+    size
+}
+
+/// Whether a picture stands alone, with nothing inside for a sample without one. The outer `.None`: it isn't H.264.
+priv fn h264_key(b: [u8], unit: u64) -> Option<Option<bool>> {
+    let at: u64 = 0
+    let key: Option<bool> = .None
+    while at < b.len() {
+        let c = Cut { b, at }
+        let n = c.num(unit)
+        if c.bad || n == 0 || n > b.len() - c.at || b[c.at] & 0x80 != 0 { return .None }
+        let kind = b[c.at] & 31
+        if key is .None && kind >= 1 && kind <= 5 { key = .Some(kind == 5) }
+        at = c.at + n
+    }
+    .Some(key)
+}
+
+/// The initialization segment.
+fn Mp4.start(mut m: Mp4, b: [u8], expect: [Codec], mut out: Vec<Found>) fails { Bad } {
+    let top = parts(b, 0)?
+    let extends = part(b, top, MVEX)
+    if extends.is_empty() {
+        fail Bad { why: "Failure parsing MP4: Detected unfragmented MP4. Media Source Extensions require ISO BMFF moov to contain mvex to indicate that Movie Fragments are to be expected." }
+    }
+    let head = Cut { b: part(b, top, MVHD) }
+    let long = head.num(1) == 1
+    head.skip(if long { 19 } else { 11 })
+    let scale = head.num(4)
+    let length = head.num(if long { 8 } else { 4 })
+    if head.bad { fail Bad {} }
+    if length == (if long { u64.MAX } else { 0xffff_ffff }) { length = 0 }
+    let inside = parts(extends, 0)?
+    let more = Cut { b: part(extends, inside, MEHD) }
+    if more.left() > 0 {
+        let wide = more.num(1) == 1
+        more.skip(3)
+        let whole = more.num(if wide { 8 } else { 4 })
+        if whole > 0 { length = whole }
+    }
+    let tracks: Vec<Mp4Track> = []
+    for p in top {
+        if p.kind != TRAK { continue }
+        if mp4_track(b[p.from..p.to], expect)? is .Some(t) { tracks.push(move t) }
+    }
+    for p in inside {
+        if p.kind != TREX { continue }
+        let c = Cut { b: extends[p.from..p.to], at: 4 }
+        let id = c.u32()
+        c.skip(4)
+        let dur = c.u32()
+        let size = c.u32()
+        let flags = c.u32()
+        for t in mut tracks { if t.info.id == id { t.dur = dur; t.size = size; t.flags = flags } }
+    }
+    let infos: Vec<Track> = []
+    for t in tracks { infos.push(t.info.clone()) }
+    m.tracks = move tracks
+    m.need = 0
+    out.push(.Init { tracks: move infos, duration: if length > 0 { .Some(micros(length.to_i64(), scale)) } else { .None } })
+}
+
+/// One `trak`, or nothing for what is neither sound nor pictures.
+priv fn mp4_track(b: [u8], expect: [Codec]) -> Option<Mp4Track> fails { Bad } {
+    let top = parts(b, 0)?
+    let head = Cut { b: part(b, top, TKHD) }
+    head.skip(if head.num(1) == 1 { 19 } else { 11 })
+    let id = head.u32()
+    head.skip(if head.b[0] == 1 { 4 + 8 } else { 4 + 4 })
+    head.skip(16)
+    // Of the matrix only a turn matters.
+    let a = head.i32()
+    let turn = head.i32()
+    if head.bad { fail Bad {} }
+    let turns: u32 = if a < 0 { 2 } else if a > 0 || turn == 0 { 0 } else if turn > 0 { 1 } else { 3 }
+    let shift: i64 = 0
+    let edits = part(b, top, EDTS)
+    if !edits.is_empty() {
+        let list = parts(edits, 0)?
+        let c = Cut { b: part(edits, list, ELST) }
+        let long = c.num(1) == 1
+        c.skip(3)
+        if c.num(4) > 0 {
+            c.skip(if long { 8 } else { 4 })
+            let at = if long { c.num(8).to_i64() } else { c.i32() }
+            if at > 0 { shift = 0 - at }
+        }
+    }
+    let media = part(b, top, MDIA)
+    let inner = parts(media, 0)?
+    let c = Cut { b: part(media, inner, MDHD) }
+    c.skip(if c.num(1) == 1 { 19 } else { 11 })
+    let scale = c.num(4)
+    let h = Cut { b: part(media, inner, HDLR), at: 8 }
+    let handler = h.u32()
+    if c.bad || h.bad || scale == 0 { fail Bad {} }
+    if handler != VIDE && handler != SOUN { return .None }
+    let info = part(media, inner, MINF)
+    let table = part(info, parts(info, 0)?, STBL)
+    let entries = part(table, parts(table, 0)?, STSD)
+    if entries.len() < 16 { fail Bad {} }
+    let list = parts(entries, 8)?
+    if list.is_empty() { fail Bad {} }
+    let e = entries[list[0].from..list[0].to]
+    let made = if handler == VIDE { video_entry(e, list[0].kind)? } else { sound_entry(e, list[0].kind, expect)? }
+    made.0.id = id
+    made.0.turns = turns
+    .Some(Mp4Track { info: move made.0, scale, shift, unit: made.1 })
+}
+
+priv fn video_entry(e: [u8], kind: u32) -> (Track, u64) fails { Bad } {
+    if e.len() < 78 { fail Bad {} }
+    let c = Cut { b: e, at: 24 }
+    let width = c.num(2)
+    let height = c.num(2)
+    let inside = parts(e, 78)?
+    let shape = Cut { b: part(e, inside, PASP) }
+    if shape.left() >= 8 {
+        let across = shape.num(4)
+        let down = shape.num(4)
+        if across > down && down > 0 { width = width * across / down } else if down > across && across > 0 { height = height * down / across }
+    }
+    let t = Track { codec: .H264, width: width.to_u32(), height: height.to_u32() }
+    if kind == AVC1 || kind == AVC3 {
+        let config = part(e, inside, AVCC)
+        if config.len() < 7 { fail Bad {} }
+        t.extra = config.to_vec()
+        return (move t, (config[4] & 3).to_u64() + 1)
+    }
+    if kind == VP09 { t.codec = .Vp9 } else if kind == AV01 { t.codec = .Av1; t.extra = part(e, inside, AV1C).to_vec() }
+    else { fail Bad { why: "Unsupported video format 0x${hex(kind)} in stsd box." } }
+    (move t, 0)
+}
+
+priv fn sound_entry(e: [u8], kind: u32, expect: [Codec]) -> (Track, u64) fails { Bad } {
+    if e.len() < 28 { fail Bad {} }
+    let c = Cut { b: e, at: 8 }
+    let version = c.num(2)
+    c.skip(6)
+    let channels = c.num(2)
+    c.skip(6)
+    let hz = c.num(4) >> 16
+    let inside = parts(e, if version == 1 { 44 } else { 28 })?
+    let t = Track { codec: .Aac, hz: hz.to_u32(), channels: channels.to_u32() }
+    if kind == MP4A {
+        let (object, config) = esds(part(e, inside, ESDS))?
+        if object != 0x40 && object != 0x67 || !wants(expect, .Aac) {
+            fail Bad { why: "audio object type 0x${hex(object)} does not match what is specified in the mimetype." }
+        }
+        if aac_config(config) is .Some(found) { t.hz = found.0; if found.1 > 0 { t.channels = found.1 } }
+        t.extra = move config
+    } else if kind == OPUS {
+        let d = part(e, inside, DOPS)
+        if d.len() < 11 { fail Bad {} }
+        t.codec = .Opus
+        t.channels = d[1].to_u32()
+        t.hz = 48000
+        t.extra = opus_head(d)
+    } else if kind == FLAC {
+        if !wants(expect, .Flac) { fail Bad { why: "FLAC audio stream detected in MP4, mismatching what is specified in the mimetype." } }
+        let d = part(e, inside, DFLA)
+        if d.len() < 42 { fail Bad {} }
+        t.codec = .Flac
+        t.extra = d[8..42].to_vec()
+    } else { fail Bad { why: "Unsupported audio format 0x${hex(kind)} in stsd box." } }
+    (move t, 0)
+}
+priv fn hex(v: u32) -> str {
+    let out = ""
+    let at: u32 = 32
+    while at > 0 {
+        at -= 4
+        let d = v >> at & 15
+        if d == 0 && out.is_empty() && at > 0 { continue }
+        out.push(["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"][d])
+    }
+    move out
+}
+/// The box has the fields of Ogg's header, the other way round and without its name.
+priv fn opus_head(d: [u8]) -> Vec<u8> {
+    let out = b"OpusHead\x01".to_vec()
+    out.push(d[1])
+    for i in [3u64, 2, 7, 6, 5, 4, 9, 8] { out.push(d[i]) }
+    out.push(d[10])
+    out.append_move(d[11..].to_vec())
+    move out
+}
+/// The type of what an `esds` describes and its configuration.
+priv fn esds(b: [u8]) -> (u32, Vec<u8>) fails { Bad } {
+    let c = Cut { b, at: 4 }
+    if b.len() < 4 || c.num(1) != 3 { fail Bad {} }
+    let _ = descriptor_size(mut c)
+    c.skip(2)
+    let flags = c.num(1)
+    if flags & 0x80 != 0 { c.skip(2) }
+    if flags & 0x40 != 0 { let n = c.num(1); c.skip(n) }
+    if flags & 0x20 != 0 { c.skip(2) }
+    if c.num(1) != 4 { fail Bad {} }
+    let _ = descriptor_size(mut c)
+    let object = c.num(1).to_u32()
+    c.skip(12)
+    if c.left() == 0 { return (object, []) }
+    if c.num(1) != 5 { fail Bad {} }
+    let n = descriptor_size(mut c)
+    if c.bad || c.left() < n { fail Bad {} }
+    (object, b[c.at..c.at + n].to_vec())
+}
+priv fn descriptor_size(mut c: Cut) -> u64 {
+    let n: u64 = 0
+    for _ in 0..4 {
+        let v = c.num(1)
+        n = n << 7 | v & 127
+        if v < 128 { break }
+    }
+    n
+}
+
+/// The samples a `moof` announces, with places counted from its start, in the order in which they lie there.
+fn Mp4.samples(mut m: Mp4, b: [u8]) -> Vec<Sample> fails { Bad } {
+    let runs: Vec<(u64, Vec<Sample>)> = []
+    for p in parts(b, 8)? {
+        if p.kind != TRAF { continue }
+        let body = b[p.from..p.to]
+        let inside = parts(body, 0)?
+        let c = Cut { b: part(body, inside, TFHD) }
+        let flags = c.u32() & 0xff_ffff
+        let id = c.u32()
+        if c.bad { fail Bad {} }
+        if flags & 1 != 0 { fail Bad { why: "TFHD base-data-offset not allowed by MSE. See https://www.w3.org/TR/mse-byte-stream-format-isobmff/#movie-fragment-relative-addressing" } }
+        let .Some(k) = m.tracks.find_index({ t => t.info.id == id }) else { continue }
+        let t: view Mp4Track = m.tracks[k]
+        if flags & 2 != 0 { c.skip(4) }
+        let dur = if flags & 8 != 0 { c.u32() } else { t.dur }
+        let size = if flags & 16 != 0 { c.u32() } else { t.size }
+        let usual = if flags & 32 != 0 { c.u32() } else { t.flags }
+        let time = t.next
+        let d = Cut { b: part(body, inside, TFDT) }
+        if d.left() > 0 {
+            let long = d.num(1) == 1
+            d.skip(3)
+            time = d.num(if long { 8 } else { 4 }).to_i64()
+        }
+        let at: u64 = 0
+        let scale = t.scale
+        let shift = t.shift
+        for r in inside {
+            if r.kind != TRUN { continue }
+            let c = Cut { b: body[r.from..r.to] }
+            let head = c.u32()
+            let flags = head & 0xff_ffff
+            let count = c.num(4)
+            if flags & 1 != 0 { at = std.num.max(c.i32(), 0).to_u64() }
+            let first = if flags & 4 != 0 { c.u32() } else { usual }
+            let list: Vec<Sample> = []
+            let start = at
+            if count > c.b.len() && flags & 0xf00 != 0 { fail Bad {} }
+            for i in 0..std.num.min(count, 1_000_000) {
+                let sample_dur = if flags & 0x100 != 0 { c.u32() } else { dur }
+                let sample_size = if flags & 0x200 != 0 { c.u32() } else { size }
+                let sample_flags = if flags & 0x400 != 0 { c.u32() } else if i == 0 { first } else { usual }
+                let later = if flags & 0x800 == 0 { 0i64 } else { c.i32() }
+                if c.bad { fail Bad {} }
+                let depends = sample_flags >> 24 & 3
+                let key = if depends == 2 { true } else if depends == 1 { false } else { sample_flags & 0x1_0000 == 0 }
+                list.push(Sample { track: k, from: at, size: sample_size.to_u64(), pts: micros(time + later + shift, scale), dts: micros(time + shift, scale), dur: micros(sample_dur.to_i64(), scale), key })
+                at += sample_size.to_u64()
+                time += sample_dur.to_i64()
+            }
+            runs.push((start, move list))
+        }
+        m.tracks[k].next = time
+    }
+    runs.sort_by({ (a: (u64, Vec<Sample>), b: (u64, Vec<Sample>)) -> Ordering => a.0.cmp(b.0) })
+    let out: Vec<Sample> = []
+    for r in move runs { out.append_move(move r.1) }
+    move out
+}
+priv fn wants(list: [Codec], c: Codec) -> bool { for x in list { if x == c { return true } }; false }
