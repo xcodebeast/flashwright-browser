@@ -10,4 +10,6 @@ printf '#!/bin/sh\nexec %s -cpu Westmere "$@"\n' "$(command -v qemu-x86_64)" >"$
 [[ -e /proc/sys/fs/binfmt_misc/register ]] || sudo mount -t binfmt_misc none /proc/sys/fs/binfmt_misc
 printf '%s' ":old-processor:M:0:\x7fELF\x02\x01\x01\x00\x00\x00FW::$dir/start:" | sudo tee /proc/sys/fs/binfmt_misc/register >/dev/null
 trap 'echo -1 | sudo tee /proc/sys/fs/binfmt_misc/old-processor >/dev/null; rm -r "$dir"' EXIT
-node "$(dirname "$0")/../../../tests/smoke/smoke.mjs" "$dir/flashwright-browser" --js
+smoke() { node "$(dirname "$0")/../../../tests/smoke/smoke.mjs" "$dir/flashwright-browser" --js; }
+# Everything takes ten times as long here, so a style that a page loads late may miss the picture: such a check gets a second try.
+smoke || smoke

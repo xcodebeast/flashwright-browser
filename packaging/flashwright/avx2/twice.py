@@ -118,6 +118,11 @@ class Function:
         return f'"{self.symbol[1:-1]}{suffix}"' if self.symbol.startswith('"') else self.symbol + suffix
 
 
+def small(f):
+    """Whether the compiler is told to put it in place of a call, or may well do so."""
+    return len(f.body) <= SMALL and bool(re.search(r'\b(inlinehint|alwaysinline)\b', f.traits))
+
+
 def busy(f):
     """Whether it has a loop or works on vectors, and isn't one of the small ones that come along."""
     seen, last = {}, {}
@@ -128,7 +133,7 @@ def busy(f):
         for label in re.findall(r'label %([\w.$-]+)', line) if ' = phi ' not in line else []:
             last[label] = i
     loop = any(at <= last.get(label, -1) for label, at in seen.items())
-    return (loop or re.search(r'<\d+ x ', '\n'.join(f.body))) and not re.search(r'\b(inlinehint|alwaysinline|cold)\b', f.traits)
+    return (loop or re.search(r'<\d+ x ', '\n'.join(f.body))) and not small(f) and not re.search(r'\bcold\b', f.traits)
 
 
 def calls(body):
@@ -203,8 +208,8 @@ def twice(text, listed):
         found, why = along(f, 'it takes or gives a vector of 32 bytes' if f.signature_is_wide else None)
         if why:
             print(f'twice.py: {plain_name(f.symbol)} stays as it is: {why}', file=sys.stderr)
-            if 'TWICE_LOG' in os.environ: # Temporary
-                with open(os.environ['TWICE_LOG'], 'a') as log: print(plain_name(f.symbol), why, file=log)
+            if 'BLOOD_TWICE_LOG' in os.environ: # Temporary
+                with open(os.environ['BLOOD_TWICE_LOG'], 'a') as log: print(plain_name(f.symbol), why, file=log)
             continue
         chosen[f.symbol] = f
         copies.update(found)
@@ -215,7 +220,7 @@ def twice(text, listed):
     while todo:
         for symbol, _ in calls(todo.pop().body):
             g = functions.get(symbol)
-            if g and symbol not in copies and (symbol in elsewhere or len(g.body) <= SMALL and not re.search(r'\b(cold|noinline)\b', g.traits)):
+            if g and symbol not in copies and (symbol in elsewhere or (len(g.body) <= SMALL or 'inline' in g.traits) and not re.search(r'\b(cold|noinline)\b', g.traits)):
                 found, why = along(g)
                 if not why:
                     todo += [h for s, h in found.items() if s not in copies]
