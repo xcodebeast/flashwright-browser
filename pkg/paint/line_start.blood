@@ -3,12 +3,12 @@ namespace paint
 
 /// How far text of box `b` goes up or down on the page: to where the box that holds it starts at a whole pixel. That's the line,
 /// or the nearest inline box Chromium makes a fragment for. `oy` is where the block of the line is.
-priv fn line_start(v: View, b: u32, l: u32, oy: f32) -> f32 {
+priv fn line_start(mut db: fonts.FontDb, v: View, b: u32, l: u32, oy: f32) -> f32 {
     let line = v.tree.lines[l]
     let top = oy + line.y
     let at = v.tree.boxes[b].parent
     while at != NONE && v.tree.boxes[at].kind is .Inline {
-        if has_fragment(v, at) {
+        if has_fragment(mut db, v, at) {
             for f in line.from..line.to {
                 if v.tree.frags[f].box == at && v.tree.frags[f].run == NONE { top = oy + v.tree.frags[f].y; break }
             }
@@ -19,14 +19,48 @@ priv fn line_start(v: View, b: u32, l: u32, oy: f32) -> f32 {
     fonts.whole(top) - top
 }
 
-/// Chromium leaves an inline box out of its fragments unless there's something of its own to draw or to place.
-priv fn has_fragment(v: View, b: u32) -> bool {
+/// The baseline of box `b` on line `l`, from the top of the line's block and not on a whole pixel. An underline goes straight
+/// along it, also under letters that are higher or lower (TextDecorationInfo::OffsetFromDecoratingBox). `own` is the text.
+priv fn box_baseline(mut db: fonts.FontDb, v: View, l: u32, b: u32, own: layout.Frag) -> f32 {
+    let line = v.tree.lines[l]
+    if b == NONE || !(v.tree.boxes[b].kind is .Inline) { return if line.baseline.is_finite() { line.y + line.baseline } else { own.y + own.ascent } }
+    let kept = has_fragment(mut db, v, b)
+    for i in line.from..line.to {
+        let f = v.tree.frags[i]
+        if kept {
+            if f.box != b || f.run != NONE { continue }
+            let bx: view layout.LBox = v.tree.boxes[b]
+            return f.y + bx.border.t + bx.padding.t + fonts.whole(primary_metrics(mut db, text_style(v, b)).ascent)
+        }
+        // Without a fragment of its own the first thing in it counts.
+        if f.run != NONE && inside(v, f.box, b) { return f.y + f.ascent }
+    }
+    own.y + own.ascent
+}
+
+/// Chromium leaves an inline box out of its fragments unless there's something of its own to draw or to place, or an inline box
+/// directly in it stands elsewhere than its text (InlineItemsBuilder's ShouldCreateBoxFragmentForChild).
+priv fn has_fragment(mut db: fonts.FontDb, v: View, b: u32) -> bool {
     let s = style(v, b)
     let ix = v.scene.layer[b]
     if ix != NONE && v.scene.items[ix].box == b { return true }
     if s.background.a != 0 || !s.bg_layers.is_empty() || !s.box_shadows.is_empty() || !(s.outline.style is .None) { return true }
     for i in 0..4 {
         if s.padding[i] != css.Len.Px(0.0) || s.margin[i] != css.LenAuto.Len(css.Len.Px(0.0)) || !(s.border[i].style is .None) || s.radius[i].x != css.Len.Px(0.0) { return true }
+    }
+    let at = v.tree.boxes[b].first
+    while at != NONE {
+        if v.tree.boxes[at].kind is .Inline {
+            let c = style(v, at)
+            if !(c.vertical_align is .Baseline) { return true }
+            for i in 0..4 { if c.margin[i] != css.LenAuto.Len(css.Len.Px(0.0)) { return true } }
+            if c.text != s.text {
+                let own = primary_metrics(mut db, text_style(v, b))
+                let its = primary_metrics(mut db, text_style(v, at))
+                if fonts.whole(own.ascent) != fonts.whole(its.ascent) || fonts.whole(own.descent) != fonts.whole(its.descent) { return true }
+            }
+        }
+        at = v.tree.boxes[at].next
     }
     false
 }
