@@ -57,6 +57,25 @@ priv fn enqueue_idb(mut rt:js.Runtime, h:Handle, source:js.Value, move action:Id
     req
 }
 
+/// Remember what a row was before this transaction. An upgrade keeps whole stores instead.
+priv fn undo_row(mut h:Host, t:u32, s:u32, move bytes:Vec<u8>, move row:Option<IdbRow>) {
+    if h.slots.idb_transaction.at[t].undo.index_of_opt(s) is .Some(i) {
+        h.slots.idb_transaction.at[t].undo.with_value_mut(i,{ mut undo =>
+            let turn = undo.log.len()
+            undo.log.push(IdbOld { bytes:move bytes,row:move row,turn })
+        })
+    }
+}
+
+priv fn erase_rows(mut h:Host, t:u32, db:u32, s:u32, range:IDBKeyRange) {
+    let rows = std.mem.take(mut h.slots.idb_database.at[db].stores[s].rows)
+    let kept: Vec<IdbRow> = []
+    for row in move rows {
+        if idb_contains(range,row.bytes) { undo_row(mut h,t,s,row.bytes.clone(),.Some(move row)) } else { kept.push(move row) }
+    }
+    h.slots.idb_database.at[db].stores[s].rows = move kept
+}
+
 priv fn execute_idb(mut rt:js.Runtime, t:u32, req:js.Value, move action:IdbWork) -> js.Value fails { js.Throw } {
     let i = unwrap(rt,req).ix
     let db = rt.host.slots.idb_transaction.at[t].db
@@ -65,21 +84,25 @@ priv fn execute_idb(mut rt:js.Runtime, t:u32, req:js.Value, move action:IdbWork)
     // A readwrite abort restores only the stores it touched. In particular
     // it cannot rewind a concurrent transaction on a disjoint scope.
     if !(action is .Read { .. }) && rt.host.slots.idb_transaction.at[t].mode == "readwrite" && !rt.host.slots.idb_transaction.at[t].undo.contains(s) {
-        let copy = rt.host.slots.idb_database.at[db].stores[s].clone()
-        rt.host.slots.idb_transaction.at[t].undo.insert(s,move copy)
+        let next = rt.host.slots.idb_database.at[db].stores[s].next
+        rt.host.slots.idb_transaction.at[t].undo.insert(s,IdbUndo { next })
     }
     let write = !(action is .Read { .. })
     let result = match move action {
-        .Put { data,key,add } => apply_put(mut rt,db,s,data,key,add)?
+        .Put { data,key,add } => apply_put(mut rt,t,db,s,data,key,add)?
         .Read { range,kind,count,direction } => {
             let source = rt.host.slots.idb_request.at[i].source
             apply_read(mut rt,db,s,req,source,range,kind,count,direction)?
         }
         .Erase(range) => {
-            rt.host.slots.idb_database.at[db].stores[s].rows.retain { row => !idb_contains(range,row.bytes) }
+            let single = !range.lo.is_empty() && range.lo == range.hi
+            let at = if range.lo.is_empty() { 0 } else { row_at(rt.host.slots.idb_database.at[db].stores[s].rows,range.lo) }
+            if single {
+                if has_row(rt.host.slots.idb_database.at[db].stores[s].rows,at,range.lo) && move (try rt.host.slots.idb_database.at[db].stores[s].rows.remove(at)) is .Ok(row) { undo_row(mut rt.host,t,s,row.bytes.clone(),.Some(move row)) }
+            } else { erase_rows(mut rt.host,t,db,s,range) }
             js.UNDEFINED
         }
-        .Clear => { rt.host.slots.idb_database.at[db].stores[s].rows.clear(); js.UNDEFINED }
+        .Clear => { erase_rows(mut rt.host,t,db,s,IDBKeyRange {}); js.UNDEFINED }
     }
     if write { rt.host.slots.idb_transaction.at[t].changed = true }
     result
