@@ -1,0 +1,252 @@
+/// Flashwright: small shapes without dents in one colour, like the dots of a chart: the same steps as `walk_convex`, but the coverage is a
+/// byte per pixel in a buffer of its own. Lists of cells, with a check at each step, took most of the time for shapes of some forty pixels.
+namespace raster
+
+/// As many as `turns` in `walk_dot` holds.
+priv const DOT_SIDES: u64 = 16
+
+/// Fills a small shape that nothing cuts off. False when it isn't one.
+fn Canvas.paint_dot(mut c: Canvas, p: Path, m: base.Affine, ink: Ink) -> bool {
+    if p.pts.len() < 3 || p.pts.len() > 24 || c.scan.fine || !(ink.sh.kind is .Solid) || !(ink.blend is .SrcOver) || !c.half.is_empty()
+        || c.clip.mask != NO_MASK || c.clip.soft { return false }
+    let .Some(b) = device_bounds(p, m) else { return false }
+    let (l, t, r, e) = (b.x0.floor(), b.y0.floor(), b.x1.ceil(), b.y1.ceil())
+    if l < c.clip.x0.to_f32() || t < c.clip.y0.to_f32() || r > c.clip.x1.to_f32() || e > c.clip.y1.to_f32() || r <= l || e <= t || r - l > 32.0 || e - t > 128.0 { return false }
+    let (w, h) = ((r - l).to_u32(), (e - t).to_u32())
+    let step = w.to_u64() + 7 & ~7
+    if step * h.to_u64() > 1024 || !bulges(p) { return false }
+    c.scan.begin(l.to_i32(), t.to_i32(), w, h)
+    c.scan.rimmed = true
+    c.scan.convex = true
+    c.scan.rims.clear()
+    if !c.scan.edges_of(p, m, base.Point { x: l, y: t }) || c.scan.rims.len() > DOT_SIDES { return false }
+    if !c.afford(w, h, 1) { return true }
+    c.touch(c.scan.x, c.scan.y, c.scan.x + w.to_i32(), c.scan.y + h.to_i32())
+    if c.scan.rims.len() < 2 { return true }
+    // The rows, and room to write eight bytes at the end.
+    let cov: [u8; 1032] = [0; 1032]
+    walk_dot(mut cov, step, mut c.scan.rims, w.to_i64(), h.to_i64())
+    let px = if ink.alpha == 255 { ink.sh.solid } else { scale_px(ink.sh.solid, ink.alpha) }
+    let first = (c.scan.y - c.oy).to_u64() * c.bm.w.to_u64() + (c.scan.x - c.ox).to_u64()
+    let across = c.bm.w.to_u64()
+    paint_rows(mut c.bm.px, cov, step, w.to_u64(), h.to_u64(), first, across, px)
+    true
+}
+
+/// Rows of `step` coverages. Pixels past the shape's right side have none, so blending them changes nothing.
+priv fn paint_rows(mut d: [u8], cov: [u8], step: u64, wide: u64, high: u64, first: u64, across: u64, px: u32) {
+    for y in 0..high {
+        let at = (first + y * across) * 4
+        let n = if at + step * 4 <= d.len() { step } else { wide }
+        over_cov(mut d[at..at + n * 4], cov[y * step..y * step + n], px)
+    }
+}
+
+/// The row whose coverage is being added up starts at `at`.
+@derive(Copy)
+priv struct DotRow { at: u64, wide: u64 }
+
+@inline(always)
+@overflow(wrap)
+priv fn put_dot(mut d: [u8], r: DotRow, x: i64, a: i64) {
+    let i = x.to_u64()
+    if i < r.wide && a > 0 { d[r.at + i] = i64_min(d[r.at + i].to_i64() + a, 255).to_u8() }
+}
+
+/// Adds `a`, at most 255, to the pixels `x0..x1`, eight at a time.
+@inline
+@overflow(wrap)
+priv fn put_dots(mut d: [u8], r: DotRow, x0: i64, x1: i64, a: i64) {
+    let l = i64_max(x0, 0).to_u64()
+    let e = i64_min(x1, r.wide.to_i64())
+    if e <= l.to_i64() || a <= 0 { return }
+    let n = e.to_u64() - l
+    let k = r.at + l
+    let all = a.to_u64() * 0x0101010101010101
+    let low: u64 = 0x7F7F7F7F7F7F7F7F
+    loop {
+        let y = if n >= 8 { all } else { all & (1u64 << n * 8) - 1 }
+        let x = std.bytes.load_u64_le(d, k)
+        // Each byte by itself, and 255 where it doesn't fit.
+        let sum = (x & low) + (y & low) ^ ((x ^ y) & ~low)
+        let over = (x & y | (x | y) & ~sum) & ~low
+        std.bytes.store_u64_le_slice(mut d, k, sum | (over >> 7) * 255)
+        if n <= 8 { return }
+        n -= 8
+        k += 8
+    }
+}
+
+/// `Scan.slanted`.
+@overflow(wrap)
+priv fn slant_dot(mut d: [u8], r: DotRow, ul: i64, ur: i64, ll: i64, lr: i64, ldy: i64, rdy: i64, full: i64, whole: bool) {
+    let l = floor_px(ul)
+    let n = ceil_px(lr) - l
+    if n <= 0 { return }
+    if n == 1 { let a = slab(ur - ul, lr - ll); put_dot(mut d, r, l, if whole { a } else { a * full >> 8 }); return }
+    if n > 34 { return }
+    let part: [i64; 34] = [full; 34]
+    let to = ceil_px(ll)
+    if l + 2 == to {
+        let first = (l << 16) + ONE - ul
+        less(mut part, 0, full - tip(first, ldy))
+        less(mut part, 1, tip(ll - ul - first, ldy))
+    } else if l < to { cut_left(mut part, 0, ul - (l << 16), ll - (l << 16), ldy, full) }
+    let from = floor_px(ur)
+    let end = ceil_px(lr)
+    if from + 2 == end {
+        let first = (from << 16) + ONE - ur
+        less(mut part, n - 2, tip(first, rdy))
+        less(mut part, n - 1, full - tip(lr - ur - first, rdy))
+    } else if from < end { cut_right(mut part, from - l, ur - (from << 16), lr - (from << 16), rdy, full) }
+    for i in 0..n { put_dot(mut d, r, l + i, part[i.to_u64()]) }
+}
+
+/// `Scan.between`.
+@overflow(wrap)
+priv fn between_dot(mut d: [u8], r: DotRow, u0: i64, u1: i64, l0: i64, l1: i64, ldy: i64, rdy: i64, full: i64, whole: bool) {
+    if u0 > u1 { return }
+    let (ul, ll, ur, lr) = (u0, l0, u1, l1)
+    if ll > lr {
+        ll = (i64_max(i64_min(ul, ll), i64_min(ur, lr)) + i64_min(i64_max(ul, ll), i64_max(ur, lr))) / 2
+        lr = ll
+    }
+    if ul == ur && ll == lr { return }
+    if ul > ll { let t = ul; ul = ll; ll = t }
+    if ur > lr { let t = ur; ur = lr; lr = t }
+    let a = ceil_px(ll) << 16
+    let b = floor_px(ur) << 16
+    if a > b { slant_dot(mut d, r, ul, ur, ll, lr, ldy, rdy, full, whole); return }
+    if ul < a {
+        let n = ceil_px(a - ul)
+        if n == 1 { let v = slab(a - ul, a - ll); put_dot(mut d, r, ul >> 16, if whole { v } else { v * full >> 8 }) }
+        else if n == 2 {
+            let first = a - ONE - ul
+            put_dot(mut d, r, ul >> 16, tip(first, ldy))
+            put_dot(mut d, r, (ul >> 16) + 1, full - tip(ll - ul - first, ldy) & 255)
+        } else { slant_dot(mut d, r, ul, a, ll, a, ldy, MOST, full, whole) }
+    }
+    if a < b { put_dots(mut d, r, a >> 16, b >> 16, full) }
+    if lr > b {
+        let n = ceil_px(lr - b)
+        if n == 1 { let v = slab(ur - b, lr - b); put_dot(mut d, r, b >> 16, if whole { v } else { v * full >> 8 }) }
+        else if n == 2 {
+            let first = b + ONE - ur
+            put_dot(mut d, r, b >> 16, full - tip(first, rdy) & 255)
+            put_dot(mut d, r, (b >> 16) + 1, tip(lr - ur - first, rdy))
+        } else { slant_dot(mut d, r, b, ur, b, lr, MOST, rdy, full, whole) }
+    }
+}
+
+/// `Scan.upright_piece`, row by row.
+@overflow(wrap)
+priv fn upright_dot(mut d: [u8], step: u64, wide: u64, high: i64, left: i64, rite: i64, y: i64, bot: i64) {
+    let t = ceil_px(y)
+    let b = floor_px(bot)
+    let (pt, pb) = ((t << 16) - y, bot - (b << 16))
+    if t > b { pt -= ONE - pb; pb = 0 }
+    if floor_px(rite) < ceil_px(left) && rite <= left { return }
+    let at = if pt > 0 { t - 1 } else { t }
+    while at < high && (at < b || at == b && pb > 0 || at == t - 1) {
+        let h = if at == t - 1 { pt } else if at == b { pb } else { ONE }
+        if h > 0 && at >= 0 {
+            let row = DotRow { at: at.to_u64() * step, wide }
+            let l = ceil_px(left)
+            let r = floor_px(rite)
+            if r < l { put_dot(mut d, row, l - 1, some_of(255, fixed_mul(h, rite - left))) } else {
+                put_dot(mut d, row, l - 1, some_of(255, fixed_mul(h, (l << 16) - left)))
+                put_dots(mut d, row, l, r, some_of(255, h))
+                put_dot(mut d, row, r, some_of(255, fixed_mul(h, rite - (r << 16))))
+            }
+        }
+        at += 1
+    }
+}
+
+@overflow(wrap)
+priv fn walk_dot(mut d: [u8], step: u64, mut rims: [Rim], w: i64, h: i64) {
+    let count = rims.len()
+    let turns: [u8; 16] = [0; 16]
+    for i in 0..count {
+        let j = i
+        while j > 0 && rim_before(rims[i], rims[turns[j - 1]]) { turns[j] = turns[j - 1]; j -= 1 }
+        turns[j] = i.to_u8()
+    }
+    let stop = h << 16
+    let hi = w << 16
+    let wide = w.to_u64()
+    let (li, ri) = (turns[0].to_u64(), turns[1].to_u64())
+    let next: u64 = 2
+    let top = if next < count { rims[turns[next]].uy } else { NEVER }
+    let y = i64_max(rims[li].uy, rims[ri].uy)
+    loop {
+        while rims[li].ly <= y || rims[ri].ly <= y {
+            while rims[li].ly <= y {
+                if rims[li].turn() { continue }
+                if top >= stop { return }
+                li = turns[next].to_u64()
+                next += 1
+                top = if next < count { rims[turns[next]].uy } else { NEVER }
+            }
+            while rims[ri].ly <= y {
+                if rims[ri].turn() { continue }
+                if top >= stop { return }
+                ri = turns[next].to_u64()
+                next += 1
+                top = if next < count { rims[turns[next]].uy } else { NEVER }
+            }
+            y = i64_max(y, i64_max(rims[li].uy, rims[ri].uy))
+        }
+        if y >= stop { return }
+        rims[li].go(y)
+        rims[ri].go(y)
+        let (lx, ldx, rx, rdx) = (rims[li].x, rims[li].dx, rims[ri].x, rims[ri].dx)
+        if lx > rx || lx == rx && ldx > rdx {
+            let (i, x, v) = (li, lx, ldx)
+            li = ri; lx = rx; ldx = rdx
+            ri = i; rx = x; rdx = v
+        }
+        let (ldy, rdy) = (rims[li].dy, rims[ri].dy)
+        let bot = i64_min(rims[li].ly, rims[ri].ly)
+        if bot & 65535 != 0 && top < stop && go_on(rims, li, ri, turns[next].to_u64(), if next + 1 < count { turns[next + 1].to_u64() } else { DOT_SIDES }, stop) { bot = ceil_px(bot) << 16 }
+        bot = i64_min(bot, stop)
+        let left = pin(lx, 0, hi)
+        let rite = pin(rx, 0, hi)
+        if ldx == 0 && rdx == 0 {
+            upright_dot(mut d, step, wide, h, left, rite, y, bot)
+            y = bot
+        } else {
+            left += 2048
+            rite += 2048
+            while y < bot {
+                let to = i64_min((y >> 16) + 1 << 16, bot)
+                let part = to - y
+                let whole = part == ONE
+                let a = pin(left + (if whole { ldx } else { fixed_mul(ldx, part) }), 2048, hi + 2048)
+                let b = pin(rite + (if whole { rdx } else { fixed_mul(rdx, part) }), 2048, hi + 2048)
+                if y >= 0 { between_dot(mut d, DotRow { at: (y >> 16).to_u64() * step, wide }, left >> 12 << 12, rite >> 12 << 12, a >> 12 << 12, b >> 12 << 12, ldy, rdy, some_of(255, part), whole) }
+                left = a
+                rite = b
+                y = to
+            }
+            left -= 2048
+            rite -= 2048
+        }
+        rims[li].x = left; rims[ri].x = rite
+        rims[li].y = y; rims[ri].y = y
+    }
+}
+
+/// `Scan.both_smooth`: `n` and `more` are the sides that come next, if there are any.
+@inline
+@overflow(wrap)
+priv fn go_on(rims: [Rim], li: u64, ri: u64, n: u64, more: u64, stop: i64) -> bool {
+    let l: view Rim = rims[li]
+    let r: view Rim = rims[ri]
+    let a: view Rim = rims[n]
+    if l.ly + ONE < r.ly { return smooth(l, a) }
+    if l.ly > r.ly + ONE { return smooth(r, a) }
+    if more >= rims.len() || rims[more].uy >= stop { return false }
+    let b: view Rim = rims[more]
+    if b.ux < a.ux { smooth(l, b) && smooth(r, a) } else { smooth(l, a) && smooth(r, b) }
+}
