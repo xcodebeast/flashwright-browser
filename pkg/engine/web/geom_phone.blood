@@ -120,6 +120,7 @@ priv fn phone_zoom(mut h: Host) {
     p.min = std.f32.clamp(p.device.w / std.f32.max(wide, 1.0), p.lowest, p.most)
     p.scale = std.f32.clamp(p.given ?? p.min, p.min, p.most)
     h.view.phone = .Some(p)
+    set_pan(mut h, h.view.pan)
 }
 
 /// What `innerWidth` and `innerHeight` say: on a phone, all that can be seen when it's zoomed out.
@@ -128,9 +129,46 @@ pub fn Host.inner_size(h: Host) -> base.Size {
     base.Size { w: std.f32.ceil(p.device.w / p.min), h: std.f32.ceil(p.device.h / p.min) }
 }
 
-/// How much of the page scrolls into view at once. Of a page that is zoomed in Chromium pans a smaller part around in that,
-/// which we do by scrolling the page further.
-priv fn scroll_port(h: Host) -> base.Size { if h.view.phone is .Some(p) && p.scale <= p.min { h.inner_size() } else { h.view.size } }
+/// Where what shows begins in the page. A phone that is zoomed in shows a part of what the page scrolls in, and that part
+/// pans around in it (Chromium's visual viewport inside its layout viewport).
+pub fn Host.look(h: Host) -> base.Point { base.Point { x: h.view.scroll.x + h.view.pan.x, y: h.view.scroll.y + h.view.pan.y } }
+
+/// How far it can pan: VisualViewport::MaximumScrollOffsetAtScale.
+priv fn pan_most(h: Host) -> base.Point {
+    let .Some(p) = h.view.phone else { return base.Point { x: 0.0, y: 0.0 } }
+    let all = h.inner_size()
+    base.Point {
+        x: std.f32.max(std.f32.floor(all.w * p.scale) - p.device.w, 0.0) / p.scale
+        y: std.f32.max(std.f32.floor(all.h * p.scale) - p.device.h, 0.0) / p.scale
+    }
+}
+
+priv fn set_pan(mut h: Host, to: base.Point) {
+    let most = pan_most(h)
+    let next = base.Point { x: std.num.clamp(to.x, 0.0, most.x), y: std.num.clamp(to.y, 0.0, most.y) }
+    if next == h.view.pan { return }
+    h.view.pan = next
+    h.view.panned = true
+}
+
+/// Make the page show from `to` on: what shows pans first, and the page scrolls to what is returned, for the rest
+/// (RootFrameViewport::DistributeScrollBetweenViewports).
+priv fn pan_to(mut h: Host, to: base.Point) -> base.Point {
+    if h.view.phone.is_none() { return to }
+    set_pan(mut h, base.Point { x: to.x - h.view.scroll.x, y: to.y - h.view.scroll.y })
+    base.Point { x: to.x - h.view.pan.x, y: to.y - h.view.pan.y }
+}
+
+/// What shows, for scrolling something into it: from a whole pixel on, and every pixel that it touches.
+priv fn look_rect(h: Host) -> base.Rect {
+    let at = h.look()
+    let (size, _) = h.shown_size()
+    let pan = h.view.pan
+    base.Rect {
+        x: std.f32.floor(at.x + 0.5), y: std.f32.floor(at.y + 0.5)
+        w: std.f32.ceil(pan.x + size.w) - std.f32.floor(pan.x), h: std.f32.ceil(pan.y + size.h) - std.f32.floor(pan.y)
+    }
+}
 
 /// Whether boxes that are fixed to the screen were placed before it was known how much of the page that shows.
 priv fn misses_screen(h: Host) -> bool {
