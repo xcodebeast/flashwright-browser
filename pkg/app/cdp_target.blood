@@ -31,7 +31,10 @@ priv fn browser_info(f: Front) -> str { "{\"targetId\":\"${f.browser_id}\",\"typ
 
 /// Start a page. `None` when its process can't be started.
 priv fn open_target(mut f: Front, ctx: str, url: str, opener: str) -> Option<u32> needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
-    start_target(mut f,ctx,url,opener,AddonStart {})
+    let t = start_target(mut f,ctx,url,opener,AddonStart {})
+    // Flashwright: only clients open targets here. What a page opens is a "popup" below.
+    if t is .Some(at) && is_file_url(url) { opens_file(mut f, at.to_u64()) }
+    t
 }
 
 priv fn start_target(mut f:Front, ctx:str, url:str, opener:str, addon:AddonStart, inspected:str = "", standalone:bool = false, object:str = "") -> Option<u32> needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
@@ -208,6 +211,7 @@ priv fn page_control(mut f: Front, t: u64, body: [u8]) needs { std.sys.Host, std
             else { mcp_tool_reply(mut f,t,v) }
         }
         "info" => {
+            left_files(mut f, t, j_str(v, "url"))
             f.targets[t].url = j_str(v, "url")
             f.targets[t].title = j_str(v, "title")
             inspector_update(mut f,t.to_u32())
@@ -230,7 +234,9 @@ priv fn page_control(mut f: Front, t: u64, body: [u8]) needs { std.sys.Host, std
             let id = f.contexts[ctx].id.clone()
             let opener = if j_bool(v, "alone", false) { "" } else { f.targets[t].id.clone() }
             let object = if j_has(v, "object") { j_at(v, "object").encode() } else { "" }
-            let _ = start_target(mut f, id, j_str(v, "url"), opener, AddonStart {}, "", false, object)
+            let files = f.targets[host_of(f, t)].any_file && is_file_url(j_str(v, "url"))
+            let made = start_target(mut f, id, j_str(v, "url"), opener, AddonStart {}, "", false, object)
+            if files && made is .Some(at) { opens_file(mut f, at.to_u64()) }
         }
         "worker" => worker_came(mut f, t.to_u32(), v)
         "worker_info" => if find_worker(f, j_str(v, "id")) is .Some(w) { worker_moved(mut f, w, j_str(v, "url")) }
@@ -357,6 +363,10 @@ priv fn client_message(mut f: Front, peer: u64, move body: Vec<u8>) needs { std.
         // Flashwright: the pages of a context share one HTTP cache.
         if method is "Page.navigate" | "Network.clearBrowserCache" && find_context(f, f.targets[t].ctx) is .Some(c) {
             if method == "Page.navigate" { http_goes(mut f, c, t) } else { http_cleared(mut f, c) }
+        }
+        if f.cfg.sandbox && method is "Page.navigate" | "Page.navigateToHistoryEntry" | "DOM.setFileInputFiles" {
+            if v.is_null() { v = std.json.decode_value_bytes(body, 512) ?? .Null }
+            grant_files(mut f, t, method, j_at(v, "params"))
         }
         to_page(mut f, t, FRAME_CDP, s, body)
         return

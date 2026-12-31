@@ -212,14 +212,14 @@ pub fn with_io_prepared<T,R>(config: net.Config, prepare: () -> T, body: (move n
 /// The thread's body: answer commands until `Quit`.
 pub fn run(config: net.Config, cmds: std.sync.Channel<net.Cmd>, events: std.sync.Sink<net.Event>, boot: std.sync.Channel<net.Boot>)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process } {
-    provide { Media.Absent, Window.Absent } { let _ = run_cycle(config, cmds, events, boot, .None) }
+    provide { Media.Absent, Window.Absent, Door.Absent } { let _ = run_cycle(config, cmds, events, boot, .None) }
 }
 
 /// A long-lived thread can run consecutive jobs, never a shared Io.
 /// Report failed boot or poller shutdown to the process supervisor.
 /// `bell` is for a page that waits on a poller of its own.
 pub fn run_cycle(config: net.Config, cmds: std.sync.Channel<net.Cmd>, events: std.sync.Sink<net.Event>, boot: std.sync.Channel<net.Boot>, move bell: Option<net.Bell>) -> bool
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, Media, Window } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, Media, Window, Door } {
     let .Some(io) = open_cycle(config, cmds, events, boot, move bell) else { return false }
     while io.turn(cmds) {}
     let stopped = io.quit
@@ -241,7 +241,7 @@ pub fn open_cycle(config: net.Config, cmds: std.sync.Channel<net.Cmd>, events: s
 }
 /// Answers commands. True when the page asks for a thread to draw, false when it is over.
 pub fn Io.turn(mut io: Io, cmds: std.sync.Channel<net.Cmd>) -> bool
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, Media, Window } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, Media, Window, Door } {
     io.draws = false
     io_loop(mut io, cmds)
     io.draws && !io.quit
@@ -343,7 +343,7 @@ pub fn Io.close(move io: Io) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.
 }
 
 priv fn io_loop(mut io: Io, cmds: std.sync.Channel<net.Cmd>)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, Media, Window } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, Media, Window, Door } {
     let evs: Vec<std.sys.PollEvent> = []
     while true {
         if !io.root_checks.is_empty_linear() { io.poll_roots() }
@@ -490,7 +490,7 @@ priv fn Io.request_fonts(mut io: Io, id: ReqId, until: u64) needs { std.sys.Fs }
 }
 
 priv fn Io.command(mut io: Io, move c: net.Cmd)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, Door } {
     match move c {
         .ParkPage(ticket) => park_page(mut io,ticket)
         .BeginPage {id,previous,config} => begin_page(mut io,id,previous,move config)
@@ -554,7 +554,8 @@ priv fn Io.command(mut io: Io, move c: net.Cmd)
             }
         }
         .LoadCache { id, name } => { let bytes = load_profile(io.config, name); io.emit(.Done { id, bytes: move bytes }) }
-        .SaveCache { name, bytes } => save_profile(io.config, name, bytes)
+        // Flashwright: behind a door it's asked for instead, since pages in the sandbox can't write for all others.
+        .SaveCache { name, bytes } => if Door.ask(name) == NO_DOOR { save_profile(io.config, name, bytes) }
         .ListFonts(id) => io.request_fonts(id, io.now + 2_000_000_000)
         .FinishFonts(id) => {
             if io.font_owner == id.raw { io.release_fonts() }

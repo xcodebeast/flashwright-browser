@@ -75,6 +75,10 @@ Pass `--process-per-page` to the browser or driver (including `serve --cdp`,
 the experimental fork launcher. Reachable popups still share the opener's
 group. Multiple live groups never share a worker.
 
+`--page-sandbox` (Linux) does the same and also keeps page processes from
+opening files, starting programs and reaching other processes: see
+[Page sandbox](SANDBOX.md).
+
 The pool holds at most two workers, including those still cleaning up.
 At startup, before serving clients, the front launches one unused worker
 alongside any initial target. It can accept its first open while it prepares

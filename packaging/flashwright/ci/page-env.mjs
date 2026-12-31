@@ -2,42 +2,14 @@
 // page-env.mjs PROGRAM: starts the browser with secrets in its environment and reads what its page processes got. Then starts it
 // with hardly any environment, as launch({ env }) can, and looks whether a page still loads and has the same fonts.
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
-import path from 'node:path';
+import { startBrowser } from './browser.mjs';
 
 setTimeout(() => { console.error('page-env: took over 90 seconds'); process.exit(1); }, 90_000).unref();
 const windows = process.platform === 'win32';
-const running = new Set();
-process.on('exit', () => running.forEach((b) => b.kill('SIGKILL')));
-
-/** A browser with this environment and `evaluate` in a page of it. */
-async function start(env, url = 'about:blank') {
-  const browser = spawn(path.resolve(process.argv[2]), ['--headless', '--remote-debugging-pipe'], { env, stdio: ['ignore', 'ignore', 'inherit', windows ? 'overlapped' : 'pipe', windows ? 'overlapped' : 'pipe'] });
-  running.add(browser);
-  let text = '', last = 0;
-  const waiting = new Map();
-  browser.stdio[4].on('data', (d) => {
-    const parts = (text += d).split('\0');
-    text = parts.pop();
-    for (const m of parts.map((p) => JSON.parse(p))) waiting.get(m.id)?.(m);
-  });
-  const send = (method, params = {}, sessionId) => new Promise((resolve, reject) => {
-    waiting.set(++last, (m) => (m.error ? reject(new Error(`${method}: ${m.error.message}`)) : resolve(m.result)));
-    browser.stdio[3].write(JSON.stringify({ id: last, method, params, sessionId }) + '\0');
-  });
-  const { targetId } = await send('Target.createTarget', { url: 'about:blank' });
-  const { sessionId } = await send('Target.attachToTarget', { targetId, flatten: true });
-  if (url !== 'about:blank') { const { errorText } = await send('Page.navigate', { url }, sessionId); assert.equal(errorText, undefined, url); }
-  const evaluate = async (expression) => {
-    const r = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, sessionId);
-    assert.equal(r.exceptionDetails, undefined, expression);
-    return r.result.value;
-  };
-  return { pid: browser.pid, evaluate, stop: () => { running.delete(browser); browser.kill('SIGKILL'); } };
-}
-
+const start = (env, url) => startBrowser(process.argv[2], env, { url });
 /** The environment of every child of `pid`, as NAME=value. */
 function environments(pid) {
   if (process.platform === 'linux') {

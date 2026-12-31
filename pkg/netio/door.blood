@@ -1,0 +1,49 @@
+/// Flashwright: local files as the I/O thread gets them. In the sandbox (`pkg/app/page_sandbox.blood`) the front process opens those a
+/// client has chosen and hands them over. Anywhere else there's no door, and they are opened here.
+namespace net
+
+pub shareable service Door {
+    /// The number of a descriptor to read from, NO_DOOR, or an error of the system as a negative number.
+    fn ask(path: str) -> i32;
+    /// The names in a folder that `ask` gave.
+    fn names(folder: i32) -> Vec<str>;
+}
+
+pub const NO_DOOR: i32 = -1_000_000
+
+pub layer Door.Absent: Door {
+    fn ask(_path: str) -> i32 { NO_DOOR }
+    fn names(_folder: i32) -> Vec<str> { [] }
+}
+
+/// A folder has names, a file has data. `len` is more than `data` has if that couldn't be read or is more than was asked for.
+priv struct LocalFile {
+    folder: bool = false
+    file: bool = false
+    len: u64 = 0
+    modified: std.time.Timestamp = std.time.Timestamp { ns: 0 }
+    names: Vec<str> = []
+    data: Option<std.bytes.Bytes> = .None
+}
+
+priv fn local_file(path: str, most: u64) -> LocalFile needs { std.sys.Fs, Door } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat(path)?
+    let out = LocalFile { folder: st.kind is .Dir, file: st.kind is .File, len: st.len, modified: st.modified }
+    if !out.folder && !(out.file && st.len <= most) { return out }
+    let given = Door.ask(path)
+    if given == NO_DOOR {
+        if out.folder { let items = std.sys.Fs.list(path) ?? []; for item in items { out.names.push(item.name.clone()) } }
+        else { out.data = (try std.sys.Fs.read_regular_bounded(path, most)).ok() }
+        return out
+    }
+    if given < 0 { fail std.sys.io(if given == -2 { .NotFound } else { .Denied }, path) }
+    let fd = std.os.from_raw(given)
+    defer std.sys.Fs.close_quiet(move fd)
+    if out.folder { out.names = Door.names(given) }
+    else {
+        let data = std.bytes.Bytes.with_capacity(st.len)
+        let _ = std.sys.Fs.read_at(fd, 0, st.len, mut data)?
+        out.data = .Some(move data)
+    }
+    out
+}
