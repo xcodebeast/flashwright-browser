@@ -8,7 +8,7 @@ priv fn paint_picture(mut p: Painter, mut db: fonts.FontDb, images: Images, ix: 
     match images.items[ix] {
         .Pixels(bm) => draw_bitmap(mut p.c.canvas, bm, dst, part, q, alpha)
         .Encoded(e) => {
-            decode_once(mut p, ix, e, dst, part)
+            decode_once(mut p, ix, e, dst, part, q)
             if p.cache.decoded.get_view(ix) is .Some(bm) { draw_bitmap(mut p.c.canvas, bm, dst, part, q, alpha) }
         }
         .Vector(d) => {
@@ -28,7 +28,9 @@ priv fn draw_bitmap(mut c: raster.Canvas, bm: raster.Bitmap, dst: base.Rect, par
 
 /// Decode an image the first time it's painted, at about the size it's needed. A bitmap with no
 /// pixels remembers a file that can't be decoded.
-priv fn decode_once(mut p: Painter, ix: u32, e: Encoded, dst: base.Rect, part: base.Rect) {
+priv fn decode_once(mut p: Painter, ix: u32, e: Encoded, dst: base.Rect, part: base.Rect, q: raster.Sampling) {
+    // Single pixels are taken from the whole picture.
+    if q is .Nearest { ensure_size(mut p.cache,ix,e,e.w.to_f32(),e.h.to_f32()); return }
     let k = scale_of(p.m)
     ensure_size(mut p.cache,ix,e,dst.w / part.w * k,dst.h / part.h * k)
 }
@@ -36,8 +38,8 @@ priv fn decode_once(mut p: Painter, ix: u32, e: Encoded, dst: base.Rect, part: b
 priv fn ensure_size(mut cache: Cache,ix: u32,e: Encoded,need_w: f32,need_h: f32) {
     if cache.decoded.get_view(ix) is .Some(had) {
         // Good enough, unless it was shrunk for a smaller use before.
-        let full = had.w >= e.w || had.h >= e.h || had.w == 0
-        if full || (had.w.to_f32() >= need_w * 0.99 && had.h.to_f32() >= need_h * 0.99) { return }
+        let copy = raster.picture_copy(e.w,e.h,need_w,need_h)
+        if had.w == 0 || (had.w >= copy.0 && had.h >= copy.1) { return }
     }
     // A URL may also occur at a different scale or earlier in stacking
     // order than planned. Never let speculative work affect its pixels.
@@ -182,12 +184,14 @@ priv fn paint_object(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32, area
 priv fn sampling(v: View,b: u32) -> raster.Sampling {
     if resolved(v.css,v.tree.boxes[b].style,css.prop.IMAGE_RENDERING) is .Some(x) {
         if x is .Kw(css.kw.PIXELATED) | .Kw(css.kw.CRISP_EDGES) { return .Nearest }
-        return .Smooth
+        return .Picture
     }
     let d = v.doc
     let n = v.tree.boxes[b].node
-    if n.is_none() { return .Smooth }
-    match prop(d,n,"image-rendering") { "pixelated" | "crisp-edges" => .Nearest, _ => .Smooth }
+    if n.is_none() { return .Picture }
+    // The compositor draws videos, without a smaller copy.
+    if d.is_element(n,base.atom.VIDEO) { return .Smooth }
+    match prop(d,n,"image-rendering") { "pixelated" | "crisp-edges" => .Nearest, _ => .Picture }
 }
 
 /// An `<img>` with nothing to show: a small icon and the alternative text.
