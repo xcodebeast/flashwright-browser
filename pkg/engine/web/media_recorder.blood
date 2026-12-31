@@ -1,4 +1,4 @@
-/// Flashwright: `MediaRecorder` writes Opus with VP8 or H.264, as WebM, Matroska or MP4. The C side encodes, so what comes out is a real file.
+/// Flashwright: `MediaRecorder` writes Opus with VP8, VP9 or H.264, as WebM, Matroska or MP4. The C side encodes, so what comes out is a real file.
 namespace web
 
 pub struct MediaRecorder {
@@ -34,8 +34,10 @@ priv struct RecordKind {
     file: RecordFile = .Webm
     /// It has room for pictures.
     video: bool = false
-    /// H.264 by this name. Without one it's VP8.
+    /// H.264 by this name.
     avc: str = ""
+    /// VP9. With neither it's VP8.
+    nine: bool = false
     /// What the name says of its profile, for the encoder and as text.
     profile: u8 = 66
     named: str = ""
@@ -47,8 +49,7 @@ priv fn recorder_type(mime: str) -> Option<RecordKind> {
         "audio/webm" => {}, "video/webm" => k.video = true
         "video/x-matroska" => { k.file = .Matroska; k.video = true }
         "audio/mp4" => k.file = .Mp4
-        // Chromium writes VP9 when it's left to it.
-        "video/mp4" => { k.file = .Mp4; k.video = true; k.avc = "avc1" }
+        "video/mp4" => { k.file = .Mp4; k.video = true; k.nine = true }
         _ => return .None
     }
     let mp4 = k.file is .Mp4
@@ -60,10 +61,12 @@ priv fn recorder_type(mime: str) -> Option<RecordKind> {
             // Only MP4 is strict with names.
             let name = if mp4 { base.own(c.trim()) } else { std.text.lower(c.trim()) }
             if name == "opus" || !mp4 && k.video && name is "vp8" | "vp8.0" { first = false; continue }
+            if k.video && (name == "vp9" || !mp4 && name == "vp9.0") { k.nine = true; first = false; continue }
             let known = if avc_codec(name) is .Some(a) && a.named is 0x42 | 0x4d | 0x58 | 0x64 { true } else { false }
             let family = name[..name.find(".") ?? name.len()]
             if !k.video || !(family is "avc1" | "avc3" || !mp4 && name == "h264") || mp4 && name.contains(".") && !known { return .None }
             k.avc = if family == "avc3" { "avc3" } else { "avc1" }
+            k.nine = false
             // Chromium heeds the profile only in front.
             if first && known && avc_codec(name) is .Some(a) { k.profile = a.profile ?? 66; k.named = std.text.lower(name[5..7]) }
             first = false
@@ -122,7 +125,7 @@ pub fn MediaRecorder_start(mut rt: js.Runtime, this: Handle, slice: Option<u32>)
     let begins = if mime.is_empty() { if eye is .None { "audio/webm" } else { "video/webm" } } else if avc && kind.file is .Matroska { "video/x-matroska" } else { base.own(mime[..mime.find(";") ?? mime.len()].trim()) }
     begins.push(";codecs=")
     if eye is .Some(t) {
-        begins.push(if avc { kind.avc } else { "vp8" })
+        begins.push(if avc { kind.avc } else if kind.nine { "vp9" } else { "vp8" })
         if avc && !kind.named.is_empty() { let (w, h) = track_size(rt.host, t); begins.push(".${kind.named}00${avc_digits(avc_level(w, h, bits))}") }
         if ear is .Some(_) { begins.push(",") }
     }
@@ -144,7 +147,7 @@ pub fn MediaRecorder_start(mut rt: js.Runtime, this: Handle, slice: Option<u32>)
     b.push_u32_le(r.bits_audio)
     b.push_u32_le(r.bits_video)
     b.push_byte(match kind.file { .Webm => 0, .Matroska => 1, .Mp4 => 2 })
-    b.push_byte(if avc { kind.profile } else { 0 })
+    b.push_byte(if avc { kind.profile } else if kind.nine && eye.is_some() { 9 } else { 0 })
     b.push_byte(if kind.avc == "avc3" { 1 } else { 0 })
     wire_send(mut rt.host, move b)
     edit_recorder(mut rt.host, this) { mut r =>

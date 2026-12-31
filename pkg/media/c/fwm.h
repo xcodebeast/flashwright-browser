@@ -140,12 +140,13 @@ void h264_free(H264 *h);
 // Opaque RGBA for it, by BT.709 with the full range.
 void h264_planes(const uint8_t *rgba, int w, int h, uint8_t *const to[3], const int strides[3]);
 
-// An MP4 in fragments, for recordings of H.264, Opus, or both.
+// An MP4 in fragments, for recordings of H.264 or VP9, Opus, or both.
 typedef struct Mp4 Mp4;
 typedef struct Mp4Setup {
     uint32_t w, h; // 0 without pictures
     uint8_t channels; // 0 without sound
     uint16_t delay; // of the sound, in samples
+    bool nine; // VP9, which has no parameter sets
     bool inside; // the parameter sets come with the pictures too, for which it has another name
     uint8_t *sets; // what h264_encode gives
     size_t sets_len;
