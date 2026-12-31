@@ -38,7 +38,7 @@ priv fn Rig.pixels(mut r: Rig, pool: Pool) -> Vec<u8> {
     r.g.target.color.clone()
 }
 /// Runs `scene` with the C renderer, or with nobody at the other end, which leaves it to the one in Blood.
-priv fn with_native<T>(native: bool, scene: (Pool) -> T) -> T needs { std.tasks.Tasks, Native } {
+priv fn with_native<T>(native: bool, scene: (Pool) -> T) -> T needs { std.tasks.Tasks, Native, loops.Native } {
     let (pool,server) = native_pool()
     if !native { server.jobs.close() }
     let result = if native { serve_beside(server,{ => scene(pool) }) } else { scene(pool) }
@@ -99,7 +99,7 @@ priv fn textured(pool: Pool) -> Vec<u8> {
     r.pixels(pool)
 }
 test "the C renderer draws what the one in Blood draws" {
-    provide { std.tasks.PoolTasks, Native } {
+    provide { std.tasks.PoolTasks, Native, loops.Native } {
         let c = with_native(true,textured)
         let blood = with_native(false,textured)
         let differ: u64 = 0
@@ -139,13 +139,13 @@ priv fn shown_twice(pool: Pool) -> Vec<u8> {
     out
 }
 test "a canvas that was shown starts blank, unless it preserves its pixels" {
-    provide { std.tasks.PoolTasks, Native } {
+    provide { std.tasks.PoolTasks, Native, loops.Native } {
         for native in [true,false] { assert with_native(native,shown_twice) == [0u8,255,0,255,255,0,0,255, 0,255,0,255,0,0,0,0, 0] }
     }
 }
 
 test "buffers, queries, feedback and errors while draws wait" {
-    let told = provide { std.tasks.PoolTasks, Native } { with_native(true,{ pool =>
+    let told = provide { std.tasks.PoolTasks, Native, loops.Native } { with_native(true,{ pool =>
         let told: Vec<bool> = []
         let r = Rig.new(8)
         let p = r.program("layout(location=0) in vec2 p; void main(){gl_Position=vec4(p,0.,1.);}","uniform vec4 k; out vec4 c; void main(){c=k;}")
@@ -185,7 +185,7 @@ test "buffers, queries, feedback and errors while draws wait" {
 }
 
 test "what the next frame clears away is not drawn" {
-    let told = provide { std.tasks.PoolTasks, Native } { with_native(true,{ pool =>
+    let told = provide { std.tasks.PoolTasks, Native, loops.Native } { with_native(true,{ pool =>
         let told: Vec<bool> = []
         let r = Rig.new(8)
         let p = r.program("void main(){gl_Position=vec4(gl_VertexID==1?3.:-1.,gl_VertexID==2?3.:-1.,0.,1.);}","out vec4 c; void main(){c=vec4(1.);}")
@@ -221,7 +221,7 @@ priv fn set_floats(mut s: Stage, name: str, list: [f32]) {
 /// Every case in a vertex shader, whose output transform feedback keeps to the last bit.
 test "compiled shaders give what Chrome gives" {
     let head = "precision highp float;flat out vec4 o;uniform vec4 u;uniform ivec4 iu;uniform uvec4 uu;uniform mat4 m4;uniform mat3 m3;uniform mat2 m2;uniform float arr[4];uniform mat2x3 m23;\n"
-    let wrong = provide { std.tasks.PoolTasks, Native } { with_native(true,{ pool =>
+    let wrong = provide { std.tasks.PoolTasks, Native, loops.Native } { with_native(true,{ pool =>
         let wrong = ""
         let r = Rig.new(2)
         let _ = r.call("createBuffer",[],pool)
@@ -259,7 +259,7 @@ test "compiled shaders give what Chrome gives" {
 }
 
 test "samples: no seam between neighbours, edges in quarters, and each sample hides on its own" {
-    let shades = provide { std.tasks.PoolTasks, Native } { with_native(true,{ pool =>
+    let shades = provide { std.tasks.PoolTasks, Native, loops.Native } { with_native(true,{ pool =>
         let r = Rig { g:Context.new(Attributes { two:true,antialias:true },32,32) }
         // Both halves of a square, cut along a slanted line, and one of them again behind and in another colour.
         let p = r.program("uniform float back; void main(){vec2 a=vec2(-1.,-1.),b=vec2(1.,-.7),c=vec2(1.,1.),d=vec2(-1.,.6);vec2 v[6]=vec2[6](a,b,c,a,c,d);gl_Position=vec4(v[gl_VertexID],back,1.);}",
@@ -292,4 +292,65 @@ test "samples: no seam between neighbours, edges in quarters, and each sample hi
         if red == 102 { assert (r.to_f32()*2.5+g.to_f32()-255.0).abs() < 5.0 }
     }
     assert whole > 700 && part > 40
+}
+
+/// Three colours, of which draws leave the second alone and the third takes integers, with depth. Two triangles cross each other in one draw.
+priv fn several_colours(pool: Pool) -> Vec<f32> {
+    let r = Rig.new(32)
+    let p = r.program("out vec3 at; void main(){vec3 v[6]=vec3[6](vec3(-1.,-1.,-.5),vec3(1.,-1.,.5),vec3(0.,1.,0.),vec3(-1.,1.,.5),vec3(1.,1.,-.5),vec3(0.,-1.,.1));at=v[gl_VertexID];gl_Position=vec4(at,1.);}",
+        "in vec3 at; layout(location=0) out vec4 a; layout(location=2) out uvec4 c; void main(){a=vec4(at*.5+.5,1.);c=uvec4(at.y*8.+9.,7,gl_FragCoord.x,1);}")
+    for i in 1u32..4 {
+        let _ = r.call("createTexture",[],pool)
+        r.bind("bindTexture",3553,i,pool)
+        let _ = r.call("texStorage2D",if i == 3 { [3553u32,1,36208,32,32] } else { [3553u32,1,32856,32,32] },pool)
+    }
+    let _ = r.call("createFramebuffer",[],pool)
+    r.bind("bindFramebuffer",36160,1,pool)
+    for i in 1u32..4 {
+        let at = Args { attachment:i }
+        at.u = [36160,36063+i,3553,0,0,0,0,0,0,0,0,0]
+        let _ = execute_with_pool(mut r.g,"framebufferTexture2D",at,pool)
+    }
+    let _ = r.call("createRenderbuffer",[],pool)
+    r.bind("bindRenderbuffer",36161,1,pool)
+    let _ = r.call("renderbufferStorage",[36161,33190,32,32],pool)
+    let z = Args { attachment:1 }
+    z.u = [36160,36096,36161,0,0,0,0,0,0,0,0,0]
+    let _ = execute_with_pool(mut r.g,"framebufferRenderbuffer",z,pool)
+    let _ = execute_with_pool(mut r.g,"drawBuffers",Args { values:[36064.0,36065.0,36066.0] },pool)
+    let _ = r.call("clear",[256],pool)
+    for i in 0u32..3 {
+        let c = Args { values:[1.0,0.0,1.0,1.0] }
+        c.u[0] = 6144
+        c.u[1] = i
+        let _ = execute_with_pool(mut r.g,if i == 2 { "clearBufferuiv" } else { "clearBufferfv" },c,pool)
+    }
+    let _ = execute_with_pool(mut r.g,"drawBuffers",Args { values:[36064.0,0.0,36066.0] },pool)
+    let _ = r.call("enable",[2929],pool)
+    r.g.program = p
+    let _ = r.call("drawArrays",[4,0,6],pool)
+    flush(mut r.g,pool)
+    let out: Vec<f32> = [r.g.error.to_f32()]
+    for i in 1u32..3 { for x in r.g.tex.textures[i].levels[0].rgba { out.push(x.to_f32()) } }
+    for x in r.g.tex.textures[3].levels[0].fp { out.push(x.to_bits().to_f32()) }
+    out
+}
+test "a draw goes to several colours at once" {
+    provide { std.tasks.PoolTasks, Native, loops.Native } {
+        let c = with_native(true,several_colours)
+        let blood = with_native(false,several_colours)
+        assert c.len() == 1+32*32*12 && blood.len() == c.len() && c[0] == 0.0 && blood[0] == 0.0
+        let differ: u32 = 0
+        for i in 0..c.len() { if (c[i]-blood[i]).abs() > 1.0 { differ += 1 } }
+        assert differ < 40
+        let drawn: u32 = 0
+        for i in 0u64..1024 {
+            // The second kept its clear, the others changed at the same pixels.
+            let (a, b, u) = (1+i*4,4097+i*4,8193+i*4)
+            assert c[b] == 255.0 && c[b+1] == 0.0
+            assert (c[a+1] != 0.0 || c[a+2] != 255.0) == (c[u+1] == 7.0)
+            if c[u+1] == 7.0 { drawn += 1; assert c[u+2].to_u32() == (i%32).to_u32() }
+        }
+        assert drawn > 500 && drawn < 900
+    }
 }

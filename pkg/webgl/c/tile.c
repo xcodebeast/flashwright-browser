@@ -172,12 +172,14 @@ static void plan(Planes *p, const Tri *t, Parts parts) {
     }
 }
 
+#define EACH_COLOR(w, x) for (const Draw *x = (w); x; x = x->also) if (x->mask)
+#define COLOR_OF(x, f) {(f)[(x)->at_color[0]], (f)[(x)->at_color[1]], (f)[(x)->at_color[2]], (f)[(x)->at_color[3]]}
 /* What comes after the shader, for pixels with samples. */
 static void shaded_samples(Thread *t, const Quad *a, const Quad *b, const Spot *o, vi mask, vf dx, vf dy) {
     const Draw *w = a->tri->d; const Tri *ta = a->tri, *tb = b->tri; const Target *g = w->t; vf *f = t->frame; size_t n = (size_t)g->w * (size_t)g->h; vi cover[SAMPLES], any = viset(0);
     for (int s = 0; s < SAMPLES; s++) {
         vi m = mask & vmask((int)((a->cover >> (4 * s) & 15) | (b->cover >> (4 * s) & 15) << 4)); if (!(w->s->flags >> (COVER_SHIFT + s) & 1)) m = viset(0);
-        if (w->s->flags & BY_ALPHA && w->mask) m &= f[w->at_color[3]] >= vset(.2f * (float)(s + 1));
+        if (w->s->flags & BY_ALPHA && w->colors) m &= f[w->at_color[3]] >= vset(.2f * (float)(s + 1));
         int bits = vbits(m);
         if (bits && w->late_z) {
             vf d = vset(0), z = w->at_depth >= 0 ? f[w->at_depth] : depth_at(two(ta->zx, tb->zx), dx + vset((float)SAMPLE_X[s] * .0625f), two(ta->zy, tb->zy), dy + vset((float)(g->flipped ? -SAMPLE_Y[s] : SAMPLE_Y[s]) * .0625f), two(ta->z0, tb->z0));
@@ -192,7 +194,7 @@ static void shaded_samples(Thread *t, const Quad *a, const Quad *b, const Spot *
         cover[s] = m; any |= m;
     }
     if (w->count) t->samples[w->query] += (uint64_t)__builtin_popcount((unsigned)vbits(any));
-    if (w->mask) { vf c[4] = {f[w->at_color[0]], f[w->at_color[1]], f[w->at_color[2]], f[w->at_color[3]]}; merge_samples(w, o, cover, c); }
+    EACH_COLOR(w, x) { vf c[4] = COLOR_OF(x, f); merge_samples(x, o, cover, c); }
 }
 static void shade(Thread *t, const Quad *a, const Quad *b) {
     const Draw *w = a->tri->d; const Tri *ta = a->tri, *tb = b->tri; const Target *g = w->t; vf *f = t->frame;
@@ -234,7 +236,7 @@ static void shade(Thread *t, const Quad *a, const Quad *b) {
         mask = pass;
     }
     if (w->count) t->samples[w->query] += (uint64_t)__builtin_popcount((unsigned)vbits(mask));
-    if (w->mask) { vf c[4] = {f[w->at_color[0]], f[w->at_color[1]], f[w->at_color[2]], f[w->at_color[3]]}; merge(w, &o, mask, c, g->rgba); }
+    EACH_COLOR(w, d) { vf c[4] = COLOR_OF(d, f); merge(d, &o, mask, c, d->t->rgba); }
 }
 void flush_quads(Thread *t) {
     if (!t->holds) return;
@@ -310,7 +312,7 @@ static void draw_tri_samples(Thread *t, const Tri *tri, int tile_x, int tile_y) 
                 }
             }
             if (!any) continue;
-            if (!w->mask && !w->late_z) { if (w->count) for (int r = 0; r < 8; r++) t->samples[w->query] += (uint64_t)__builtin_popcount(bits[0][r] | bits[1][r] | bits[2][r] | bits[3][r]); continue; } /* Only depth. */
+            if (!w->colors && !w->late_z) { if (w->count) for (int r = 0; r < 8; r++) t->samples[w->query] += (uint64_t)__builtin_popcount(bits[0][r] | bits[1][r] | bits[2][r] | bits[3][r]); continue; } /* Only depth. */
             if (!p) { p = &t->planes[t->plane ^= 1]; plan(p, tri, w->parts); }
             for (int r = 0; r < 8; r += 2) for (int k = 0; k < 8; k += 2) {
                 uint32_t cover = 0; for (int s = 0; s < SAMPLES; s++) cover |= ((uint32_t)bits[s][r] >> k & 3) << (4 * s) | ((uint32_t)bits[s][r + 1] >> k & 3) << (4 * s + 2);
@@ -370,7 +372,7 @@ void draw_tri(Thread *t, const Tri *tri, int tile_x, int tile_y) {
                 bits[r] = (uint8_t)b; any |= (uint32_t)b;
             }
             if (!any) continue;
-            if (!w->mask && !w->late_z) { if (w->count) for (int r = 0; r < 8; r++) t->samples[w->query] += (uint64_t)__builtin_popcount(bits[r]); continue; } /* Only depth. */
+            if (!w->colors && !w->late_z) { if (w->count) for (int r = 0; r < 8; r++) t->samples[w->query] += (uint64_t)__builtin_popcount(bits[r]); continue; } /* Only depth. */
             if (!p) { p = &t->planes[t->plane ^= 1]; plan(p, tri, w->parts); }
             for (int r = 0; r < 8; r += 2) {
                 uint32_t a = bits[r], b = bits[r + 1]; if (!(a | b)) continue;

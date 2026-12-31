@@ -38,7 +38,7 @@ priv fn parameter(mut g: Context, k: u32) -> Reply {
         0x8a2b | 0x8a2d => .Int(12)
         0x8a30 => .Int(16384)
         0x8a34 => .Int(256)
-        0x8cdf | 0x8824 => .Int(4)
+        0x8cdf | 0x8824 => .Int(MOST_COLORS.to_i32())
         0x8d57 => .Int(4)
         0x80a8 => .Int(if samples(g) > 1 { 1 } else { 0 })
         0x80a9 => .Int(samples(g).to_i32())
@@ -75,7 +75,7 @@ priv fn parameter(mut g: Context, k: u32) -> Reply {
         0x8904 => .Int(-8)
         0x8905 => .Int(7)
         0x0c02 => .Int((if g.frames.read == 0 { g.reads } else { g.frames.fb[g.frames.read].reads }).to_i32())
-        0x8825 | 0x8826 | 0x8827 | 0x8828 => .Int(if k != 0x8825 { 0 } else { (if g.frames.draw == 0 { g.draws } else { g.frames.fb[g.frames.draw].draws }).to_i32() })
+        0x8825 | 0x8826 | 0x8827 | 0x8828 | 0x8829 | 0x882a => .Int((if g.frames.draw != 0 { g.frames.fb[g.frames.draw].draws[k-0x8825] } else if k == 0x8825 { g.draws } else { 0 }).to_i32())
         0x846d => .Floats([1.0,MOST_POINT])
         0x846e => .Floats([1.0,1.0])
         0x0ba2 => ints(s.viewport)
@@ -202,7 +202,7 @@ priv fn draw_using(mut g: Context, args: DrawArgs,
     if count.to_i32() < 0 || first.to_i32() < 0 || instances.to_i32() < 0 { return error(mut g,1281) }
     if indexed && u[2] == 5125 && !g.settings.two && !g.indices32 { return error(mut g,1280) }
     if indexed && first%size != 0 { return error(mut g,1282) }
-    let code = unready(g)
+    let code = unfit(g)
     if code != 0 { return error(mut g,code) }
     let src = Source { vao:g.vaos[g.vao],generic:g.generic,whole:g.whole,mode:u[0],index:size,first,count,instances }
     if !load_blocks(mut g.programs[g.program],g.bindings,g.buffers) { return error(mut g,1282) }
@@ -222,6 +222,7 @@ priv fn draw_using(mut g: Context, args: DrawArgs,
         if u[0] != stream.mode || g.programs[g.program].out_words == 0 { return error(mut g,1282) }
         if n > 4000000 || n*g.programs[g.program].out_words.to_u64() > 4194304 { return error(mut g,1285) }
     }
+    if !suits(g,g.programs[g.program].fragment) { return error(mut g,1282) }
     let before = g.target.samples
     let err = draw(mut g.target,writing(g,g.state),g.programs[g.program],src,g.buffers,g.tex,mut output,mut g.fuel,shade)
     let ended = std.perf.now_ns()
@@ -317,7 +318,7 @@ pub fn put_rows(mut to: [u8], bytes: [u8], row: u64, first: u64, pitch: u64) {
     }
 }
 /// `clearBuffer*` as a `clear` of the result's buffers with values of its own. An error code otherwise.
-priv fn clear_values(g: Context, name: str, a: Args, mut s: State, integers: bool) -> Result<u32,u32> {
+priv fn clear_values(g: Context, name: str, a: Args, mut s: State) -> Result<u32,u32> {
     let k = a.u[0]
     if name == "clearBufferfi" {
         if k != 34041 { return .Err(1280) }
@@ -329,20 +330,20 @@ priv fn clear_values(g: Context, name: str, a: Args, mut s: State, integers: boo
     let color = k == 6144
     let kinds = if name == "clearBufferfv" { color || k == 6145 } else if name == "clearBufferiv" { color || k == 6146 } else { color }
     if !kinds { return .Err(1280) }
-    if a.u[1] >= (if color { 8u32 } else { 1u32 }) || a.values.len() < (if color { 4u64 } else { 1u64 }) { return .Err(1281) }
+    if a.u[1] >= (if color { MOST_COLORS } else { 1u32 }) || a.values.len() < (if color { 4u64 } else { 1u64 }) { return .Err(1281) }
     if !color {
         if k == 6145 { s.clear_z = clamp(a.values[0].to_f32()) } else { s.clear_s = wrapped(a.values[0]) }
         return .Ok(if k == 6145 { 256 } else { 1024 })
     }
-    if a.u[1] != 0 { return .Ok(0) }
+    let kind = color_kind(g,a.u[1]) ?? return .Ok(0)
     let int = name != "clearBufferfv"
-    if int != integers { return .Err(1282) }
+    if kind != (if !int { FLOAT } else if name == "clearBufferiv" { INT } else { UINT }) { return .Err(1282) }
     for j in 0..4 { s.clear[j] = if int { as_bits(wrapped(a.values[j])) } else { a.values[j].to_f32() } }
     .Ok(16384)
 }
 priv fn clear_buffer(mut g: Context, name: str, a: Args) -> Reply {
     let s = g.state
-    match clear_values(g,name,a,mut s,g.target.format.store == 4) {
+    match clear_values(g,name,a,mut s) {
         .Ok(mask) => clear(mut g.target,s,mask)
         .Err(code) => return error(mut g,code)
     }
@@ -366,18 +367,67 @@ pub fn execute_with_pool(mut g: Context, name: str, a: Args, pool: Pool) -> Repl
 
 priv fn execute_using(mut g: Context, name: str, a: Args, schedule: (mut Context, move DrawArgs) -> Reply) -> Reply {
     let read = name == "readPixels" || name.starts_with("copyTex")
+    if (read || name == "blitFramebuffer" && g.frames.read != g.frames.draw) && g.frames.read != 0 && g.frames.fb[g.frames.read].reads > 36064 {
+        // Its other colour in place of the first.
+        let from = g.frames.read
+        let f = g.frames.fb[from]
+        if status(g,from) != 36053 { return error(mut g,1286) }
+        g.frames.fb[from] = only_colour(f,f.reads-36064)
+        let reply = execute_using(mut g,name,a,schedule)
+        g.frames.fb[from] = f
+        return move reply
+    }
     let fb = if read { g.frames.read } else { g.frames.draw }
+    let paints = draws(name) || name == "clear" || name.starts_with("clearBuffer")
+    if paints && fb != 0 && several(g.frames.fb[fb]) && status(g,fb) == 36053 { return paint_each(mut g,name,a,schedule) }
     if !read && (draws(name) || name.starts_with("clear") && !(name is "clearColor" | "clearDepth" | "clearStencil")) { settle(mut g,fb) }
     if fb != 0 && (read || name.starts_with("clear") && !(name is "clearColor" | "clearDepth" | "clearStencil") || name.starts_with("drawArrays") || name.starts_with("drawElements") || name == "drawRangeElements") {
         if status(g,fb) != 36053 { return error(mut g,1286) }
         let target = target_in(mut g,fb)
         let old = std.mem.replace(mut g.target,move target)
+        let kept: Option<(Vec<f32>,Vec<u8>)> = if g.again { .Some((g.target.depth.clone(),g.target.stencil.clone())) } else { .None }
         let reply = bound(mut g,name,a,schedule)
+        if move kept is .Some((depth,stencil)) { g.target.depth = move depth; g.target.stencil = move stencil }
         let updated = std.mem.replace(mut g.target,move old)
         target_out(mut g,fb,move updated)
         return move reply
     }
     bound(mut g,name,a,schedule)
+}
+/// The interpreter knows one colour: it does everything again for each of the others, and leaves depth and stencil alone until the last time.
+priv fn paint_each(mut g: Context, name: str, a: Args, schedule: (mut Context, move DrawArgs) -> Reply) -> Reply {
+    let fb = g.frames.draw
+    let f = g.frames.fb[fb]
+    let draw = draws(name)
+    let p = g.program
+    let own = (g.programs[p].fragment.output,g.programs[p].fragment.output_kind)
+    let outputs = g.programs[p].fragment.outputs.clone()
+    if draw && !suits(g,g.programs[p].fragment) { return error(mut g,1282) }
+    let rgba = g.state.rgba
+    let last: u32 = 0
+    let one = name.starts_with("clearBuffer") && a.u[0] == 6144
+    for k in 1u32..MOST_COLORS { if takes(f,k) && (!one || a.u[1] == k) { last = k } }
+    if one && last != a.u[1] && !(a.u[1] == 0 && takes(f,0)) { let s = g.state; return match clear_values(g,name,a,mut s) { .Ok(_) => .Void, .Err(code) => error(mut g,code) } }
+    let reply: Reply = .Void
+    for k in 0u32..last+1 {
+        if k != last && !takes(f,k) || one && k != a.u[1] { continue }
+        let next = only_colour(f,k)
+        if !takes(f,k) { next.color = f.color; g.state.rgba = [false;4] }
+        g.frames.fb[fb] = next
+        if draw && takes(f,k) { let o = outputs[k]; g.programs[p].fragment.outputs[0] = o; g.programs[p].fragment.output = o.at; g.programs[p].fragment.output_kind = o.kind }
+        g.again = k != last
+        let args = Args { u:a.u,f:a.f,values:a.values.clone() }
+        if one { args.u[1] = 0 }
+        reply = execute_using(mut g,name,args,schedule)
+        if g.error != 0 { break }
+    }
+    g.again = false
+    g.state.rgba = rgba
+    g.frames.fb[fb] = f
+    g.programs[p].fragment.outputs = move outputs
+    g.programs[p].fragment.output = own.0
+    g.programs[p].fragment.output_kind = own.1
+    move reply
 }
 priv fn bound(mut g: Context, name: str, a: Args, schedule: (mut Context, move DrawArgs) -> Reply) -> Reply {
     let u = a.u
@@ -465,7 +515,11 @@ priv fn bound(mut g: Context, name: str, a: Args, schedule: (mut Context, move D
         "clearColor" => g.state.clear = if g.settings.two { [f[0],f[1],f[2],f[3]] } else { [clamp(f[0]),clamp(f[1]),clamp(f[2]),clamp(f[3])] }
         "clearBufferfv" | "clearBufferiv" | "clearBufferuiv" | "clearBufferfi" => return clear_buffer(mut g,name,a)
         "float_linear" => g.tex.float_linear = true
-        "drawBuffers" => { if g.frames.draw == 0 { g.draws = wrapped(a.values[0]) } else { g.frames.fb[g.frames.draw].draws = if a.values.is_empty() { 0 } else { wrapped(a.values[0]) } } }
+        "drawBuffers" => {
+            if g.frames.draw == 0 { g.draws = wrapped(a.values[0]) } else {
+                for i in 0u32..MOST_COLORS { g.frames.fb[g.frames.draw].draws[i] = if i.to_u64() < a.values.len() { wrapped(a.values[i]) } else { 0 } }
+            }
+        }
         "readBuffer" => { if g.frames.read == 0 { g.reads = k } else { g.frames.fb[g.frames.read].reads = k } }
         "invalidateFramebuffer" | "invalidateSubFramebuffer" => {}
         "clearDepth" => g.state.clear_z = clamp(f[0])

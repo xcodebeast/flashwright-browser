@@ -20,8 +20,23 @@ priv struct Frame {
     points: [Attachment;3] = [Attachment {};3]
     /// READ_BUFFER and DRAW_BUFFER0.
     reads: u32 = 36064
-    draws: u32 = 36064
+    draws: [u32;6] = [36064,0,0,0,0,0]
+    /// The colours after the first.
+    more: [Attachment;5] = [Attachment {};5]
 }
+priv fn colour_of(f: Frame, k: u32) -> Attachment { if k == 0 { f.color } else if k < MOST_COLORS { f.more[k-1] } else { Attachment {} } }
+/// Whether draws go to colour `k`.
+priv fn takes(f: Frame, k: u32) -> bool { f.draws[k] != 0 && colour_of(f,k).id != 0 }
+/// Whether that is more than the first colour, or not that one.
+priv fn several(f: Frame) -> bool {
+    if f.draws[0] == 0 { return true }
+    for k in 1..MOST_COLORS { if takes(f,k) { return true } }
+    false
+}
+/// The frame with colour `k` as its first and only.
+priv fn only_colour(f: Frame, k: u32) -> Frame { Frame { color:colour_of(f,k),more:[Attachment {};5],draws:[36064,0,0,0,0,0],reads:36064,..f } }
+/// Colour, depth, stencil, and the other colours.
+priv fn attached(f: Frame) -> [Attachment;8] { [f.color,f.depth,f.stencil,f.more[0],f.more[1],f.more[2],f.more[3],f.more[4]] }
 priv struct Renderbuffer {
     format: u32 = 32854
     samples: u32 = 0
@@ -72,7 +87,7 @@ priv fn rb_storage(mut g: Context, a: Args, multi: bool) -> Reply {
         t.fp = Vec.filled(n*4,0.0)
         if kept.channels < 4 { for j in 0..n { t.fp[j*4+3] = if kept.store == 4 { as_bits(1) } else { 1.0 } } }
     }
-    g.frames.rb[i] = Renderbuffer { format,samples,target:move t }
+    g.frames.rb[i] = Renderbuffer { format,samples,target:move t,bound:true }
     g.bytes = used+rb_size(g.frames.rb[i])
     .Void
 }
@@ -99,24 +114,24 @@ priv fn dimensions(g: Context, a: Attachment, plane: u32) -> (u32,u32) {
     }
     (0,0)
 }
-/// Whether the framebuffer for drawing has whole numbers.
-priv fn draws_integers(g: Context) -> bool {
-    let a = g.frames.fb[g.frames.draw].color
-    if g.frames.draw == 0 || a.id == 0 { return false }
-    if a.kind == TEXTURE { g.tex.textures[a.id].levels[a.key].format.store == 4 } else { g.frames.rb[a.id].target.format.store == 4 }
-}
 priv fn status(g: Context, id: u32) -> u32 {
     if id == 0 { return 36053 }
     let f = g.frames.fb[id]
     if crowded(f) { return 36061 }
-    let attachments = [f.color,f.depth,f.stencil]
+    let attachments = attached(f)
     let w: u32 = 0
     let h: u32 = 0
-    for j in 0u32..3 {
-        if attachments[j].id == 0 { continue }
-        let size = dimensions(g,attachments[j],j)
+    let many: Option<u32> = .None
+    for j in 0u32..8 {
+        let a = attachments[j]
+        if a.id == 0 { continue }
+        let size = dimensions(g,a,if j < 3 { j } else { 0 })
         if size.0 == 0 || size.1 == 0 { return 36054 }
         if w != 0 && (size.0 != w || size.1 != h) { return 36057 }
+        let samples = if a.kind == TEXTURE { 0 } else { g.frames.rb[a.id].samples }
+        if (many ?? samples) != samples { return 36182 }
+        many = .Some(samples)
+        for i in 0u32..j { if j > 2 && !(i is 1 | 2) && attachments[i].kind == a.kind && attachments[i].id == a.id && attachments[i].key == a.key && attachments[i].layer == a.layer { return 36061 } }
         w = size.0
         h = size.1
     }
@@ -217,7 +232,29 @@ priv fn color_at(t: Target, x: i32, y: i32) -> [f32;4] {
     }
     c
 }
+/// `blitFramebuffer` goes to every colour that draws go to.
 priv fn blit(mut g: Context, a: Args) -> Reply {
+    let fb = g.frames.draw
+    let mask = a.u[8]
+    if (mask & 16384) == 0 || fb == g.frames.read { return blit_one(mut g,a) }
+    let rest = Args { u:a.u,f:a.f }
+    rest.u[8] = mask & ~16384u32
+    if fb == 0 { return if g.draws == 0 { blit_one(mut g,rest) } else { blit_one(mut g,a) } }
+    let f = g.frames.fb[fb]
+    if !several(f) { return blit_one(mut g,a) }
+    if status(g,fb) != 36053 { return error(mut g,1286) }
+    for k in 0u32..MOST_COLORS {
+        if !takes(f,k) { continue }
+        g.frames.fb[fb] = only_colour(f,k)
+        rest.u[8] = 16384
+        let reply = blit_one(mut g,rest)
+        g.frames.fb[fb] = f
+        if g.error != 0 { return move reply }
+    }
+    rest.u[8] = mask & ~16384u32
+    if rest.u[8] == 0 { .Void } else { blit_one(mut g,rest) }
+}
+priv fn blit_one(mut g: Context, a: Args) -> Reply {
     let read = g.frames.read
     let draw = g.frames.draw
     if read == draw { return error(mut g,1282) }
@@ -312,7 +349,8 @@ priv fn frame_call(mut g: Context, name: str, a: Args) -> Reply {
             if g.frames.draw == id { g.frames.draw = 0 }
             let old = g.frames.fb[id]
             g.frames.fb[id] = Frame {}
-            for x in [old.color,old.depth,old.stencil,old.points[0],old.points[1]] { let_go(mut g,x) }
+            for x in [old.points[0],old.points[1]] { let_go(mut g,x) }
+            for x in attached(old) { let_go(mut g,x) }
         }
         return .Void
     }
@@ -359,11 +397,11 @@ priv fn frame_call(mut g: Context, name: str, a: Args) -> Reply {
     if tex && level > 13 { return error(mut g,1281) }
     let b = Attachment { kind:if tex { TEXTURE } else { RENDERBUFFER },id:if layer { a.id[2] } else { a.attachment },
         key:if layer { level } else if tex { level_key(a.u[2],level) } else { 0 },target:if layer { 0 } else { a.u[2] },level,layer:if layer { a.u[4] } else { 0 } }
-    if which > 36064 && which < 36080 { return error(mut g,1282) }
+    if which >= 36064+MOST_COLORS && which < 36080 { return error(mut g,1282) }
     if b.id == 0 { b = Attachment {} }
     let old = g.frames.fb[id]
     place(mut g.frames.fb[id],which,b,g.settings.two)
-    for x in [old.color,old.depth,old.stencil] { let_go(mut g,x) }
+    for x in attached(old) { let_go(mut g,x) }
     .Void
 }
 

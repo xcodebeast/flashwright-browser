@@ -7,11 +7,11 @@ namespace webgl
 /// Storage that a page replaced while waiting draws still read it.
 priv struct Retired { ref_id: u32, data: Vec<u8> }
 /// Drawing on one target. `clears`: it begins by clearing all of it.
-priv struct Pass { target: [u32;13], from: u64, reads: Vec<u32> = [], clears: bool = false, asks: bool = false, gone: bool = false }
+priv struct Pass { target: [u32;33], from: u64, reads: Vec<u32> = [], clears: bool = false, asks: bool = false, gone: bool = false }
 priv struct Batch {
     words: Vec<u32> = []
     passes: Vec<Pass> = []
-    target: [u32;13] = [0;13]
+    target: [u32;33] = [0;33]
     /// Where the data of the last draw begin, 0 when they have to be written again.
     state_at: u32 = 0
     attrs_at: u32 = 0
@@ -78,7 +78,7 @@ pub fn execute_native(mut g: Context, name: str, a: Args, pool: Pool) -> Reply {
         if status(g,g.frames.draw) != 36053 { return error(mut g,1286) }
         // What waits can't be drawn any other way.
         if !g.batch.served && !hop(mut g,pool,.Ask) { return execute(mut g,name,a) }
-        record_clear(mut g,a.u[0],writing(g,g.state))
+        record_clear(mut g,a.u[0],g.state)
         if full(mut g.batch) { flush(mut g,pool) }
         return .Void
     }
@@ -86,8 +86,8 @@ pub fn execute_native(mut g: Context, name: str, a: Args, pool: Pool) -> Reply {
         if status(g,g.frames.draw) != 36053 { return error(mut g,1286) }
         if !g.batch.served && !hop(mut g,pool,.Ask) { return execute(mut g,name,a) }
         let s = g.state
-        let mask = match clear_values(g,name,a,mut s,draws_integers(g)) { .Ok(m) => m, .Err(code) => return error(mut g,code) }
-        if mask != 0 { record_clear(mut g,mask,writing(g,s)) }
+        let mask = match clear_values(g,name,a,mut s) { .Ok(m) => m, .Err(code) => return error(mut g,code) }
+        if mask != 0 { record_clear(mut g,mask,s,if mask == 16384 { 1 << a.u[1] } else { 63 }) }
         if full(mut g.batch) { flush(mut g,pool) }
         return .Void
     }
@@ -173,25 +173,30 @@ priv fn use_plain(mut g: Context, i: u32) {
     g.frames.rb[i].used = true
     g.batch.plain.push(i)
 }
-/// Colour, depth and stencil as kind, object, level and layer, then whether its rows are the other way up in Chromium, and has no alpha.
-priv fn target_words(g: Context) -> [u32;13] {
-    let t: [u32;13] = [0;13]
+/// Where a target has its attachments: colour, depth, stencil and the other colours.
+priv const PLACES: [u32;8] = [0,4,8,13,17,21,25,29]
+/// Attachments as kind, object, level and layer. After the third whether its rows are the other way up in Chromium, has no alpha,
+/// and draws leave the first colour alone.
+priv fn target_words(g: Context) -> [u32;33] {
+    let t: [u32;33] = [0;33]
     if g.frames.draw == 0 {
         t[0] = 1
         t[4] = on(g.settings.depth)
         t[8] = on(g.settings.stencil)
-        t[12] = 1+2*on(g.target.opaque)
+        t[12] = 1+2*on(g.target.opaque)+4*on(g.draws == 0)
         return t
     }
     let f = g.frames.fb[g.frames.draw]
-    let all = [f.color,f.depth,f.stencil]
-    for i in 0u32..3 {
-        if all[i].id == 0 { continue }
-        t[i*4] = if all[i].kind == TEXTURE { 2 } else { 1 }
-        t[i*4+1] = all[i].id
-        t[i*4+2] = all[i].key
-        t[i*4+3] = all[i].layer
+    let all = attached(f)
+    for i in 0u32..8 {
+        if all[i].id == 0 || i > 2 && f.draws[i-2] == 0 { continue }
+        let at = PLACES[i]
+        t[at] = if all[i].kind == TEXTURE { 2 } else { 1 }
+        t[at+1] = all[i].id
+        t[at+2] = all[i].key
+        t[at+3] = all[i].layer
     }
+    t[12] = 4*on(f.draws[0] == 0)
     t
 }
 priv fn aim(mut g: Context, clears: bool) {
@@ -202,20 +207,22 @@ priv fn aim(mut g: Context, clears: bool) {
     if same { return }
     let _ = command(mut g.batch,TARGET,t)
     g.batch.target = t
-    for i in 0u32..3 { if t[i*4] == 2 { use_texture(mut g,t[i*4+1]) } else if t[i*4] == 1 { use_plain(mut g,t[i*4+1]) } }
+    for at in PLACES { if t[at] == 2 { use_texture(mut g,t[at+1]) } else if t[at] == 1 { use_plain(mut g,t[at+1]) } }
 }
-priv fn record_clear(mut g: Context, mask: u32, s: State) {
+/// `which`: a bit for each colour it is for.
+priv fn record_clear(mut g: Context, mask: u32, s: State, which: u32 = 63) {
     let planes = on((mask & 16384) != 0)+2*on((mask & 256) != 0 && s.write_z)+4*on((mask & 1024) != 0)
     let t = target_words(g)
-    let has = on(t[0] != 0)+2*on(t[4] != 0)+4*on(t[8] != 0)
+    let more = t[13]+t[17]+t[21]+t[25]+t[29]
+    let has = on(t[0]+more != 0)+2*on(t[4] != 0)+4*on(t[8] != 0)
     let rgba = on(s.rgba[0])+2*on(s.rgba[1])+4*on(s.rgba[2])+8*on(s.rgba[3])
-    aim(mut g,!s.clip && (planes & has) == has && rgba == 15 && (s.front.write & 255) == 255)
+    aim(mut g,!s.clip && t[12] < 4 && (which == 63 || more == 0 && which == 1) && (planes & has) == has && rgba == 15 && (s.front.write & 255) == 255)
     let a = s.scissor
     let box = if s.clip { [std.num.max(a[0],0),std.num.max(a[1],0),
         std.num.min(16384i64,a[0].to_i64()+a[2].to_i64()).to_i32(),std.num.min(16384i64,a[1].to_i64()+a[3].to_i64()).to_i32()] } else { [0i32,0,16384,16384] }
     let c = s.clear
     let _ = command(mut g.batch,CLEAR,[box[0].to_u32(),box[1].to_u32(),box[2].to_u32(),box[3].to_u32(),planes,rgba,
-        c[0].to_bits(),c[1].to_bits(),c[2].to_bits(),c[3].to_bits(),s.clear_z.to_bits(),s.clear_s,s.front.write])
+        c[0].to_bits(),c[1].to_bits(),c[2].to_bits(),c[3].to_bits(),s.clear_z.to_bits(),s.clear_s,s.front.write,which])
     if g.frames.draw == 0 { g.target.dirty = true }
 }
 
@@ -295,14 +302,14 @@ priv fn record_units(mut g: Context) -> bool {
         if id == 0 { continue }
         if !reads(g,p,i/3-1,id,own) { return false }
         let faces: u32 = if slot == 1 { 6 } else { 1 }
-        for k in 0u32..3 {
-            if t[k*4] != 2 || t[k*4+1] != id { continue }
+        for k in PLACES {
+            if t[k] != 2 || t[k+1] != id { continue }
             let from: view Texture = g.tex.textures[id]
             let min = if of_unit { g.tex.samplers[own].min } else { from.with.min }
             // Without all its levels it reads as black, which is no loop.
             if from.chain == 0 || min >= 9984 && from.chain < from.whole { continue }
             let many = if min >= 9984 { std.num.max(1u32,from.chain) } else { 1 }
-            if t[k*4+2] >= from.base_level*faces && t[k*4+2] < (from.base_level+many)*faces { return false }
+            if t[k+2] >= from.base_level*faces && t[k+2] < (from.base_level+many)*faces { return false }
         }
         use_texture(mut g,id)
         if !g.batch.passes[pass].reads.contains(id) { g.batch.passes[pass].reads.push(id) }
@@ -358,7 +365,7 @@ priv fn record_draw(mut g: Context, name: str, a: Args, pool: Pool) -> Option<Re
     if !load_blocks(mut g.programs[p],g.bindings,g.buffers) { return .Some(error(mut g,1282)) }
     if count == 0 || instances == 0 { return .Some(.Void) }
     if !attributes_fit(g,first.to_u64()+count.to_u64()-1,instances.to_u64(),indexed) { return .Some(error(mut g,1282)) }
-    if color_kind(g) is .Some(k) && (if g.frames.draw == 0 { g.draws } else { g.frames.fb[g.frames.draw].draws }) != 0 && k != g.programs[p].fragment.output_kind && !g.state.discard { return .Some(error(mut g,1282)) }
+    if !suits(g,g.programs[p].fragment) { return .Some(error(mut g,1282)) }
     if g.programs[p].native == 0 && !hop(mut g,pool,.Compile) { return .None }
     if g.programs[p].native == REFUSED { return .None }
     let stream = g.streams[g.feedback]
@@ -385,18 +392,10 @@ priv fn record_draw(mut g: Context, name: str, a: Args, pool: Pool) -> Option<Re
     if full(mut g.batch) { flush(mut g,pool) }
     .Some(.Void)
 }
-/// The family of what the target takes.
-priv fn color_kind(g: Context) -> Option<u32> {
-    if g.frames.draw == 0 { return .Some(FLOAT) }
-    let c = g.frames.fb[g.frames.draw].color
-    if c.id == 0 { return .None }
-    let f = if c.kind == TEXTURE { g.tex.textures[c.id].levels[c.key].format } else { g.frames.rb[c.id].target.format }
-    .Some(if f.store == 4 { f.kind } else { FLOAT })
-}
 priv fn write_draw(mut g: Context, mode: u32, first: u32, count: u32, size: u32, index: u32, instances: u32) {
     let p = g.program
     if g.batch.units_at == 0 { let _ = record_units(mut g) }
-    let s = state_words(writing(g,g.state))
+    let s = state_words(g.state)
     if g.batch.state_at == 0 || s != g.batch.state {
         g.batch.state_at = command(mut g.batch,DATA,s)
         g.batch.state = s
@@ -432,11 +431,11 @@ priv fn sweep(mut b: Batch) {
         }
     }
 }
-priv fn meets(p: Pass, target: [u32;13]) -> bool {
-    for k in 0u32..3 {
-        if target[k*4] == 0 { continue }
-        if target[k*4] == 2 && p.reads.contains(target[k*4+1]) { return true }
-        for q in 0u32..3 { if p.target[q*4] == target[k*4] && p.target[q*4+1] == target[k*4+1] { return true } }
+priv fn meets(p: Pass, target: [u32;33]) -> bool {
+    for k in PLACES {
+        if target[k] == 0 { continue }
+        if target[k] == 2 && p.reads.contains(target[k+1]) { return true }
+        for q in PLACES { if p.target[q] == target[k] && p.target[q+1] == target[k+1] { return true } }
     }
     false
 }
@@ -454,7 +453,7 @@ priv fn drop_canvas(mut g: Context) {
     for i in 0..g.batch.passes.len() {
         if g.batch.passes[i].target[0] == 1 && g.batch.passes[i].target[1] == 0 { drop_pass(mut g.batch,i) }
     }
-    g.batch.target = [0;13]
+    g.batch.target = [0;33]
 }
 
 /// Draws all that waits.

@@ -53,6 +53,8 @@ struct C {
     unsure: bool = false
     /// Whether matrices in blocks go by rows unless their block says otherwise.
     row_major: bool = false
+    /// Arrays of outputs with fewer than four components, which go apart at the end.
+    short: Vec<Val> = []
     /// 1 for `gl_FragColor` and 2 for `gl_FragData`.
     colors: u8 = 0
 }
@@ -146,7 +148,7 @@ fn C.lookup(mut p: C, name: str) -> Val fails { Bad } {
         "gl_MaxFragmentInputVectors" => 15
         "gl_MinProgramTexelOffset" => 0xfffffff8
         "gl_MaxProgramTexelOffset" => 7
-        "gl_MaxDrawBuffers" => 1
+        "gl_MaxDrawBuffers" => if p.es3 || p.many() { MOST_COLORS } else { 1 }
         _ => 0
     }
     if limit != 0 { return p.integer(limit,INT)? }
@@ -299,7 +301,7 @@ fn C.declare(mut p: C, ty: Val, storage: u32, loc: i32, q: Quals) fails { Bad } 
     if q.constant { fail Bad { why:"variables with qualifier 'const' must be initialized",at:move name } }
     if v.count == 0 { fail Bad { why:"implicitly sized array must be initialized",at:move name } }
     // Selectors and writes of fewer components leave room for the rest of an output.
-    let need = if storage == 4 && !v.array { 4u32 } else { v.total() }
+    let need = if storage == 4 { 4*v.count } else { v.total() }
     v.at = p.alloc(need)?.at
     if storage == 0 {
         v.lv = true
@@ -310,7 +312,14 @@ fn C.declare(mut p: C, ty: Val, storage: u32, loc: i32, q: Quals) fails { Bad } 
     }
     if storage == 4 {
         if v.record != 0 || v.cols > 1 || v.kind == BOOL { fail Bad { why:"cannot be used as a fragment output",at:move name } }
-        if loc <= 0 && !p.s.vars.any({ x => x.kind/100000 == 4 && x.loc <= 0 }) { p.s.output = v.at; p.s.output_kind = v.kind }
+        let from = std.num.max(0i32,loc).to_u32()
+        if from+v.count > MOST_COLORS { fail Bad { why:"output location must be < MAX_DRAW_BUFFERS",at:move name } }
+        if v.array && v.n < 4 { p.short.push(v) }
+        for i in 0u32..v.count {
+            if p.s.outputs[from+i].kind != 0 && loc >= 0 { fail Bad { why:"conflicting output locations with previously defined output",at:move name } }
+            p.s.outputs[from+i] = Out { at:v.at+i*4,kind:v.kind }
+        }
+        if from == 0 { p.s.output = v.at; p.s.output_kind = v.kind }
     }
     for x in p.s.vars { if x.name == name { fail Bad { why:"redefinition",at:base.own(name) } } }
     for x in p.locals { if x.name == name { fail Bad { why:"redefinition",at:base.own(name) } } }
@@ -867,6 +876,25 @@ fn C.global(mut p: C) fails { Bad } {
     }
     p.need(";")?
 }
+/// GLSL ES 1.00 with `GL_EXT_draw_buffers`.
+fn C.many(p: C) -> bool { !p.es3 && !p.s.vertex && (p.rules.extensions & EXT_DRAW_BUFFERS) != 0 }
+/// After `main`: which registers the draw buffers get.
+fn C.colored(mut p: C, data: u32) fails { Bad } {
+    if p.s.vertex { return }
+    if p.es3 {
+        let n = p.s.vars.count({ x => x.kind/100000 == 4 })
+        if n > 1 { for x in p.s.vars { if x.kind/100000 == 4 && x.loc < 0 { fail Bad { why:"must explicitly specify all locations when using multiple fragment outputs",at:x.name.clone() } } } }
+        for i in 0..p.short.len() {
+            let v = p.short[i]
+            for back in 1u32..v.count+1 { let j = v.count-back; for k in 0u32..v.n { let c = v.n-1-k; p.emit(.Mov,v.at+j*4+c,v.at+j*v.n+c,0,0)? } }
+        }
+        return
+    }
+    p.s.outputs[0] = Out { kind:FLOAT }
+    if !p.many() { return }
+    for k in 0u32..MOST_COLORS { p.s.outputs[k] = if p.colors == 2 { Out { at:data+4*k,kind:FLOAT } } else { Out { kind:FLOAT } } }
+    p.s.output = p.s.outputs[0].at
+}
 fn C.program(mut p: C) fails { Bad } {
     let _ = p.alloc(19)?
     p.s.seed[11] = 1.0
@@ -878,6 +906,7 @@ fn C.program(mut p: C) fails { Bad } {
     p.locals.push(Local { name:"gl_DepthRange",v:Val { at:18,n:3,record:1 } })
     let vec = Val { at:2,n:4,kind:FLOAT,lv:true,prec:3 }
     let read = Val { at:6,n:4,kind:FLOAT,why:2,prec:3 }
+    let data = if p.many() { p.alloc(4*MOST_COLORS)?.at } else { 2 }
     if p.s.vertex {
         p.locals.push(Local { name:"gl_Position",v:vec })
         p.locals.push(Local { name:"gl_PointSize",v:Val { at:11,kind:FLOAT,lv:true,prec:3 } })
@@ -888,7 +917,7 @@ fn C.program(mut p: C) fails { Bad } {
     } else {
         if !p.es3 {
             p.locals.push(Local { name:"gl_FragColor",v:vec })
-            p.locals.push(Local { name:"gl_FragData",v:Val { array:true,..vec } })
+            p.locals.push(Local { name:"gl_FragData",v:Val { at:data,array:true,count:if p.many() { MOST_COLORS } else { 1 },..vec } })
             p.locals.push(Local { name:"gl_FragDepthEXT",v:Val { at:17,kind:FLOAT,lv:true,prec:3 } })
         } else { p.locals.push(Local { name:"gl_FragDepth",v:Val { at:17,kind:FLOAT,lv:true,prec:3 } }) }
         p.locals.push(Local { name:"gl_FragCoord",v:read })
@@ -904,6 +933,7 @@ fn C.program(mut p: C) fails { Bad } {
     p.top = false
     p.globals = p.locals.len()
     if p.invoke("main",[])? is .None { p.i = 0; fail Bad { why:"Missing main()" } }
+    p.colored(data)?
     p.others()?
     p.leaves()?
 }

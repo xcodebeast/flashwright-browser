@@ -50,7 +50,7 @@ typedef struct Program {
     uint32_t nattrs; AttrSlot attrs[16];
     uint32_t nparts; uint32_t from[MOST_PARTS], slot[MOST_PARTS]; uint8_t flat[MOST_PARTS]; /* Slots of the two frames. */
     vf *tmpl[2]; int32_t *given[2]; uint32_t nvalues; /* Constants that are always the same, and where the others are in a draw's values, or -1, or -18 to -20. */
-    uint32_t color, kind; int32_t pos[4], size;
+    uint32_t color[MOST_COLORS], kind[MOST_COLORS]; int32_t pos[4], size; /* Where each output starts, and its family, or 0. */
     uint32_t ncaptured; uint32_t captured[MOST_PARTS];
 } Program;
 
@@ -99,13 +99,13 @@ static bool constants(Program *p, int k, const Stage *s, const uint32_t *seed, c
 static Program *program_new(In *in) {
     Program *p = calloc(1, sizeof *p); if (!p) return NULL;
     p->serial = word(in); Coded c[2]; c[0] = coded(in, true); c[1] = coded(in, false);
-    p->color = word(in); p->kind = word(in);
+    for (int k = 0; k < MOST_COLORS; k++) { p->color[k] = word(in); p->kind[k] = word(in); }
     p->nattrs = word(in); if (p->nattrs > 16) in->bad = true;
     const uint32_t *attrs = words(in, in->bad ? 0 : p->nattrs * 5); uint32_t nvary = word(in); const uint32_t *vary = words(in, (size_t)nvary * 4);
     p->ncaptured = word(in); const uint32_t *captured = words(in, p->ncaptured); uint32_t nranges = word(in); const uint32_t *ranges = words(in, (size_t)nranges * 3);
     int32_t *at[2] = {NULL, NULL}; uint8_t *used = NULL; uint32_t *ins = NULL, *outs = NULL;
     if (in->bad || p->ncaptured > MOST_PARTS) goto fail;
-    uint32_t nv = c[0].s.nregs, nf = c[1].s.nregs; if (p->color + 3 >= nf) goto fail;
+    uint32_t nv = c[0].s.nregs, nf = c[1].s.nregs; for (int k = 0; k < MOST_COLORS; k++) if (p->color[k] >= nf || nf - p->color[k] < 4) goto fail;
     for (int k = 0; k < 2; k++) { at[k] = malloc(c[k].s.nregs * 4); if (!at[k]) goto fail; memset(at[k], -1, c[k].s.nregs * 4); }
     for (uint32_t i = 0; i < nranges; i++) { const uint32_t *r = ranges + i * 3; if (r[0] > 1 || r[2] > c[r[0]].s.nregs || r[1] > c[r[0]].s.nregs - r[2]) goto fail; for (uint32_t j = 0; j < r[2]; j++) at[r[0]][r[1] + j] = (int32_t)p->nvalues++; }
     used = calloc(nf, 1); ins = malloc((nv + nf + 32) * 4); outs = malloc((nv + nf + 32) * 4); if (!used || !ins || !outs) goto fail;
@@ -128,7 +128,8 @@ static Program *program_new(In *in) {
     if (deep) fins[nfs++] = 17;
     c[0].s.inputs = ins; c[0].s.ninputs = n; c[0].s.outputs = outs; c[0].s.noutputs = m;
     p->vs = stage_new(&c[0].s); if (!p->vs) goto fail;
-    uint32_t fouts[6]; m = 0; for (uint32_t j = 0; j < 4; j++) fouts[m++] = p->color + j;
+    uint32_t fouts[4 * MOST_COLORS + 2]; m = 0;
+    for (int k = 0; k < MOST_COLORS; k++) { bool new = k == 0 || p->kind[k]; for (int q = 0; q < k; q++) new &= p->color[q] != p->color[k]; if (new) for (uint32_t j = 0; j < 4; j++) fouts[m++] = p->color[k] + j; }
     fouts[m++] = 10; if (deep) fouts[m++] = 17;
     c[1].s.inputs = fins; c[1].s.ninputs = nfs; c[1].s.outputs = fouts; c[1].s.noutputs = m;
     p->fs = stage_new(&c[1].s); if (!p->fs) goto fail;
@@ -461,10 +462,10 @@ static void wipe(const Wipe *w, int tile_x, int tile_y) {
     }
 }
 static void fill(Session *s, Thread *t, uint32_t k) {
-    Batch *b = &s->batch; int at = (int)b->tiles[k], x = at % b->across * TILE, y = at / b->across * TILE; const Draw *last = NULL; const Target *to = NULL;
+    Batch *b = &s->batch; int at = (int)b->tiles[k], x = at % b->across * TILE, y = at / b->across * TILE; const Draw *last = NULL; bool drew = false;
     for (uint32_t i = 0; i < b->nchunks && !over(b); i++) {
         const Chunk *c = &b->chunks[i];
-        if (c->wipe) { flush_quads(t); wipe(c->wipe, x, y); to = c->wipe->t; continue; }
+        if (c->wipe) { flush_quads(t); wipe(c->wipe, x, y); drew = true; continue; }
         if (!c->bins) continue;
         for (const Refs *r = c->bins[at].first; r; r = r->next) for (uint32_t j = 0; j < r->n; j++) {
             const Tri *tri = r->tri[j];
@@ -473,8 +474,7 @@ static void fill(Session *s, Thread *t, uint32_t k) {
         }
     }
     if (over(b)) t->holds = false; else flush_quads(t);
-    if (last) to = last->t;
-    if (to && to->many && to->rgba) resolve(to, x, y);
+    if (drew || last) for (const Target *to = b->target; to; to = to->also) if (to->many && to->rgba) resolve(to, x, y);
 }
 
 /* -- passes ----------------------------------------------------------------------------------------------- */
@@ -527,22 +527,35 @@ static const Surface *surface_of(Session *s, const uint32_t *w) {
     if (w[0] == 1) return plain_of(s, w[1]);
     const Texture *t = texture_of(s, w[1]); return t && w[2] < t->nlevels ? &t->levels[w[2]] : NULL;
 }
-/* Where drawing goes: colour, depth and stencil, each a kind, an object, a level and a layer. */
+static bool color_of(Target *t, const Surface *c, uint32_t layer, bool opaque) {
+    size_t n = (size_t)t->w * (size_t)t->h, at = n * layer; if ((int)c->w != t->w || (int)c->h != t->h) return false;
+    t->store = c->store; t->channels = opaque ? 3 : c->channels; t->srgb = c->srgb;
+    if (c->store == 0) { if (c->nrgba < (at + n) * 4) return false; t->rgba = c->rgba + at * 4; } else { if (c->nfp < (at + n) * 4) return false; t->fp = c->fp + at * 4; }
+    if (c->split) { t->many = true; t->split = c->split; t->colors = c->colors; }
+    return true;
+}
+/* Where drawing goes: colour, depth and stencil, each a kind, an object, a level and a layer. Then flags, and more colours. */
 static Target *target_of(Session *s, const uint32_t *w) {
     Target *t = take(&s->arena, sizeof *t); if (!t) return NULL; memset(t, 0, sizeof *t);
     const Surface *c = surface_of(s, w), *z = surface_of(s, w + 4), *m = surface_of(s, w + 8); t->flipped = w[12] & 1; t->depth_bits = 24;
     if (z && !z->ndepth) z = NULL;
     if (m && !m->nstencil) m = NULL;
-    const Surface *any = c ? c : z ? z : m; if (!any || !any->w || !any->h || any->w > 16384 || any->h > 16384) return NULL;
+    const Surface *any = c ? c : z ? z : m; for (int k = 0; !any && k < MOST_COLORS - 1; k++) any = surface_of(s, w + 13 + k * 4);
+    if (!any || !any->w || !any->h || any->w > 16384 || any->h > 16384) return NULL;
     t->w = (int)any->w; t->h = (int)any->h; size_t n = (size_t)t->w * (size_t)t->h;
-    if (c) {
-        size_t at = n * w[3]; t->store = c->store; t->channels = w[12] & 2 ? 3 : c->channels; t->srgb = c->srgb;
-        if (c->store == 0) { if (c->nrgba < (at + n) * 4) return NULL; t->rgba = c->rgba + at * 4; } else { if (c->nfp < (at + n) * 4) return NULL; t->fp = c->fp + at * 4; }
+    t->off = w[12] & 4; bool split = false, whole = false; if (c) { if (!color_of(t, c, w[3], w[12] & 2)) return NULL; *(c->split ? &split : &whole) = true; }
+    Target **next = &t->also;
+    for (uint32_t k = 1; k < MOST_COLORS; k++) {
+        const uint32_t *v = w + 9 + k * 4; const Surface *x = surface_of(s, v); if (!x) continue;
+        Target *a = take(&s->arena, sizeof *a); if (!a) return NULL;
+        memset(a, 0, sizeof *a); a->w = t->w; a->h = t->h; a->flipped = t->flipped; a->place = k; if (!color_of(a, x, v[3], false)) return NULL;
+        *(x->split ? &split : &whole) = true; *next = a; next = &a->also;
     }
+    if (split && whole) return NULL;
+    t->many = split;
     if (z) { size_t at = n * w[7]; if (z->w != any->w || z->h != any->h || z->ndepth < at + n) return NULL; t->depth = z->depth + at; t->depth_bits = z->depth_bits; }
-    if (c && c->split) { t->many = true; t->split = c->split; t->colors = c->colors; }
-    if (z && z->depths && (!c || c->split)) { t->many = true; t->depths = z->depths; }
-    if (m && m->stencils && (!c || c->split)) { t->many = true; t->stencils = m->stencils; }
+    if (z && z->depths && !whole) { t->many = true; t->depths = z->depths; }
+    if (m && m->stencils && !whole) { t->many = true; t->stencils = m->stencils; }
     if (t->many && ((z && !t->depths) || (m && !t->stencils))) return NULL;
     if (m) { size_t at = n * w[11]; if (m->w != any->w || m->h != any->h || m->nstencil < at + n) return NULL; t->stencil = m->stencil + at; }
     return t;
@@ -550,9 +563,9 @@ static Target *target_of(Session *s, const uint32_t *w) {
 static float word_float(uint32_t w) { float f; memcpy(&f, &w, 4); return f; }
 static float srgb_of(float x) { x = x < 0 ? 0 : x > 1 ? 1 : x; return x <= .0031308f ? x * 12.92f : powf(x, 1 / 2.4f) * 1.055f - .055f; }
 static uint32_t byte_of(float x) { return x >= 1 ? 255 : x > 0 ? (uint32_t)(x * 255 + .5f) : 0; }
-static void add_clear(Session *s, const Target *t, const uint32_t *w) {
+static void add_clear(Session *s, const Target *t, const uint32_t *w, uint32_t planes) {
     Wipe *c = take(&s->arena, sizeof *c); if (!c) return;
-    memcpy(c->box, w, 16); c->t = t; c->planes = w[4]; c->keep = 0; uint32_t mask = w[5] & ((1u << t->channels) - 1);
+    memcpy(c->box, w, 16); c->t = t; c->planes = planes; c->keep = 0; uint32_t mask = w[5] & ((1u << t->channels) - 1);
     if (c->box[0] < 0) c->box[0] = 0;
     if (c->box[1] < 0) c->box[1] = 0;
     if (c->box[2] > t->w) c->box[2] = t->w;
@@ -560,7 +573,7 @@ static void add_clear(Session *s, const Target *t, const uint32_t *w) {
     if (c->box[0] >= c->box[2] || c->box[1] >= c->box[3]) return;
     if (!t->depth) c->planes &= ~2u;
     if (!t->stencil) c->planes &= ~4u;
-    if ((!t->rgba && !t->fp) || !mask) c->planes &= ~1u;
+    if ((!t->rgba && !t->fp) || !mask || t->off || !(w[13] >> t->place & 1)) c->planes &= ~1u;
     if (!c->planes) return;
     memcpy(c->color, w + 6, 16); for (int j = 0; j < 4; j++) if (!(mask >> j & 1)) c->keep |= 0xffu << (8 * j);
     if (t->store == 0) { c->rgba = 0; for (int j = 0; j < 4; j++) c->rgba |= byte_of(t->srgb && j < 3 ? srgb_of(c->color[j]) : c->color[j]) << (8 * j); }
@@ -609,6 +622,7 @@ static vf *constants_of(Session *s, Thread *t, const Program *p, int k, const St
     if (g->pre) { if (!frame_for(t, p->vs, p->fs)) return NULL; g->pre(t->frame, c, t); }
     return c;
 }
+static uint32_t mask_of(const State *s, const Target *t, const Program *p) { return !t->off && p->kind[t->place] && (t->rgba || t->fp) ? s->flags >> MASK_SHIFT & 15 & ((1u << t->channels) - 1) : 0; }
 static uint32_t blend_of(const State *s) {
     if (s->eq == 32774 && s->eq_a == 32774) {
         if (s->src == 1 && s->src_a == 1 && s->dst == 771 && s->dst_a == 771) return 1;
@@ -653,18 +667,25 @@ static Draw *draw_of(Session *s, const uint32_t *w, size_t n, const uint32_t *ca
 #define CUT(box, r) do { int64_t r_ = (int64_t)(r)[0] + (r)[2], t_ = (int64_t)(r)[1] + (r)[3]; if ((r)[0] > (box)[0]) (box)[0] = (r)[0]; if ((r)[1] > (box)[1]) (box)[1] = (r)[1]; if (r_ < (box)[2]) (box)[2] = (int)r_; if (t_ < (box)[3]) (box)[3] = (int)t_; } while (0)
     if (f & CLIP) CUT(q, g->scissor);
     memcpy(d->clip, q, sizeof d->clip); CUT(d->clip, g->viewport);
-    d->mask = t->rgba || t->fp ? f >> MASK_SHIFT & 15 & ((1u << t->channels) - 1) : 0; d->blend = (f & BLEND) && t->store != 4 ? blend_of(g) : 0;
+    d->mask = mask_of(g, t, p); d->colors = d->mask; d->blend = (f & BLEND) && t->store != 4 ? blend_of(g) : 0;
     d->test_z = (f & DEPTH) && t->depth; d->write_z = d->test_z && (f & WRITE_Z); d->test_s = (f & STENCIL) && t->stencil;
     if (d->test_z && !d->write_z && g->compare == 519) d->test_z = false;
     bool asks = p->fs->kills || p->fs->sets_depth || (t->many && (f & BY_ALPHA || (f >> COVER_SHIFT & 15) != 15)); d->late_z = (d->test_z || d->test_s) && asks; d->probe = d->late_z && d->test_z && !d->test_s && !p->fs->sets_depth && g->compare != 517;
     if (c.query && c.query <= s->batch.nqueries) { d->count = true; d->query = c.query - 1; }
     const Stage *fs = p->fs; d->at_x = fs->home[6]; d->at_y = fs->home[7]; d->at_z = fs->home[8]; d->at_w = fs->home[9]; d->at_kill = fs->home[10]; d->at_front = fs->home[14]; d->at_px = fs->home[15]; d->at_py = fs->home[16]; d->at_depth = fs->sets_depth ? fs->home[17] : -1;
-    for (uint32_t j = 0; j < 4; j++) d->at_color[j] = fs->home[p->color + j];
-    return d;
+    for (uint32_t j = 0; j < 4; j++) d->at_color[j] = fs->home[p->color[0] + j];
+    Draw *all = d;
+    for (const Target *x = t->also; x; x = x->also) {
+        Draw *e = take(&s->arena, sizeof *e); if (!e) return NULL;
+        *e = *all; e->also = NULL; e->t = x; e->mask = mask_of(g, x, p); e->blend = (f & BLEND) && x->store != 4 ? blend_of(g) : 0; if (!e->mask) continue;
+        for (uint32_t j = 0; j < 4; j++) e->at_color[j] = fs->home[p->color[x->place] + j];
+        all->colors = true; d->also = e; d = e;
+    }
+    return all;
 }
 static void add_draw(Session *s, const Draw *d) {
     Batch *b = &s->batch; if ((d->s->flags & NO_RASTER) || d->point_clip[0] >= d->point_clip[2] || d->point_clip[1] >= d->point_clip[3]) return;
-    if (!d->mask && !d->write_z && !d->test_s && !d->count) return;
+    if (!d->colors && !d->write_z && !d->test_s && !d->count) return;
     if (d->mode > 3 && (d->s->flags & CULL) && d->s->face == 1032) return;
     bool cut = d->restart && d->mode != 0 && d->mode != 1 && d->mode != 4; uint32_t stop = d->index == 4 ? 0xffffffff : d->index == 2 ? 65535 : 255;
     for (uint32_t i = 0; i < d->instances && !over(b); i++) {
@@ -747,8 +768,8 @@ uint32_t fwgl_run(uint64_t session, const uint32_t *w, uint64_t n, uint32_t flag
     for (size_t i = 0; i + 2 <= n && !over(b);) {
         const uint32_t *p = w + i + 2; uint32_t op = w[i], many = w[i + 1]; if (many > n - i - 2) break;
         i += 2 + (size_t)many;
-        if (op == C_TARGET && many >= 13) { pass_end(s); b->target = target_of(s, p); if (b->target) { b->across = (b->target->w + TILE - 1) / TILE; b->down = (b->target->h + TILE - 1) / TILE; } }
-        else if (op == C_CLEAR && many >= 13 && b->target) add_clear(s, b->target, p);
+        if (op == C_TARGET && many >= 9 + 4 * MOST_COLORS) { pass_end(s); b->target = target_of(s, p); if (b->target) { b->across = (b->target->w + TILE - 1) / TILE; b->down = (b->target->h + TILE - 1) / TILE; } }
+        else if (op == C_CLEAR && many >= 14 && b->target) { add_clear(s, b->target, p, p[4]); for (const Target *t = b->target->also; t; t = t->also) add_clear(s, t, p, p[4] & 1); }
         else if (op == C_DRAW && many >= sizeof(Call) / 4 && b->target) { const Draw *d = draw_of(s, w, n, p, b->target, flags & F_FLOATS, &same); if (d) add_draw(s, d); }
     }
     pass_end(s);
