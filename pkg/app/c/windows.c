@@ -122,14 +122,32 @@ bad:
     return -IO;
 }
 
-// The addresses of a name. Asked on a thread of its own, because getaddrinfo makes its caller wait.
-struct question { SOCKET answer; char name[256]; };
+// Looks names up for the network thread (pkg/netio/windows_names.blood), each on a thread of its own, because getaddrinfo makes
+// its caller wait. A question is 8 bytes that come back with the answer, the length of the name in 2, and the name.
+// An answer is the 8 bytes, the length of the rest in 2, and each address behind a byte with its length.
+struct resolver { SOCKET line; SRWLOCK sending; LONG users; };
+struct question { struct resolver *of; uint8_t id[8]; char name[256]; };
 
-static DWORD WINAPI asks(void *given) {
+static void leave(struct resolver *r) {
+    if (InterlockedDecrement(&r->users)) return;
+    closesocket(r->line);
+    free(r);
+}
+
+static int all(SOCKET s, uint8_t *into, size_t n) {
+    for (size_t at = 0; at < n;) {
+        int64_t got = receive(s, into + at, n - at, 1);
+        if (got <= 0) return 0;
+        at += (size_t)got;
+    }
+    return 1;
+}
+
+static DWORD WINAPI answers(void *given) {
     struct question *q = given;
     struct addrinfo hints = {.ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM}, *list = NULL;
-    uint8_t out[17 * 64];
-    size_t n = 0, at = 0;
+    uint8_t out[10 + 17 * 64];
+    size_t n = 10;
     if (getaddrinfo(q->name, NULL, &hints, &list)) list = NULL;
     for (struct addrinfo *a = list; a && n + 17 <= sizeof out; a = a->ai_next) {
         int v4 = a->ai_family == AF_INET;
@@ -140,29 +158,51 @@ static DWORD WINAPI asks(void *given) {
         n += 1 + out[n];
     }
     if (list) freeaddrinfo(list);
-    while (at < n) {
-        int64_t put = transmit(q->answer, out + at, n - at, 1);
+    memcpy(out, q->id, 8);
+    out[8] = (uint8_t)((n - 10) >> 8);
+    out[9] = (uint8_t)(n - 10);
+    AcquireSRWLockExclusive(&q->of->sending);
+    for (size_t at = 0; at < n;) {
+        int64_t put = transmit(q->of->line, out + at, n - at, 1);
         if (put < 0) break;
         at += (size_t)put;
     }
-    closesocket(q->answer);
+    ReleaseSRWLockExclusive(&q->of->sending);
+    leave(q->of);
     free(q);
     return 0;
 }
 
-// The socket gets each address behind a byte with its length, and ends.
-uint64_t fwb_lookup(const uint8_t *name, size_t n) {
+static DWORD WINAPI questions(void *given) {
+    struct resolver *r = given;
+    uint8_t head[10];
+    while (all(r->line, head, sizeof head)) {
+        size_t n = head[8] << 8 | head[9];
+        struct question *q = calloc(1, sizeof *q);
+        if (!q || n >= sizeof q->name || !all(r->line, (uint8_t *)q->name, n)) { free(q); break; }
+        memcpy(q->id, head, 8);
+        q->of = r;
+        InterlockedIncrement(&r->users);
+        HANDLE thread = CreateThread(NULL, 262144, answers, q, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+        // Without a thread of its own the others wait for it.
+        if (thread) CloseHandle(thread); else answers(q);
+    }
+    leave(r);
+    return 0;
+}
+
+// The other end of the line to a new resolver, which ends when that is closed.
+uint64_t fwb_resolver(void) {
     uint64_t pair[2];
-    struct question *q = n < sizeof q->name ? calloc(1, sizeof *q) : NULL;
-    if (!q) return INVALID_SOCKET;
-    if (fwb_pair(pair)) { free(q); return INVALID_SOCKET; }
-    memcpy(q->name, name, n);
-    q->answer = pair[1];
-    HANDLE thread = CreateThread(NULL, 262144, asks, q, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    struct resolver *r = calloc(1, sizeof *r);
+    if (!r) return INVALID_SOCKET;
+    if (fwb_pair(pair)) { free(r); return INVALID_SOCKET; }
+    r->line = pair[1];
+    r->users = 1;
+    HANDLE thread = CreateThread(NULL, 262144, questions, r, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     if (thread) { CloseHandle(thread); return pair[0]; }
     closesocket(pair[0]);
-    closesocket(pair[1]);
-    free(q);
+    leave(r);
     return INVALID_SOCKET;
 }
 

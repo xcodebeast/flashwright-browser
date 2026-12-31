@@ -1,60 +1,83 @@
 /// Flashwright: names on Windows. Its resolver knows the hosts file, VPNs and the rules of an administrator, but its caller has to
-/// wait, for ten seconds and more when a server doesn't answer. So pkg/app/c/windows.c asks on a thread of its own, and the
-/// answer arrives on a socket like any other.
+/// wait, for ten seconds and more when a server doesn't answer. So pkg/app/c/windows.c asks on threads of its own, and this
+/// thread has a socket to it.
 namespace net
 
-priv shareable extern service WindowsNames {
-    /// The socket gets each address behind a byte with its length, and ends.
-    @target(os: "windows")
-    fn ask(name: [u8]) -> u64 = "fwb_lookup";
+priv const TOKEN_NAMES: u64 = 3
+
+/// `rx` is part of an answer.
+priv struct Names { fd: Vec<std.os.Fd>, rx: std.bytes.Bytes }
+
+/// Gives the thread the socket of a resolver. Without one it waits for each name.
+pub fn Io.ask_names_at(mut io: Io, move resolver: std.os.Fd) needs { std.sys.Poll, std.sys.Net } {
+    if (try std.sys.Poll.register_fd(mut io.poller, resolver.borrow(), std.sys.Token { raw: TOKEN_NAMES }, std.sys.Interest.of(.Readable))).is_ok() { io.names.fd.push_linear(move resolver) } else { std.sys.Net.close_quiet(move resolver) }
 }
 
 /// Starts lookup `i`.
-pub fn Io.system_ask(mut io: Io, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
-    // It has timeouts of its own, and doesn't say how long an answer holds.
+pub fn Io.names_ask(mut io: Io, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let host = io.lookups[i].look.host.clone()
+    // The resolver has timeouts of its own, and doesn't say how long an answer holds.
     io.lookups[i].look.deadline_ns = std.u64.MAX
     io.lookups[i].look.ttl = DNS_MIN_TTL
-    io.lookups[i].rx.clear()
-    let host = io.lookups[i].look.host.clone()
-    let sock = provide { WindowsNames } { WindowsNames.ask(host) }
-    let ok = match move (try std.os.from_win32_socket(sock)) {
-        .Err(_) => false
-        .Ok(f) => {
-            let token = std.sys.Token { raw: TOKEN_DNS | (io.lookups[i].look.gen.to_u64() << 32) | i }
-            let listening = try std.sys.Poll.register_fd(mut io.poller, f.borrow(), token, std.sys.Interest.of(.Readable))
-            io.lookups[i].fd.push_linear(move f)
-            listening.is_ok()
-        }
+    if io.names.fd.is_empty_linear() {
+        let addrs = provide { std.sys.Dns.Live } { io.dns.system_lookup(host, io.now) }
+        io.dns_done(i, addrs)
+        return
     }
-    if !ok { io.dns_done(i, []) }
+    let b = std.bytes.Bytes.new()
+    b.push_u64_be((io.lookups[i].look.gen.to_u64() << 32) | i)
+    b.push_u16_be(host.len().to_u16())
+    b.push_str(host)
+    if (try std.sys.Net.send(io.names.fd[0], b)) is .Err(_) { io.dns_done(i, []) }
 }
 
-pub fn Io.system_answer(mut io: Io, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
-    while !io.lookups[i].fd.is_empty_linear() {
+pub fn Io.names_event(mut io: Io) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    while !io.names.fd.is_empty_linear() {
         io.net_in.clear()
-        let got = read_packet(io.lookups[i].fd, mut io.net_in, 4096)
-        if got == -1 { return }
-        if got <= 0 { io.dns_done(i, listed(io.lookups[i].rx.view_of())); return }
-        io.lookups[i].rx.push_bytes(io.net_in)
+        let got = read_packet(io.names.fd, mut io.net_in, 65536)
+        if got == -1 { break }
+        if got <= 0 {
+            if move (try io.names.fd.pop_linear()) is .Ok(f) {
+                let _ = try std.sys.Poll.deregister_fd(mut io.poller, f.borrow())
+                std.sys.Net.close_quiet(move f)
+            }
+            for i in 0..io.lookups.len_linear() { if io.lookups[i].live { io.dns_done(i, []) } }
+            return
+        }
+        io.names.rx.push_bytes(io.net_in)
     }
-}
-
-priv fn listed(b: [u8]) -> Vec<std.sys.IpAddr> {
-    let out: Vec<std.sys.IpAddr> = []
     let at: u64 = 0
-    while at < b.len() && at + 1 + b[at].to_u64() <= b.len() {
-        if b[at] == 4 { out.push(.V4(std.sys.Ipv4Addr { addr: std.bytes.load_u32_be(b, at + 1) })) }
-        if b[at] == 16 { out.push(.V6(std.sys.Ipv6Addr { hi: std.bytes.load_u64_be(b, at + 1), lo: std.bytes.load_u64_be(b, at + 9) })) }
-        at += 1 + b[at].to_u64()
+    while next_answer(io.names.rx.view_of(), at) is .Some((id, addrs, end)) {
+        at = end
+        let i = id & 0xffff_ffff
+        if i < io.lookups.len_linear() && io.lookups[i].live && io.lookups[i].look.gen.to_u64() == id >> 32 { io.dns_done(i, addrs) }
     }
-    out
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(io.names.rx.view_of()[at..])
+    io.names.rx = move rest
 }
 
-test "the addresses that come through the socket, without one cut short" {
-    let v6: Vec<u8> = [16, 0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xa]
-    let both: Vec<u8> = [4, 10, 1, 2, 3]
-    for b in v6 { both.push(b) }
-    let a = listed(both)
-    assert a.len() == 2 && a[0].text() == "10.1.2.3" && a[1].text() == "2001:db8::a"
-    assert listed(both[0..12]).len() == 1 && listed([]).is_empty()
+/// What the answer at `at` belongs to, its addresses, and where the next one starts. Nothing until all of it is there.
+priv fn next_answer(b: [u8], at: u64) -> Option<(u64, Vec<std.sys.IpAddr>, u64)> {
+    if at + 10 > b.len() { return .None }
+    let end = at + 10 + (b[at + 8].to_u64() << 8) + b[at + 9].to_u64()
+    if end > b.len() { return .None }
+    let out: Vec<std.sys.IpAddr> = []
+    let k = at + 10
+    while k < end {
+        if b[k] == 4 && k + 5 <= end { out.push(.V4(std.sys.Ipv4Addr { addr: std.bytes.load_u32_be(b, k + 1) })) }
+        if b[k] == 16 && k + 17 <= end { out.push(.V6(std.sys.Ipv6Addr { hi: std.bytes.load_u64_be(b, k + 1), lo: std.bytes.load_u64_be(b, k + 9) })) }
+        k += 1 + b[k].to_u64()
+    }
+    .Some((std.bytes.load_u64_be(b, at), out, end))
+}
+
+test "answers of the resolver, also when one comes in pieces" {
+    let b: Vec<u8> = [0, 0, 0, 7, 0, 0, 0, 2, 0, 22, 4, 10, 1, 2, 3, 16, 0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xa, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0]
+    let .Some((id, addrs, end)) = next_answer(b, 0) else { assert false; return }
+    assert id == (7u64 << 32) + 2 && end == 32
+    assert addrs.len() == 2 && addrs[0].text() == "10.1.2.3" && addrs[1].text() == "2001:db8::a"
+    let .Some((other, none, last)) = next_answer(b, end) else { assert false; return }
+    assert other == 8u64 << 32 && none.is_empty() && last == 42
+    assert next_answer(b[0..31], 0) is .None && next_answer(b[0..9], 0) is .None
 }

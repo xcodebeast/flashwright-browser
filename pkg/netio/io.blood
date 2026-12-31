@@ -136,6 +136,8 @@ pub linear struct Io {
     draws: bool = false
     /// Flashwright: 0 until a page plays something.
     media: u64 = 0
+    /// Flashwright: windows_names.blood.
+    names: Names
 }
 
 /// Random bytes from the system, taken in blocks.
@@ -291,6 +293,7 @@ priv fn io_open(config: net.Config, events: std.sync.Sink<net.Event>, boot: std.
         jar: Jar.new(), cache: Cache.new(config.cache_bytes, config.cache_dir), sockets: []
         rng: move rng, now: std.sys.Clock.now(), unix: std.sys.Clock.wall().ns / 1_000_000_000, next: 0
         net_in: std.bytes.Bytes.with_capacity(65_536), quit: false
+        names: Names { fd: Vec.new_linear<std.os.Fd>(), rx: std.bytes.Bytes.new() }
     }
 }
 
@@ -322,7 +325,9 @@ priv fn refuse_all(cmds: std.sync.Channel<net.Cmd>, events: std.sync.Sink<net.Ev
 pub fn Io.close(move io: Io) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, Media } {
     if io.media != 0 { Media.close(io.media) }
     for i in 0..io.conns.len_linear() { io.conn_shut(i.to_u32(), true) }
-    let Io { events, bell, poller, conns, lookups, root_checks, font_lock, .. } = move io
+    let Io { events, bell, poller, conns, lookups, root_checks, font_lock, names, .. } = move io
+    let Names { fd: resolver, .. } = move names
+    Vec.drain_with(move resolver, { move fd => std.sys.Net.close_quiet(move fd) })
     Vec.drain_with(move font_lock, { move fd => std.sys.Fs.close_quiet(move fd) })
     Vec.drain_with(move root_checks, { move item => { let RootCheck { child, .. } = move item; child.abort() } })
     Vec.drain_with(move conns, { move c => c.discard() })
@@ -359,7 +364,7 @@ priv fn io_loop(mut io: Io, cmds: std.sync.Channel<net.Cmd>)
                 io.conn_event((t & 0xff_ffff).to_u32(), ((t >> 24) & 0xff).to_u32(), ((t >> 32) & 0xff_ffff).to_u32(), e.readable || e.hangup || e.error, e.writable || e.hangup || e.error)
             } else if (t & TOKEN_DNS) != 0 && t != std.u64.MAX {
                 io.dns_event(t & 0xffff_ffff, ((t >> 32) & 0xff_ffff).to_u32())
-            } else if t == TOKEN_MEDIA { io.media_event() }
+            } else if t == TOKEN_MEDIA { io.media_event() } else if t == TOKEN_NAMES { io.names_event() }
         }
         while true {
             match move cmds.try_recv() {
@@ -599,7 +604,7 @@ pub fn Io.dns_ask(mut io: Io, host: str) needs { std.sys.Net, std.sys.Poll, std.
         io.lookups[slot].live = true
     }
     // Flashwright: without waiting, see windows_names.blood.
-    if std.os.target() is .Windows { io.system_ask(slot); return }
+    if std.os.target() is .Windows { io.names_ask(slot); return }
     io.dns_send(slot)
 }
 
@@ -642,7 +647,7 @@ priv fn Io.dns_send(mut io: Io, i: u64) needs { std.sys.Net, std.sys.Poll, std.s
     }
 }
 
-priv fn Io.dns_done(mut io: Io, i: u64, addrs: Vec<std.sys.IpAddr>) needs { std.sys.Net, std.sys.Random, std.sys.Poll } {
+pub fn Io.dns_done(mut io: Io, i: u64, addrs: Vec<std.sys.IpAddr>) needs { std.sys.Net, std.sys.Random, std.sys.Poll } {
     io.dns_drop_socket(i)
     io.lookups[i].live = false
     let host = io.lookups[i].look.host.clone()
@@ -655,7 +660,6 @@ priv fn Io.dns_done(mut io: Io, i: u64, addrs: Vec<std.sys.IpAddr>) needs { std.
 
 priv fn Io.dns_event(mut io: Io, i: u64, gen: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     if i >= io.lookups.len_linear() || !io.lookups[i].live || io.lookups[i].look.gen != gen { return }
-    if std.os.target() is .Windows { io.system_answer(i); return }
     if io.lookups[i].look.stream { io.dns_stream_event(i); return }
     for _ in 0..32 {
         if io.lookups[i].fd.is_empty_linear() { return }
