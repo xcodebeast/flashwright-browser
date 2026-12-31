@@ -111,7 +111,7 @@ lots('fourth', [
   ['lightweight', '/more-lightweight.html', at(1920,1080)],
   ['uplot', '/more-uplot.html', at(1280,720)],
   ['toastui', '/more-toastui.html', at(768,1024)],
-  ['vistimeline', '/more-vistimeline.html', at(1024,768)],
+  ['vistimeline', '/more-vistimeline.html', { ...at(1024,768), wait: 2500 }],
   ['arco', '/more-arco.html', at(1440,900)],
   ['ace', '/more-ace.html', at(1280,720)],
   ['swagger', '/more-swagger.html', at(1920,1080)],
