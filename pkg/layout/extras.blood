@@ -91,7 +91,6 @@ pub fn Ctx.layout_columns(mut c:Ctx,b:u32,w:f32,h:f32,ph:f32) -> f32 {
         while first != NONE {
             let at = first
             let last = cursor
-            let minimum:f32 = 0.0
             // Where the margin of the last one before a spanner ends: it doesn't collapse with the spanner's.
             let edge = cursor
             while at != NONE && !spanner(c,at) {
@@ -99,35 +98,19 @@ pub fn Ctx.layout_columns(mut c:Ctx,b:u32,w:f32,h:f32,ph:f32) -> f32 {
                 if !c.has(at,W_OOF) {
                     last = fmax(last,box.y + box.h)
                     if !c.has(at,W_FLOAT) { edge = box.y + box.h + box.margin.b }
-                    // The margin above the first box stays in the first column with it.
-                    let above = if at == first { fmax(box.y - cursor,0.0) } else { 0.0 }
-                    if c.has(at,W_INLINE) {
-                        for i in box.lines_from..box.lines_to { minimum = fmax(minimum,above + c.t.lines[i].h) }
-                    } else { minimum = fmax(minimum,above + box.h) }
                 }
                 at = box.next
             }
             if at != NONE { last = fmax(edge,fmax(last,c.t.boxes[at].y - c.t.boxes[at].margin.t)) }
             else { last = fmax(last,end) }
-            let limit = fmax(minimum,(last - cursor) / n)
-            // Whole blocks often cannot pack into the average height. Find
-            // the first feasible height without laying out any contents again.
-            if n > 1.0 && first != at && c.t.boxes[first].next != at {
-                // Search integral layout units so a feasible exact boundary
-                // is used both for the fragments and their bounding box.
-                limit = (limit * 64.0).ceil() / 64.0
-                let hi = ((last - cursor) * 64.0).ceil() / 64.0
-                for pass in 0..24 {
-                    if hi <= limit { break }
-                    let trial = ((limit + hi) * 32.0).floor() / 64.0
-                    if fits_columns(c,first,at,cursor,trial,n) { hi = trial } else { limit = trial + 0.015625 }
-                }
-                limit = fmax(limit,hi)
-            }
+            let items: Vec<ColumnItem> = []
+            let groups: Vec<ColumnGroup> = []
+            column_items(c,first,at,0.0,NONE,mut items,mut groups)
+            let limit = balanced_height(c,items,cursor,last - cursor,n)
             if !h.is_nan() && h > used {
                 limit = if at == NONE && c.has(b,W_FILL_AUTO) { h - used } else { fmin(limit,h - used) }
             }
-            used += column_set(mut c,first,at,cursor,top + used,limit,step,dx,end)
+            used += column_set(mut c,mut items,mut groups,cursor,top + used,limit,step,dx,if at == NONE { end } else { -std.f32.INFINITY })
             if at == NONE { break }
             let m = c.t.boxes[at].margin
             cursor = c.t.boxes[at].y + c.t.boxes[at].h + m.b
@@ -212,92 +195,6 @@ pub fn column_at(step:f32,k:f32) -> f32 {
     let at = ((step.abs() * k * 64.0 + 0.51).floor()) / 64.0
     if step < 0.0 { -at } else { at }
 }
-
-/// A spanner ends one independent set of columns. Track the flow-thread
-/// origin separately from the height already consumed by previous sets.
-priv fn column_set(mut c:Ctx,first:u32,end:u32,origin:f32,y:f32,limit:f32,step:f32,initial:f32,tail:f32) -> f32 {
-    let x = first
-    let start = origin
-    let used:f32 = 0.0
-    let dx = initial
-    let column:f32 = 0.0
-    while x != end && x != NONE {
-        let old = c.t.boxes[x].y
-        let height = c.t.boxes[x].h
-        if !c.has(x,W_OOF) {
-            if old > start + EPS && old + height > start + limit + 0.001 {
-                let split = break_inside(c,x,start + limit - old)
-                if split != NONE {
-                    let step = column_at(step,column + 1.0) - column_at(step,column)
-                    let before = c.t.lines[split].y
-                    let part = old - start
-                    let shift = if step < 0.0 { -step } else { 0.0 }
-                    c.t.boxes[x].x += dx - shift
-                    c.t.boxes[x].y = y
-                    c.t.boxes[x].w += step.abs()
-                    // Even when widows move the last line to the next
-                    // column, the first fragment reaches the fragmentainer edge.
-                    c.t.boxes[x].h = fmax(limit,fmax(part + before,height - before))
-                    for i in c.t.boxes[x].lines_from..c.t.boxes[x].lines_to {
-                        let across = shift + (if i >= split { step } else { 0.0 })
-                        let down = if i >= split { -before } else { part }
-                        c.t.lines[i].x += across
-                        c.t.lines[i].y += down
-                        for j in c.t.lines[i].from..c.t.lines[i].to {
-                            c.t.frags[j].x += across
-                            c.t.frags[j].y += down
-                        }
-                    }
-                    c.fragment_bounds(x,true)
-                    let marker = c.t.boxes[x].first
-                    if marker != NONE && c.has(marker,W_MARKER_OUT) {
-                        c.t.boxes[marker].x += shift
-                        c.t.boxes[marker].y += part
-                    }
-                    used = fmax(used,c.t.boxes[x].h)
-                    start = old + before
-                    column += 1.0
-                    dx += step
-                    x = c.t.boxes[x].next
-                    continue
-                }
-                start = old
-                column += 1.0
-                dx = initial + column_at(step,column)
-            }
-            c.t.boxes[x].x += dx
-            c.t.boxes[x].y = y + old - start
-            if height > limit + EPS && limit > EPS && c.has(x,W_INLINE) {
-                // A fixed-height leaf can fragment even after its final line.
-                let extra = fmin((height / limit).ceil() - 1.0,1023.0)
-                c.t.boxes[x].h = limit
-                let reach = column_at(step,column + extra) - column_at(step,column)
-                c.t.boxes[x].w += reach.abs()
-                if step < 0.0 { c.t.boxes[x].x += reach }
-                // What follows stands below the lines of the last part.
-                let part:f32 = 0.0
-                let breaks:f32 = 0.0
-                for i in c.t.boxes[x].lines_from..c.t.boxes[x].lines_to {
-                    let l = c.t.lines[i]
-                    if l.y > part + EPS && l.y + l.h > part + limit + EPS { part = l.y; breaks += 1.0 }
-                }
-                split_columns(mut c,x,limit,extra,reach / extra)
-                // The public box now represents a union of fragments and
-                // cannot serve as a cached, unfragmented measurement.
-                if c.w[x].measure != NONE { c.measures[c.w[x].measure].out = std.f32.NAN }
-                column += extra
-                dx += reach
-                start += if breaks == extra { part } else { limit * extra }
-                used = fmax(used,limit)
-            }
-            used = fmax(used,old + height - start)
-            if c.t.boxes[x].next == end && end == NONE { used = fmax(used,fmin(limit,tail - start)) }
-        }
-        x = c.t.boxes[x].next
-    }
-    used
-}
-
 
 /// Ruby: pairs of a base and the annotation after it, side by side. Box generation collects each base's text in
 /// an anonymous block. The annotation's em box stands on the base's, inside the line's spacing as far as it fits,
@@ -464,43 +361,6 @@ priv fn ruby_width(mut c:Ctx,b:u32) -> f32 {
     }
     let over = ruby_overhang(c,b)
     fmax(sum-over.0-over.1,0.0)
-}
-
-priv fn fits_columns(c:Ctx,first:u32,end:u32,origin:f32,height:f32,n:f32) -> bool {
-    let count:f32 = 1.0
-    let at = first
-    let top = origin
-    while at != end && at != NONE {
-        let item = c.t.boxes[at]
-        if !c.has(at,W_OOF) && item.y > top + EPS && item.y + item.h > top + height + 0.001 {
-            // A long paragraph can need more than one more column.
-            loop {
-                count += 1.0
-                if count > n { return false }
-                let split = break_inside(c,at,top + height - item.y)
-                let next = if split == NONE { item.y } else { item.y + c.t.lines[split].y }
-                let stuck = next <= top + EPS
-                top = next
-                if stuck || split == NONE || item.y + item.h <= top + height + 0.001 { break }
-            }
-        }
-        at = item.next
-    }
-    true
-}
-
-/// Prefer the last legal in-paragraph break to moving the entire block.
-/// Prefer two lines on each side. In a three-line block relax widows first.
-priv fn break_inside(c:Ctx,b:u32,remaining:f32) -> u32 {
-    if !c.has(b,W_INLINE) || c.has(b,W_ROOT) || remaining <= 0.0 { return NONE }
-    if !(c.st(b).height is .Auto) || c.bp_y(b) != 0.0 { return NONE }
-    let from = c.t.boxes[b].lines_from
-    let to = c.t.boxes[b].lines_to
-    if to - from < 3 || c.ifcs[c.w[b].ifc].has_boxes { return NONE }
-    let line = from + 2
-    if c.t.lines[line].y > remaining + 0.001 { return NONE }
-    while line < to - 2 && c.t.lines[line + 1].y <= remaining + 0.001 { line += 1 }
-    line
 }
 
 /// Reflow the existing lines of a nested column set into the available
