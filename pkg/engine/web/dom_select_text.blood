@@ -1,0 +1,401 @@
+/// Flashwright: a selection as text, the way Chromium writes it: line breaks between blocks, tabs between cells, and spaces as they
+/// are shown. `innerText` has rules of its own, see dom_text.blood.
+namespace web
+
+/// A place in what is shown: a code unit of a text, or before (0) or behind (1) a picture, field or line break.
+@derive(Copy, Eq)
+priv struct PickSpot { node: base.NodeId, at: u32 }
+
+priv struct Picked {
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The byte written last. 0 behind a picture or a field, which add no text.
+    last: u8 = 0
+    /// Whether something came, and whether a text did.
+    any: bool = false
+    texts: bool = false
+    /// Between the two ends.
+    inside: bool = false
+    /// Nothing on this line yet, so spaces go.
+    fresh: bool = true
+    /// A space or line break that only shows when more follows in its block, and whether it is selected.
+    owed: u8 = 0
+    owed_inside: bool = false
+    /// The letters before, which decide about a capital.
+    tail: str = ""
+    /// Of the floating and positioned boxes around: whether spaces go behind them.
+    outer: Vec<bool> = []
+}
+
+priv fn Picked.push(mut t: Picked, b: [u8]) {
+    if b.is_empty() { return }
+    t.out.push_bytes(b)
+    t.last = b[b.len() - 1]
+    t.any = true
+}
+
+priv fn Picked.settle(mut t: Picked) {
+    if t.owed != 0 && t.owed_inside { let b: [u8; 1] = [t.owed]; t.push(b) }
+    t.owed = 0
+}
+
+/// A block starts or ends here.
+priv fn Picked.edge(mut t: Picked) { t.owed = 0; t.fresh = true }
+
+priv fn Picked.run(mut t: Picked, s: str, ws: css.WhiteSpace, inside: bool) {
+    let keep_spaces = ws is .Pre | .PreWrap | .BreakSpaces
+    let keep_lines = keep_spaces || ws is .PreLine
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == '\n' && keep_lines {
+            if t.owed == ' ' { t.owed = 0 }
+            t.settle()
+            t.owed = '\n'
+            t.owed_inside = inside
+            t.fresh = true
+            i += 1
+        } else if !keep_spaces && (c == ' ' || c == '\n' || c == '\t' || c == '\r') {
+            if t.owed == 0 && !t.fresh { t.owed = ' '; t.owed_inside = inside }
+            i += 1
+        } else {
+            let from = i
+            while i < b.len() && !(b[i] == '\n' && keep_lines) && (keep_spaces || !(b[i] == ' ' || b[i] == '\n' || b[i] == '\t' || b[i] == '\r')) { i += 1 }
+            t.settle()
+            if inside { t.push(b[from..i]) }
+            t.fresh = false
+            let k = if i - from > 24 { i - 24 } else { from }
+            while k < i && b[k] & 0xC0 == 0x80 { k += 1 }
+            t.tail = std.text.from_utf8_lossy(b[k..i])
+        }
+    }
+}
+
+/// Part of a text node, with the capitals the style asks for.
+priv fn Picked.part(mut t: Picked, s: str, st: css.TextStyle, inside: bool) {
+    if s.is_empty() { return }
+    match st.transform {
+        .Uppercase => t.run(unorm.upper_locale(s, st.lang), st.white_space, inside)
+        .Lowercase => t.run(unorm.lower_locale(s, st.lang), st.white_space, inside)
+        .Capitalize => {
+            let in_word = t.owed == 0 && !t.fresh && layout.inside_word(t.tail)
+            t.run(layout.capitalize(s, unorm.case_language(st.lang), in_word), st.white_space, inside)
+        }
+        _ => t.run(s, st.white_space, inside)
+    }
+}
+
+/// Fields and pictures: one thing in the line, whatever is in it.
+priv fn one_thing(d: dom.Document, n: base.NodeId) -> bool {
+    let e: view dom.Node = d.nodes[n.ix]
+    e.kind is .Element && e.ns is .Html && (e.name == base.atom.SELECT || (is_replaced(e.name) && e.name != base.atom.OBJECT))
+}
+priv fn is_break(d: dom.Document, n: base.NodeId) -> bool { d.is_element(n, base.atom.BR) }
+
+/// Whether the element has a box with contents that show.
+priv fn opens(h: Host, n: base.NodeId) -> bool {
+    let k = style_ix(h.view.styles, n)
+    if k == css.NO_STYLE { return false }
+    let st: view css.ComputedStyle = h.view.styles.pool[k]
+    !(st.display is .None) && !st.content_visibility_hidden && !in_skipped_slot(h, n) && !(st.content_visibility_auto && auto_skipped(h, n))
+}
+
+/// Whether all around `n` shows what is in it.
+priv fn on_page(h: Host, n: base.NodeId) -> bool {
+    if in_skipped_slot(h, n) { return false }
+    let at = n
+    let up = h.doc.at(n).parent
+    while up.is_some() && h.doc.at(up).kind is .Element {
+        if !opens(h, up) || one_thing(h.doc, up) { return false }
+        if collapsed_details(h, up) && at != text_first(h, up) { return false }
+        at = up
+        up = h.doc.at(up).parent
+    }
+    true
+}
+
+/// `user-select`, which counts for all inside until something there says otherwise.
+priv fn can_select(h: Host, n: base.NodeId) -> bool {
+    if !css.any_user_select(h.view.styles) { return true }
+    let at = if h.doc.at(n).kind is .Element { n } else { h.doc.at(n).parent }
+    while at.is_some() && h.doc.at(at).kind is .Element {
+        let says = css.computed_text(h.view.styles, at, .None, "user-select")
+        if says == "none" { return false }
+        if says != "auto" && !says.is_empty() { return true }
+        if ElementContentEditable_content_editable(h.doc, at) is "true" | "plaintext-only" { return true }
+        at = h.doc.at(at).parent
+    }
+    true
+}
+
+priv fn text_style(h: Host, n: base.NodeId) -> Option<view css.TextStyle> {
+    let p = h.doc.at(n).parent
+    if p.is_none() { return .None }
+    let k = style_ix(h.view.styles, p)
+    if k == css.NO_STYLE || in_skipped_slot(h, n) || !rendered_text_parent(h.doc, p) { return .None }
+    let st: view css.TextStyle = h.view.styles.texts[h.view.styles.pool[k].text]
+    if st.visibility is .Visible { .Some(st) } else { .None }
+}
+
+priv fn only_space(s: str) -> bool {
+    let b: [u8] = s
+    for c in b { if !(c == ' ' || c == '\n' || c == '\t' || c == '\r') { return false } }
+    true
+}
+
+/// Something that an end of a selection can be at. Not a text of collapsing spaces: whether one shows depends on what is around it.
+priv fn is_leaf(h: Host, n: base.NodeId) -> bool {
+    let e: view dom.Node = h.doc.nodes[n.ix]
+    if e.kind is .Text | .CData {
+        let shows = match text_style(h, n) { .None => false, .Some(st) => !e.text.is_empty() && (st.white_space is .Pre | .PreWrap | .BreakSpaces || !only_space(e.text)) }
+        return shows && on_page(h, n) && can_select(h, n)
+    }
+    if !is_break(h.doc, n) && !one_thing(h.doc, n) { return false }
+    let k = style_ix(h.view.styles, n)
+    k != css.NO_STYLE && h.view.styles.texts[h.view.styles.pool[k].text].visibility is .Visible && opens(h, n) && on_page(h, n) && can_select(h, n)
+}
+
+priv fn holds_nodes(d: dom.Document, n: base.NodeId) -> bool { d.at(n).kind is .Element | .Fragment | .Document }
+
+/// The nearest leaf before a bound, and the nearest behind it.
+priv fn leaf_before(h: Host, b: Bound) -> base.NodeId {
+    let d: view dom.Document = h.doc
+    let up = b.node
+    let at = if holds_nodes(d, up) && b.at > 0 { d.child_at(up, b.at - 1) } else { base.NO_NODE }
+    loop {
+        while at.is_none() {
+            if up.is_none() || up == dom.PAGE { return base.NO_NODE }
+            at = d.at(up).prev
+            up = d.at(up).parent
+        }
+        if is_leaf(h, at) { return at }
+        if d.at(at).kind is .Element && d.at(at).last.is_some() && opens(h, at) && !one_thing(d, at) { up = at; at = d.at(at).last; continue }
+        up = d.at(at).parent
+        at = d.at(at).prev
+    }
+}
+priv fn leaf_after(h: Host, b: Bound) -> base.NodeId {
+    let d: view dom.Document = h.doc
+    let at = after_bound(d, b, dom.PAGE)
+    while at.is_some() {
+        if is_leaf(h, at) { return at }
+        at = if d.at(at).kind is .Element && (!opens(h, at) || one_thing(d, at)) { d.next_skipping(at, dom.PAGE) } else { d.next_in(at, dom.PAGE) }
+    }
+    base.NO_NODE
+}
+
+/// Whether an element's children are on lines of its own.
+priv fn holds_lines(h: Host, n: base.NodeId) -> bool {
+    let k = style_ix(h.view.styles, n)
+    if k == css.NO_STYLE { return false }
+    let st: view css.ComputedStyle = h.view.styles.pool[k]
+    starts_block(st.display) || st.float is .Left | .Right || st.position is .Absolute | .Fixed ||
+        st.display is .TableCell | .InlineBlock | .InlineFlex | .InlineGrid | .InlineTable
+}
+/// The block whose lines `n` is on.
+priv fn lines_of(h: Host, n: base.NodeId) -> base.NodeId {
+    let at = n
+    loop {
+        let up = h.doc.at(at).parent
+        if up.is_none() || !(h.doc.at(up).kind is .Element) { return at }
+        at = up
+        if holds_lines(h, at) { return at }
+    }
+}
+
+/// A text of collapsing spaces that shows as one: something is before and behind it on its line.
+priv fn shown_space(h: Host, n: base.NodeId) -> bool {
+    let e: view dom.Node = h.doc.nodes[n.ix]
+    if !(e.kind is .Text | .CData) || e.text.is_empty() || !only_space(e.text) || !on_page(h, n) || !can_select(h, n) || text_style(h, n) is .None { return false }
+    let i = h.doc.index_of(n)
+    let a = leaf_before(h, Bound { node: e.parent, at: i })
+    let z = leaf_after(h, Bound { node: e.parent, at: i + 1 })
+    a.is_some() && z.is_some() && !is_break(h.doc, a) && lines_of(h, a) == lines_of(h, n) && lines_of(h, z) == lines_of(h, n)
+}
+
+priv fn behind(d: dom.Document, n: base.NodeId) -> PickSpot { PickSpot { node: n, at: if d.at(n).kind is .Element { 1 } else { units(d.at(n).text) } } }
+
+/// Where an end of the selection is in what is shown. An end between nodes goes to what is before it on its line, else to what follows.
+priv fn spot_of(h: Host, b: Bound, end: bool) -> Option<PickSpot> {
+    let d: view dom.Document = h.doc
+    let place = b
+    let text = d.at(b.node).kind is .Text | .CData
+    if text {
+        if is_leaf(h, b.node) || shown_space(h, b.node) { return .Some(PickSpot { node: b.node, at: b.at }) }
+        place = Bound { node: d.at(b.node).parent, at: d.index_of(b.node) }
+        if place.node.is_none() { return .None }
+    }
+    let from = leaf_before(h, place)
+    let to = leaf_after(h, place)
+    if text && !can_select(h, b.node) {
+        if end { return if from.is_some() { .Some(behind(d, from)) } else { .None } }
+        return if to.is_some() { .Some(PickSpot { node: to, at: 0 }) } else { .None }
+    }
+    if !text && b.at > 0 {
+        let near = d.child_at(b.node, b.at - 1)
+        if near.is_some() && shown_space(h, near) { return .Some(behind(d, near)) }
+    }
+    let mine = if holds_lines(h, place.node) { place.node } else { lines_of(h, place.node) }
+    let best = if from.is_some() && lines_of(h, from) == mine { from } else if to.is_some() { base.NO_NODE } else { from }
+    let found = if best.is_some() { behind(d, best) } else if to.is_some() { PickSpot { node: to, at: 0 } } else { return .None }
+    // An end that would have to move into an editable element, or out of one, is none.
+    if editing_host(d, found.node) != editing_host(d, b.node) { return .None }
+    .Some(found)
+}
+
+priv fn spot_bound(d: dom.Document, s: PickSpot) -> Bound {
+    if d.at(s.node).kind is .Element { Bound { node: d.at(s.node).parent, at: d.index_of(s.node) + s.at } } else { Bound { node: s.node, at: s.at } }
+}
+
+/// The start and end that a selection has on the page, or nothing when no text can be between them.
+priv fn picked_ends(h: Host, r: AbstractRange) -> Option<(PickSpot, PickSpot)> {
+    let d: view dom.Document = h.doc
+    let .Some(a) = spot_of(h, r.start, false) else { return .None }
+    let .Some(z) = spot_of(h, r.end, true) else { return .None }
+    // A selection doesn't cross the edge of an editable element.
+    let mine = editing_host(d, a.node)
+    let other = editing_host(d, z.node)
+    if mine != other {
+        if mine.is_some() {
+            let last = leaf_before(h, Bound { node: mine, at: d.child_count(mine) })
+            if last.is_none() { return .None }
+            z = behind(d, last)
+        } else {
+            let first = leaf_after(h, Bound { node: other, at: 0 })
+            if first.is_none() { return .None }
+            z = PickSpot { node: first, at: 0 }
+        }
+    }
+    if compare_bounds(d, spot_bound(d, a), spot_bound(d, z)) >= 0 { .None } else { .Some((a, z)) }
+}
+
+/// Boxes that hide all that is in them, a common way to keep text from the screen. Their texts are left out, but not their lines.
+priv fn cut_away(st: css.ComputedStyle) -> bool {
+    !(st.overflow_y is .Visible) && !(st.display is .Inline | .Contents) && (no_height(st.height) || no_height(st.max_height))
+}
+priv fn no_height(d: css.Dim) -> bool { match d { .Len(.Px(x)) => x == 0.0, _ => false } }
+
+priv fn hides(h: Host, n: base.NodeId) -> bool {
+    let k = style_ix(h.view.styles, n)
+    k != css.NO_STYLE && cut_away(h.view.styles.pool[k])
+}
+
+/// What an element adds before its children, or after them.
+priv fn Picked.box_edge(mut t: Picked, h: Host, n: base.NodeId, st: css.ComputedStyle, after: bool) {
+    let e: view dom.Node = h.doc.nodes[n.ix]
+    if st.float is .Left | .Right || st.position is .Absolute | .Fixed {
+        // Its lines are its own. A space before it still shows when the line goes on behind it.
+        if after { t.owed = 0; t.fresh = t.outer.pop() ?? false; return }
+        let space = t.owed == ' '
+        t.settle()
+        t.outer.push(space || t.fresh)
+        t.fresh = true
+        return
+    }
+    if st.display is .InlineTable {
+        if !after { t.settle() }
+        t.owed = 0
+        if t.inside && (if after { t.any } else { t.last != '\n' }) { t.push(b" ") }
+        t.fresh = !after
+        return
+    }
+    if st.display is .InlineBlock | .InlineFlex | .InlineGrid {
+        if !after { t.settle() }
+        t.owed = 0
+        t.fresh = !after
+        return
+    }
+    if st.display is .TableCell {
+        t.edge()
+        if !after && t.inside && t.last != '\n' { t.push(b"\t") }
+        return
+    }
+    // The texts of a drawing and the parts of a formula are blocks too.
+    let drawn = e.ns is .Svg && (e.name == base.atom.TEXT || e.name == base.atom.FOREIGN_OBJECT) || e.ns is .MathMl && h.doc.atoms.text(e.name) != "math"
+    if !drawn && !starts_block(st.display) && !(st.display is .TableRow) { return }
+    t.edge()
+    if !t.inside { return }
+    if !after { if t.last != '\n' { t.push(b"\n") }; return }
+    if !t.any || !t.texts { return }
+    if t.last != '\n' { t.push(b"\n") }
+    if e.name == base.atom.P && e.ns is .Html { t.push(b"\n") }
+}
+
+pub fn selection_text(mut rt: js.Runtime, r: AbstractRange) -> str {
+    if r.start.node == r.end.node && r.start.at == r.end.at { return "" }
+    rt.host.ensure_style()
+    selection_text_now(rt.host, r)
+}
+
+/// The same with the styles as they are.
+priv fn selection_text_now(h: Host, r: AbstractRange) -> str {
+    let .Some((a, z)) = picked_ends(h, r) else { return "" }
+    let d: view dom.Document = h.doc
+    let t = Picked {}
+    // From the start of the line's block, because a space shows or not by what is before it.
+    let at = text_first(h, lines_of(h, a.node))
+    // How many boxes around hide what is in them.
+    let cut: u32 = 0
+    let around = h.doc.at(at).parent
+    while around.is_some() && h.doc.at(around).kind is .Element {
+        if hides(h, around) { cut += 1 }
+        around = h.doc.at(around).parent
+    }
+    let done = false
+    let over = false
+    while at.is_some() && !(d.at(at).kind is .Document) {
+        // Behind the end, only for what a space at the end still needs.
+        if over && !(t.owed != 0 && t.owed_inside) { break }
+        let e: view dom.Node = d.nodes[at.ix]
+        let down = false
+        let leaf = false
+        if e.kind is .Text | .CData {
+            let size = units(e.text)
+            let from = if at == a.node { a.at } else if t.inside { 0 } else { size }
+            let to = if at == z.node { z.at } else if over { 0 } else { size }
+            if at == a.node { t.inside = true }
+            if t.inside && cut == 0 { t.texts = true }
+            if text_style(h, at) is .Some(st) && can_select(h, at) && cut == 0 {
+                if from == 0 && to == size { t.part(e.text, st, true) } else if from >= size { t.part(e.text, st, false) } else {
+                    t.part(units_slice(e.text, 0, from), st, false)
+                    t.part(units_slice(e.text, from, to), st, true)
+                    t.part(units_slice(e.text, std.num.max(from, to), size), st, false)
+                }
+            }
+            leaf = true
+        } else if e.kind is .Element && opens(h, at) {
+            let st: view css.ComputedStyle = h.view.styles.pool[style_ix(h.view.styles, at)]
+            let visible = h.view.styles.texts[st.text].visibility is .Visible
+            if is_break(d, at) || one_thing(d, at) {
+                let picked = (if at == a.node { a.at == 0 } else { t.inside }) && (at != z.node || z.at > 0)
+                if is_break(d, at) {
+                    if t.owed == ' ' { t.owed = 0 }
+                    t.settle()
+                    if picked && visible { t.push(b"\n") }
+                    t.fresh = true
+                } else if visible && cut == 0 {
+                    t.settle()
+                    if picked { t.last = 0; t.any = true }
+                    t.fresh = false
+                }
+                leaf = true
+            } else {
+                t.box_edge(h, at, st, done)
+                down = !done && text_first(h, at).is_some()
+                if cut_away(st) { if down { cut += 1 } else if done { cut -= 1 } }
+                // One without children has no end of its own, except for what follows on the line.
+                if !done && !down && (st.display is .InlineBlock | .InlineFlex | .InlineGrid || st.float is .Left | .Right || st.position is .Absolute | .Fixed) { t.box_edge(h, at, st, true) }
+            }
+        }
+        if leaf {
+            if at == a.node { t.inside = true }
+            if at == z.node { t.inside = false; over = true }
+        }
+        done = false
+        if down { at = text_first(h, at); continue }
+        if e.next.is_some() && !collapsed_details(h, e.parent) { at = e.next; continue }
+        at = e.parent
+        done = true
+    }
+    t.out.to_str() ?? ""
+}

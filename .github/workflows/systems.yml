@@ -1,10 +1,10 @@
 name: Systems
-# Builds for Intel Macs and Windows and runs Flashwright's own tests in them. Only for the branch `systems`; build.yml builds
+# Builds for Intel Macs and Windows and runs Flashwright's own tests in them. Only for the branches `systems` and `systems-2`; build.yml builds
 # them for main and for releases.
 # [only windows] and [only mac] in the message of the last commit leave the other out, [no reference] the tests on Linux.
 on:
   push:
-    branches: [systems]
+    branches: [systems, systems-2]
 
 permissions:
   contents: read
@@ -12,7 +12,7 @@ permissions:
 
 concurrency:
   # A push for one system leaves the run of the other one alone.
-  group: systems-${{ github.ref }}-${{ contains(github.event.head_commit.message, '[baseline]') && 'baseline' || contains(github.event.head_commit.message, '[only windows]') && 'windows' || contains(github.event.head_commit.message, '[only mac]') && 'mac' || 'all' }}
+  group: systems-${{ github.ref }}-${{ contains(github.event.head_commit.message, '[only windows]') && 'windows' || contains(github.event.head_commit.message, '[only mac]') && 'mac' || 'all' }}
   cancel-in-progress: true
 
 jobs:
@@ -41,84 +41,6 @@ jobs:
     needs: windows
     uses: ./.github/workflows/systems-tests.yml
     with: { system: windows-x64, runner: windows-2025 }
-
-  # What a build for every x86-64 processor costs against the usual one, which needs AVX2. Only with [baseline] in the message.
-  baseline:
-    if: ${{ contains(github.event.head_commit.message, '[baseline]') }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    env:
-      BLOOD_CPU: x86-64
-      MEDIA_CPU: x86-64
-      GH_TOKEN: ${{ github.token }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-          repository: xcodebeast/flashwright
-          path: flashwright
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 26
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version-file: flashwright/.bun-version
-      - name: Memory for the compiler
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift
-          packaging/ci/provision-compiler-memory.sh
-          packaging/ci/compressed-swap.sh
-      - name: Tools
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq clang lld fonts-liberation binutils zip nasm cmake ninja-build pkg-config qemu-user >/dev/null
-          echo "BLOOD_SYSROOT=$(packaging/glibc/sysroot.sh x64 "$RUNNER_TEMP/sysroot")" >>"$GITHUB_ENV"
-          echo "BLOOD_CC=$PWD/packaging/glibc/clang" >>"$GITHUB_ENV"
-          echo "$HOME/.blood/bin" >>"$GITHUB_PATH"
-      - uses: actions/cache/restore@v5
-        with:
-          path: compiler-cache
-          key: compiler-linux-x64-${{ hashFiles('packaging/flashwright/compiler.*', 'packaging/flashwright/std/**', 'workspace.blood') }}
-      - name: Compiler
-        run: env -u BLOOD_CPU packaging/flashwright/compiler.sh "$PWD/compiler-cache"
-      - name: Sound, video and calls
-        run: MEDIA_WORK="$PWD/.media" MEDIA_JOBS=4 packaging/flashwright/media.sh
-      - name: Build
-        timeout-minutes: 80
-        run: |
-          # The sysroot's libgcc is older than the conversions of 16-bit floats, which AVX2's machines do themselves.
-          mkdir "$RUNNER_TEMP/half"
-          newer=$(gcc -print-libgcc-file-name)
-          printf '#!/bin/sh\nexec "%s" "$@" "%s"\n' "$BLOOD_CC" "$newer" >"$RUNNER_TEMP/half/clang" && chmod +x "$RUNNER_TEMP/half/clang"
-          export BLOOD_CC=$RUNNER_TEMP/half/clang
-          # install.sh gives a compile without saved work too little time.
-          packaging/ci/limited.sh 75 blood build app.main -o "$RUNNER_TEMP/program" --all-errors
-          ./install.sh build --prefix "$RUNNER_TEMP/stage"
-          mkdir baseline && cp "$RUNNER_TEMP/stage/bin/blood-browser" baseline/
-      - uses: actions/upload-artifact@v7
-        with:
-          name: baseline-linux-x64
-          path: baseline/
-          retention-days: 7
-      - name: Without AVX
-        run: |
-          qemu-x86_64 -cpu Westmere baseline/blood-browser version
-          qemu-x86_64 -cpu Westmere baseline/blood-browser eval --html '<canvas id=c></canvas>' --script 'String([c.getContext("webgl2") !== null, [3,1,2].sort()])'
-          node tests/smoke/smoke.mjs baseline/blood-browser --js
-      - name: Speed
-        run: |
-          (cd flashwright && bun ci && bun run build) >build.log 2>&1 || { tail -30 build.log; exit 1; }
-          for run in $(gh run list -R "$GITHUB_REPOSITORY" --workflow branch.yml --branch "$GITHUB_REF_NAME" --limit 20 --json databaseId -q '.[].databaseId'); do
-            gh run download "$run" -R "$GITHUB_REPOSITORY" -n flashwright-browser-linux-x64 -D in && break
-          done
-          unzip -q in/*.zip -d usual
-          chmod +x baseline/blood-browser
-          ls -l usual/flashwright-browser/flashwright-browser baseline/blood-browser
-          lscpu | grep 'Model name'
-          node packaging/flashwright/ci/speed.mjs flashwright usual/flashwright-browser/flashwright-browser baseline/blood-browser
 
   compare:
     needs: [mac-tests, linux-tests, windows-tests]
