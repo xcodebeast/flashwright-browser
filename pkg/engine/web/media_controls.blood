@@ -13,6 +13,9 @@ priv struct PlayerBar {
     /// Until when another click on the picture is a second one, and whether the first stopped what plays on then.
     second: u64 = 0
     resumes: bool = false
+    /// The spinner began and will end. 0 while it isn't there, or while nobody knows when.
+    spins: u64 = 0
+    rests: u64 = 0
 }
 
 /// How long the controls of a playing video stay after the pointer rests, and how long they take to fade.
@@ -28,10 +31,16 @@ priv fn player_of(h: Host, n: base.NodeId) -> paint.Player {
     let p = paint.Player { video: h.doc.is_element(n, base.atom.VIDEO), full: fullscreen_of(h, h.doc.root) == n }
     let part = if input_focused(h) == n { h.html_api.part } else { paint.PlayerPart.Nothing }
     if h.html_api.part_ring { p.ring = part }
+    p.enlarges = !controls_without(h, n, "nofullscreen")
+    p.more = menu_has_rows(h, n)
+    p.bare = !h.doc.has_attr(n, base.atom.POSTER)
     let .Some(i) = media_known(h, n) else { return p }
     let m: view HtmlMedia = h.html_api.media[i]
     p.source = m.network != EMPTY && m.network != NO_SOURCE
-    p.sound = m.sound
+    p.known = m.ready >= HAVE_METADATA
+    p.sound = m.sound && (p.known || !p.video)
+    let now = h.page_now()
+    if p.video && m.bar.spins != 0 && (m.bar.rests == 0 || now < m.bar.rests) { p.waits = .Some((now.saturating_sub(m.bar.spins).to_f64() / 1.0e9).to_f32()) }
     p.paused = m.paused
     p.muted = m.muted
     p.volume = m.volume.to_f32()
@@ -45,6 +54,23 @@ priv fn player_of(h: Host, n: base.NodeId) -> paint.Player {
         if rest > 0.0 { p.shown = (1.0 - css.ease_named("ease").at(std.f64.min(rest, 1.0), false)).to_f32() }
     }
     p
+}
+
+/// The spinner comes when the file is awaited, and stays until its arcs are back where they began.
+priv fn player_spins(mut h: Host, i: u32) {
+    let m: view HtmlMedia = h.html_api.media[i]
+    let awaited = m.network == LOADING && m.ready == HAVE_NOTHING || !m.paused && m.ready < HAVE_ENOUGH && m.network != EMPTY && m.network != NO_SOURCE
+    let (spins, rests) = (m.bar.spins, m.bar.rests)
+    if awaited == (spins != 0 && rests == 0) { return }
+    let now = h.page_now()
+    if awaited {
+        if spins == 0 || now >= rests { h.html_api.media[i].bar.spins = now }
+        h.html_api.media[i].bar.rests = 0
+    } else {
+        let cycle = paint.SPIN_CYCLE * 1.0e9
+        let turns = (now.saturating_sub(spins).to_f64() / cycle).ceil()
+        h.html_api.media[i].bar.rests = spins + (turns * cycle).to_u64()
+    }
 }
 
 /// The fonts of the times it shows, which nothing else in the page may have asked for.
@@ -82,6 +108,7 @@ priv fn player_layout(mut h: Host, n: base.NodeId) -> Option<(paint.PlayerPlaces
     .Some((move places, base.Point { x: at.x - left, y: at.y - top }))
 }
 priv fn player_spot(mut h: Host, n: base.NodeId) -> paint.PlayerPart {
+    if menu_spot(mut h, n) is .Some(row) { return row }
     if player_layout(mut h, n) is .Some((places, at)) { places.at(at.x, at.y) } else { .Nothing }
 }
 
@@ -94,6 +121,11 @@ priv fn player_keeps(mut h: Host, n: base.NodeId, name: str) -> bool {
     !(part is .Nothing) && !(name is "click" | "dblclick" && h.events.input.part_down is .Nothing)
 }
 
+/// Of the menu and its button the page doesn't even hear by capturing.
+priv fn player_hushes(mut h: Host, n: base.NodeId, name: str) -> bool {
+    player_keeps(mut h, n, name) && player_spot(mut h, n) is .Row(_) | .More
+}
+
 /// What an event of the pointer does once the page has heard it. `go`: nobody prevented it.
 priv fn player_mouse(mut rt: js.Runtime, n: base.NodeId, name: str, kept: bool, go: bool) {
     if !shows_controls(rt.host, n) { return }
@@ -103,6 +135,7 @@ priv fn player_mouse(mut rt: js.Runtime, n: base.NodeId, name: str, kept: bool, 
             let part = player_spot(mut rt.host, n)
             let now = rt.host.page_now()
             rt.host.html_api.media[i].bar.hover = part
+            if part is .Row(k) { menu_point(mut rt.host, n, k.to_u64()) }
             rt.host.html_api.media[i].bar.stirred = now
         } else if name == "pointerleave" { rt.host.html_api.media[i].bar.hover = .Nothing }
     }
@@ -139,13 +172,14 @@ priv fn player_due(mut rt: js.Runtime, i: u32) {
 
 /// A button is pressed, by whatever means.
 priv fn player_press(mut rt: js.Runtime, n: base.NodeId, part: paint.PlayerPart) {
-    let .Some(i) = media_known(rt.host, n) else { return }
     if !paint.player_works(player_of(rt.host, n), part) { return }
+    let i = media_ix(mut rt.host, n)
     match part {
         .Play => if rt.host.html_api.media[i].paused { media_play(mut rt.host, i) } else { HTMLMediaElement_pause(mut rt, n) }
         .Mute => { let muted = rt.host.html_api.media[i].muted; HTMLMediaElement_set_muted(mut rt, n, !muted) }
         .Full => { let on = fullscreen_of(rt.host, rt.host.doc.root) == n; screen_ask(mut rt, n, .None, false, !on) }
-        // The menu with the speeds and the download isn't there.
+        .More => menu_toggle(mut rt, n)
+        .Row(k) => menu_pick(mut rt, n, k.to_u64())
         _ => {}
     }
 }
@@ -266,6 +300,6 @@ priv fn player_focus(mut h: Host, n: base.NodeId) {
     if !shows_controls(h, n) || input_focused(h) != n { return }
     let part = h.events.input.part_down
     let works = paint.player_works(player_of(h, n), part)
-    h.html_api.part = if works { part } else { .Nothing }
+    h.html_api.part = if works && !(part is .Row(_)) { part } else { .Nothing }
     h.html_api.part_ring = false
 }
