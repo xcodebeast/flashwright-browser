@@ -1,0 +1,171 @@
+/// What a window draws over the page's picture: its scrollbars and the list of a `<select>`. Pictures for clients never have them.
+namespace app
+
+/// The open list of a `<select>`: its lines, the one under the pointer, how far it's scrolled, and its place in the viewport.
+priv struct OpenList {
+    doc: u32
+    node: base.NodeId
+    rows: Vec<web.Choice>
+    at: Option<u64>
+    first: u64 = 0
+    area: base.Rect
+}
+
+priv const ROW: f32 = 24.0
+priv const LIST_EDGE: f32 = 4.0
+priv const LIST_FONT: f32 = 13.0
+
+priv fn list_run(mut db: fonts.FontDb, text: str, heading: bool) -> fonts.Run {
+    let q = fonts.Query { families: ["system-ui", "Arial", "sans-serif"], weight: if heading { 700 } else { 400 } }
+    let ch: u32 = '0'
+    for c in text.chars() { if c > 32 { ch = c; break } }
+    let face = db.select_language(q, ch, "")
+    db.shape(text, face, fonts.ShapeOptions { size: LIST_FONT })
+}
+
+priv fn open_list(mut p: web.Page, mut s: Shown, doc: u32, n: base.NodeId) {
+    let (rows, at) = p.choices(doc, n)
+    if rows.is_empty() { s.list = .None; return }
+    let from = p.rect_in_window(doc, n)
+    let wide = from.w
+    // A list of thousands isn't measured whole.
+    for i in 0..std.num.min(rows.len(), 500) {
+        let run = list_run(mut p.host.db, rows[i].text, rows[i].heading)
+        wide = std.f32.max(wide, run.width + 28.0 + if rows[i].grouped { 12.0 } else { 0.0 })
+    }
+    let port = p.host.view.size
+    let all = rows.len().to_f32() * ROW + 2.0 * LIST_EDGE
+    let (above, below) = (from.y - 4.0, port.h - from.bottom() - 4.0)
+    let up = below < std.f32.min(all, 200.0) && above > below
+    let room = std.f32.max(if up { above } else { below }, ROW + 2.0 * LIST_EDGE)
+    let lines = std.f32.min(((room - 2.0 * LIST_EDGE) / ROW).floor(), std.f32.min(rows.len().to_f32(), 20.0))
+    let h = lines * ROW + 2.0 * LIST_EDGE
+    wide = std.f32.min(wide, port.w - 4.0)
+    let area = base.Rect { x: std.f32.max(2.0, std.f32.min(from.x, port.w - wide - 2.0)), y: if up { from.y - h - 1.0 } else { from.bottom() + 1.0 }, w: wide, h }
+    let list = OpenList { doc, node: n, rows: move rows, at, area }
+    show_row(mut list)
+    s.list = .Some(move list)
+    s.marks = 0
+}
+
+priv fn rows_shown(l: OpenList) -> u64 { ((l.area.h - 2.0 * LIST_EDGE) / ROW + 0.5).to_u64() }
+
+/// Scrolls so that the chosen line shows.
+priv fn show_row(mut l: OpenList) {
+    let .Some(at) = l.at else { return }
+    let n = rows_shown(l)
+    if at < l.first { l.first = at }
+    if at >= l.first + n { l.first = at + 1 - n }
+}
+
+priv fn row_under(l: OpenList, x: f32, y: f32) -> Option<u64> {
+    if !l.area.contains(x, y) || y < l.area.y + LIST_EDGE { return .None }
+    let i = l.first + ((y - l.area.y - LIST_EDGE) / ROW).to_u64()
+    if i < l.rows.len() && i < l.first + rows_shown(l) { .Some(i) } else { .None }
+}
+
+priv fn choose(mut p: web.Page, l: OpenList, i: u64) {
+    if i >= l.rows.len() || l.rows[i].off { return }
+    let option = l.rows[i].node
+    let n = l.node
+    let h = p.open_heap(l.doc) ?? return
+    web.user_choose(mut p.runtimes[h.ix], n, option)
+    p.close_heap(h)
+}
+
+/// Whether the open list takes what the pointer did.
+priv fn hold_list(mut p: web.Page, mut s: Shown, kind: u8, x: f32, y: f32, turn: i32) -> bool {
+    let .Some(l) = move std.mem.replace(mut s.list, .None) else { return false }
+    let over = l.area.contains(x, y)
+    if over { s.marks = 0 }
+    if kind == POINTER_DOWN && !over { s.marks = 0; return true }
+    if kind == POINTER_UP && over && row_under(l, x, y) is .Some(i) && !l.rows[i].off { choose(mut p, l, i); return s.buttons == 0 }
+    if kind == POINTER_MOVE && row_under(l, x, y) is .Some(i) && !l.rows[i].off { l.at = .Some(i) }
+    if kind == POINTER_WHEEL {
+        let most = l.rows.len() - rows_shown(l)
+        l.first = if turn < 0 { l.first.saturating_sub(3) } else { std.num.min(l.first + 3, most) }
+    }
+    s.list = .Some(move l)
+    // A press on the page before the list opened ends there.
+    !(kind == POINTER_UP && s.buttons != 0)
+}
+
+/// Whether the open list takes a key.
+priv fn list_key(mut p: web.Page, mut s: Shown, key: str) -> bool {
+    let .Some(l) = move std.mem.replace(mut s.list, .None) else { return false }
+    s.marks = 0
+    match key {
+        "Escape" | "Tab" => return true
+        "Enter" | " " => { if l.at is .Some(i) { choose(mut p, l, i) }; return true }
+        "ArrowDown" | "ArrowUp" | "Home" | "End" | "PageDown" | "PageUp" => step_row(mut l, key)
+        _ => if key.len() > 0 && !(key is "Shift" | "Control" | "Alt" | "Meta") {
+            let want = key.ascii_lower_str()
+            let from = (l.at ?? 0) + 1
+            for i in 0..l.rows.len() {
+                let k = (from + i) % l.rows.len()
+                if !l.rows[k].off && l.rows[k].text.trim().ascii_lower_str().starts_with(want) { l.at = .Some(k); break }
+            }
+        }
+    }
+    show_row(mut l)
+    s.list = .Some(move l)
+    true
+}
+
+priv fn step_row(mut l: OpenList, key: str) {
+    let last = l.rows.len().to_i64() - 1
+    let back = key is "ArrowUp" | "PageUp" | "End"
+    let now = if l.at is .Some(i) { i.to_i64() } else { -1 }
+    let page = rows_shown(l).to_i64()
+    let k: i64 = match key { "ArrowDown" => now + 1, "ArrowUp" => now - 1, "PageDown" => std.num.min(now + page, last), "PageUp" => std.num.max(now - page, 0), "Home" => 0, _ => last }
+    // Lines that can't be chosen are passed over.
+    while k >= 0 && k <= last {
+        if !l.rows[k.to_u64()].off { l.at = .Some(k.to_u64()); return }
+        k += if back { -1 } else { 1 }
+    }
+}
+
+/// The picture with bars and list on it. `k` is pixels for one of the page.
+priv fn draw_over(mut db: fonts.FontDb, move m: raster.Bitmap, k: f32, bars: Vec<web.Bar>, list: Option<OpenList>) -> raster.Bitmap {
+    let canvas = raster.Canvas.over(move m)
+    canvas.concat(base.Affine { a: k, d: k, ..base.IDENTITY })
+    for b in bars {
+        // Grey with a light edge shows on dark and on light pages.
+        fill_round(mut canvas, b.thumb, 3.5, base.Color { r: 255, g: 255, b: 255, a: 90 })
+        fill_round(mut canvas, base.Rect { x: b.thumb.x + 0.5, y: b.thumb.y + 0.5, w: b.thumb.w - 1.0, h: b.thumb.h - 1.0 }, 3.0, base.Color { r: 110, g: 110, b: 110, a: 170 })
+    }
+    if list is .Some(l) { canvas = draw_list(mut db, move canvas, l) }
+    canvas.finish()
+}
+
+priv fn fill_round(mut c: raster.Canvas, r: base.Rect, corner: f32, color: base.Color) {
+    let q = raster.Path.new()
+    let s = base.Size { w: corner, h: corner }
+    q.round_rect(r, raster.Radii { tl: s, tr: s, br: s, bl: s })
+    c.fill(q, .NonZero, .Solid(color), .SrcOver)
+}
+
+priv fn draw_list(mut db: fonts.FontDb, move canvas: raster.Canvas, l: OpenList) -> raster.Canvas {
+    let a = l.area
+    fill_round(mut canvas, base.Rect { x: a.x - 1.0, y: a.y - 1.0, w: a.w + 2.0, h: a.h + 2.0 }, 5.0, base.Color { r: 0, g: 0, b: 0, a: 70 })
+    fill_round(mut canvas, a, 4.0, base.WHITE)
+    let desk = paint.Desk { canvas: move canvas, cache: paint.Cache.new() }
+    let shown = rows_shown(l)
+    for i in l.first..std.num.min(l.first + shown, l.rows.len()) {
+        let row: view web.Choice = l.rows[i]
+        let y = a.y + LIST_EDGE + (i - l.first).to_f32() * ROW
+        let on = l.at == .Some(i)
+        if on { fill_round(mut desk.canvas, base.Rect { x: a.x + 2.0, y, w: a.w - 4.0, h: ROW }, 3.0, base.Color { r: 25, g: 103, b: 210, a: 255 }) }
+        let run = list_run(mut db, row.text, row.heading)
+        let ink = if on { base.WHITE } else if row.off && !row.heading { base.Color { r: 140, g: 140, b: 140, a: 255 } } else { base.Color { r: 32, g: 33, b: 36, a: 255 } }
+        desk = paint.draw_letters(move desk, mut db, [(run, 0.0)], a.x + 10.0 + (if row.grouped { 12.0 } else { 0.0 }), y + 16.5, ink)
+    }
+    let paint.Desk { canvas: out, .. } = move desk
+    if l.rows.len() > shown {
+        let rail = a.h - 2.0 * LIST_EDGE
+        let long = std.f32.max(20.0, rail * shown.to_f32() / l.rows.len().to_f32())
+        let part = l.first.to_f32() / (l.rows.len() - shown).to_f32()
+        fill_round(mut out, base.Rect { x: a.right() - 8.0, y: a.y + LIST_EDGE + part * (rail - long), w: 5.0, h: long }, 2.5, base.Color { r: 110, g: 110, b: 110, a: 170 })
+    }
+    out
+}

@@ -136,6 +136,7 @@ pub linear struct Io {
     draws: bool = false
     /// Flashwright: 0 until a page plays something.
     media: u64 = 0
+    window: u64 = 0
     /// Flashwright: those of a kept profile that the page has open.
     kept_files: Vec<std.os.Fd>
 }
@@ -209,14 +210,14 @@ pub fn with_io_prepared<T,R>(config: net.Config, prepare: () -> T, body: (move n
 /// The thread's body: answer commands until `Quit`.
 pub fn run(config: net.Config, cmds: std.sync.Channel<net.Cmd>, events: std.sync.Sink<net.Event>, boot: std.sync.Channel<net.Boot>)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process } {
-    provide { Media.Absent } { let _ = run_cycle(config, cmds, events, boot, .None) }
+    provide { Media.Absent, Window.Absent } { let _ = run_cycle(config, cmds, events, boot, .None) }
 }
 
 /// A long-lived thread can run consecutive jobs, never a shared Io.
 /// Report failed boot or poller shutdown to the process supervisor.
 /// `bell` is for a page that waits on a poller of its own.
 pub fn run_cycle(config: net.Config, cmds: std.sync.Channel<net.Cmd>, events: std.sync.Sink<net.Event>, boot: std.sync.Channel<net.Boot>, move bell: Option<net.Bell>) -> bool
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, Media } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, Media, Window } {
     let .Some(io) = open_cycle(config, cmds, events, boot, move bell) else { return false }
     while io.turn(cmds) {}
     let stopped = io.quit
@@ -238,7 +239,7 @@ pub fn open_cycle(config: net.Config, cmds: std.sync.Channel<net.Cmd>, events: s
 }
 /// Answers commands. True when the page asks for a thread to draw, false when it is over.
 pub fn Io.turn(mut io: Io, cmds: std.sync.Channel<net.Cmd>) -> bool
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, Media } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, Media, Window } {
     io.draws = false
     io_loop(mut io, cmds)
     io.draws && !io.quit
@@ -321,8 +322,9 @@ priv fn refuse_all(cmds: std.sync.Channel<net.Cmd>, events: std.sync.Sink<net.Ev
     }
 }
 
-pub fn Io.close(move io: Io) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, Media } {
+pub fn Io.close(move io: Io) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, Media, Window } {
     if io.media != 0 { Media.close(io.media) }
+    if io.window != 0 { Window.close(io.window) }
     for i in 0..io.conns.len_linear() { io.conn_shut(i.to_u32(), true) }
     let Io { events, bell, poller, conns, lookups, root_checks, font_lock, kept_files, .. } = move io
     Vec.drain_with(move kept_files, { move fd => std.sys.Fs.close_quiet(move fd) })
@@ -336,7 +338,7 @@ pub fn Io.close(move io: Io) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.
 }
 
 priv fn io_loop(mut io: Io, cmds: std.sync.Channel<net.Cmd>)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, Media } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, Media, Window } {
     let evs: Vec<std.sys.PollEvent> = []
     while true {
         if !io.root_checks.is_empty_linear() { io.poll_roots() }
@@ -363,10 +365,13 @@ priv fn io_loop(mut io: Io, cmds: std.sync.Channel<net.Cmd>)
             } else if (t & TOKEN_DNS) != 0 && t != std.u64.MAX {
                 io.dns_event(t & 0xffff_ffff, ((t >> 32) & 0xff_ffff).to_u32())
             } else if t == TOKEN_MEDIA { io.media_event() }
+            else if t == TOKEN_WINDOW { io.window_event() }
         }
         while true {
             match move cmds.try_recv() {
                 .Ok(.Media { bytes }) => io.media_send(bytes)
+                .Ok(.Window { bytes }) => io.window_send(bytes)
+                .Ok(.Picture { window, w, h, pixels }) => if io.window != 0 { Window.picture(io.window, window, w, h, pixels) }
                 .Ok(c) => io.command(c.clone())
                 .Err(.Empty) => break
                 .Err(.Closed) => { io.quit = true; break }
@@ -582,7 +587,7 @@ priv fn Io.command(mut io: Io, move c: net.Cmd)
         }
         .SetHeaders(h) => { io.config.headers = move h }
         .Drawing => { io.draws = true }
-        .Media { .. } => {}
+        .Media { .. } | .Window { .. } | .Picture { .. } => {}
         .SetHints(h) => { io.config.hints = move h }
         .Quit => { io.quit = true }
     }
