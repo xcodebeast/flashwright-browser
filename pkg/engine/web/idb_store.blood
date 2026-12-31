@@ -132,7 +132,7 @@ priv fn put_record(mut rt: js.Runtime, h: Handle, value: js.Value, key: js.Value
     enqueue_idb(mut rt,h,src,.Put { data,key:x,add })
 }
 
-priv fn apply_put(mut rt:js.Runtime, db:u32, store:u32, data:js.Value, key:js.Value, add:bool) -> js.Value fails { js.Throw } {
+priv fn apply_put(mut rt:js.Runtime, t:u32, db:u32, store:u32, data:js.Value, key:js.Value, add:bool) -> js.Value fails { js.Throw } {
     let auto = rt.host.slots.idb_database.at[db].stores[store].auto
     let next = rt.host.slots.idb_database.at[db].stores[store].next
     let x = key
@@ -145,9 +145,8 @@ priv fn apply_put(mut rt:js.Runtime, db:u32, store:u32, data:js.Value, key:js.Va
     let bytes = idb_bytes(mut rt,x)?
     let stored_key = x
     let n = rt.host.slots.idb_database.at[db].stores[store].rows.len()
-    let pos: u64 = 0
-    while pos < n && key_order(rt.host.slots.idb_database.at[db].stores[store].rows[pos].bytes, bytes) < 0 { pos += 1 }
-    let exists = pos < n && key_order(rt.host.slots.idb_database.at[db].stores[store].rows[pos].bytes, bytes) == 0
+    let pos = idb_row_at(rt.host.slots.idb_database.at[db].stores[store].rows, bytes)
+    let exists = has_row(rt.host.slots.idb_database.at[db].stores[store].rows, pos, bytes)
     if exists && add {
         fail win_error(mut rt, "ConstraintError", "Duplicate key")
     }
@@ -160,7 +159,7 @@ priv fn apply_put(mut rt:js.Runtime, db:u32, store:u32, data:js.Value, key:js.Va
         for pair in keys { let _ = wanted.insert(std.enc.hex_str(pair.1)) }
         for j in 0..n {
             if exists && j == pos { continue }
-            let old = rt.host.slots.idb_database.at[db].stores[store].rows[j].value
+            let old = row_value(mut rt, db, store, j)?
             let existing = index_keys(mut rt,old,idx.path,idx.multi)?
             for pair in existing {
                 if wanted.contains(std.enc.hex_str(pair.1)) {
@@ -170,9 +169,14 @@ priv fn apply_put(mut rt:js.Runtime, db:u32, store:u32, data:js.Value, key:js.Va
         }
     }
     if !exists && n >= 65536 { fail win_error(mut rt, "QuotaExceededError", "Store full") }
-    let row = IdbRow { key: stored_key, bytes: move bytes, value: data }
-    if exists { rt.host.slots.idb_database.at[db].stores[store].rows[pos] = move row }
-    else { let _ = try rt.host.slots.idb_database.at[db].stores[store].rows.insert(pos, move row) }
+    let row = IdbRow { key: stored_key, bytes: bytes.clone(), value: data }
+    if exists {
+        let old = std.mem.replace(mut rt.host.slots.idb_database.at[db].stores[store].rows[pos], move row)
+        undo_row(mut rt.host, t, store, move bytes, .Some(move old))
+    } else {
+        undo_row(mut rt.host, t, store, move bytes, .None)
+        let _ = try rt.host.slots.idb_database.at[db].stores[store].rows.insert(pos, move row)
+    }
     if auto && x.is_number() && x.as_num() >= next.to_f64() {
         rt.host.slots.idb_database.at[db].stores[store].next = std.num.min(x.as_num().to_u64(), 9007199254740992) + 1
     }

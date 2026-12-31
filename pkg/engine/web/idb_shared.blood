@@ -1,0 +1,374 @@
+/// What the pages of a browser context know of its databases. Every commit goes to them row by row through
+/// shared_state.blood, with these keys, whose names are in hexadecimal:
+/// "db\nORIGIN NAME" with the version, stores and indexes, "...\nSTORE" with the next key that a store makes,
+/// and "...\nSTORE\nKEY" with a value. A value stays text until a page reads it.
+namespace web
+
+/// Together, of all databases a page knows.
+priv const DATABASE_BYTES: u64 = 268_435_456
+
+priv struct SharedDb {
+    /// `SavedDb`.
+    head: str = ""
+    version: u64 = 0
+    stores: Map<str, SharedRows> = Map.new()
+    bytes: u64 = 0
+    revision: u64 = 0
+}
+priv struct SharedRows { next: u64 = 1, rows: std.BTreeMap<str, SharedRow> }
+priv struct SharedRow { text: str, revision: u64 }
+
+@derive(std.Json)
+priv struct SavedDb { version: u64, stores: Vec<SavedStore> = [] }
+@derive(std.Json)
+priv struct SavedStore {
+    name: str
+    path: Option<SavedPath> = .None
+    auto: bool
+    indexes: Vec<SavedIndex> = []
+}
+
+/// What a store was before a transaction: the rows it touched, in the order it did, and `None` for new ones.
+priv struct IdbUndo { next: u64, log: Vec<IdbOld> = [] }
+priv struct IdbOld { bytes: Vec<u8>, row: Option<IdbRow>, turn: u64 }
+
+priv fn idb_hex(name: str) -> str { std.enc.hex_str(std.bytes.of_str(name)) }
+priv fn database_key(origin: str, name: str) -> str { "$origin ${idb_hex(name)}" }
+priv fn database_name(key: str) -> str {
+    let at = key.find(" ") ?? return ""
+    let bytes = std.enc.hex_decode_vec(base.own(key[at + 1..])) ?? []
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// Names of the databases of an origin that some page has made.
+priv fn shared_names(h: Host, origin: str) -> Vec<str> {
+    let start = "$origin "
+    let names: Vec<str> = []
+    for key in h.shared.databases.keys_view() { if key.starts_with(start) { names.push(database_name(key)) } }
+    names
+}
+
+/// One change, made here or by another page. `rest` is the key without its "db".
+priv fn receive_database(mut h: Host, rest: str, body: str) {
+    let parts: Vec<str> = []
+    for part in rest.split("\n") { parts.push(base.own(part)) }
+    if parts.len() == 1 && body.is_empty() { let _ = h.shared.databases.remove(parts[0]); return }
+    let revision = h.tools.database_revision
+    let at = h.shared.databases.ensure(parts[0].clone(), SharedDb {})
+    h.shared.databases.with_value_mut(at, { mut d => change_database(mut d, parts, body, revision) })
+}
+
+priv fn change_database(mut d: SharedDb, parts: Vec<str>, body: str, revision: u64) {
+    d.revision = revision
+    if parts.len() == 1 {
+        d.head = base.own(body)
+        d.version = if (try std.json.decode<SavedDb>(body)) is .Ok(head) { head.version } else { 0 }
+        return
+    }
+    let gone: u64 = 0
+    if parts.len() == 2 && body.is_empty() {
+        if d.stores.remove(parts[1]) is .Some(s) { s.rows.for_each { key, row => gone += key.len() + row.text.len() } }
+        d.bytes -= gone
+        return
+    }
+    let at = d.stores.ensure(parts[1].clone(), SharedRows { rows: std.BTreeMap.new() })
+    if parts.len() == 2 {
+        let next = std.num.parse_u64(body) ?? 1
+        d.stores.with_value_mut(at, { mut s => s.next = next })
+        return
+    }
+    let key = parts[2].clone()
+    let size = if body.is_empty() { 0 } else { key.len() + body.len() }
+    d.stores.with_value_mut(at, { mut s =>
+        let old = if body.is_empty() { s.rows.remove(key) } else { s.rows.replace(key.clone(), SharedRow { text: base.own(body), revision }) }
+        if old is .Some(row) { gone = key.len() + row.text.len() }
+    })
+    d.bytes = d.bytes + size - gone
+}
+
+priv fn db_origin(h: Host) -> str {
+    if !h.tools.on || h.view.opaque_origin { return "null" }
+    h.storage_origin(h.at)
+}
+
+/// The first row whose key isn't below `bytes`.
+priv fn idb_row_at(rows: Vec<IdbRow>, bytes: [u8]) -> u64 {
+    let from: u64 = 0
+    let to = rows.len()
+    while from < to {
+        let mid = (from + to) / 2
+        if key_order(rows[mid].bytes, bytes) < 0 { from = mid + 1 } else { to = mid }
+    }
+    from
+}
+priv fn has_row(rows: Vec<IdbRow>, at: u64, bytes: [u8]) -> bool { at < rows.len() && key_order(rows[at].bytes, bytes) == 0 }
+
+priv fn row_key(mut rt: js.Runtime, db: u32, store: u32, i: u64) -> js.Value fails { js.Throw } {
+    let known = rt.host.slots.idb_database.at[db].stores[store].rows[i].key
+    if !known.is_empty() { return known }
+    let bytes = rt.host.slots.idb_database.at[db].stores[store].rows[i].bytes.clone()
+    let at: u64 = 0
+    let key = decode_key(mut rt, bytes, mut at)?
+    rt.host.slots.idb_database.at[db].stores[store].rows[i].key = key
+    key
+}
+
+/// The text of a row that this page hasn't read yet.
+priv fn row_text(h: Host, db: u32, store: u32, i: u64) -> str {
+    let d: view IDBDatabase = h.slots.idb_database.at[db]
+    let key = std.enc.hex_str(d.stores[store].rows[i].bytes)
+    if h.shared.databases.get_view(d.shared) is .Some(known) && known.stores.get_view(d.stores[store].shared) is .Some(s) && s.rows.get_view(key) is .Some(row) { return row.text.clone() }
+    ""
+}
+
+priv fn row_value(mut rt: js.Runtime, db: u32, store: u32, i: u64) -> js.Value fails { js.Throw } {
+    let known = rt.host.slots.idb_database.at[db].stores[store].rows[i].value
+    if !known.is_empty() { return known }
+    let text = row_text(rt.host, db, store, i)
+    let value = live_row(mut rt, text)?
+    rt.host.slots.idb_database.at[db].stores[store].rows[i].value = value
+    value
+}
+
+priv fn unread_row(move bytes: Vec<u8>) -> IdbRow { IdbRow { key: js.EMPTY, bytes: move bytes, value: js.EMPTY } }
+
+/// The rows of a store as the pages know them. What hasn't changed since `seen` stays as it is in `old`.
+priv fn shared_rows(h: Host, database: str, store: str, move old: Vec<IdbRow>, seen: u64) -> Vec<IdbRow> {
+    let rows: Vec<IdbRow> = []
+    let .Some(d) = h.shared.databases.get_view(database) else { return rows }
+    let .Some(s) = d.stores.get_view(store) else { return rows }
+    old.reverse()
+    s.rows.for_each { key, row =>
+        let bytes = std.enc.hex_decode_vec(key) ?? []
+        while !old.is_empty() && key_order(old[old.len() - 1].bytes, bytes) < 0 { old.truncate(old.len() - 1) }
+        let same = row.revision <= seen && !old.is_empty() && key_order(old[old.len() - 1].bytes, bytes) == 0
+        if same { rows.push(old.pop() ?? unread_row([])) }
+        else { rows.push(unread_row(move bytes)) }
+    }
+    rows
+}
+
+priv fn shared_next(h: Host, database: str, store: str) -> u64 {
+    if h.shared.databases.get_view(database) is .Some(d) && d.stores.get_view(store) is .Some(s) { s.next } else { 1 }
+}
+
+/// A database without its rows.
+priv fn saved_schema(name: str, saved: SavedDb) -> IDBDatabase {
+    let db = IDBDatabase { name: base.own(name), version: saved.version, closed: true }
+    for s in saved.stores {
+        let store = IdbStore { name: s.name.clone(), auto: s.auto, shared: idb_hex(s.name) }
+        if s.path is .Some(path) { store.path = .Some(live_path(path)) }
+        for ix in s.indexes { store.indexes.push(IdbIndexDef { name: ix.name.clone(), path: live_path(ix.path), unique: ix.unique, multi: ix.multi }) }
+        db.stores.push(move store)
+    }
+    db
+}
+
+/// Open here what another page made, or this one before it went on to another document.
+priv fn restore_database(mut rt: js.Runtime, name: str) {
+    if rt.host.shared.databases.is_empty() || rt.host.platform.realm.databases.contains(name) { return }
+    let origin = db_origin(rt.host)
+    if origin == "null" { return }
+    let key = database_key(origin, name)
+    let head = if rt.host.shared.databases.get_view(key) is .Some(d) { d.head.clone() } else { return }
+    let saved = std.json.decode<SavedDb>(head) ?? return
+    let db = saved_schema(name, saved)
+    for i in 0..db.stores.len() {
+        let store = db.stores[i].shared.clone()
+        db.stores[i].rows = shared_rows(rt.host, key, store, [], 0)
+        db.stores[i].next = shared_next(rt.host, key, store)
+    }
+    db.shared = move key
+    db.shared_revision = rt.host.tools.database_revision
+    let h = add_idb_database(mut rt, move db)
+    let value = wrap_idb_database(mut rt, h)
+    let root = rt.root(value)
+    rt.host.platform.realm.databases.insert(base.own(name), root)
+}
+
+/// Take in what other pages have committed since.
+priv fn refresh_database(mut rt: js.Runtime, db: u32) {
+    let current: view IDBDatabase = rt.host.slots.idb_database.at[db]
+    if current.shared.is_empty() || !current.transactions.is_empty() || current.upgrade.is_object() { return }
+    let key = current.shared.clone()
+    let seen = current.shared_revision
+    let .Some(d) = rt.host.shared.databases.get_view(key) else { return }
+    let revision = d.revision
+    if revision <= seen { return }
+    let saved = std.json.decode<SavedDb>(d.head) ?? return
+    let schema = saved_schema("", saved)
+    if !same_idb_schema(rt.host.slots.idb_database.at[db], schema) { return }
+    for i in 0..rt.host.slots.idb_database.at[db].stores.len() {
+        if rt.host.slots.idb_database.at[db].stores[i].deleted { continue }
+        let store = rt.host.slots.idb_database.at[db].stores[i].shared.clone()
+        let old = std.mem.take(mut rt.host.slots.idb_database.at[db].stores[i].rows)
+        let rows = shared_rows(rt.host, key, store, move old, seen)
+        rt.host.slots.idb_database.at[db].stores[i].rows = move rows
+        rt.host.slots.idb_database.at[db].stores[i].next = shared_next(rt.host, key, store)
+    }
+    rt.host.slots.idb_database.at[db].shared_revision = revision
+}
+
+/// Another page deleted what this one still has in its list.
+priv fn drop_deleted(mut rt: js.Runtime, name: str) {
+    let .Some(root) = rt.host.platform.realm.databases.lookup(name) else { return }
+    let db = unwrap(rt, rt.rooted(root)).ix
+    let d: view IDBDatabase = rt.host.slots.idb_database.at[db]
+    if d.shared.is_empty() || rt.host.shared.databases.contains(d.shared) || !d.transactions.is_empty() { return }
+    rt.host.slots.idb_database.at[db].closed = true
+    let _ = rt.host.platform.realm.databases.remove(name)
+    rt.unroot(root)
+}
+
+/// The first of what each row was, in the order of the keys.
+priv fn undone_rows(move log: Vec<IdbOld>) -> Vec<IdbOld> {
+    let all = move log
+    all.sort_by { a, b =>
+        let c = std.slice.cmp(a.bytes, b.bytes)
+        if c is .Equal { a.turn.cmp(b.turn) } else { c }
+    }
+    let last: Vec<u8> = []
+    all.retain { old =>
+        let first = last != old.bytes
+        if first { last = old.bytes.clone() }
+        first
+    }
+    all
+}
+
+priv fn undo_store(mut store: IdbStore, move undo: IdbUndo) {
+    let IdbUndo { next, log } = move undo
+    let olds = undone_rows(move log)
+    let now = std.mem.take(mut store.rows)
+    now.reverse()
+    let rows: Vec<IdbRow> = []
+    for old in move olds {
+        while !now.is_empty() && key_order(now[now.len() - 1].bytes, old.bytes) < 0 { rows.push(now.pop() ?? break) }
+        if !now.is_empty() && key_order(now[now.len() - 1].bytes, old.bytes) == 0 { now.truncate(now.len() - 1) }
+        let IdbOld { row, .. } = move old
+        if move row is .Some(r) { rows.push(move r) }
+    }
+    now.reverse()
+    rows.append_move(move now)
+    store.rows = move rows
+    store.next = next
+}
+
+/// The change that makes a row what it is here, unless other pages can't be told.
+priv fn row_change(mut rt: js.Runtime, db: u32, store: u32, i: u64, start: str) -> Option<(str, str)> {
+    let key = "$start\n${std.enc.hex_str(rt.host.slots.idb_database.at[db].stores[store].rows[i].bytes)}"
+    let value = rt.host.slots.idb_database.at[db].stores[store].rows[i].value
+    let text = if value.is_empty() { row_text(rt.host, db, store, i) } else { (try pack_row(mut rt, value)).ok() ?? "" }
+    if text.is_empty() { rt.host.note("An IndexedDB value can't be kept"); return .None }
+    .Some((move key, move text))
+}
+
+/// What a transaction changed, for the other pages.
+priv fn database_changes(mut rt: js.Runtime, tx: u32) -> Vec<(str, str)> {
+    let db = rt.host.slots.idb_transaction.at[tx].db
+    let origin = db_origin(rt.host)
+    let out: Vec<(str, str)> = []
+    if origin == "null" { return out }
+    let start = "db\n${database_key(origin, rt.host.slots.idb_database.at[db].name)}"
+    if rt.host.slots.idb_transaction.at[tx].mode != "versionchange" {
+        for s in rt.host.slots.idb_transaction.at[tx].undo.keys() {
+            let head = "$start\n${idb_hex(rt.host.slots.idb_database.at[db].stores[s].name)}"
+            out.push((head.clone(), "${rt.host.slots.idb_database.at[db].stores[s].next}"))
+            let touched: Vec<IdbOld> = []
+            if rt.host.slots.idb_transaction.at[tx].undo.get_view(s) is .Some(undo) {
+                for old in undo.log { touched.push(IdbOld { bytes: old.bytes.clone(), row: if old.row.is_some() { .Some(unread_row([])) } else { .None }, turn: old.turn }) }
+            }
+            for old in undone_rows(move touched) {
+                let i = idb_row_at(rt.host.slots.idb_database.at[db].stores[s].rows, old.bytes)
+                if has_row(rt.host.slots.idb_database.at[db].stores[s].rows, i, old.bytes) {
+                    if row_change(mut rt, db, s, i, head) is .Some(c) { out.push(c.clone()); continue }
+                }
+                if old.row.is_some() { out.push(("$head\n${std.enc.hex_str(old.bytes)}", "")) }
+            }
+        }
+        return out
+    }
+    out.push((start.clone(), saved_head(rt.host.slots.idb_database.at[db])))
+    let before = std.mem.take(mut rt.host.slots.idb_transaction.at[tx].before)
+    let n = rt.host.slots.idb_database.at[db].stores.len()
+    let same: Vec<bool> = []
+    for i in 0..n {
+        let now: view IdbStore = rt.host.slots.idb_database.at[db].stores[i]
+        let had = i < before.len() && !before[i].deleted
+        same.push(had && !now.deleted && now.name == before[i].name)
+        if had && !same[i] { out.push(("$start\n${idb_hex(before[i].name)}", "")) }
+    }
+    for i in 0..n {
+        if rt.host.slots.idb_database.at[db].stores[i].deleted { continue }
+        let s = i.to_u32()
+        let head = "$start\n${idb_hex(rt.host.slots.idb_database.at[db].stores[i].name)}"
+        out.push((head.clone(), "${rt.host.slots.idb_database.at[db].stores[i].next}"))
+        let j: u64 = 0
+        for k in 0..rt.host.slots.idb_database.at[db].stores[i].rows.len() {
+            if same[i] {
+                let row: view IdbRow = rt.host.slots.idb_database.at[db].stores[i].rows[k]
+                while j < before[i].rows.len() && key_order(before[i].rows[j].bytes, row.bytes) < 0 {
+                    out.push(("$head\n${std.enc.hex_str(before[i].rows[j].bytes)}", ""))
+                    j += 1
+                }
+                if has_row(before[i].rows, j, row.bytes) {
+                    j += 1
+                    if before[i].rows[j - 1].value == row.value { continue }
+                }
+            }
+            if row_change(mut rt, db, s, k, head) is .Some(c) { out.push(c.clone()) }
+        }
+        while same[i] && j < before[i].rows.len() {
+            out.push(("$head\n${std.enc.hex_str(before[i].rows[j].bytes)}", ""))
+            j += 1
+        }
+    }
+    rt.host.slots.idb_transaction.at[tx].before = move before
+    out
+}
+
+priv fn saved_head(db: IDBDatabase) -> str {
+    let head = SavedDb { version: db.version }
+    for store in db.stores {
+        if store.deleted { continue }
+        let out = SavedStore { name: store.name.clone(), auto: store.auto }
+        if store.path is .Some(path) { out.path = .Some(saved_path(path)) }
+        for index in store.indexes { out.indexes.push(SavedIndex { name: index.name.clone(), path: saved_path(index.path), unique: index.unique, multi: index.multi }) }
+        head.stores.push(move out)
+    }
+    std.json.encode(head)
+}
+
+/// Whether there is room for these changes.
+priv fn database_fits(h: Host, changes: Vec<(str, str)>) -> bool {
+    let size: u64 = 0
+    for d in h.shared.databases.values_view() { size += d.bytes }
+    for c in changes { size += c.0.len() + c.1.len() }
+    size <= DATABASE_BYTES
+}
+
+priv fn publish_database(mut rt: js.Runtime, db: u32, upgrade: bool, move changes: Vec<(str, str)>) {
+    rt.host.tools.database_revision += 1
+    if changes.is_empty() { return }
+    let key = database_key(db_origin(rt.host), rt.host.slots.idb_database.at[db].name)
+    let current = true
+    if rt.host.shared.databases.get_view(key) is .Some(d) {
+        // Another page has upgraded it, and this one still has the old stores.
+        if !upgrade && d.version != rt.host.slots.idb_database.at[db].version { rt.host.note("IndexedDB: the database has a newer version by now"); return }
+        current = d.revision == rt.host.slots.idb_database.at[db].shared_revision
+    }
+    for c in changes { receive_database(mut rt.host, c.0[3..], c.1) }
+    rt.host.shared.out.push(move changes)
+    rt.host.slots.idb_database.at[db].shared = move key
+    if upgrade { for store in mut rt.host.slots.idb_database.at[db].stores { store.shared = idb_hex(store.name) } }
+    if current || upgrade { rt.host.slots.idb_database.at[db].shared_revision = rt.host.tools.database_revision }
+}
+
+/// Delete a database for every page.
+priv fn unpublish_database(mut h: Host, origin: str, name: str) {
+    if origin == "null" { return }
+    h.tools.database_revision += 1
+    let key = database_key(origin, name)
+    receive_database(mut h, key, "")
+    h.share_out("db\n$key", "")
+}

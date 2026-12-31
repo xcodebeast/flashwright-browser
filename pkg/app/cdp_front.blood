@@ -49,10 +49,12 @@ priv struct Context {
     watchers: Vec<u32> = []
     names: Map<str, str> = Map.new()
     grants: str = "[]"
-    databases: Vec<web.DatabaseImage> = []
+    /// Flashwright: the folder it's kept in, if it is.
+    keep: Kept = Kept {}
     shared: SharedStore = SharedStore {}
     http: HttpShare = HttpShare {}
-    /// Authoritative `localStorage` contents by origin, updated by page mutations.
+    /// Authoritative `localStorage` contents by origin, updated by page mutations. Of a context that is kept only
+    /// those that changed since the start.
     storage: Map<str, Map<str,str>>
 }
 
@@ -120,6 +122,8 @@ priv struct CdpConfig {
     first_page: bool = true
     first_url: str = "about:blank"
     user_data_dir: str = ""
+    /// Nothing of the default context stays in `user_data_dir`.
+    incognito: bool = false
     /// The address to listen on. Any but loopback needs `token`.
     host: str = "127.0.0.1"
     /// Clients prove themselves with it, as `Authorization: Bearer` or `?token=`. "" lets any local
@@ -180,12 +184,8 @@ priv struct Front {
     tab_serial:u32 = 0
     addons: Vec<Addon> = []
 
-    // Profile persistence
-    /// The profile has changes that aren't in its file, which was written then.
-    unsaved: bool = false
     http_begun: bool = false
     drawing_ms: f64 = 0.0
-    saved_at: u64 = 0
 
     // Interactive agent
     local_input: bool = false
@@ -823,7 +823,7 @@ priv fn front_wait(f: Front) -> Option<u64> {
 }
 
 /// `listeners` is empty when the client is at the other end of a pipe.
-priv fn front_loop(mut f: Front, profile:str, listeners: Vec<std.os.Fd>, signals: std.sys.SignalWatcher)
+priv fn front_loop(mut f: Front, listeners: Vec<std.os.Fd>, signals: std.sys.SignalWatcher)
     needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { std.sys.IoError } {
     let events: Vec<std.sys.PollEvent> = []
     while !f.quit {
@@ -834,13 +834,7 @@ priv fn front_loop(mut f: Front, profile:str, listeners: Vec<std.os.Fd>, signals
         if f.cfg.tool_policy.enabled && !f.browsers.is_empty() { mcp_tick(mut f) }
         flush_owed(mut f)
         let wait = front_wait(f)
-        if f.unsaved && profile != "" {
-            if std.perf.now_ns() >= f.saved_at + 1_000_000_000 {
-                f.unsaved = false
-                f.saved_at = std.perf.now_ns()
-                profile_save(f, profile)
-            } else if (wait ?? 1_000_000_000) > 100_000_000 { wait = .Some(100_000_000) }
-        }
+        if save_due_cookies(mut f) is .Some(due) { wait = .Some(std.num.min(wait ?? due, due)) }
         if f.cfg.tool_policy.enabled && !f.browsers.is_empty() {
             let interval: u64 = if f.browsers.any({ b => b.seq != 0 }) { 30_000_000 } else { 5_000_000_000 }
             if (wait ?? std.u64.MAX) > interval { wait = .Some(interval) }
@@ -876,8 +870,8 @@ priv fn front_loop(mut f: Front, profile:str, listeners: Vec<std.os.Fd>, signals
     flush_owed(mut f)
 }
 
-/// Serve DevTools until told to stop.
-priv fn serve_profile(move cfg: CdpConfig, profile:str) -> u8 needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { std.sys.IoError } {
+/// Serve DevTools until told to stop. The default context is kept in `kept`, or nowhere.
+priv fn serve_kept(move cfg: CdpConfig, kept: str) -> u8 needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { std.sys.IoError } {
     // Launchers may close the stderr pipe as soon as they read the DevTools
     // URL. The next write (often the BiDi URL) must not kill the browser.
     let sigpipe = std.sys.ignore_sigpipe_scoped() catch {
@@ -924,7 +918,10 @@ priv fn serve_profile(move cfg: CdpConfig, profile:str) -> u8 needs { std.sys.Ho
     // Session 0 is nobody, so 0 can mean "none".
     f.sessions.push(Sess { live: false, sid: "", kind: .Browser, peer: std.u64.MAX })
     f.contexts.push(Context { id: hex_id(), storage: Map.new(), names: Map.new() })
-    profile_load(mut f.contexts[0],profile)
+    if kept != "" && !keep_context(mut f.contexts[0], kept) {
+        std.sys.Stdio.eprintln("Failed to create a ProcessSingleton for your profile directory. The profile is not writable: $kept")
+        return 1
+    }
     if listens {
         let listen_fd = listeners[0].borrow().raw_fd()
         std.sys.Poll.register(mut f.poller, listen_fd, std.sys.Token { raw: TAG_LISTEN }, std.sys.Interest.of(.Readable))?
@@ -975,8 +972,8 @@ priv fn serve_profile(move cfg: CdpConfig, profile:str) -> u8 needs { std.sys.Ho
             std.sys.Stdio.eprintln("WebDriver listening on http://$host:$port")
         }
     }
-    let end = try front_loop(mut f, profile, listeners, signals)
-    profile_save(f,profile)
+    let end = try front_loop(mut f, listeners, signals)
+    for c in mut f.contexts { if c.keep.unsaved { save_cookies(mut c) } }
     if f.http_begun { let _ = try std.sys.Fs.remove_tree(share_folder(f)) }
     if end is .Err(e) { fail e }
     0
