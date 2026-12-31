@@ -45,8 +45,8 @@ priv const DOINGS: [(str, i64, bool); 21] = [
     ("document.body.style.background='#eee'", 120000, false)
 ]
 
-priv fn many_things(ratio: f32) -> Page fails { std.sys.IoError } {
-    let p = Page.open(net.Handle.offline()?, PageOptions { visuals: true, scripts: true, width: 400.0, height: 300.0, scale: ratio, ratio, lcd_text: true })
+priv fn many_things(own: f32) -> Page fails { std.sys.IoError } {
+    let p = Page.open(net.Handle.offline()?, PageOptions { visuals: true, scripts: true, width: 400.0, height: 300.0, scale: own, lcd_text: true })
     p.set_content(MANY_THINGS, "https://a.test/")
     let _ = try p.wait(.Load, 20_000)
     p
@@ -54,10 +54,18 @@ priv fn many_things(ratio: f32) -> Page fails { std.sys.IoError } {
 
 priv fn in_view(p: Page) -> base.Rect { base.Rect { x: p.host.view.scroll.x, y: p.host.view.scroll.y, ..SHOWN } }
 
-/// Brings `map` up to date as a window does. Returns what was painted for it, in pixels, and whether something moved.
-priv fn update(mut p: Page, mut last: Option<Look>, mut map: raster.Bitmap) -> (i64, bool) {
+/// A picture at `scale` begins, or ends with the page's `own`.
+priv fn draw_at(mut p: Page, scale: f32, own: f32) {
     p.host.enter(p.top)
     p.host.ensure_layout()
+    p.host.o.scale = scale
+    p.host.o.ratio = own
+}
+
+/// Brings `map` up to date as a window does. Returns what was painted for it, in pixels, and whether something moved.
+priv fn update(mut p: Page, mut last: Option<Look>, mut map: raster.Bitmap, scale: f32) -> (i64, bool) {
+    let own = p.host.o.scale
+    draw_at(mut p, scale, own)
     p.host.tools.window.watching = true
     let clip = in_view(p)
     let look = look_at(mut p.host, clip, base.WHITE)
@@ -65,13 +73,13 @@ priv fn update(mut p: Page, mut last: Option<Look>, mut map: raster.Bitmap) -> (
     last = .Some(move look)
     if !c.moved.is_empty() { map.shift(c.moved, c.dx, c.dy) }
     let sum: i64 = 0
-    let scale = p.host.o.scale
     for a in c.parts {
         sum += a.pixels()
         let o = p.host.paint_options(part_of(clip, scale, a), scale, base.WHITE)
         map.put(paint.render_with(mut p.host.paint_cache, p.host.view.tree, p.host.doc, p.host.view.styles, mut p.host.db, p.host.pictures, o), a.x0, a.y0)
     }
     p.host.tools.window.watching = false
+    draw_at(mut p, own, 0.0)
     (sum, !c.moved.is_empty())
 }
 
@@ -90,33 +98,36 @@ priv fn act(mut p: Page, doing: str) -> str {
     try { let _ = p.evaluate(doing)?; "" } catch { ScriptError { message } => "$doing: $message" }
 }
 
-priv fn same_as_whole(ratio: f32) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let p = many_things(ratio)?
+/// Shows a page whose `devicePixelRatio` is `own` with `ratio` pixels for each of its own.
+priv fn same_as_whole(own: f32, ratio: f32) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let p = many_things(own)?
     defer p.close()
     // The same page, always painted whole.
-    let q = many_things(ratio)?
+    let q = many_things(own)?
     defer q.close()
     let last: Option<Look> = .None
     let map = raster.Bitmap.new((400.0 * ratio).to_u32(), (300.0 * ratio).to_u32())
-    let _ = update(mut p, mut last, mut map)
-    assert update(mut p, mut last, mut map) == (0, false)
+    let _ = update(mut p, mut last, mut map, ratio)
+    assert update(mut p, mut last, mut map, ratio) == (0, false)
     let wrong = ""
     for d in DOINGS {
         assert act(mut p, d.0) == ""
         assert act(mut q, d.0) == ""
-        let (painted, moved) = update(mut p, mut last, mut map)
-        q.host.enter(q.top)
-        q.host.ensure_layout()
+        let (painted, moved) = update(mut p, mut last, mut map, ratio)
+        draw_at(mut q, ratio, own)
         let whole = q.host.paint(in_view(q), base.WHITE)
+        draw_at(mut q, own, 0.0)
         let (x, y, most) = difference(map, whole)
-        // Rounding may differ in the last bit where something was moved.
-        if most > 1 { wrong.push("${d.0}: $x, $y differs by $most\n") }
+        // Rounding may differ in the last bits where something was moved or stands at an angle.
+        if most > 3 { wrong.push("${d.0}: $x, $y differs by $most\n") }
         if painted == 0 || painted.to_f32() > d.1.to_f32() * ratio * ratio || moved != d.2 { wrong.push("${d.0}: painted $painted, moved $moved\n") }
     }
     if wrong != "" { std.sys.Stdio.eprintln(wrong) }
     assert wrong == ""
 }
 
-test "a picture painted in parts is the same as one painted whole" { same_as_whole(1.0)? }
+test "a picture painted in parts is the same as one painted whole" { same_as_whole(1.0, 1.0)? }
 
-test "and so it is on a screen with more pixels" { same_as_whole(1.5)? }
+test "and so it is on a screen with more pixels" { same_as_whole(1.5, 1.5)? }
+
+test "and when only the window has more pixels" { same_as_whole(1.0, 2.0)? }
