@@ -12,7 +12,7 @@ The website's brand pictures aren't covered by the MIT licence, which is why the
 
 ## Release
 
-Releases are numbered 1, 2, 3 and so on. Pushing the tag `r<number>` builds and tests all three systems and creates the GitHub release:
+Releases are numbered 1, 2, 3 and so on. Pushing the tag `r<number>` builds and tests all five systems and creates the GitHub release:
 
 ```sh
 git tag r2 && git push origin r2
