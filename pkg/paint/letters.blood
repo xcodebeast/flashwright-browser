@@ -6,6 +6,44 @@ namespace paint
 pub struct Desk { pub canvas: raster.Canvas, pub cache: Cache }
 pub fn Desk.new() -> Desk { Desk { canvas: raster.Canvas.new(0,0), cache: Cache.new() } }
 
+/// A letter in the cache and the pixel it goes to.
+@derive(Copy)
+priv struct Mark { slot: u32, x: i32, y: i32 }
+
+/// `draw_letters` for letters that are all in the cache, which is nearly always: without the desk, which is large and takes
+/// longer to hand around than a word takes to draw. False when one is missing, and then nothing is drawn.
+pub fn draw_known(mut canvas: raster.Canvas, mut cache: Cache, db: fonts.FontDb, runs: [(fonts.Run, f32)], x: f32, y: f32, color: base.Color) -> bool {
+    let m = canvas.transform()
+    if color.a == 0 || m.b != 0.0 || m.c != 0.0 || m.a != m.d || !(m.a > 0.0) || !(x.abs() < FAR) { return false }
+    let marks = std.mem.take(mut cache.glyphs.marks)
+    marks.clear()
+    let all = true
+    for r in runs { if !find_letters(cache.glyphs,db,r.0,x + r.1,y,m,contrast_level(color),mut marks) { all = false; break } }
+    if all { for k in marks { canvas.draw_coverage(cache.glyphs.masks[k.slot],k.x,k.y,color) } }
+    cache.glyphs.marks = move marks
+    all
+}
+/// Looks up the letters of a run as `draw_run` does.
+priv fn find_letters(gs: Glyphs, db: fonts.FontDb, run: fonts.Run, x: f32, y: f32, m: base.Affine, level: u32, mut marks: Vec<Mark>) -> bool {
+    let size = run.size * m.a
+    if !(size > 0.05 && size <= 256.0) { return false }
+    let hinting = db.hinting(run.face)
+    let whole = hinting is .Full
+    let style: u32 = (level << 2) | (if run.synth_bold { 32 } else { 0 }) | (if run.synth_italic { 64 } else { 0 }) | (if hinting is .None { 256 } else { 0 })
+    let pen = x
+    for g in run.glyphs {
+        let at = m.apply(pen + g.dx,y - g.dy)
+        pen += g.advance
+        let ax = at.x + (if whole { 0.5 } else { 0.125 })
+        let ix = ax.floor()
+        if !(ix.abs() < FAR && at.y.abs() < FAR) { return false }
+        let sub = if whole { 0 } else { ((ax - ix) * 4.0).to_u32() & 3 }
+        let .Some(slot) = gs.index.lookup(GlyphKey { face: run.face.ix, glyph: g.id, size: std.f32.to_bits(size), how: sub | style }) else { return false }
+        marks.push(Mark { slot, x: ix.to_i32(), y: (at.y + 0.5).floor().to_i32() })
+    }
+    true
+}
+
 /// Draws shaped text, each run so far right of `x`, on the baseline `y`, and gives the desk back.
 pub fn draw_letters(move desk: Desk, mut db: fonts.FontDb, runs: [(fonts.Run, f32)], x: f32, y: f32, color: base.Color) -> Desk {
     let Desk { canvas, cache } = move desk

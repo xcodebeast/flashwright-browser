@@ -44,20 +44,27 @@ priv fn f32_u32(v: simd<f32, 8>) -> simd<u32, 8> {
 /// Bytes 0..255 in 32-bit lanes to floats of the same value.
 @inline(always)
 priv fn byte_f32(v: simd<u32, 8>) -> simd<f32, 8> {
-    u32_f32(v | std.simd.u32x8.splat(0x4B00_0000)) - std.simd.f32x8.splat(8388608.0)
+    let t: [u8; 32] = [0; 32]
+    std.simd.u32x8.store(v | std.simd.u32x8.splat(0x4B00_0000), mut t, 0)
+    std.simd.f32x8.load(t, 0) - std.simd.f32x8.splat(8388608.0)
 }
 
 /// Floats in 0..255 to the nearest integer, in 32-bit lanes.
 @inline(always)
 priv fn f32_byte(v: simd<f32, 8>) -> simd<u32, 8> {
-    f32_u32(v + std.simd.f32x8.splat(8388608.0)) & std.simd.u32x8.splat(0xFF)
+    // Flashwright: not by `f32_u32`. In calls this deep the compiler stops putting functions into their callers.
+    let t: [u8; 32] = [0; 32]
+    std.simd.f32x8.store(v + std.simd.f32x8.splat(8388608.0), mut t, 0)
+    std.simd.u32x8.load(t, 0) & std.simd.u32x8.splat(0xFF)
 }
 
 /// Eight coverage bytes at `cov[at..]`, each copied into both 16-bit halves of its pixel.
 @inline(always)
 priv fn cov_u16(cov: [u8], at: u64) -> simd<u16, 16> {
-    let lo = std.bytes.load_u32_le(cov, at)
-    let hi = std.bytes.load_u32_le(cov, at + 4)
+    spread_u16(std.bytes.load_u32_le(cov, at), std.bytes.load_u32_le(cov, at + 4))
+}
+@inline(always)
+priv fn spread_u16(lo: u32, hi: u32) -> simd<u16, 16> {
     let v = std.simd.u32x8.from_array([lo, lo, lo, lo, hi, hi, hi, hi])
     let t: [u8; 32] = [0; 32]
     std.simd.u32x8.store(v, mut t, 0)
@@ -557,4 +564,40 @@ priv fn glyph_row(mut dst:[u8], cov:[u8], px:u32) {
         }
         i += 1
     }
+}
+
+/// Flashwright: `glyph_row` for `rows` rows of a letter in an opaque colour, always eight pixels at once: those beside it are
+/// covered by nothing and come out as they were. `first` is the byte where it starts in the picture, whose rows take `pitch`.
+/// The coverage starts at `from`, `w` to a row, and `n` of them show. False when eight pixels don't fit at the end.
+@overflow(wrap)
+fn glyph_rows(mut dst: [u8], first: u64, pitch: u64, cov: [u8], from: u64, w: u64, n: u64, rows: u64, px: u32) -> bool {
+    if px >> 24 != 255 || rows == 0 || first + (rows - 1) * pitch + (n + 7) / 8 * 32 > dst.len() { return false }
+    let ink = u32_u16(std.simd.u32x8.splat(px))
+    let byte = std.simd.u16x16.splat(255)
+    let half = std.simd.u16x16.splat(128)
+    let (ink_rb, ink_ga) = (ink & byte, ink >> 8)
+    for y in 0..rows {
+        let (at, to) = (from + y * w, first + y * pitch)
+        let i: u64 = 0
+        while i < n {
+            let some = n - i
+            let v: u64 = 0
+            if at + i + 8 <= cov.len() {
+                v = std.bytes.load_u64_le(cov, at + i)
+                if some < 8 { v = v & ((1 << (some * 8)) - 1) }
+            } else { for j in 0..some { v = v | (cov[at + i + j].to_u64() << (j * 8)) } }
+            if v != 0 {
+                let d = std.simd.u16x16.load(dst, to + i * 4)
+                let k = spread_u16((v & 0xffff_ffff).to_u32(), (v >> 32).to_u32())
+                let inv = byte - k
+                let a = (d & byte) * inv + ink_rb * k + half
+                let g = (d >> 8) * inv + ink_ga * k + half
+                let rb = (a + (a >> 8)) >> 8
+                let ga = (g + (g >> 8)) & std.simd.u16x16.splat(0xff00)
+                std.simd.u16x16.store(rb | ga, mut dst, to + i * 4)
+            }
+            i += 8
+        }
+    }
+    true
 }
