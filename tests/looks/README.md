@@ -1,6 +1,6 @@
 # Do pages look as in Chromium?
 
-Playwright tests compare screenshots with `toHaveScreenshot()`. These scripts draw about 230 pages and elements in Playwright's headless Chromium and in Flashwright Browser, and compare them with Playwright's own comparator at its default settings.
+Playwright tests compare screenshots with `toHaveScreenshot()`. These scripts draw about 310 pages and elements in Playwright's headless Chromium and in Flashwright Browser, and compare them with Playwright's own comparator at its default settings.
 
 ```bash
 node build.mjs OUT FLASHWRIGHT                       # once: builds the pages (needs bun)
