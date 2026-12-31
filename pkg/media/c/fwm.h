@@ -103,7 +103,7 @@ void vp8_free(Vp8 *v);
 // What scripts encode: VP8 or VP9, in up to three layers of time.
 typedef struct Encoder Encoder;
 enum { ENCODER_CONSTANT, ENCODER_VARIABLE, ENCODER_QUANTIZER };
-typedef struct EncoderSetup { bool nine, live; uint8_t mode, layers; uint32_t w, h, bits, pace; } EncoderSetup; // `pace` in microseconds for a picture
+typedef struct EncoderSetup { bool nine; uint8_t mode, layers; uint32_t w, h, bits, pace; } EncoderSetup; // `pace` in microseconds for a picture
 typedef struct EncoderPicture {
     const uint8_t *data; // I420 without gaps, or RGBA
     bool planes, key;

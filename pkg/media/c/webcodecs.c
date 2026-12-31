@@ -252,7 +252,7 @@ static void encode_sound(Coder *c, In in) {
 static void open_encoder(Coder *c, uint32_t bits, uint32_t size, uint8_t flags, uint8_t effort, uint8_t loss) {
     c->head_sent = false;
     if (c->kind == ENCODE_VIDEO) {
-        c->encoder = encoder_new((EncoderSetup){.nine = CODECS[c->codec] == AV_CODEC_ID_VP9, .live = flags & LOW_DELAY, .layers = effort, .w = c->a, .h = c->b, .bits = bits, .pace = size,
+        c->encoder = encoder_new((EncoderSetup){.nine = CODECS[c->codec] == AV_CODEC_ID_VP9, .layers = effort, .w = c->a, .h = c->b, .bits = bits, .pace = size,
             .mode = flags & QUANTIZER ? ENCODER_QUANTIZER : flags & VARIABLE ? ENCODER_VARIABLE : ENCODER_CONSTANT});
         if (!c->encoder) unsupported(c);
         return;
