@@ -1,0 +1,526 @@
+/// Flashwright: `VideoFrame` and `VideoColorSpace`. Pictures keep the format they came in; they turn into RGBA when they
+/// are drawn or when a script asks for it.
+namespace web
+
+/// What the numbers of a picture mean. Nothing for what isn't known.
+@derive(Copy)
+priv struct FrameColor {
+    primaries: Option<VideoColorPrimaries> = .None
+    transfer: Option<VideoTransferCharacteristics> = .None
+    matrix: Option<VideoMatrixCoefficients> = .None
+    full: Option<bool> = .None
+}
+priv fn rgb_color() -> FrameColor { FrameColor { primaries: .Some(.Bt709), transfer: .Some(.Iec6196621), matrix: .Some(.Rgb), full: .Some(true) } }
+priv fn video_color() -> FrameColor { FrameColor { primaries: .Some(.Bt709), transfer: .Some(.Bt709), matrix: .Some(.Bt709), full: .Some(false) } }
+priv fn color_from(i: VideoColorSpaceInit) -> FrameColor { FrameColor { primaries: i.primaries, transfer: i.transfer, matrix: i.matrix, full: i.full_range } }
+
+@derive(Copy)
+priv struct FrameRect { x: u32 = 0, y: u32 = 0, w: u32 = 0, h: u32 = 0 }
+
+pub struct VideoFrame {
+    priv open: bool = false
+    priv format: VideoPixelFormat = .BGRA
+    /// The planes one after the other, without gaps.
+    priv data: Vec<u8> = []
+    priv w: u32 = 0
+    priv h: u32 = 0
+    priv seen: FrameRect = FrameRect {}
+    /// The size it's shown at, before it's turned.
+    priv show_w: u32 = 0
+    priv show_h: u32 = 0
+    priv ts: i64 = 0
+    priv lasts: Option<u64> = .None
+    priv color: FrameColor = FrameColor {}
+    /// Quarter turns clockwise, and mirrored after that.
+    priv turn: u32 = 0
+    priv flip: bool = false
+}
+/// A plane has a sample for every `1 << sx` by `1 << sy` pixels, of so many bytes.
+@derive(Copy)
+priv struct FramePlane { sx: u32, sy: u32, bytes: u64 }
+
+priv fn frame_planes(f: VideoPixelFormat) -> Vec<FramePlane> {
+    let deep: u64 = if f is .I420P10 | .I420P12 | .I420AP10 | .I420AP12 | .I422P10 | .I422P12 | .I422AP10 | .I422AP12 | .I444P10 | .I444P12 | .I444AP10 | .I444AP12 { 2 } else { 1 }
+    let full = FramePlane { sx: 0, sy: 0, bytes: deep }
+    let quarter = FramePlane { sx: 1, sy: 1, bytes: deep }
+    let half = FramePlane { sx: 1, sy: 0, bytes: deep }
+    match f {
+        .I420 | .I420P10 | .I420P12 => [full, quarter, quarter]
+        .I420A | .I420AP10 | .I420AP12 => [full, quarter, quarter, full]
+        .I422 | .I422P10 | .I422P12 => [full, half, half]
+        .I422A | .I422AP10 | .I422AP12 => [full, half, half, full]
+        .I444 | .I444P10 | .I444P12 => [full, full, full]
+        .I444A | .I444AP10 | .I444AP12 => [full, full, full, full]
+        .NV12 => [full, FramePlane { sx: 1, sy: 1, bytes: 2 }]
+        .RGBA | .RGBX | .BGRA | .BGRX => [FramePlane { sx: 0, sy: 0, bytes: 4 }]
+    }
+}
+priv fn is_rgb(f: VideoPixelFormat) -> bool { f is .RGBA | .RGBX | .BGRA | .BGRX }
+priv fn frame_bits(f: VideoPixelFormat) -> u32 {
+    match f {
+        .I420P10 | .I420AP10 | .I422P10 | .I422AP10 | .I444P10 | .I444AP10 => 10
+        .I420P12 | .I420AP12 | .I422P12 | .I422AP12 | .I444P12 | .I444AP12 => 12
+        _ => 8
+    }
+}
+priv fn opaque_format(f: VideoPixelFormat) -> VideoPixelFormat {
+    match f {
+        .I420A => .I420, .I420AP10 => .I420P10, .I420AP12 => .I420P12, .I422A => .I422, .I422AP10 => .I422P10, .I422AP12 => .I422P12
+        .I444A => .I444, .I444AP10 => .I444P10, .I444AP12 => .I444P12, .RGBA => .RGBX, .BGRA => .BGRX
+        _ => f
+    }
+}
+priv fn halved(n: u32, by: u32) -> u64 { ((n + (1u32 << by) - 1) >> by).to_u64() }
+/// Where the planes of a picture of that size begin and, last, end.
+priv fn plane_starts(planes: [FramePlane], w: u32, h: u32) -> Vec<u64> {
+    let at: u64 = 0
+    let out: Vec<u64> = [0]
+    for p in planes { at += halved(w, p.sx) * halved(h, p.sy) * p.bytes; out.push(at) }
+    out
+}
+
+// ---- Colours
+
+priv fn fixed(v: f64) -> i64 { (v * 65536.0).round().to_i64() }
+/// 16.16 factors that turn 8 bit YUV into RGB.
+/// The factor of blue stops at 2, where that of libyuv, which Chromium has, ends.
+@derive(Copy)
+priv struct YuvFactors { y: i64, rv: i64, gu: i64, gv: i64, bu: i64, black: i64, rgb: bool }
+priv fn yuv_factors(c: FrameColor) -> YuvFactors {
+    let (kr, kb): (f64, f64) = match c.matrix ?? .Bt709 {
+        .Bt470bg | .Smpte170m => (0.299, 0.114)
+        .Bt2020Ncl => (0.2627, 0.0593)
+        _ => (0.2126, 0.0722)
+    }
+    let full = c.full ?? false
+    let kg = 1.0 - kr - kb
+    let ys = if full { 1.0 } else { 255.0 / 219.0 }
+    let cs = if full { 1.0 } else { 255.0 / 224.0 }
+    YuvFactors {
+        y: fixed(ys), rv: fixed(2.0 * (1.0 - kr) * cs), gu: fixed(-2.0 * (1.0 - kb) * kb / kg * cs), gv: fixed(-2.0 * (1.0 - kr) * kr / kg * cs)
+        bu: fixed(std.f64.min(2.0 * (1.0 - kb) * cs, 2.0)), black: if full { 0 } else { 16 }, rgb: c.matrix is .Some(.Rgb)
+    }
+}
+@inline
+priv fn level(v: i64) -> u8 { let n = (v + 32768) >> 16; if n <= 0 { 0 } else if n >= 255 { 255 } else { n.to_u8() } }
+
+/// A sample as 8 bits.
+@inline
+priv fn sample(data: [u8], i: u64, wide: bool, down: i64) -> i64 { if wide { (data[i * 2].to_i64() | (data[i * 2 + 1].to_i64() << 8)) >> down } else { data[i].to_i64() } }
+
+/// The pixels of a part as RGBA whose colours aren't multiplied with their alpha.
+priv fn frame_rgba(f: VideoFrame, r: FrameRect) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(r.w.to_u64() * r.h.to_u64() * 4, 255)
+    let w = f.w.to_u64()
+    let (x0, y0, rw, rh) = (r.x.to_u64(), r.y.to_u64(), r.w.to_u64(), r.h.to_u64())
+    if is_rgb(f.format) {
+        let (red, blue): (u64, u64) = if f.format is .RGBA | .RGBX { (0, 2) } else { (2, 0) }
+        let solid = f.format is .RGBX | .BGRX
+        for y in 0..rh {
+            let from = ((y0 + y) * w + x0) * 4
+            let to = y * rw * 4
+            for x in 0..rw {
+                let (i, o) = (from + x * 4, to + x * 4)
+                out[o] = f.data[i + red]
+                out[o + 1] = f.data[i + 1]
+                out[o + 2] = f.data[i + blue]
+                if !solid { out[o + 3] = f.data[i + 3] }
+            }
+        }
+        return out
+    }
+    let planes = frame_planes(f.format)
+    let at = plane_starts(planes, f.w, f.h)
+    let m = yuv_factors(f.color)
+    let bits = frame_bits(f.format)
+    let wide = bits > 8
+    let down = (bits - 8).to_i64()
+    let pair = f.format is .NV12
+    let (sx, sy) = (planes[1].sx.to_u64(), planes[1].sy.to_u64())
+    let cw = halved(f.w, planes[1].sx)
+    // Planes begin at bytes; with two bytes for a sample they still begin at a whole one.
+    let size: u64 = if wide { 2 } else { 1 }
+    let (py, pu) = (at[0] / size, at[1] / size)
+    let pv = if pair { 0 } else { at[2] / size }
+    let pa = if planes.len() == 4 { at[3] / size } else { 0 }
+    for y in 0..rh {
+        let line = (y0 + y) * w
+        let chroma = ((y0 + y) >> sy) * cw
+        let to = y * rw * 4
+        for x in 0..rw {
+            let col = x0 + x
+            let l = sample(f.data, py + line + col, wide, down)
+            let c = chroma + (col >> sx)
+            let u = if pair { f.data[pu + c * 2].to_i64() } else { sample(f.data, pu + c, wide, down) }
+            let v = if pair { f.data[pu + c * 2 + 1].to_i64() } else { sample(f.data, pv + c, wide, down) }
+            let o = to + x * 4
+            if m.rgb {
+                out[o] = v.to_u8()
+                out[o + 1] = l.to_u8()
+                out[o + 2] = u.to_u8()
+            } else {
+                let g = (l - m.black) * m.y
+                out[o] = level(g + m.rv * (v - 128))
+                out[o + 1] = level(g + m.gu * (u - 128) + m.gv * (v - 128))
+                out[o + 2] = level(g + m.bu * (u - 128))
+            }
+            if pa != 0 { out[o + 3] = sample(f.data, pa + line + col, wide, down).to_u8() }
+        }
+    }
+    out
+}
+
+priv fn shown_as(f: VideoFrame) -> (u32, u32) { if f.turn & 1 == 1 { (f.show_h, f.show_w) } else { (f.show_w, f.show_h) } }
+/// The picture as it shows: turned, mirrored and stretched.
+priv fn frame_bitmap(f: VideoFrame) -> raster.Bitmap {
+    if !f.open { return raster.Bitmap { w: 0, h: 0, px: [] } }
+    let px = frame_rgba(f, f.seen)
+    paint.premultiply(mut px)
+    let (w, h) = (f.seen.w, f.seen.h)
+    let bm = raster.Bitmap { w, h, px: move px }
+    if f.turn != 0 || f.flip { bm = turned_picture(bm, f.turn, f.flip) }
+    let (sw, sh) = shown_as(f)
+    if bm.w == sw && bm.h == sh { return bm }
+    let to = raster.Canvas.new(sw, sh)
+    if to.w == 0 || to.h == 0 { return bm }
+    to.image(bm, base.Rect { x: 0.0, y: 0.0, w: bm.w.to_f32(), h: bm.h.to_f32() }, base.Rect { x: 0.0, y: 0.0, w: sw.to_f32(), h: sh.to_f32() }, .Smooth, 1.0, .SrcOver)
+    to.finish()
+}
+priv fn turned_picture(b: raster.Bitmap, turn: u32, flip: bool) -> raster.Bitmap {
+    let (w, h) = (b.w.to_u64(), b.h.to_u64())
+    let (ow, oh) = if turn & 1 == 0 { (w, h) } else { (h, w) }
+    let out: Vec<u8> = Vec.filled(w * h * 4, 0)
+    for y in 0..oh {
+        for x in 0..ow {
+            let k = if flip { ow - 1 - x } else { x }
+            let (fx, fy) = match turn { 1 => (y, h - 1 - k), 2 => (w - 1 - k, h - 1 - y), 3 => (w - 1 - y, k), _ => (k, y) }
+            let (i, o) = ((fy * w + fx) * 4, (y * ow + x) * 4)
+            for c in 0u64..4 { out[o + c] = b.px[i + c] }
+        }
+    }
+    raster.Bitmap { w: ow.to_u32(), h: oh.to_u32(), px: move out }
+}
+
+// ---- VideoColorSpace
+
+pub struct VideoColorSpace { priv c: FrameColor = FrameColor {} }
+pub fn VideoColorSpace_new(mut rt: js.Runtime, init: VideoColorSpaceInit) -> Handle { add_video_color_space(mut rt, VideoColorSpace { c: color_from(init) }) }
+pub fn VideoColorSpace_primaries(rt: js.Runtime, this: Handle) -> Option<VideoColorPrimaries> { rt.host.slots.video_color_space.at[this.ix].c.primaries }
+pub fn VideoColorSpace_transfer(rt: js.Runtime, this: Handle) -> Option<VideoTransferCharacteristics> { rt.host.slots.video_color_space.at[this.ix].c.transfer }
+pub fn VideoColorSpace_matrix(rt: js.Runtime, this: Handle) -> Option<VideoMatrixCoefficients> { rt.host.slots.video_color_space.at[this.ix].c.matrix }
+pub fn VideoColorSpace_full_range(rt: js.Runtime, this: Handle) -> Option<bool> { rt.host.slots.video_color_space.at[this.ix].c.full }
+pub fn VideoColorSpace_to_json(mut rt: js.Runtime, this: Handle) -> js.Value { space_object(mut rt, rt.host.slots.video_color_space.at[this.ix].c) }
+
+/// Members come in the order of the alphabet, as Chromium lists those of a dictionary.
+priv fn space_object(mut rt: js.Runtime, c: FrameColor) -> js.Value {
+    let o = rt.new_object()
+    let keep = rt.root(o)
+    win_put(mut rt, o, "fullRange", if c.full is .Some(on) { js.Value.bool(on) } else { js.NULL })
+    let matrix: Option<str> = c.matrix.map({ move v => base.own(v.text()) })
+    let primaries: Option<str> = c.primaries.map({ move v => base.own(v.text()) })
+    let transfer: Option<str> = c.transfer.map({ move v => base.own(v.text()) })
+    for (name, word) in [("matrix", move matrix), ("primaries", move primaries), ("transfer", move transfer)] {
+        if word is .Some(w) { win_text(mut rt, o, name, w) } else { win_put(mut rt, o, name, js.NULL) }
+    }
+    rt.unroot(keep)
+    o
+}
+
+// ---- Making frames
+
+priv fn new_frame(mut rt: js.Runtime, move f: VideoFrame) -> Handle {
+    rt.charge(f.data.len())
+    add_video_frame(mut rt, move f)
+}
+priv const PICTURES: str = "(CSSImageValue or HTMLCanvasElement or HTMLImageElement or HTMLVideoElement or ImageBitmap or OffscreenCanvas or SVGImageElement or VideoFrame)"
+
+pub fn VideoFrame_new(mut rt: js.Runtime, source: js.Value, init: js.Value) -> Handle fails { js.Throw } {
+    if web.bind.is_buffer(rt, source, "BufferSource") { return frame_of_bytes(mut rt, source, init)? }
+    if !source.is_object() { fail rt.type_error("Overload resolution failed.") }
+    let r = unwrap(rt, source)
+    if !(r.cls is CLS_VIDEO_FRAME | CLS_HTML_CANVAS_ELEMENT | CLS_HTML_IMAGE_ELEMENT | CLS_HTML_VIDEO_ELEMENT | CLS_IMAGE_BITMAP | CLS_OFFSCREEN_CANVAS | CLS_SVG_IMAGE_ELEMENT) {
+        fail rt.type_error("Failed to construct 'VideoFrame': The provided value is not of type '$PICTURES'.")
+    }
+    web.bind.check_dict(mut rt, init)?
+    let o = VideoFrameInit.from_js(mut rt, init)?
+    if r.cls == CLS_VIDEO_FRAME {
+        if !rt.host.slots.video_frame.at[r.ix].open { fail dom_error(mut rt, "InvalidStateError", "The VideoFrame has been closed") }
+        let f = rt.host.slots.video_frame.at[r.ix].clone()
+        if o.alpha is .Discard { discard_alpha(mut f) }
+        if o.timestamp is .Some(t) { f.ts = t }
+        if o.duration is .Some(d) { f.lasts = .Some(d) }
+        frame_shape(mut rt, mut f, o.visible_rect, o.display_width, o.display_height, o.rotation, o.flip)?
+        return new_frame(mut rt, move f)
+    }
+    let when = o.timestamp
+    let lasts = o.duration
+    if r.cls == CLS_HTML_VIDEO_ELEMENT {
+        let .Some(t) = media_stamp(mut rt.host, r.as_node()) else { fail dom_error(mut rt, "InvalidStateError", "Invalid source state") }
+        when = .Some(when ?? t.0)
+        if lasts is .None { lasts = t.1 }
+    }
+    let .Some(ts) = when else { fail rt.type_error("VideoFrameInit must provide timestamp") }
+    if r.cls == CLS_OFFSCREEN_CANVAS && (rt.host.slots.offscreen_canvas.at[r.ix].w == 0 || rt.host.slots.offscreen_canvas.at[r.ix].h == 0) {
+        fail dom_error(mut rt, "InvalidStateError", "The image argument is an OffscreenCanvas element with a width or height of 0.")
+    }
+    if r.cls == CLS_OFFSCREEN_CANVAS && !rt.host.slots.offscreen_canvas.at[r.ix].context.is_object() { fail dom_error(mut rt, "InvalidStateError", "Invalid source state") }
+    let b = cv_source(mut rt, source, false) catch { js.Throw { .. } => fail dom_error(mut rt, "InvalidStateError", "Invalid source state") }
+    if b.bm.w == 0 || b.bm.h == 0 { fail dom_error(mut rt, "InvalidStateError", "Invalid source state") }
+    if b.tainted { fail dom_error(mut rt, "SecurityError", "VideoFrames can't be created from tainted sources.") }
+    cv_convert(mut b.bm, b.space, .Srgb)
+    let f = frame_of_bitmap(move b.bm, ts, lasts)
+    if o.alpha is .Discard || r.cls == CLS_HTML_VIDEO_ELEMENT { discard_alpha(mut f) }
+    frame_shape(mut rt, mut f, o.visible_rect, o.display_width, o.display_height, o.rotation, o.flip)?
+    new_frame(mut rt, move f)
+}
+priv fn frame_of_bitmap(move b: raster.Bitmap, ts: i64, lasts: Option<u64>) -> VideoFrame {
+    let raster.Bitmap { w, h, px } = move b
+    paint.unpremultiply(mut px)
+    let i: u64 = 0
+    while i + 4 <= px.len() { px.swap(i, i + 2); i += 4 }
+    VideoFrame { open: true, format: .BGRA, data: move px, w, h, seen: FrameRect { w, h }, show_w: w, show_h: h, ts, lasts, color: rgb_color() }
+}
+priv fn discard_alpha(mut f: VideoFrame) {
+    let planes = frame_planes(f.format)
+    if planes.len() == 4 { f.data.truncate(plane_starts(planes, f.w, f.h)[3]) }
+    f.format = opaque_format(f.format)
+}
+
+/// Which part shows, how large, and how it's turned.
+priv fn frame_shape(mut rt: js.Runtime, mut f: VideoFrame, part: Option<DOMRectInit>, show_w: Option<u32>, show_h: Option<u32>, rotation: f64, flip: bool) fails { js.Throw } {
+    if part is .Some(r) {
+        f.seen = checked_rect(mut rt, f, r, "visibleRect")?
+        f.show_w = f.seen.w
+        f.show_h = f.seen.h
+    }
+    let more = quarter_turns(rotation)
+    f.turn = (if f.flip { f.turn + 4 - more } else { f.turn + more }) & 3
+    f.flip = f.flip != flip
+    if show_w is .None && show_h is .None { return }
+    let .Some(w) = show_w else { fail rt.type_error("displayHeight specified without displayWidth.") }
+    let .Some(h) = show_h else { fail rt.type_error("displayWidth specified without displayHeight.") }
+    if w == 0 { fail rt.type_error("displayWidth must be nonzero.") }
+    if h == 0 { fail rt.type_error("displayHeight must be nonzero.") }
+    f.show_w = w
+    f.show_h = h
+}
+priv fn quarter_turns(degrees: f64) -> u32 {
+    if !degrees.is_finite() { return 0 }
+    let n = (degrees / 90.0).round() % 4.0
+    (if n < 0.0 { n + 4.0 } else { n }).to_u32() & 3
+}
+
+priv fn checked_rect(mut rt: js.Runtime, f: VideoFrame, r: DOMRectInit, name: str) -> FrameRect fails { js.Throw } {
+    let start = "Invalid $name."
+    for (n, v) in [("x", r.x), ("y", r.y), ("width", r.width), ("height", r.height)] {
+        if !v.is_finite() { fail rt.type_error("$start $n must be finite.") }
+        if v < 0.0 { fail rt.type_error("$start $n cannot be negative.") }
+        if v > 2147483647.0 { fail rt.type_error("$start $n exceeds implementation limit.") }
+    }
+    let q = FrameRect { x: r.x.to_u32(), y: r.y.to_u32(), w: r.width.to_u32(), h: r.height.to_u32() }
+    if q.w == 0 { fail rt.type_error("$start width must be nonzero.") }
+    if q.h == 0 { fail rt.type_error("$start height must be nonzero.") }
+    if q.x + q.w > f.w { fail rt.type_error("$start right ${q.x + q.w} exceeds codedWidth ${f.w}.") }
+    if q.y + q.h > f.h { fail rt.type_error("$start bottom ${q.y + q.h} exceeds codedHeight ${f.h}.") }
+    let planes = frame_planes(f.format)
+    for i in 0..planes.len() {
+        if q.x % (1u32 << planes[i].sx) != 0 { fail rt.type_error("$start x is not sample-aligned in plane $i.") }
+        if q.y % (1u32 << planes[i].sy) != 0 { fail rt.type_error("$start y is not sample-aligned in plane $i.") }
+    }
+    q
+}
+
+/// Where the planes of a part go in a script's buffer, and how much room they take.
+priv struct FrameLayout { planes: Vec<(u64, u64)>, size: u64 }
+priv fn frame_layout(mut rt: js.Runtime, planes: [FramePlane], w: u32, h: u32, given: Option<Vec<PlaneLayout>>) -> FrameLayout fails { js.Throw } {
+    let out = FrameLayout { planes: [], size: 0 }
+    if given is .Some(list) && list.len() != planes.len() { fail rt.type_error("Invalid layout. Expected ${planes.len()} planes, found ${list.len()}.") }
+    for i in 0..planes.len() {
+        let p = planes[i]
+        let line = halved(w, p.sx) * p.bytes
+        let (offset, stride) = if given is .Some(list) { (list[i].offset.to_u64(), list[i].stride.to_u64()) } else { (out.size, line) }
+        if stride < line { fail rt.type_error("Invalid layout. Expected plane $i to have stride at least $line, found $stride.") }
+        let end = offset + stride * halved(h, p.sy)
+        for j in 0..i {
+            let before = out.planes[j]
+            if offset < before.0 + before.1 * halved(h, planes[j].sy) && end > before.0 { fail rt.type_error("Invalid layout. Plane $i overlaps with plane $j.") }
+        }
+        out.planes.push((offset, stride))
+        out.size = std.num.max(out.size, end)
+    }
+    out
+}
+
+priv fn frame_of_bytes(mut rt: js.Runtime, source: js.Value, init: js.Value) -> Handle fails { js.Throw } {
+    if !init.is_object() { fail rt.type_error("Overload resolution failed.") }
+    let o = VideoFrameBufferInit.from_js(mut rt, init)?
+    if o.coded_width == 0 { fail rt.type_error("codedWidth must be nonzero.") }
+    if o.coded_height == 0 { fail rt.type_error("codedHeight must be nonzero.") }
+    if o.coded_width > 32767 || o.coded_height > 32767 { fail rt.type_error("Coded size ${o.coded_width} x ${o.coded_height} exceeds implementation limit.") }
+    let (w, h) = (o.coded_width, o.coded_height)
+    let color = if o.color_space is .Some(c) { color_from(c) } else if is_rgb(o.format) { rgb_color() } else { video_color() }
+    let f = VideoFrame { open: true, format: o.format, w, h, seen: FrameRect { w, h }, show_w: w, show_h: h, ts: o.timestamp, lasts: o.duration, color }
+    let part = o.visible_rect
+    frame_shape(mut rt, mut f, part, o.display_width, o.display_height, o.rotation, o.flip)?
+    let planes = frame_planes(o.format)
+    let r = f.seen
+    let given = o.layout.is_some()
+    let l = frame_layout(mut rt, planes, w, h, o.layout)?
+    let .Some(s) = rt.buffer_span(source) else { fail rt.type_error("data is detached.") }
+    if s.2 < l.size { fail rt.type_error("data is not large enough.") }
+    // Pictures with fewer samples of colour have an even size.
+    let (even_w, even_h) = (halved(w, planes[planes.len() / 2].sx).to_u32() << planes[planes.len() / 2].sx, halved(h, planes[planes.len() / 2].sy).to_u32() << planes[planes.len() / 2].sy)
+    if given || even_w != w || even_h != h {
+        let out: Vec<u8> = []
+        for i in 0..planes.len() {
+            let p = planes[i]
+            let line = halved(w, p.sx) * p.bytes
+            let rows = halved(h, p.sy)
+            for y in 0..halved(even_h, p.sy) {
+                let at = s.1 + l.planes[i].0 + std.num.min(y, rows - 1) * l.planes[i].1
+                out.push_bytes(rt.buffers[s.0][at..at + line])
+                for _ in line..halved(even_w, p.sx) * p.bytes { out.push(out[out.len() - p.bytes]) }
+            }
+        }
+        f.data = move out
+        f.w = even_w
+        f.h = even_h
+    } else { f.data = rt.buffers[s.0][s.1..s.1 + l.size].to_vec() }
+    // Only what shows is kept.
+    if part.is_some() && (r.w != w || r.h != h) { crop(mut f) }
+    give_away(mut rt, o.transfer)?
+    new_frame(mut rt, move f)
+}
+priv fn crop(mut f: VideoFrame) {
+    let planes = frame_planes(f.format)
+    let from = plane_starts(planes, f.w, f.h)
+    let r = f.seen
+    let out: Vec<u8> = []
+    for i in 0..planes.len() {
+        let p = planes[i]
+        let stride = halved(f.w, p.sx) * p.bytes
+        let line = halved(r.w, p.sx) * p.bytes
+        for y in 0..halved(r.h, p.sy) {
+            let at = from[i] + ((r.y >> p.sy).to_u64() + y) * stride + (r.x >> p.sx).to_u64() * p.bytes
+            out.push_bytes(f.data[at..at + line])
+        }
+    }
+    f.data = move out
+    f.w = r.w
+    f.h = r.h
+    f.seen = FrameRect { w: r.w, h: r.h }
+}
+/// The buffers a script hands over.
+priv fn give_away(mut rt: js.Runtime, list: Vec<js.Value>) fails { js.Throw } {
+    for b in list { if js.platform_span(rt, b).is_none() { fail dom_error(mut rt, "DataCloneError", "Cannot transfer a detached ArrayBuffer.") } }
+    for b in list { if !js.platform_span(rt, b).is_none() { js.platform_detach(mut rt, b) } }
+}
+
+// ---- What scripts see
+
+pub fn VideoFrame_format(rt: js.Runtime, this: Handle) -> Option<VideoPixelFormat> { let f: view VideoFrame = rt.host.slots.video_frame.at[this.ix]; if f.open { .Some(f.format) } else { .None } }
+pub fn VideoFrame_timestamp(rt: js.Runtime, this: Handle) -> i64 { rt.host.slots.video_frame.at[this.ix].ts }
+pub fn VideoFrame_duration(rt: js.Runtime, this: Handle) -> Option<u64> { rt.host.slots.video_frame.at[this.ix].lasts }
+pub fn VideoFrame_coded_width(rt: js.Runtime, this: Handle) -> u32 { rt.host.slots.video_frame.at[this.ix].w }
+pub fn VideoFrame_coded_height(rt: js.Runtime, this: Handle) -> u32 { rt.host.slots.video_frame.at[this.ix].h }
+pub fn VideoFrame_display_width(rt: js.Runtime, this: Handle) -> u32 { shown_as(rt.host.slots.video_frame.at[this.ix]).0 }
+pub fn VideoFrame_display_height(rt: js.Runtime, this: Handle) -> u32 { shown_as(rt.host.slots.video_frame.at[this.ix]).1 }
+pub fn VideoFrame_rotation(rt: js.Runtime, this: Handle) -> f64 { rt.host.slots.video_frame.at[this.ix].turn.to_f64() * 90.0 }
+pub fn VideoFrame_flip(rt: js.Runtime, this: Handle) -> bool { rt.host.slots.video_frame.at[this.ix].flip }
+priv fn frame_box(mut rt: js.Runtime, open: bool, r: FrameRect) -> Handle {
+    if open { DOMRectReadOnly_new(mut rt, r.x.to_f64(), r.y.to_f64(), r.w.to_f64(), r.h.to_f64()) } else { NO_HANDLE }
+}
+pub fn VideoFrame_coded_rect(mut rt: js.Runtime, this: Handle) -> Handle {
+    let f: view VideoFrame = rt.host.slots.video_frame.at[this.ix]
+    let (open, r) = (f.open, FrameRect { w: f.w, h: f.h })
+    frame_box(mut rt, open, r)
+}
+pub fn VideoFrame_visible_rect(mut rt: js.Runtime, this: Handle) -> Handle {
+    let f: view VideoFrame = rt.host.slots.video_frame.at[this.ix]
+    let (open, r) = (f.open, f.seen)
+    frame_box(mut rt, open, r)
+}
+pub fn VideoFrame_color_space(mut rt: js.Runtime, this: Handle) -> Handle {
+    let c = rt.host.slots.video_frame.at[this.ix].color
+    add_video_color_space(mut rt, VideoColorSpace { c })
+}
+pub fn VideoFrame_metadata(mut rt: js.Runtime, this: Handle) -> js.Value fails { js.Throw } {
+    if !rt.host.slots.video_frame.at[this.ix].open { fail dom_error(mut rt, "InvalidStateError", "VideoFrame is closed.") }
+    rt.new_object()
+}
+pub fn VideoFrame_clone(mut rt: js.Runtime, this: Handle) -> Handle fails { js.Throw } {
+    if !rt.host.slots.video_frame.at[this.ix].open { fail dom_error(mut rt, "InvalidStateError", "Cannot clone closed VideoFrame.") }
+    let f = rt.host.slots.video_frame.at[this.ix].clone()
+    new_frame(mut rt, move f)
+}
+pub fn VideoFrame_close(mut rt: js.Runtime, this: Handle) { let _ = frame_taken(mut rt, this.ix) }
+/// Its content, which leaves it closed.
+priv fn frame_taken(mut rt: js.Runtime, ix: u32) -> VideoFrame {
+    let ts = rt.host.slots.video_frame.at[ix].ts
+    std.mem.replace(mut rt.host.slots.video_frame.at[ix], VideoFrame { ts })
+}
+
+/// What `copyTo` copies: the part, the format, and where it goes.
+priv struct FrameCopy { r: FrameRect, format: VideoPixelFormat, space: PredefinedColorSpace, layout: FrameLayout }
+priv fn frame_copy(mut rt: js.Runtime, this: Handle, move o: VideoFrameCopyToOptions, closed: str) -> FrameCopy fails { js.Throw } {
+    if !rt.host.slots.video_frame.at[this.ix].open { fail dom_error(mut rt, "InvalidStateError", closed) }
+    let format = o.format ?? rt.host.slots.video_frame.at[this.ix].format
+    if o.format is .Some(f) && !is_rgb(f) { fail dom_error(mut rt, "NotSupportedError", "copyTo() doesn't support explicit copy to non-RGB formats. Remove format parameter to use VideoFrame's pixel format.") }
+    let f = VideoFrame { format: rt.host.slots.video_frame.at[this.ix].format, w: rt.host.slots.video_frame.at[this.ix].w, h: rt.host.slots.video_frame.at[this.ix].h }
+    let r = if o.rect is .Some(q) { checked_rect(mut rt, f, q, "rect")? } else { rt.host.slots.video_frame.at[this.ix].seen }
+    let layout = frame_layout(mut rt, frame_planes(format), r.w, r.h, o.layout)?
+    FrameCopy { r, format, space: o.color_space ?? .Srgb, layout: move layout }
+}
+pub fn VideoFrame_allocation_size(mut rt: js.Runtime, this: Handle, move options: VideoFrameCopyToOptions) -> u32 fails { js.Throw } {
+    frame_copy(mut rt, this, move options, "VideoFrame is closed.")?.layout.size.to_u32()
+}
+pub fn VideoFrame_copy_to(mut rt: js.Runtime, this: Handle, destination: js.Value, move options: VideoFrameCopyToOptions) -> js.Value fails { js.Throw } {
+    need_buffer(mut rt, destination)?
+    let c = frame_copy(mut rt, this, move options, "Failed to execute 'copyTo' on 'VideoFrame': Cannot copy closed VideoFrame.")?
+    let .Some(s) = rt.buffer_span(destination) else { fail rt.type_error("destination is detached.") }
+    if s.2 < c.layout.size { fail rt.type_error("destination is not large enough.") }
+    let f = std.mem.replace(mut rt.host.slots.video_frame.at[this.ix], VideoFrame {})
+    if c.format is .RGBA | .RGBX | .BGRA | .BGRX {
+        let px = frame_rgba(f, c.r)
+        if !(c.space is .Srgb) && !(is_rgb(f.format) && c.format == f.format) {
+            paint.premultiply(mut px)
+            let b = raster.Bitmap { w: c.r.w, h: c.r.h, px: move px }
+            cv_convert(mut b, .Srgb, c.space)
+            px = move b.px
+            paint.unpremultiply(mut px)
+        }
+        if c.format is .BGRA | .BGRX { let i: u64 = 0; while i + 4 <= px.len() { px.swap(i, i + 2); i += 4 } }
+        copy_lines(mut rt.buffers[s.0], s.1 + c.layout.planes[0].0, c.layout.planes[0].1, px, 0, c.r.w.to_u64() * 4, c.r.w.to_u64() * 4, c.r.h.to_u64())
+    } else {
+        let planes = frame_planes(f.format)
+        let from = plane_starts(planes, f.w, f.h)
+        for i in 0..planes.len() {
+            let p = planes[i]
+            let stride = halved(f.w, p.sx) * p.bytes
+            let at = from[i] + (c.r.y >> p.sy).to_u64() * stride + (c.r.x >> p.sx).to_u64() * p.bytes
+            copy_lines(mut rt.buffers[s.0], s.1 + c.layout.planes[i].0, c.layout.planes[i].1, f.data, at, stride, halved(c.r.w, p.sx) * p.bytes, halved(c.r.h, p.sy))
+        }
+    }
+    rt.host.slots.video_frame.at[this.ix] = move f
+    let out = rt.new_array([])
+    let keep = rt.root(out)
+    for l in c.layout.planes {
+        let o = rt.new_object()
+        rt.array_push(out, o)
+        put_num(mut rt, o, "offset", l.0.to_f64())
+        put_num(mut rt, o, "stride", l.1.to_f64())
+    }
+    rt.unroot(keep)
+    let p = rt.new_promise()
+    rt.resolve(p, out)
+    p
+}
+priv fn copy_lines(mut to: Vec<u8>, at: u64, stride: u64, from: [u8], start: u64, step: u64, line: u64, count: u64) {
+    for y in 0..count {
+        let (a, b) = (at + y * stride, start + y * step)
+        for i in 0..line { to[a + i] = from[b + i] }
+    }
+}
+priv fn need_buffer(mut rt: js.Runtime, v: js.Value) fails { js.Throw } {
+    if !web.bind.is_buffer(rt, v, "BufferSource") { fail rt.type_error("The provided value is not of type '([AllowShared] ArrayBuffer or [AllowShared] ArrayBufferView)'.") }
+}

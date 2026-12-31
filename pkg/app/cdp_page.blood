@@ -297,8 +297,27 @@ pub fn cdp_page_main(move seed: web.WindowSeed) -> u8 needs { std.sys.Host, std.
     code
 }
 
-priv fn wire_writer(out: std.sync.Channel<Vec<u8>>) needs { Sys } {
-    while move (try out.recv()) is .Ok(b) { if !write_full(b) { return } }
+priv fn wire_writer(out: std.sync.Channel<Vec<u8>>, seats: std.sync.Channel<web.Seat>) needs { Sys, std.tasks.Tasks } {
+    if !write_wire(out) { return }
+    // The page made a worker. From here on this thread starts those of workers as well.
+    scope {
+        let threads = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let more = true
+        while more {
+            threads.push_linear(fork { web.run_worker_thread(seats) })
+            more = write_wire(out)
+        }
+        threads.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+}
+
+/// True at an empty message, which asks for a thread: `web.ThreadOffice`.
+priv fn write_wire(out: std.sync.Channel<Vec<u8>>) -> bool needs { Sys } {
+    while move (try out.recv()) is .Ok(b) {
+        if b.is_empty() { return true }
+        if !write_full(b) { return false }
+    }
+    false
 }
 
 /// The controller may send complete replies on the existing private wire.
@@ -329,7 +348,7 @@ priv fn take_turn(mut line: Line, rest: std.sync.Channel<Vec<u8>>, mut page: web
     let _ = page.pump(by)
 }
 
-priv fn cdp_page(move io: net.Handle, move pool: webgl.Pool, open: std.json.Value, config: CdpPageConfig, out: std.sync.Sink<Vec<u8>>, sinks: std.sync.Channel<std.sync.Sink<net.Event>>, rest: std.sync.Channel<Vec<u8>>, mut line: Line, mut window: web.WindowSeed) -> (u64, bool) needs { std.tasks.Tasks, Replies } {
+priv fn cdp_page(move io: net.Handle, move pool: webgl.Pool, open: std.json.Value, config: CdpPageConfig, out: std.sync.Sink<Vec<u8>>, sinks: std.sync.Channel<std.sync.Sink<net.Event>>, rest: std.sync.Channel<Vec<u8>>, seats: std.sync.Channel<web.Seat>, mut line: Line, mut window: web.WindowSeed) -> (u64, bool) needs { std.tasks.Tasks, Replies } {
     if j_str(open,"op") == "install" {
         pool.close()
         let handle = move io
@@ -352,6 +371,7 @@ priv fn cdp_page(move io: net.Handle, move pool: webgl.Pool, open: std.json.Valu
     page.lend_sheet(mut window)
     page.host.tools.connect(out.share(), .Some(web.Relay.new(sinks.sink(), move events)))
     page.sync_hook = .Some(web.SyncHook { run: sync_network })
+    page.offices.push_linear(web.ThreadOffice.new(seats.sink(), out.share(), line.bell.share()))
     page.host.platform.pause_workers = true
     page.host.platform.model_context = config.model_context
     page.host.platform.switches = config.switches.clone()
@@ -372,6 +392,7 @@ priv fn cdp_page(move io: net.Handle, move pool: webgl.Pool, open: std.json.Valu
     for i in 0..stores.len() {
         if stores.at_view(i) is .Some(s) { if s.at_view(0) is .Some(o) && s.at_view(1) is .Some(items) { load_storage(mut page, o.as_str() ?? "", items) } }
     }
+    if j_has(open, "object") { accept_parcel(mut page, c.first_url, j_at(open, "object")) }
     let loader = c.fresh_id()
     c.frames.push(FrameRec { id: c.id.clone(), doc: 0, loader })
     page.host.tools.names.insert(0, c.id.clone())
@@ -634,6 +655,13 @@ priv fn wire_frame(mut c: Cdp, mut p: web.Page, f: [u8]) needs { std.tasks.Tasks
     c.home = 0
     c.whole = false
     for s in c.sess { if s.ix == session { c.home = s.worker; c.whole = s.whole } }
+    if c.home != 0 && needs_heap(method) && p.worker_away(c.frames[c.home].doc) {
+        // Its script still runs. The message comes again when that has returned.
+        p.hold_command(c.frames[c.home].doc, f.to_vec())
+        c.home = 0
+        c.whole = false
+        return
+    }
     // Checkpoints run at the task boundary. Do not pump the restored
     // scheduler before the client receives the acknowledgement.
     if method is "Blood.checkpoint" | "Blood.restore" {
@@ -676,6 +704,12 @@ priv fn wire_frame(mut c: Cdp, mut p: web.Page, f: [u8]) needs { std.tasks.Tasks
         .Ok(.None) => {}
         .Err(e) => c.answer(session, id, .Err(move e))
     }
+}
+
+/// Whether a client's command looks into the heap of the worker it's for.
+priv fn needs_heap(method: str) -> bool {
+    if method is "Runtime.enable" | "Runtime.disable" | "Runtime.runIfWaitingForDebugger" { return false }
+    method.starts_with("Runtime.") || method.starts_with("HeapProfiler.") || method.starts_with("Profiler.") || method.starts_with("Debugger.")
 }
 
 priv fn front_says(mut c: Cdp, mut p: web.Page, session: u32, v: std.json.Value) {

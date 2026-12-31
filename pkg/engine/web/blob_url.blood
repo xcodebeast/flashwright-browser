@@ -4,6 +4,10 @@ namespace web
 pub struct NetworkState {
     pub objects: Map<str, Blob> = Map.new()
     priv opaque_creators: Map<str,u32> = Map.new()
+    /// Flashwright: what documents from these addresses take over from the page that made them, where that is anything.
+    priv rules: Map<str,LocalRules> = Map.new()
+    /// Flashwright: objects that windows are on their way to, though their addresses are revoked by now.
+    priv leaving: Map<str,BlobParcel> = Map.new()
     pub sequence: u64 = 0
     pub modules: Map<u32,u32> = Map.new()
     priv links: Map<u32,StreamLink> = Map.new()
@@ -15,6 +19,66 @@ pub struct NetworkState {
     /// those from disk are (start, length). Clients of the DevTools aren't sent these.
     pub body_files: Option<Vec<(u64, u64)>> = .None
     pub persistent: Set<u64> = Set.new()
+}
+
+/// What a document without an address of its own has from the page that made it.
+pub struct LocalRules { csp: Vec<CspPolicy> = [], referer: str = "" }
+
+/// Flashwright: an object that a window is about to show. Its address may be revoked before the request is made, the page
+/// that made it goes when the answer is here, and a window that nobody can reach is in another process.
+pub struct BlobParcel { pub mime: str = "", pub data: Vec<u8> = [], rules: LocalRules = LocalRules {} }
+
+/// `navigation`: also what was revoked after the window was sent there.
+priv fn blob_parcel(h: Host, url: str, navigation: bool) -> Option<BlobParcel> {
+    if !url.starts_with("blob:") { return .None }
+    let key = strip_fragment(url)
+    if navigation && h.network.leaving.contains(key) { return h.network.leaving.get_cloned(key) }
+    let b = h.network.objects.get_view(key)?
+    let rules = h.network.rules.get_cloned(key) ?? LocalRules {}
+    .Some(BlobParcel { mime: b.mime.clone(), data: b.data.clone(), rules: move rules })
+}
+
+/// The rules for the document at `url`, when it's an object's. Ask before the page that made it goes.
+pub fn Host.local_rules(mut h: Host, url: str) -> Option<LocalRules> {
+    if !url.starts_with("blob:") { return .None }
+    let key = strip_fragment(url)
+    if h.network.leaving.remove(key) is .Some(p) { return .Some(p.rules.clone()) }
+    h.network.rules.get_cloned(key)
+}
+/// They go for the current document, which must be new.
+pub fn Host.obey(mut h: Host, move rules: Option<LocalRules>) {
+    let .Some(r) = move rules else { return }
+    if !h.tools.no_policies { h.view.csp = r.csp.clone() }
+    h.view.referer_policy = r.referer.clone()
+}
+
+/// The policies of a parcel as headers would have them, and whether each only reports.
+pub fn BlobParcel.policies(p: BlobParcel) -> Vec<(bool, str)> {
+    let out: Vec<(bool, str)> = []
+    for policy in p.rules.csp {
+        let parts: Vec<str> = []
+        for r in policy.rules { parts.push(if r.sources.is_empty() { r.name.clone() } else { "${r.name} ${std.text.join(r.sources, " ")}" }) }
+        out.push((policy.report, std.text.join(parts, "; ")))
+    }
+    out
+}
+pub fn BlobParcel.referer(p: BlobParcel) -> str { p.rules.referer.clone() }
+/// Take an object from another process, for the navigation to `url` that comes next.
+pub fn Host.accept_parcel(mut h: Host, url: str, mime: str, move data: Vec<u8>, policies: Vec<(bool, str)>, referer: str) {
+    let csp: Vec<CspPolicy> = []
+    for p in policies { csp_parse([p.1.clone()], p.0, mut csp) }
+    h.network.leaving.insert(strip_fragment(url), BlobParcel { mime: base.own(mime), data: move data, rules: LocalRules { csp: move csp, referer: base.own(referer) } })
+}
+
+/// Whether a window or frame was sent to the object at `key` and hasn't asked for it yet.
+priv fn blob_awaited(rt: js.Runtime, key: str) -> bool {
+    if rt.host.events.navigation is .Some(n) && strip_fragment(n.0) == key { return true }
+    for d in 0u32..rt.host.documents() {
+        let v = frame_view(rt.host, d)
+        if v.refresh is .Some(r) && strip_fragment(r.1) == key { return true }
+        if v.script_urls.any({ s => strip_fragment(s.0) == key }) { return true }
+    }
+    false
 }
 
 priv fn fetch_nonce(mut h: Host) -> str {
@@ -75,12 +139,20 @@ pub fn URL_create_object_url(mut rt: js.Runtime, obj: Handle) -> str {
         let creator = blob_principal(rt.host)
         rt.host.network.opaque_creators.insert(key.clone(),creator)
     }
+    if !rt.host.view.csp.is_empty() || !rt.host.view.referer_policy.is_empty() {
+        let rules = LocalRules { csp: rt.host.view.csp.clone(), referer: rt.host.view.referer_policy.clone() }
+        rt.host.network.rules.insert(key.clone(), move rules)
+    }
     rt.host.network.objects.insert(key.clone(), move b)
     key
 }
 pub fn URL_revoke_object_url(mut rt: js.Runtime, url: str) {
+    revoke_source(mut rt, url)
     if blob_access(rt.host,url) {
+        let awaited: Option<BlobParcel> = if blob_awaited(rt,url) { blob_parcel(rt.host,url,false) } else { .None }
+        if move awaited is .Some(p) { rt.host.network.leaving.insert(base.own(url), move p) }
         let _ = rt.host.network.objects.remove(url)
+        let _ = rt.host.network.rules.remove(url)
         let _ = rt.host.network.opaque_creators.remove(url)
     }
 }
@@ -103,23 +175,30 @@ priv fn blob_range(raw: str, len: u64) -> Option<(u64,u64)> {
 
 /// Queue a synthetic response, not a data URL. This preserves the origin,
 /// URL, asynchronous ordering, and a snapshot even if immediately revoked.
-priv fn blob_request(mut h: Host, req: net.Request, frame_blob: bool) -> net.ReqId {
+priv fn blob_request(mut h: Host, req: net.Request, navigation: bool) -> net.ReqId {
     let id = h.io.fresh_id()
     let url = strip_fragment(req.url)
-    if req.method == "GET" && (blob_access(h,url) || req.dest is .Frame && frame_blob) && h.network.objects.get_view(url) is .Some(b) {
-        { let part = b.clone(); blob_response(mut h,id,req,part,move url) }
+    let going = req.dest is .Frame | .Document && navigation
+    let found: Option<BlobParcel> = if req.method == "GET" && (going || blob_access(h,url)) { blob_parcel(h,url,going) } else { .None }
+    if move found is .Some(p) {
+        blob_response(mut h,id,req,Blob { data: p.data.clone(), mime: p.mime.clone() },move url)
     } else {
-        h.backlog.push(.Failed { id, kind: .NotFound, message: "Invalid blob URL" })
+        blob_asked(mut h,id,req)
+        h.service_emit(.Failed { id, kind: .NotFound, message: "Invalid blob URL" })
     }
     id
 }
 
-/// Answer from the object. Clients that watch the network see it like any other request.
+/// Clients that watch the network see a request for an object like any other.
+priv fn blob_asked(mut h: Host, id: net.ReqId, req: net.Request) {
+    if h.io.tap.mode is .Off { return }
+    let at = h.io.now_ms()
+    h.io.tap.notes.push(.Start { id,req:req.clone(),held:false,at })
+}
+
+/// Answer from the object.
 priv fn blob_response(mut h: Host, id: net.ReqId, req: net.Request, b: Blob, move url: str) {
-    if !(h.io.tap.mode is .Off) {
-        let at = h.io.now_ms()
-        h.io.tap.notes.push(.Start { id,req:req.clone(),held:false,at })
-    }
+    blob_asked(mut h,id,req)
     let len = b.data.len()
     let start: u64 = 0
     let end = len
