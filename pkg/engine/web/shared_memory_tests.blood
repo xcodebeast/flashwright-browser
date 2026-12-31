@@ -1,0 +1,41 @@
+namespace web
+
+priv fn sharing_page(isolated: bool) -> Page fails { std.sys.IoError } {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    let _ = p.set_content("<p>hi", "https://a.test/p")
+    let headers: Vec<net.Header> = if isolated { [net.Header { name: "cross-origin-opener-policy", value: "same-origin" }, net.Header { name: "cross-origin-embedder-policy", value: "require-corp" }] } else { [] }
+    p.host.view.head = .Some(net.Head { status: 200, status_text: "OK", url: "https://a.test/p", redirected: false, headers: move headers, protocol: "h2" })
+    move p
+}
+
+priv const SHARING_WORKER: str = "var w=new Worker(URL.createObjectURL(new Blob([`onmessage=e=>{const a=new Int32Array(e.data.buffer||e.data);Atomics.add(a,1,5);postMessage([e.data.constructor.name,Atomics.notify(a,0)])}`]))),hit;w.onmessage=e=>hit=e.data;"
+
+test "a worker and its page have the same shared memory, and it goes when neither can reach it" {
+    let p = sharing_page(true)?
+    defer p.close()
+    let made = p.evaluate("$SHARING_WORKER var b=new SharedArrayBuffer(8,{maxByteLength:32}),a=new Int32Array(b),woken;a[1]=2;Atomics.waitAsync(a,0,0).value.then(v=>woken=v);w.postMessage(b);self.crossOriginIsolated") ?? ""
+    assert made == "true"
+    assert worker_wait(mut p, "hit && hit[0]==='SharedArrayBuffer' && hit[1]===1 && a[1]===7 && woken==='ok'")
+    assert (p.evaluate("b.grow(32); a[7]=3; hit=0; var late; Atomics.waitAsync(a,0,0,5).value.then(v=>late=v); w.postMessage(b); [b.byteLength,a.length].join()") ?? "") == "\"32,8\""
+    assert worker_wait(mut p, "hit && a[1]===12 && a[7]===3 && late==='timed-out'")
+    assert p.host.platform.blocks.len() == 1
+    let _ = p.evaluate("w.terminate(); a=b=hit=null; 1")?
+    sweep_documents(mut p)
+    p.runtimes[0].collect()
+    let _ = p.evaluate("1")?
+    assert p.host.platform.blocks.is_empty()
+}
+
+test "a memory of WebAssembly that threads share stays one, also when either end grows it" {
+    let p = sharing_page(true)?
+    defer p.close()
+    let _ = p.evaluate("$SHARING_WORKER var m=new WebAssembly.Memory({initial:1,maximum:3,shared:true}),old=m.buffer;w.postMessage(m)")?
+    assert worker_wait(mut p, "hit && hit[0]==='Memory' && new Int32Array(m.buffer)[1]===5 && m.buffer===old")
+    assert (p.evaluate("m.grow(1); [m.buffer!==old, m.buffer.byteLength, new Int32Array(m.buffer)[1]].join()") ?? "") == "\"true,131072,5\""
+}
+
+test "without isolation memory is not to be shared" {
+    let p = sharing_page(false)?
+    defer p.close()
+    assert (p.evaluate("$SHARING_WORKER var m=new WebAssembly.Memory({initial:1,maximum:3,shared:true}),r;try{w.postMessage(m)}catch(e){r=e.name};[typeof SharedArrayBuffer,crossOriginIsolated,m.buffer.constructor.name,r].join()") ?? "") == "\"undefined,false,SharedArrayBuffer,DataCloneError\""
+}

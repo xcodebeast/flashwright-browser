@@ -22,4 +22,4 @@ Then set the revision of `flashwright-browser` in Flashwright's `packages/playwr
 
 ## Compiler
 
-`compiler.sh` builds the pinned release of Blood with `compiler.patch` and installs it. The released compiler refuses the browser's code since the state of a page reaches more than 4,096 types ([anomalyco/blood#12246](https://github.com/anomalyco/blood/issues/12246)). Run it before `./install.sh build`. CI keeps the result in its cache.
+`compiler.sh` builds the pinned release of Blood with `compiler.patch` and installs it. Its library has the files of `std/` in addition: memory that threads share. The released compiler refuses the browser's code since the state of a page reaches more than 4,096 types ([anomalyco/blood#12246](https://github.com/anomalyco/blood/issues/12246)). Run it before `./install.sh build`. CI keeps the result in its cache.

@@ -1,0 +1,68 @@
+/// Flashwright: the instructions that threads need (prefix 0xFE), each one instruction of the processor.
+namespace js.wasm
+
+/// `Ins.op` of the first of them. What's added is its number in the format.
+priv const ATOMIC: u32 = 1024
+/// From 0x10 on they come in groups of seven: for `i32` and `i64`, and for the lower 8 and 16 bits, and 32 of `i64`.
+priv const ATOMIC_TYPES: [u8; 7] = [I32, I64, I32, I32, I64, I64, I64]
+priv const ATOMIC_SHIFTS: [u8; 7] = [2, 3, 0, 1, 0, 1, 2]
+
+priv fn atomic_op(mut r: Reader, mut s: Check, m: Module) fails { Bad } {
+    let sub = nat(mut r)?
+    if sub == 3 {
+        if byte(mut r)? != 0 { fail Bad {} }
+        emit(mut s, Ins { op: ATOMIC + sub })
+        return
+    }
+    if sub > 78 || sub > 2 && sub < 16 { fail Bad {} }
+    let t: u8 = if sub == 2 { I64 } else { I32 }
+    let shift: u8 = if sub == 2 { 3 } else { 2 }
+    let group: u32 = 0
+    if sub >= 16 {
+        t = ATOMIC_TYPES[(sub - 16) % 7]
+        shift = ATOMIC_SHIFTS[(sub - 16) % 7]
+        group = (sub - 16) / 7
+    }
+    let at = r.at
+    // Unlike elsewhere it has to be the natural alignment.
+    if nat(mut r)? & ~64 != shift { fail Bad {} }
+    r.at = at
+    let ins = memarg(mut r, m, shift)?
+    if sub < 3 {
+        if sub != 0 { let _ = pop(mut s, I64)? }
+        let _ = pop(mut s, t)?
+    } else {
+        if group > 0 { let _ = pop(mut s, t)? }
+        if group == 8 { let _ = pop(mut s, t)? }
+    }
+    let _ = pop(mut s, m.mem[ins.b].addr)?
+    ins.op = ATOMIC + sub
+    ins.a = reg(s)
+    emit(mut s, ins)
+    if sub < 3 { s.stack.push(I32) } else if group != 1 { s.stack.push(t) }
+}
+
+priv fn atomic_execute(mut rt: js.Runtime, frame: Frame, ins: Ins, mut r: Vec<Slot>, a: u32) fails { js.Throw } {
+    let sub = ins.op - ATOMIC
+    if sub == 3 { return }
+    let mem = rt.wasm.instances[frame.id].memory[ins.b]
+    let index = rt.wasm.mem[mem].index
+    let width: u64 = 1u64 << (if sub >= 16 { ATOMIC_SHIFTS[(sub - 16) % 7] } else if sub == 2 { 3 } else { 2 }).to_u64()
+    let len = rt.buffer_len(index)
+    let at = span(r[a].lo, ins.imm, width, len) catch { Trap { msg } => fail trap(mut rt, msg) }
+    if at % width != 0 { fail trap(mut rt, "operation does not support unaligned accesses") }
+    let x = r[a + 1].lo
+    if sub < 3 {
+        let buffer = rt.wasm.mem[mem].buffer
+        if sub == 0 { r[a].lo = js.notify_bytes(mut rt, buffer, at, x.to_u32().to_u64()); return }
+        if !rt.wasm.mem[mem].limits.shared { fail trap(mut rt, "atomic wait on memory that isn't shared") }
+        let left = r[a + 2].lo.to_i64()
+        r[a].lo = js.wait_bytes(mut rt, buffer, at, width, if sub == 1 { x.to_u32().to_u64() } else { x }, if left < 0 { js.NO_TIMEOUT } else { left.to_u64() })?
+        return
+    }
+    let group = (sub - 16) / 7
+    if group == 0 { r[a].lo = std.sync.atomic_bytes(rt.buffers[index], at, width); return }
+    let op: std.sync.AtomicOp = match group { 2 => .Add, 3 => .Sub, 4 => .And, 5 => .Or, 6 => .Xor, 8 => .Swap, _ => .Set }
+    let old = std.sync.atomic_update(mut rt.buffers[index], at, width, op, if group == 8 { r[a + 2].lo } else { x }, x)
+    if group != 1 { r[a].lo = old }
+}

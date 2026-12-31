@@ -1,0 +1,36 @@
+namespace std.sync;
+
+test "a lent block is one memory for all who have it, and grows for all" {
+    let owner = block_new(8u64, 32u64)
+    let a = block_lend(owner)
+    let b = block_lend(owner)
+    a[3] = 7u8
+    assert b[3] == 7u8 && a.len() == 32u64 && block_len(b) == 8u64
+    assert block_grow(a, 8u64, 16u64) && !block_grow(b, 8u64, 24u64) && block_len(b) == 16u64
+    assert atomic_update(mut a, 4u64, 4u64, .Add, 5u64, 0u64) == 0u64
+    assert atomic_update(mut b, 4u64, 4u64, .Swap, 9u64, 5u64) == 5u64
+    assert atomic_update(mut b, 4u64, 4u64, .Swap, 1u64, 5u64) == 9u64
+    assert atomic_update(mut b, 2u64, 1u64, .Sub, 1u64, 0u64) == 0u64
+    assert atomic_bytes(a.view_of(), 0u64, 8u64) == 0x0000000907ff0000u64
+    block_return(mut a)
+    block_return(mut b)
+    assert a.is_empty()
+}
+
+test "who waits in a block is woken in turn, by a change, by time or to stop" {
+    let owner = block_new(16u64, 16u64)
+    let lent = block_lend(owner)
+    let stop = std.sync.Shared.new_atomic(0u32)
+    assert block_wait(lent, 0u64, 4u64, 1u64, 1000u64, stop) is .Changed
+    assert block_wait(lent, 0u64, 4u64, 0u64, 1000u64, stop) is .Late
+    let .Ok(first) = block_wait_async(lent, 4u64, 4u64, 0u64) else { assert false; return }
+    let .Ok(second) = block_wait_async(lent, 4u64, 4u64, 0u64) else { assert false; return }
+    let hit = block_notify(lent, 4u64, 1u64)
+    assert hit.0 == 1u64 && hit.1 && block_woken(lent, first) && !block_woken(lent, second)
+    assert block_leave(lent, first) && !block_leave(lent, second)
+    assert block_notify(lent, 4u64, 9u64).0 == 0u64
+    stop.with { a => a.store(1u32, Ordering.SeqCst) }
+    assert block_wait(lent, 0u64, 4u64, 0u64, 1000u64, stop) is .Stopped
+    stop.release_atomic()
+    block_return(mut lent)
+}
