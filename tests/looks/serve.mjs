@@ -9,7 +9,7 @@ const server = createServer((req, res) => {
   let f = join(out, 'www', decodeURIComponent(new URL(req.url, 'http://x').pathname));
   if (existsSync(f) && statSync(f).isDirectory()) f = join(f, 'index.html');
   if (!existsSync(f)) { res.writeHead(404).end(); return; }
-  res.writeHead(200, { 'content-type': types[extname(f)] ?? 'application/octet-stream' });
+  res.writeHead(200, { 'content-type': types[extname(f)] ?? 'application/octet-stream', 'content-length': statSync(f).size });
   createReadStream(f).pipe(res);
 }).listen(0, '127.0.0.1');
 await new Promise(r => server.on('listening', r));
