@@ -121,3 +121,21 @@ bool h264_encode(H264 *h, const H264Picture *p, H264Out out, void *to) {
     out(to, h->data.p, h->data.len, key, layer, h->sets.p, h->sets.len);
     return true;
 }
+// With the rounding of libyuv, which Chromium has for this, and not libvpx's way in encoders.c.
+void h264_planes(const uint8_t *rgba, int w, int h, uint8_t *const to[3], const int strides[3]) {
+    for (int y = 0; y < h; y++) {
+        const uint8_t *p = rgba + (size_t)y * w * 4;
+        uint8_t *o = to[0] + (ptrdiff_t)y * strides[0];
+        for (int x = 0; x < w; x++) o[x] = (54 * p[4 * x] + 183 * p[4 * x + 1] + 19 * p[4 * x + 2] + 128) >> 8;
+    }
+    for (int y = 0; y < (h + 1) / 2; y++) {
+        const uint8_t *a = rgba + (size_t)(2 * y) * w * 4, *b = 2 * y + 1 < h ? a + (size_t)w * 4 : a;
+        uint8_t *u = to[1] + (ptrdiff_t)y * strides[1], *v = to[2] + (ptrdiff_t)y * strides[2];
+        for (int x = 0; x < (w + 1) / 2; x++) {
+            int i = 8 * x, j = 2 * x + 1 < w ? i + 4 : i, c[3];
+            for (int k = 0; k < 3; k++) c[k] = (a[i + k] + a[j + k] + b[i + k] + b[j + k] + 2) >> 2;
+            u[x] = (128 * c[2] - 29 * c[0] - 99 * c[1] + 32768) >> 8;
+            v[x] = (128 * c[0] - 116 * c[1] - 12 * c[2] + 32768) >> 8;
+        }
+    }
+}

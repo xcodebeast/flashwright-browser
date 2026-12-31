@@ -230,7 +230,7 @@ static void encode_picture(Coder *c, In in) {
         int strides[3] = {w, w / 2, w / 2};
         if (!p.planes && !c->planes && !(c->planes = malloc(w * h * 3 / 2))) abort();
         uint8_t *y = p.planes ? (uint8_t *)p.data : c->planes, *planes[3] = {y, y + w * h, y + w * h + half};
-        if (!p.planes) picture_planes(p.data, w, h, planes, strides);
+        if (!p.planes) h264_planes(p.data, w, h, planes, strides);
         for (int i = 0; i < 3; i++) { q.planes[i] = planes[i]; q.strides[i] = strides[i]; }
         good = h264_encode(c->h264, &q, encoded_h264, c);
     } else if (good) good = encoder_encode(c->encoder, &p, encoded, c);

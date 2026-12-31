@@ -115,9 +115,6 @@ Encoder *encoder_new(EncoderSetup set);
 bool encoder_encode(Encoder *e, const EncoderPicture *p, EncoderOut out, void *to);
 void encoder_free(Encoder *e);
 
-// Opaque RGBA as I420, by BT.709 with the full range.
-void picture_planes(const uint8_t *rgba, int w, int h, uint8_t *const to[3], const int strides[3]);
-
 // Sound of any rate and channel count as 48 kHz Opus packets of 20 ms.
 typedef struct Voice Voice;
 typedef void (*VoiceOut)(void *to, const uint8_t *data, size_t len);
@@ -140,6 +137,8 @@ typedef void (*H264Out)(void *to, const uint8_t *data, size_t len, bool key, int
 H264 *h264_new(H264Setup set);
 bool h264_encode(H264 *h, const H264Picture *p, H264Out out, void *to);
 void h264_free(H264 *h);
+// Opaque RGBA for it, by BT.709 with the full range.
+void h264_planes(const uint8_t *rgba, int w, int h, uint8_t *const to[3], const int strides[3]);
 
 // An MP4 in fragments, for recordings of H.264, Opus, or both.
 typedef struct Mp4 Mp4;

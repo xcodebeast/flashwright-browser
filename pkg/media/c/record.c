@@ -231,7 +231,7 @@ static bool encode_h264(Recording *r, const uint8_t *rgba, bool key) {
     }
     if (!r->h264) return false;
     uint8_t *planes[3] = {r->planes, r->planes + luma, r->planes + luma + chroma};
-    picture_planes(rgba, w, h, planes, (int[]){w, half, half});
+    h264_planes(rgba, w, h, planes, (int[]){w, half, half});
     return h264_encode(r->h264, &(H264Picture){.planes = {planes[0], planes[1], planes[2]}, .strides = {w, half, half}, .color = {1, 13, 1, 1}, .key = key, .ms = llround(r->now)}, h264_packet, r);
 }
 static void end(Recording *r) {
