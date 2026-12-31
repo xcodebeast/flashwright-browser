@@ -73,23 +73,38 @@ pub fn list_letters(mut b: raster.Batch, mut sent: Sent, canvas: raster.Canvas, 
     cache.glyphs.marks = move marks
     all
 }
+/// Where a run of letters begins on a canvas, as `draw_run` places them: the whole pixel, and how far into it.
+@derive(Copy)
+priv struct Start { size: f32, column: f32, rest: f32, scale: f32, whole: bool }
+priv fn start_of(run: fonts.Run, whole: bool, x: f32, y: f32, m: base.Affine) -> Option<Start> {
+    let size = fonts.unit_size(run.size * relax(m.a))
+    if !(size > 0.05 && size <= 256.0) { return .None }
+    let at = m.apply(x,y).x
+    let column = at.floor()
+    if !(column.abs() < FAR) { return .None }
+    .Some(Start { size, column, rest: at - column, scale: m.a, whole })
+}
+/// The pixel of a letter that is so far `along`, and which quarter of it.
+@inline
+priv fn Start.place(s: Start, along: f32) -> (f32, u32) {
+    let ax = s.rest + along * s.scale + (if s.whole { 0.5 } else { 0.125 })
+    let ix = ax.floor()
+    (ix + s.column,if s.whole { 0 } else { ((ax - ix) * 4.0).to_u32() & 3 })
+}
+
 /// Looks up the letters of a run as `draw_run` does.
 priv fn find_letters(gs: Glyphs, db: fonts.FontDb, run: fonts.Run, x: f32, y: f32, m: base.Affine, level: u32, mut marks: Vec<Mark>) -> bool {
-    let size = run.size * m.a
-    if !(size > 0.05 && size <= 256.0) { return false }
     let hinting = db.hinting(run.face)
-    let whole = hinting is .Full
+    let .Some(s) = start_of(run,hinting is .Full,x,y,m) else { return false }
     let style = letter_style(run,hinting,level)
-    let pen = x
+    let pen: f32 = 0.0
     for g in run.glyphs {
-        let at = m.apply(pen + g.dx,y - g.dy)
+        let (ix, sub) = s.place(pen + g.dx)
         pen += g.advance
-        let ax = at.x + (if whole { 0.5 } else { 0.125 })
-        let ix = ax.floor()
-        if !(ix.abs() < FAR && at.y.abs() < FAR) { return false }
-        let sub = if whole { 0 } else { ((ax - ix) * 4.0).to_u32() & 3 }
-        let .Some(slot) = gs.index.lookup(GlyphKey { face: run.face.ix, glyph: g.id, size: std.f32.to_bits(size), how: sub | style }) else { return false }
-        marks.push(Mark { slot, x: ix.to_i32(), y: (at.y + 0.5).floor().to_i32() })
+        let row = m.d * (y - g.dy) + m.f
+        if !(ix.abs() < FAR && row.abs() < FAR) { return false }
+        let .Some(slot) = gs.index.lookup(GlyphKey { face: run.face.ix, glyph: g.id, size: std.f32.to_bits(s.size), how: sub | style }) else { return false }
+        marks.push(Mark { slot, x: ix.to_i32(), y: (row + 0.5).floor().to_i32() })
     }
     true
 }
@@ -100,21 +115,17 @@ priv fn letter_style(run: fonts.Run, hinting: fonts.Hinting, level: u32) -> u32 
 /// Makes the letters of a run that `find_letters` missed, as `draw_run` does. Not those of a face with pictures.
 @cold
 priv fn make_letters(mut gs: Glyphs, mut db: fonts.FontDb, run: fonts.Run, x: f32, y: f32, m: base.Affine, level: u32) {
-    let size = run.size * m.a
-    if !(size > 0.05 && size <= 256.0) || run.face == fonts.NO_FACE || db.info(run.face).color { return }
+    if run.face == fonts.NO_FACE || db.info(run.face).color { return }
     let hinting = db.hinting(run.face)
-    let whole = hinting is .Full
+    let .Some(s) = start_of(run,hinting is .Full,x,y,m) else { return }
     let style = letter_style(run,hinting,level)
-    let pen = x
+    let pen: f32 = 0.0
     for g in run.glyphs {
-        let at = m.apply(pen + g.dx,y - g.dy)
+        let (ix, sub) = s.place(pen + g.dx)
         pen += g.advance
-        let ax = at.x + (if whole { 0.5 } else { 0.125 })
-        let ix = ax.floor()
         if !(ix.abs() < FAR) { return }
-        let sub = if whole { 0 } else { ((ax - ix) * 4.0).to_u32() & 3 }
-        let key = GlyphKey { face: run.face.ix, glyph: g.id, size: std.f32.to_bits(size), how: sub | style }
-        if !gs.index.contains(key) { let _ = add_glyph(mut gs,mut db,key,run,size,sub,level) }
+        let key = GlyphKey { face: run.face.ix, glyph: g.id, size: std.f32.to_bits(s.size), how: sub | style }
+        if !gs.index.contains(key) { let _ = add_glyph(mut gs,mut db,key,run,s.size,sub,level) }
     }
 }
 

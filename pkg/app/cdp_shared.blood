@@ -36,24 +36,39 @@ priv fn shared_changes(v: std.json.Value) -> Vec<(str, str)> {
 /// Before an answer: the client may close this page, or open the next, as soon as it has it.
 priv fn publish_shared(mut c: Cdp, mut p: web.Page) {
     for r in std.mem.take(mut p.host.shared.read) {
-        c.tell_front("{\"op\":\"site\",\"origin\":${q(r.origin)},\"size\":${r.size},\"good\":${r.good},\"live\":${r.live}}")
+        c.tell_front("{\"op\":\"site\",\"file\":${q(r.file)},\"size\":${r.size},\"good\":${r.good},\"live\":${r.live}}")
     }
     if p.host.shared.out.is_empty() { return }
     let together: Vec<(str, str)> = []
     let size: u64 = 0
-    let origin = ""
+    let file = ""
     for batch in std.mem.take(mut p.host.shared.out) {
         if batch.is_empty() { continue }
-        let of = web.shared_origin(batch[0].0)
-        if !together.is_empty() && (of != origin || size > SHARED_FRAME) {
+        let of = web.shared_file(batch[0].0)
+        if !together.is_empty() && (of != file || size > SHARED_FRAME) {
             c.tell_front(share_frame(0, together))
             together = []
             size = 0
         }
-        origin = move of
+        file = move of
         for change in batch { size += change.0.len() + change.1.len(); together.push(change.clone()) }
     }
     if !together.is_empty() { c.tell_front(share_frame(0, together)) }
+}
+
+/// Take away `key` and what is below it, and say how much that was.
+priv fn forget_key(mut items: Map<str, str>, mut rows: Map<str, str>, key: str) -> u64 {
+    let gone: u64 = 0
+    let row = key.starts_with("db\n")
+    if !net.has_below(key) {
+        let old = if row { rows.remove(key) } else { items.shift_remove(key) }
+        if old is .Some(text) { gone = key.len() + text.len() }
+        return gone
+    }
+    let below = "$key\n"
+    if row { rows.retain { k, text => if k != key && !k.starts_with(below) { true } else { gone += k.len() + text.len(); false } } }
+    else { items.retain { k, text => if k != key && !k.starts_with(below) { true } else { gone += k.len() + text.len(); false } } }
+    gone
 }
 
 priv fn shared_put(mut s: SharedStore, changes: Vec<(str, str)>) -> bool {
@@ -61,7 +76,7 @@ priv fn shared_put(mut s: SharedStore, changes: Vec<(str, str)>) -> bool {
     for c in changes { if !c.1.is_empty() { size += c.0.len() + c.1.len() } }
     if s.bytes + size > SHARED_BYTES { return false }
     for c in changes {
-        if c.1.is_empty() { s.bytes -= web.forget_key(mut s.items, mut s.rows, c.0, { text => text.len() }); continue }
+        if c.1.is_empty() { s.bytes -= forget_key(mut s.items, mut s.rows, c.0); continue }
         let row = c.0.starts_with("db\n")
         let old = if row { s.rows.lookup(c.0) } else { s.items.lookup(c.0) }
         if old is .Some(text) { s.bytes -= c.0.len() + text.len() }
@@ -75,7 +90,7 @@ priv fn share_state(mut f: Front, ctx: u64, from: u64, v: std.json.Value) needs 
     let changes = shared_changes(v)
     if changes.is_empty() { return }
     let number: u64 = 0
-    if f.contexts[ctx].keep.dir != "" { number = kept_write(mut f.contexts[ctx].keep, "Sites/${web.site_file(web.shared_origin(changes[0].0))}", changes) }
+    if f.contexts[ctx].keep.dir != "" { number = kept_write(mut f.contexts[ctx].keep, "Sites/${web.shared_file(changes[0].0)}", changes) }
     else if !shared_put(mut f.contexts[ctx].shared, changes) { return }
     let msg = share_frame(number, changes)
     for i in 0..f.targets.len() {

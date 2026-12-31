@@ -9,9 +9,22 @@ priv const FILE_BYTES: u64 = 268_435_456
 priv struct StoredFile {
     dir: bool
     data: Vec<u8> = []
+    /// What `data` will be once somebody reads it, and how long that is.
+    late: LateText = LateText {}
+    late_size: u64 = 0
     modified: i64 = 0
     /// Open writers, or -1 while an access handle has it for itself.
     locks: i32 = 0
+}
+
+priv fn StoredFile.size(f: StoredFile) -> u64 { if late_length(f.late) == 0 { f.data.len() } else { f.late_size } }
+priv fn read_stored(mut h: Host, key: str) {
+    let at = h.files.files.index_of_opt(key) ?? return
+    let late = LateText {}
+    h.files.files.with_value_mut(at, { mut f => late = std.mem.replace(mut f.late, LateText {}) })
+    if late_length(late) == 0 { return }
+    let data = late_bytes(mut h, move late)
+    h.files.files.with_value_mut(at, { mut f => f.data = std.mem.take(mut data) })
 }
 
 /// What a writer has so far. The file gets it when the writer closes.
@@ -49,26 +62,31 @@ priv fn files_below(h: Host, key: str) -> Vec<str> {
 priv fn share_file(mut h: Host, key: str) {
     if !h.tools.on { return }
     let body = ""
-    if h.files.files.get_view(key) is .Some(f) { body = if f.dir { "d" } else { "f${f.modified}:${std.enc.base64_str(f.data, .Standard)}" } }
+    read_stored(mut h, key)
+    if h.files.files.get_view(key) is .Some(f) {
+        body = if f.dir { "d" } else { "f${f.modified} ${f.data.len()}" }
+        if !f.data.is_empty() { body = "$body\n${std.enc.base64_str(f.data, .Standard)}" }
+    }
     h.share_out("file\n$key", move body)
 }
 
-priv fn receive_file(mut h: Host, key: str, body: str) {
-    if body.is_empty() {
+/// `head`: "d", or "f" with the time of the last change and the size. The body is what is in it, in base64.
+priv fn receive_file(mut h: Host, key: str, head: str, move body: LateText) {
+    if head.is_empty() {
         for name in files_below(h, key) { let _ = h.files.files.shift_remove(name) }
         let _ = h.files.files.shift_remove(key)
         return
     }
     let locks = if h.files.files.get_view(key) is .Some(f) { f.locks } else { 0 }
-    if body == "d" { h.files.files.insert(base.own(key), StoredFile { dir: true, locks }); return }
-    let colon = body.find(":") ?? return
-    let data = std.enc.base64_decode_vec(body[colon + 1..], .Standard) catch { std.Malformed { .. } => return }
-    h.files.files.insert(base.own(key), StoredFile { dir: false, data: move data, modified: std.num.parse_i64(body[1..colon]) ?? 0, locks })
+    if head == "d" { h.files.files.insert(base.own(key), StoredFile { dir: true, locks }); return }
+    let space = head.find(" ") ?? return
+    let file = StoredFile { dir: false, late: move body, late_size: std.num.parse_u64(head[space + 1..]) ?? 0, modified: std.num.parse_i64(head[1..space]) ?? 0, locks }
+    h.files.files.insert(base.own(key), move file)
 }
 
 priv fn store_file(mut rt: js.Runtime, key: str, move data: Vec<u8>) fails { js.Throw } {
     let total = data.len()
-    rt.host.files.files.for_each { name, f => if name != key { total += f.data.len() } }
+    rt.host.files.files.for_each { name, f => if name != key { total += f.size() } }
     if total > FILE_BYTES { fail win_error(mut rt, "QuotaExceededError", "The operation failed because it would cause the application to exceed its storage quota.") }
     let locks = if rt.host.files.files.get_view(key) is .Some(f) { f.locks } else { 0 }
     let modified = rt.host.io.now_ms().to_i64()
@@ -86,7 +104,7 @@ priv fn busy_file(mut rt: js.Runtime) -> js.Throw { dom_error(mut rt, "NoModific
 pub fn StorageManager_get_directory(mut rt: js.Runtime) -> js.Value fails { js.Throw } {
     let origin = Window_origin(rt)
     if origin == "null" || rt.host.view.opaque_origin { fail dom_error(mut rt, "SecurityError", "Storage directory access is denied.") }
-    open_own_site(mut rt)
+    open_own_site(mut rt, "file")
     file_handle(mut rt, origin, "", true)
 }
 
@@ -227,6 +245,7 @@ pub fn FileSystemFileHandle_get_file(mut rt: js.Runtime, this: Handle) -> js.Val
     let key = handle_key(rt, this)
     let name = FileSystemHandle_name(rt, this)
     let blob = Blob { mime: file_type(name), name }
+    read_stored(mut rt.host, key)
     if rt.host.files.files.get_view(key) is .Some(f) && !f.dir { blob.data = f.data.clone(); blob.modified = f.modified } else { fail missing_file(mut rt) }
     rt.charge(blob.data.len())
     let h = rt.host.slots.blob.add(move blob, CLS_FILE)
@@ -248,6 +267,7 @@ pub fn FileSystemFileHandle_create_writable(mut rt: js.Runtime, this: Handle, op
     let key = handle_key(rt, this)
     if !file_there(rt.host, key, false) { fail missing_file(mut rt) }
     let draft = FileDraft { key: key.clone(), data: [] }
+    if options.keep_existing_data { read_stored(mut rt.host, key) }
     if rt.host.files.files.get_view(key) is .Some(f) {
         if f.locks < 0 { fail busy_file(mut rt) }
         if options.keep_existing_data { draft.data = f.data.clone() }
@@ -369,7 +389,7 @@ priv fn open_access(mut rt: js.Runtime, this: Handle) -> str fails { js.Throw } 
     if !a.open { fail dom_error(mut rt, "InvalidStateError", "The access handle was already closed") }
     a.key.clone()
 }
-priv fn access_size(h: Host, key: str) -> u64 { if h.files.files.get_view(key) is .Some(f) { f.data.len() } else { 0 } }
+priv fn access_size(h: Host, key: str) -> u64 { if h.files.files.get_view(key) is .Some(f) { f.size() } else { 0 } }
 
 pub fn FileSystemSyncAccessHandle_get_size(mut rt: js.Runtime, this: Handle) -> u64 fails { js.Throw } {
     let key = open_access(mut rt, this)?
@@ -380,6 +400,7 @@ pub fn FileSystemSyncAccessHandle_read(mut rt: js.Runtime, this: Handle, buffer:
     let .Some(span) = rt.buffer_span(buffer) else { fail rt.type_error("Expected a buffer") }
     let at = options.at ?? rt.host.slots.file_system_sync_access_handle.at[this.ix].at
     let n: u64 = 0
+    read_stored(mut rt.host, key)
     if rt.host.files.files.get_view(key) is .Some(f) && at < f.data.len() {
         n = std.num.min(span.2, f.data.len() - at)
         let _ = std.slice.copy_bytes(mut rt.buffers[span.0].slice_mut(span.1, span.1 + n), f.data[at..at + n])
@@ -405,6 +426,7 @@ pub fn FileSystemSyncAccessHandle_truncate(mut rt: js.Runtime, this: Handle, siz
 }
 priv fn access_change(mut rt: js.Runtime, this: Handle, key: str, change: (mut Vec<u8>) -> ()) {
     let modified = rt.host.io.now_ms().to_i64()
+    read_stored(mut rt.host, key)
     if rt.host.files.files.index_of_opt(key) is .Some(i) { rt.host.files.files.with_value_mut(i, { mut f => change(mut f.data); f.modified = modified }) }
     rt.host.slots.file_system_sync_access_handle.at[this.ix].changed = true
 }
