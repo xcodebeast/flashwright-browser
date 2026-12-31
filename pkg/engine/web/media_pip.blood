@@ -1,0 +1,108 @@
+/// Flashwright: picture in picture. Nobody sees the second window, as in Chromium's headless shell, but the page is
+/// told of it, and the video's own place says where it went.
+namespace web
+
+pub struct PictureInPictureWindow { width: i32 = 0, height: i32 = 0 }
+/// The one that is out, and its window for scripts.
+pub struct PipWindow { priv node: base.NodeId, priv doc: u32, priv handle: Handle, priv root: js.Root }
+
+pub fn PictureInPictureWindow_width(rt: js.Runtime, this: Handle) -> i32 { rt.host.slots.picture_in_picture_window.at[this.ix].width }
+pub fn PictureInPictureWindow_height(rt: js.Runtime, this: Handle) -> i32 { rt.host.slots.picture_in_picture_window.at[this.ix].height }
+pub fn PictureInPictureEvent_new(mut rt: js.Runtime, name: str, init: PictureInPictureEventInit) -> Handle {
+    let h = new_event(mut rt, CLS_PICTURE_IN_PICTURE_EVENT, name, init.base)
+    let o = event_data(mut rt, h)
+    init.fill(mut rt, o)
+    h
+}
+pub fn PictureInPictureEvent_picture_in_picture_window(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "pictureInPictureWindow", js.NULL) }
+
+pub fn Document_picture_in_picture_enabled() -> bool { true }
+priv fn pip_element(h: Host) -> base.NodeId { if h.html_api.pip is .Some(p) && p.doc == h.at { p.node } else { base.NO_NODE } }
+pub fn DocumentOrShadowRoot_picture_in_picture_element(rt: js.Runtime, this: base.NodeId) -> base.NodeId { retarget_node(rt.host.doc, pip_element(rt.host), this) }
+
+/// Whether the controls have a button for it.
+priv fn pip_offered(h: Host, n: base.NodeId) -> bool {
+    if !h.doc.is_element(n, base.atom.VIDEO) || has_html(h.doc, n, "disablepictureinpicture") { return false }
+    let .Some(i) = media_known(h, n) else { return false }
+    h.html_api.media[i].ready >= HAVE_METADATA && h.html_api.media[i].width > 0
+}
+
+pub fn HTMLVideoElement_request_picture_in_picture(mut rt: js.Runtime, this: base.NodeId) -> js.Value fails { js.Throw } {
+    let i = media_ix(mut rt.host, this)
+    let failed = "Failed to execute 'requestPictureInPicture' on 'HTMLVideoElement': "
+    if has_html(rt.host.doc, this, "disablepictureinpicture") { fail win_error(mut rt, "InvalidStateError", "$failed\"disablePictureInPicture\" attribute is present.") }
+    if rt.host.html_api.media[i].ready == HAVE_NOTHING { fail win_error(mut rt, "InvalidStateError", "${failed}Metadata for the video element are not loaded yet.") }
+    if rt.host.html_api.media[i].width == 0 { fail win_error(mut rt, "InvalidStateError", "${failed}The video element has no video track.") }
+    if pip_element(rt.host).is_none() && !take_activation(mut rt.host) {
+        fail win_error(mut rt, "NotAllowedError", "${failed}Must be handling a user gesture if there isn't already an element in Picture-in-Picture.")
+    }
+    let p = rt.new_promise()
+    let r = rt.root(p)
+    media_task(mut rt.host, i, .Pip { enter: true, promise: .Some(r) })
+    p
+}
+pub fn Document_exit_picture_in_picture(mut rt: js.Runtime) -> js.Value fails { js.Throw } {
+    let n = pip_element(rt.host)
+    if n.is_none() { fail win_error(mut rt, "InvalidStateError", "Failed to execute 'exitPictureInPicture' on 'Document': There is no Picture-in-Picture element in this document.") }
+    let p = rt.new_promise()
+    let r = rt.root(p)
+    let i = media_ix(mut rt.host, n)
+    media_task(mut rt.host, i, .Pip { enter: false, promise: .Some(r) })
+    p
+}
+priv fn pip_toggle(mut rt: js.Runtime, n: base.NodeId) {
+    let i = media_ix(mut rt.host, n)
+    let enter = pip_element(rt.host) != n
+    media_task(mut rt.host, i, .Pip { enter, promise: .None })
+}
+
+/// The window opens or closes.
+priv fn pip_turn(mut rt: js.Runtime, i: u32, enter: bool, promise: Option<js.Root>) {
+    let n = rt.host.html_api.media[i].node
+    let result = js.UNDEFINED
+    if enter {
+        if pip_element(rt.host) != n {
+            pip_leave(mut rt)
+            // As big as the picture is.
+            let (width, height) = (rt.host.html_api.media[i].width.to_i32(), rt.host.html_api.media[i].height.to_i32())
+            let handle = add_picture_in_picture_window(mut rt, PictureInPictureWindow { width, height })
+            let v = wrap_picture_in_picture_window(mut rt, handle)
+            let root = rt.root(v)
+            let doc = rt.host.at
+            rt.host.html_api.pip = .Some(PipWindow { node: n, doc, handle, root })
+            html_flag(mut rt.host.doc, n, dom.F_PIP, true)
+            pip_tell(mut rt, n, "enterpictureinpicture", v)
+        }
+        if rt.host.html_api.pip is .Some(p) { result = rt.rooted(p.root) }
+    } else if pip_element(rt.host) == n { pip_leave(mut rt) }
+    if promise is .Some(root) {
+        let p = rt.rooted(root)
+        rt.unroot(root)
+        rt.resolve(p, result)
+    }
+}
+priv fn pip_leave(mut rt: js.Runtime) {
+    let was = std.mem.take(mut rt.host.html_api.pip)
+    let .Some(p) = move was else { return }
+    let v = rt.rooted(p.root)
+    rt.unroot(p.root)
+    rt.host.slots.picture_in_picture_window.at[p.handle.ix] = PictureInPictureWindow {}
+    if p.doc != rt.host.at { return }
+    html_flag(mut rt.host.doc, p.node, dom.F_PIP, false)
+    pip_tell(mut rt, p.node, "leavepictureinpicture", v)
+}
+priv fn pip_tell(mut rt: js.Runtime, n: base.NodeId, name: str, window: js.Value) {
+    let e = new_event(mut rt, CLS_PICTURE_IN_PICTURE_EVENT, name, EventInit { bubbles: true })
+    event_field(mut rt, e, "pictureInPictureWindow", window)
+    let target = wrap_node(mut rt, n)
+    fire_later(mut rt, target, e)
+}
+/// For a screenshot.
+priv fn pip_picture(mut h: Host) {
+    let n = pip_element(h)
+    if n.is_none() || h.box_of(n).is_none() { return }
+    h.fonts_ready()
+    paint.away_fonts(mut h.db)
+    let _ = h.load_missing_fonts()
+    h.pictures.away = .Some(n.ix)
+}
