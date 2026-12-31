@@ -127,6 +127,8 @@ pub struct Cdp {
     /// Console calls and exceptions of the documents there are.
     past: Vec<Said> = []
     casts: Vec<Cast> = []
+    /// Flashwright: its window on the desktop.
+    shown: Option<Shown> = .None
     /// The worker whose session sent the command that runs, 0 for the page.
     home: u32 = 0
     /// It sees the whole page: `PageSess.whole`.
@@ -291,7 +293,7 @@ priv fn page_options_of(c: CdpPageConfig) -> web.PageOptions {
 }
 
 /// Run a page for the front process at descriptor 0 until it goes away.
-pub fn cdp_page_main(move seed: web.WindowSeed) -> u8 needs { std.sys.Host, std.tasks.Tasks, Sys, webgl.Native, loops.Native, media.Sys } {
+pub fn cdp_page_main(move seed: web.WindowSeed) -> u8 needs { std.sys.Host, std.tasks.Tasks, Sys, webgl.Native, loops.Native, media.Sys, window.Sys } {
     let code = page_with_seed(mut seed)
     seed.close()
     code
@@ -341,7 +343,7 @@ priv fn take_turn(mut line: Line, rest: std.sync.Channel<Vec<u8>>, mut page: web
         if relayed(page) { return }
         if wake == 0 { Replies.poll(mut line, rest, mut page.host.tools.wire); return }
         // What came can have ended in a note for the client, and no task for the page.
-        if !page.host.io.tap.notes.is_empty() || !page.host.tools.events.is_empty() { return }
+        if !page.host.io.tap.notes.is_empty() || !page.host.tools.events.is_empty() || !page.host.tools.from_window.is_empty() { return }
         Replies.wait(mut line, rest, page.host.io, std.num.min(wake, page.host.io.due()), mut page.host.tools.wire)
         if !page.host.tools.wire.is_empty() || std.perf.now_ns() >= by { return }
     }
@@ -430,6 +432,7 @@ priv fn cdp_page(move io: net.Handle, move pool: webgl.Pool, open: std.json.Valu
     let damaged = false
     while !quit && !tabs.is_empty() {
         let look = std.u64.MAX
+        if !page.host.tools.from_window.is_empty() { window_events(mut tabs, mut page) }
         let k: u64 = 0
         while k < tabs.len() {
             tabs[k].lead = k == 0
@@ -450,9 +453,10 @@ priv fn cdp_page(move io: net.Handle, move pool: webgl.Pool, open: std.json.Valu
             let gone = page.host.window_doc(tabs[k].window) == web.NO_SLOT && !tabs[k].early
             if gone { tabs[k].tell_front("{\"op\":\"close\"}") }
             send_reply(mut tabs[k], page.host.tools)
-            if gone { damaged = damaged || tabs[k].damaged; forget_window(mut tabs,k); let _ = try tabs.remove(k); continue }
+            if gone { damaged = damaged || tabs[k].damaged; forget_window(mut tabs,k); close_shown(mut tabs[k], page); let _ = try tabs.remove(k); continue }
             look = std.num.min(look, next_look(tabs[k], page))
             look = std.num.min(look, cast_tick(mut tabs[k], mut page))
+            look = std.num.min(look, window_tick(mut tabs[k], mut page))
             send_reply(mut tabs[k], page.host.tools)
             k += 1
         }
@@ -467,7 +471,7 @@ priv fn cdp_page(move io: net.Handle, move pool: webgl.Pool, open: std.json.Valu
         if new_windows(mut tabs, mut page) { continue }
         if page.host.tools.wire.is_empty() {
             // What came up for a window already looked at can't wait for the next event.
-            let idle = page.host.tools.events.is_empty() && (page.host.tops.is_empty() || page.host.io.tap.notes.is_empty())
+            let idle = page.host.tools.events.is_empty() && page.host.tools.from_window.is_empty() && (page.host.tops.is_empty() || page.host.io.tap.notes.is_empty())
             page.host.enter(page.top)
             if idle {
                 // As often as a screen would show it.
@@ -500,6 +504,7 @@ priv fn cdp_page(move io: net.Handle, move pool: webgl.Pool, open: std.json.Valu
             if t == 0 && tabs.len() > 1 { other_requests(mut tabs) }
             use_tab(mut tabs[t], mut page)
             wire_frame(mut tabs[t], mut page, frames[i])
+            if tabs[t].shown.is_some() { client_asked(mut tabs[t]) }
             // Clients send a row of settings at once. Answer them in one write.
             if i + 1 < frames.len() && brief_command(frames[i + 1]) && tabs[t].tx.len() < 16384 { continue }
             send_reply(mut tabs[t], page.host.tools)
@@ -715,6 +720,7 @@ priv fn needs_heap(method: str) -> bool {
 priv fn front_says(mut c: Cdp, mut p: web.Page, session: u32, v: std.json.Value) {
     match j_str(v, "op") {
         "desktop" => apply_desktop(mut c,mut p,v)
+        "place" | "contents" | "raise" => window_says(c, p, v)
         "inspectorInfo" => p.inspector_info(j_str(v,"url"),j_str(v,"title"))
         "addonConfig" => {
             c.addon_scripts = std.json.decode<Vec<AddonScript>>(j_at(v,"scripts").encode()) ?? []
