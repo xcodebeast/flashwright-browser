@@ -359,56 +359,56 @@ priv fn cv_typeset(mut rt: js.Runtime, r: Ref, value: str, bitmaps: bool, use: T
 }
 
 /// Flashwright: a text shaped before, by `cv_text_key`, and the fonts of that time. Empty while it's being drawn.
-priv struct KnownText { version: u64, doc: u32, runs: Vec<(fonts.Run,f32)>, metrics: TextMetrics, x: f32 }
+priv struct KnownText { held: bool = false, version: u64 = 0, doc: u32 = 0, runs: Vec<(fonts.Run,f32)> = [], metrics: TextMetrics = TextMetrics {}, x: f32 = 0.0 }
 
 /// Flashwright: everything that decides what a text looks like, but the fonts.
 priv fn cv_text_key(rt: js.Runtime, r: Ref, env: TypeEnv, text: str, use: TextUse) -> str {
     let t: view CanvasType = cv(rt,r).state.text
-    let key = if use is .Measure { "m" } else { "d" }
-    key.push(if env.rtl { "r" } else { "l" })
-    key.push(t.align.text())
-    key.push(t.baseline.text())
-    key.push(t.direction.text())
+    let more = ""
     if !(t.kern is .Auto && t.caps is .Normal && t.stretch is .Normal && t.rendering is .Auto) {
-        key.push("${t.kern.text()} ${t.caps.text()} ${t.stretch.text()} ${t.rendering.text()}")
+        more.push("${t.kern.text()} ${t.caps.text()} ${t.stretch.text()} ${t.rendering.text()}")
     }
     if t.letter != "0px" || t.word != "0px" {
         let v = rt.host.view.size
-        key.push("${t.letter} ${t.word} ${env.root} ${v.w} ${v.h}")
+        more.push("${t.letter} ${t.word} ${env.root} ${v.w} ${v.h}")
     }
-    key.push("\n")
-    if t.lang != "inherit" { key.push(t.lang) }
-    key.push("\n")
-    key.push(t.font)
-    key.push("\n")
-    key.push(text)
-    key
+    let (kind,way,lang) = (if use is .Measure { "m" } else { "d" },if env.rtl { "r" } else { "l" },if t.lang != "inherit" { t.lang.clone() } else { "" })
+    "$kind$way${t.align.text()}${t.baseline.text()}${t.direction.text()}$more\n$lang\n${t.font}\n$text"
 }
 
 /// Flashwright: `cv_typeset` for text that may have been shaped before. `cv_put_back` wants the result again.
-priv fn cv_known(mut rt: js.Runtime, r: Ref, value: str, use: TextUse) -> (str, KnownText) {
+priv fn cv_known(mut rt: js.Runtime, r: Ref, value: str, use: TextUse) -> (u32, KnownText) {
     let env = cv_env(mut rt,r)
     rt.host.fonts_ready()
     register_faces(mut rt.host)
     let key = if value.len() <= 256 { cv_text_key(rt,r,env,value,use) } else { "" }
     let doc = rt.host.at
-    if !key.is_empty() && rt.host.canvases.texts.remove(key) is .Some(k) {
-        if k.version == rt.host.db.version && k.doc == doc { return (move key,move k) }
+    let slot = NO_TEXT
+    if !key.is_empty() && rt.host.canvases.texts.lookup(key) is .Some(i) {
+        slot = i
+        let k = std.mem.replace(mut rt.host.canvases.shaped[i],KnownText {})
+        if k.version == rt.host.db.version && k.doc == doc && k.held { return (i,move k) }
     }
     let s = cv_typeset(mut rt,r,value,use is .Measure,use)
-    (move key,KnownText { version: rt.host.db.version, doc, runs: move s.runs, metrics: s.metrics, x: s.x })
+    if slot == NO_TEXT && !key.is_empty() {
+        if rt.host.canvases.shaped.len() >= 4096 { rt.host.canvases.texts.clear(); rt.host.canvases.shaped.clear() }
+        slot = rt.host.canvases.shaped.len().to_u32()
+        rt.host.canvases.shaped.push(KnownText {})
+        rt.host.canvases.texts.insert(move key,slot)
+    }
+    (slot,KnownText { held: true, version: rt.host.db.version, doc, runs: move s.runs, metrics: s.metrics, x: s.x })
 }
 
-priv fn cv_put_back(mut rt: js.Runtime, move key: str, move k: KnownText) {
-    if key.is_empty() { return }
-    if rt.host.canvases.texts.len() >= 4096 { rt.host.canvases.texts.clear() }
-    rt.host.canvases.texts.insert(move key,move k)
+priv const NO_TEXT: u32 = 0xffff_ffff
+
+priv fn cv_put_back(mut rt: js.Runtime, slot: u32, move k: KnownText) {
+    if slot != NO_TEXT { rt.host.canvases.shaped[slot] = move k }
 }
 
 pub fn CanvasText_measure_text(mut rt: js.Runtime, this: Ref, text: str) -> Handle {
-    let (key,known) = cv_known(mut rt,this,text,.Measure)
+    let (slot,known) = cv_known(mut rt,this,text,.Measure)
     let metrics = known.metrics
-    cv_put_back(mut rt,move key,move known)
+    cv_put_back(mut rt,slot,move known)
     add_text_metrics(mut rt,move metrics)
 }
 
@@ -416,9 +416,9 @@ priv fn cv_text(mut rt: js.Runtime, r: Ref, text: str, x: f64, y: f64, max_width
     if !x.is_finite() || !y.is_finite() || text.is_empty() { return }
     if max_width is .Some(v) && (!v.is_finite() || v <= 0.0) { return }
     if !stroke && max_width.is_none() && cv_plain(rt,r) {
-        let (key,known) = cv_known(mut rt,r,text,.Letters)
+        let (slot,known) = cv_known(mut rt,r,text,.Letters)
         cv_letters(mut rt,r,known.runs,x.to_f32()+known.x,y.to_f32()+known.metrics.baseline)
-        cv_put_back(mut rt,move key,move known)
+        cv_put_back(mut rt,slot,move known)
         return
     }
     let result = cv_typeset(mut rt,r,text,!stroke,.Outlines)
@@ -451,15 +451,17 @@ priv fn cv_letters(mut rt: js.Runtime, r: Ref, runs: [(fonts.Run,f32)], x: f32, 
     let ink = cv(rt,r).state.fill
     let color = cv_pigment(ink.color,ink.wide,cv(rt,r).settings.color_space)
     color.a = (color.a.to_f64() * cv(rt,r).state.alpha).round().to_u8()
-    let surface = raster.Canvas.new(1,1)
+    // A page draws thousands of words a frame, so what stands in for the canvas and the cache is kept.
+    let (surface,glyphs) = rt.host.canvases.stand_in.pop() ?? (raster.Canvas.new(0,0),paint.Cache.new())
     edit_cv(mut rt.host.slots,r) { mut c => std.mem.swap(mut c.surface,mut surface) }
-    let glyphs = std.mem.replace(mut rt.host.paint_cache,paint.Cache.new())
-    paint.draw_letters(mut glyphs,mut surface,mut rt.host.db,runs,x,y,color)
-    rt.host.paint_cache = move glyphs
+    std.mem.swap(mut rt.host.paint_cache,mut glyphs)
+    let (surface,glyphs) = paint.draw_letters(move glyphs,move surface,mut rt.host.db,runs,x,y,color)
+    std.mem.swap(mut rt.host.paint_cache,mut glyphs)
     edit_cv(mut rt.host.slots,r) { mut c =>
         std.mem.swap(mut c.surface,mut surface)
         cv_opaque(mut c)
     }
+    rt.host.canvases.stand_in.push((move surface,move glyphs))
 }
 
 pub fn CanvasText_fill_text(mut rt: js.Runtime, this: Ref, text: str, x: f64, y: f64, max_width: Option<f64>) {
