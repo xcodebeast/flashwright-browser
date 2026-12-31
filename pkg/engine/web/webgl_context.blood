@@ -154,6 +154,19 @@ priv fn gl_spent(mut s: Slots, r: Ref) -> u64 {
     if r.cls == CLS_CANVAS_RENDERING_CONTEXT2_D { s.canvas_rendering_context2_d.at[r.ix].ctx.gl[0].state.take_spent() }
     else { s.offscreen_canvas_rendering_context2_d.at[r.ix].ctx.gl[0].state.take_spent() }
 }
+/// Flashwright: until when a drawing may take, or 0. It isn't the script's own work, as Chromium draws in another process and
+/// waits however long that takes. So the time that all tasks have doesn't end it, and `gl_waited` gives the task that time back.
+priv fn gl_until(rt: js.Runtime) -> u64 {
+    if rt.deadline_ns == 0 || rt.deadline_ns != rt.host.canvases.until { return rt.deadline_ns }
+    if rt.host.deadline == std.u64.MAX { 0 } else { rt.host.deadline }
+}
+priv fn gl_waited(mut rt: js.Runtime, r: Ref) {
+    let ns = if r.cls == CLS_CANVAS_RENDERING_CONTEXT2_D { rt.host.slots.canvas_rendering_context2_d.at[r.ix].ctx.gl[0].state.take_waited() }
+        else { rt.host.slots.offscreen_canvas_rendering_context2_d.at[r.ix].ctx.gl[0].state.take_waited() }
+    if ns == 0 || rt.deadline_ns == 0 || rt.deadline_ns != rt.host.canvases.until { return }
+    rt.deadline_ns = std.num.min(rt.deadline_ns.saturating_add(ns),if rt.host.deadline == 0 { std.u64.MAX } else { rt.host.deadline })
+    rt.host.canvases.until = rt.deadline_ns
+}
 /// Flashwright: a paint has taken the canvas.
 priv fn gl_composited(mut s: Slots, r: Ref) {
     if !(r.cls is CLS_CANVAS_RENDERING_CONTEXT2_D | CLS_OFFSCREEN_CANVAS_RENDERING_CONTEXT2_D) || cv_slots(s,r).gl.is_empty() { return }
@@ -210,12 +223,14 @@ priv fn gl_run(mut rt: js.Runtime, r: Ref, name: str, args: webgl.Args) -> webgl
     let start = if drawing { now() } else { 0 }
     // Flashwright: the first draw of a page starts the thread that draws.
     if drawing && rt.host.gl_pool is .Some(p) && p.asks() { rt.host.io.send(.Drawing) }
+    let until = gl_until(rt)
     let result = if r.cls == CLS_CANVAS_RENDERING_CONTEXT2_D {
-        gl_apply(mut rt.host.slots.canvas_rendering_context2_d.at[r.ix].ctx,name,args,rt.deadline_ns,rt.host.canvases.turn,rt.host.gl_pool)
+        gl_apply(mut rt.host.slots.canvas_rendering_context2_d.at[r.ix].ctx,name,args,until,rt.host.canvases.turn,rt.host.gl_pool)
     } else {
-        gl_apply(mut rt.host.slots.offscreen_canvas_rendering_context2_d.at[r.ix].ctx,name,args,rt.deadline_ns,rt.host.canvases.turn,rt.host.gl_pool)
+        gl_apply(mut rt.host.slots.offscreen_canvas_rendering_context2_d.at[r.ix].ctx,name,args,until,rt.host.canvases.turn,rt.host.gl_pool)
     }
     let spent = gl_spent(mut rt.host.slots,r)
+    gl_waited(mut rt,r)
     rt.host.tools.drawing_ns += if start != 0 && !gl_of(rt,r).state.native() { now().saturating_sub(start) } else { spent }
     if gl_of(rt,r).state.draw_cut_off && !gl_of(rt,r).state.warned_draw_cut_off {
         let text = "WebGL draw was cut off by the time limit of the script; partial output may be visible"

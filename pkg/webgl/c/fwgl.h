@@ -113,6 +113,7 @@ typedef struct Draw {
     const struct Program *program; const State *s; const Target *t; const Stage *fs; vf *vs_consts, *fs_consts;
     const Unit *(*units)[4]; const vf *order;
     int clip[4], point_clip[4]; /* Left, bottom, right, top. */
+    bool plain; /* The shader gives every pixel the same colour, which replaces what is there: `solid` in tile.c. */
     bool late_z, probe, test_z, write_z, test_s, count; /* `late_z`: tests come after the shader; `probe`: but what is hidden already isn't shaded. */
     uint32_t mask, blend, query; bool colors; const struct Draw *also; /* `colors`: it writes to any. `also`: the same draw for the next colour, whose target, mask, blend and at_color count. */
     uint32_t mode, first, count_, index, instances; const uint8_t *indices; size_t indices_len; const struct Fetch *fetch; bool restart;
@@ -134,6 +135,7 @@ struct Thread {
     size_t frame_slots;
     Planes planes[2]; int plane;
     Quad held; bool holds;
+    const Draw *solid_of; uint32_t solid; /* The colour of a plain draw. */
     uint32_t ticks;
     uint64_t *samples; /* By query of the batch. */
     Arena arena;

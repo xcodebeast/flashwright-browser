@@ -249,6 +249,24 @@ INL void quad(Thread *t, const Tri *tri, Planes *p, int x, int y, uint32_t mask,
     t->holds = false; shade(t, &t->held, &q);
 }
 
+/* Whether the draw is plain, with its colour in `t->solid`. */
+static bool solid(Thread *t, const Draw *w) {
+    if (!w->plain) return false;
+    if (t->solid_of != w) {
+        vf *f = t->frame; f[w->at_kill] = vset(0); if (w->fs->main(f, w->fs_consts, t) != RAN) return false;
+        vf k = vset(255), half = vset(.5f), c[4] = COLOR_OF(w, f); for (int j = 0; j < 4; j++) c[j] = vclamp01(c[j]) * k + half;
+        vi out = vtoi(c[0]) | vtoi(c[1]) << 8 | vtoi(c[2]) << 16 | (vi)((vu)vtoi(c[3]) << 24); t->solid = (uint32_t)out[0]; t->solid_of = w;
+    }
+    flush_quads(t); /* What is below it comes first. */
+    return true;
+}
+/* A row of eight pixels, those of `bits`. */
+INL void fill_row(const Thread *t, const Target *g, int x, int y, int bits) {
+    uint8_t *to = g->rgba + ((size_t)y * (size_t)g->w + (size_t)x) * 4;
+    if (bits == 255) { vi c = viset((int)t->solid); memcpy(to, &c, 32); return; }
+    for (int k = 0; k < 8; k++) if (bits >> k & 1) memcpy(to + k * 4, &t->solid, 4);
+}
+
 /* -- triangles -------------------------------------------------------------------------------------------- */
 
 static void draw_tri_samples(Thread *t, const Tri *tri, int tile_x, int tile_y) {
@@ -313,6 +331,17 @@ static void draw_tri_samples(Thread *t, const Tri *tri, int tile_x, int tile_y) 
             }
             if (!any) continue;
             if (!w->colors && !w->late_z) { if (w->count) for (int r = 0; r < 8; r++) t->samples[w->query] += (uint64_t)__builtin_popcount(bits[0][r] | bits[1][r] | bits[2][r] | bits[3][r]); continue; } /* Only depth. */
+            if (solid(t, w)) { /* Only pixels that some samples miss still need theirs. */
+                any = 0;
+                for (int r = from; r < to; r++) {
+                    int all = bits[0][r] & bits[1][r] & bits[2][r] & bits[3][r]; if (!all) { any |= (uint32_t)(bits[0][r] | bits[1][r] | bits[2][r] | bits[3][r]); continue; }
+                    fill_row(t, w->t, x, y + r, all); uint8_t *split = w->t->split + (size_t)(y + r) * (size_t)w->t->w + (size_t)x;
+                    if (all == 255) memset(split, 0, 8); else for (int k = 0; k < 8; k++) if (all >> k & 1) split[k] = 0;
+                    if (w->count) t->samples[w->query] += (uint64_t)__builtin_popcount((unsigned)all);
+                    for (int s = 0; s < SAMPLES; s++) { bits[s][r] &= (uint8_t)~all; any |= bits[s][r]; }
+                }
+                if (!any) continue;
+            }
             if (!p) { p = &t->planes[t->plane ^= 1]; plan(p, tri, w->parts); }
             for (int r = 0; r < 8; r += 2) for (int k = 0; k < 8; k += 2) {
                 uint32_t cover = 0; for (int s = 0; s < SAMPLES; s++) cover |= ((uint32_t)bits[s][r] >> k & 3) << (4 * s) | ((uint32_t)bits[s][r + 1] >> k & 3) << (4 * s + 2);
@@ -373,6 +402,7 @@ void draw_tri(Thread *t, const Tri *tri, int tile_x, int tile_y) {
             }
             if (!any) continue;
             if (!w->colors && !w->late_z) { if (w->count) for (int r = 0; r < 8; r++) t->samples[w->query] += (uint64_t)__builtin_popcount(bits[r]); continue; } /* Only depth. */
+            if (solid(t, w)) { for (int r = from; r < to; r++) if (bits[r]) { fill_row(t, w->t, x, y + r, bits[r]); if (w->count) t->samples[w->query] += (uint64_t)__builtin_popcount(bits[r]); } continue; }
             if (!p) { p = &t->planes[t->plane ^= 1]; plan(p, tri, w->parts); }
             for (int r = 0; r < 8; r += 2) {
                 uint32_t a = bits[r], b = bits[r + 1]; if (!(a | b)) continue;

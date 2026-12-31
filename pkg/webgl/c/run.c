@@ -497,7 +497,7 @@ static void pass_end(Session *s) {
             share(s, b->ntiles, refs > 12 || (wipes && b->ntiles > 64), fill);
         }
     }
-    for (int k = 0; k < s->nthreads; k++) { arena_reset(&s->threads[k].arena); s->threads[k].holds = false; }
+    for (int k = 0; k < s->nthreads; k++) { arena_reset(&s->threads[k].arena); s->threads[k].holds = false; s->threads[k].solid_of = NULL; }
     b->nchunks = b->npieces = 0; b->weight = 0;
 }
 static bool chunk_add(Batch *b, Chunk c) {
@@ -677,6 +677,7 @@ static Draw *draw_of(Session *s, const uint32_t *w, size_t n, const uint32_t *ca
     if (c.query && c.query <= s->batch.nqueries) { d->count = true; d->query = c.query - 1; }
     const Stage *fs = p->fs; d->at_x = fs->home[6]; d->at_y = fs->home[7]; d->at_z = fs->home[8]; d->at_w = fs->home[9]; d->at_kill = fs->home[10]; d->at_front = fs->home[14]; d->at_px = fs->home[15]; d->at_py = fs->home[16]; d->at_depth = fs->sets_depth ? fs->home[17] : -1;
     for (uint32_t j = 0; j < 4; j++) d->at_color[j] = fs->home[p->color[0] + j];
+    d->plain = d->mask == 15 && !d->blend && !d->late_z && !t->also && t->store == 0 && !t->srgb && !p->nparts && !p->fs->kills && !asks && d->at_x < 0 && d->at_y < 0 && d->at_z < 0 && d->at_w < 0 && d->at_front < 0 && d->at_px < 0 && d->at_py < 0;
     Draw *all = d;
     for (const Target *x = t->also; x; x = x->also) {
         Draw *e = take(&s->arena, sizeof *e); if (!e) return NULL;
