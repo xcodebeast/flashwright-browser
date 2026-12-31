@@ -1,0 +1,217 @@
+/// Flashwright: WebVTT, the files that captions come in, read as Chromium reads them.
+namespace web
+
+priv struct VttFile { cues: Vec<TextTrackCue> = [], style: str = "" }
+
+/// `.None` for a file that doesn't say it is one.
+priv fn read_vtt(data: str) -> Option<VttFile> {
+    let text: view str = if data.starts_with("\u{feff}") { data[3..] } else { data }
+    if !text.starts_with("WEBVTT") { return .None }
+    if text.len() > 6 && !(text.byte(6) is ' ' | '\t' | '\n' | '\r') { return .None }
+    let lines = vtt_lines(text)
+    let out = VttFile {}
+    let i: u64 = 1
+    // Up to an empty line it's still the header.
+    while i < lines.len() && !lines[i].is_empty() && !lines[i].contains("-->") { i += 1 }
+    while i < lines.len() {
+        if lines[i].is_empty() { i += 1; continue }
+        let id = ""
+        if !lines[i].contains("-->") {
+            if out.cues.is_empty() && lines[i].trim() == "STYLE" {
+                i += 1
+                while vtt_goes_on(lines, i) { out.style.push(lines[i]); out.style.push("\n"); i += 1 }
+                continue
+            }
+            id = lines[i].clone()
+            i += 1
+            if i >= lines.len() || lines[i].is_empty() { continue }
+        }
+        let read = vtt_timing(lines[i])
+        i += 1
+        let said: Vec<str> = []
+        while vtt_goes_on(lines, i) { said.push(lines[i].clone()); i += 1 }
+        let .Some(cue) = move read else { continue }
+        cue.id = move id
+        cue.text = std.text.join(said, "\n")
+        out.cues.push(move cue)
+    }
+    .Some(move out)
+}
+priv fn vtt_goes_on(lines: Vec<str>, i: u64) -> bool { i < lines.len() && !lines[i].is_empty() && !lines[i].contains("-->") }
+priv fn vtt_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c != '\n' && c != '\r' { continue }
+        // The second half of a line's end.
+        if c == '\n' && i > 0 && text.byte(i - 1) == '\r' { from = i + 1; continue }
+        out.push(base.own(text[from..i]))
+        from = i + 1
+    }
+    if from < text.len() { out.push(base.own(text[from..])) }
+    out
+}
+
+/// Digits: their number and how many there are.
+priv fn vtt_digits(s: str, mut at: u64) -> (f64, u64) {
+    let from = at
+    let n: f64 = 0.0
+    while at < s.len() && s.byte(at) >= '0' && s.byte(at) <= '9' { n = n * 10.0 + (s.byte(at) - '0').to_f64(); at += 1 }
+    (n, at - from)
+}
+priv fn vtt_is(s: str, mut at: u64, c: u8) -> bool {
+    if at >= s.len() || s.byte(at) != c { return false }
+    at += 1
+    true
+}
+priv fn vtt_space(s: str, mut at: u64) { while at < s.len() && (s.byte(at) == ' ' || s.byte(at) == '\t') { at += 1 } }
+/// `1:02:03.004` or `02:03.004`.
+priv fn vtt_time(s: str, mut at: u64) -> Option<f64> {
+    let (first, wide) = vtt_digits(s, mut at)
+    if wide == 0 || !vtt_is(s, mut at, ':') { return .None }
+    let (second, two) = vtt_digits(s, mut at)
+    if two != 2 { return .None }
+    let hours: f64 = 0.0
+    let minutes = first
+    let seconds = second
+    if wide != 2 || first > 59.0 || at < s.len() && s.byte(at) == ':' {
+        if !vtt_is(s, mut at, ':') { return .None }
+        let (third, also) = vtt_digits(s, mut at)
+        if also != 2 { return .None }
+        hours = first
+        minutes = second
+        seconds = third
+    }
+    if !vtt_is(s, mut at, '.') { return .None }
+    let (ms, three) = vtt_digits(s, mut at)
+    if three != 3 || minutes > 59.0 || seconds > 59.0 { return .None }
+    .Some(hours * 3600.0 + minutes * 60.0 + seconds + ms * 0.001)
+}
+priv fn vtt_timing(line: str) -> Option<TextTrackCue> {
+    let at: u64 = 0
+    vtt_space(line, mut at)
+    let start = vtt_time(line, mut at)?
+    vtt_space(line, mut at)
+    if !vtt_is(line, mut at, '-') || !vtt_is(line, mut at, '-') || !vtt_is(line, mut at, '>') { return .None }
+    vtt_space(line, mut at)
+    let end = vtt_time(line, mut at)?
+    let cue = TextTrackCue { start, end }
+    for word in line[at..].split_whitespace() {
+        let colon = word.find(":") ?? continue
+        vtt_setting(mut cue, word[..colon], word[colon + 1..])
+    }
+    .Some(move cue)
+}
+/// One that makes no sense is left out.
+priv fn vtt_setting(mut cue: TextTrackCue, name: str, value: str) {
+    let first: view str = value[..value.find(",") ?? value.len()]
+    let percent = first.ends_with("%")
+    let n: f64 = std.num.parse_f64(if percent { first[..first.len() - 1] } else { first }) ?? std.f64.NAN
+    let fits = percent && n >= 0.0 && n <= 100.0
+    match name {
+        "vertical" => { if value == "rl" { cue.vertical = .Rl } else if value == "lr" { cue.vertical = .Lr } }
+        "line" => {
+            if fits { cue.line = js.Value.num(n); cue.snap = false }
+            else if !percent && n.is_finite() { cue.line = js.Value.num(n); cue.snap = true }
+        }
+        "position" => { if fits { cue.position = js.Value.num(n) } }
+        "size" => { if fits { cue.size = n } }
+        "align" => { if AlignSetting.parse(value) is .Some(a) { cue.align = a } }
+        _ => {}
+    }
+}
+
+/// What a cue's text consists of, with a `Close` for every `Open`.
+priv enum VttMark {
+    /// Its character references are still in it.
+    Text(str)
+    Open { tag: str, class: str, note: str }
+    Close(str)
+    Time(str)
+}
+priv fn vtt_marks(text: str) -> Vec<VttMark> {
+    let out: Vec<VttMark> = []
+    let open: Vec<str> = []
+    let at: u64 = 0
+    while at < text.len() {
+        if text.byte(at) != '<' {
+            let end = text.find_from("<", at) ?? text.len()
+            out.push(.Text(base.own(text[at..end])))
+            at = end
+            continue
+        }
+        let end = text.find_from(">", at) ?? text.len()
+        let tag: view str = text[at + 1..end]
+        at = std.num.min(end + 1, text.len())
+        if tag.starts_with("/") {
+            let name: view str = tag[1..]
+            let inner = open.len()
+            // What closes a ruby closes the text above it too.
+            let depth = if inner > 0 && open[inner - 1] == name { 1u64 } else if inner > 1 && name == "ruby" && open[inner - 1] == "rt" { 2u64 } else { 0u64 }
+            for _ in 0..depth { if (try open.pop()).ok() is .Some(gone) { out.push(.Close(move gone)) } }
+            continue
+        }
+        if !tag.is_empty() && tag.byte(0) >= '0' && tag.byte(0) <= '9' {
+            let k: u64 = 0
+            if vtt_time(tag, mut k).is_some() { out.push(.Time(base.own(tag))) }
+            continue
+        }
+        let head = tag.len()
+        for i in 0..tag.len() { if tag.byte(i) is ' ' | '\t' | '\n' { head = i; break } }
+        let title = base.own(tag[..head])
+        let names = title.split(".")
+        let name = base.own(names[0])
+        if !(name is "c" | "i" | "b" | "u" | "ruby" | "rt" | "v" | "lang") { continue }
+        if name == "rt" && !(open.len() > 0 && open[open.len() - 1] == "ruby") { continue }
+        let classes: Vec<str> = []
+        for i in 1..names.len() { if !names[i].is_empty() { classes.push(base.own(names[i])) } }
+        let words: Vec<str> = []
+        for word in tag[head..].split_whitespace() { words.push(base.own(word)) }
+        out.push(.Open { tag: name.clone(), class: std.text.join(classes, " "), note: html.decode_refs(std.text.join(words, " ")) })
+        open.push(move name)
+    }
+    while (try open.pop()).ok() is .Some(tag) { out.push(.Close(move tag)) }
+    out
+}
+
+/// For drawing: the tags stay as they are, so that styles find them.
+priv fn vtt_markup(text: str) -> str {
+    let out = ""
+    for m in vtt_marks(text) {
+        match m {
+            .Text(t) => out.push(t.replace(">", "&gt;"))
+            .Close(tag) => out.push("</$tag>")
+            .Time(_) => {}
+            .Open { tag, class, note } => {
+                out.push("<$tag")
+                if !class.is_empty() { out.push(" class=\"${escape_attr(class)}\"") }
+                if tag == "v" { out.push(" voice=\"${escape_attr(note)}\"") }
+                if tag == "lang" { out.push(" lang=\"${escape_attr(note)}\"") }
+                out.push(">")
+            }
+        }
+    }
+    out
+}
+/// For scripts: a fragment of the page's document.
+priv fn vtt_fragment(mut d: dom.Document, text: str) -> base.NodeId {
+    let root = d.create_fragment()
+    let at = root
+    for m in vtt_marks(text) {
+        match m {
+            .Text(t) => { let n = d.create_text(html.decode_refs(t)); d.append(at, n) }
+            .Time(t) => { let n = d.create_pi("timestamp", t); d.append(at, n) }
+            .Close(_) => { at = d.at(at).parent }
+            .Open { tag, class, note } => {
+                let n = d.create_element(if tag is "c" | "v" | "lang" { "span" } else { tag })
+                if !class.is_empty() { d.set_attr(n, base.atom.CLASS, class) }
+                if tag == "v" { d.set_attr(n, base.atom.TITLE, note) }
+                if tag == "lang" { d.set_attr(n, base.atom.LANG, note) }
+                d.append(at, n)
+                at = n
+            }
+        }
+    }
+    root
+}
