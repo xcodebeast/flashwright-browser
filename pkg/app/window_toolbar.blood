@@ -21,6 +21,9 @@ priv struct Toolbar {
     fresh: bool = true
 }
 
+@derive(Copy, Eq)
+priv struct BarSize { w: u32 = 0, h: u32 = 0 }
+
 priv const BAR_HEIGHT: f32 = 44.0
 priv const BAR_BUTTON: f32 = 32.0
 priv const BAR_GAP: f32 = 6.0
@@ -48,8 +51,17 @@ priv fn address_to_url(text: str) -> str {
     let host = t[..t.find("/") ?? t.len()]
     let name = host[..host.find(":") ?? host.len()]
     // Machines nearby seldom have a certificate.
-    let near = name == "localhost" || name.ends_with(".localhost") || !name.contains(".") || name.chars().all({ c => c == '.' || c >= '0' && c <= '9' })
+    let near = !name.contains(".") || name.ends_with(".localhost")
+    if !near {
+        near = true
+        for c in name.chars() { if c != '.' && (c < '0' || c > '9') { near = false } }
+    }
     if near || host != name { "http://$t" } else { "https://$t" }
+}
+
+priv fn run_command(mut c: Cdp, mut p: web.Page, method: str, params: str) needs { std.tasks.Tasks } {
+    let v = std.json.Value.parse(params) ?? return
+    let _ = try page_domain(mut c, mut p, 0, 0, method, v)
 }
 
 /// Does what the person asked for and draws the toolbar where something about it has changed.
@@ -65,7 +77,7 @@ priv fn toolbar_turn(mut c: Cdp, mut p: web.Page, mut s: Shown) needs { std.task
         .Stop => .Some(("Page.stopLoading", "{}"))
         .Go => .Some(("Page.navigate", "{\"url\":${q(address_to_url(b.address.text))}}"))
     }
-    if command is .Some(x) && std.json.Value.parse(x.1) is .Some(v) { let _ = try page_domain(mut c, mut p, 0, 0, x.0, v) }
+    if command is .Some(x) { run_command(mut c, mut p, x.0, x.1) }
     let (all, now_at) = p.host.page_history(c.window)
     let use_of = (if now_at > 0 { 1u8 } else { 0 }) | (if now_at + 1 < all.len() { 2 } else { 0 })
     let loads = c.nav.is_some()
@@ -85,9 +97,9 @@ priv fn toolbar_turn(mut c: Cdp, mut p: web.Page, mut s: Shown) needs { std.task
 priv fn show_toolbar(c: Cdp, mut p: web.Page, mut s: Shown) {
     let (w, h) = if s.look is .Some(l) { (l.w, l.h + bar_rows(c).to_u32()) } else { return }
     let .Some(b) = move std.mem.replace(mut s.bar, .None) else { return }
-    if b.fresh || s.bar_shown != (w, h) {
+    if b.fresh || s.bar_shown != BarSize { w, h } {
         b.fresh = false
-        s.bar_shown = (w, h)
+        s.bar_shown = BarSize { w, h }
         draw_toolbar(c, mut p, b, s.id, w, h)
     }
     s.bar = .Some(move b)
@@ -151,7 +163,7 @@ priv fn draw_sign(mut canvas: raster.Canvas, x: f32, y: f32, which: u8, ink: bas
 priv fn toolbar_pointer(c: Cdp, mut p: web.Page, mut s: Shown, kind: u8, button: i32, clicks: i32, x: f32, y: f32) -> bool {
     let .Some(b) = move std.mem.replace(mut s.bar, .None) else { return false }
     let inside = y >= 0.0 && y < BAR_HEIGHT && kind != net.POINTER_LEAVE
-    let wide = s.bar_shown.0.to_f32() / window_scale(c)
+    let wide = s.bar_shown.w.to_f32() / window_scale(c)
     let part = if inside && s.buttons == 0 && s.grip.is_none() { bar_part(wide, x, y) } else { 0 }
     if part != b.over { b.over = part; b.fresh = true }
     if kind == net.POINTER_DOWN && button == 1 {
