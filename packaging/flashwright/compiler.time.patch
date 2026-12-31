@@ -1,0 +1,149 @@
+diff --git a/compiler/own/types.blood b/compiler/own/types.blood
+index d880d87..fe40051 100644
+--- a/compiler/own/types.blood
++++ b/compiler/own/types.blood
+@@ -256,8 +256,18 @@ pub struct TypeMemo {
+     priv crossing_bounds: Vec<blood.SlotBound> = []
+     priv crossing_expansions: u64 = 0u64
+     priv shared_cell_hits: u64 = 0u64
++    /// Nominals below which `collect_view_paths_walk` finds no view, by frame and `seen_elem`.
++    priv viewless: Map<u64, Viewless> = Map.new()
++    /// The deepest level, and the outermost open nominal met again, since the walk of the current nominal began.
++    priv view_deepest: u32 = 0u32
++    priv view_met: u64 = std.u64.MAX
+ }
+ 
++/// What a walk below a nominal that emits no slot still tells its caller: how many levels it went down, and whether a
++/// recursion inside it was cut.
++@derive(Copy)
++priv struct Viewless { priv levels: u32, priv cut: bool }
++
+ /// Copyability summary returned by `TypeQuery.copy_facts` (shared with `type_own_range`).
+ @derive(Copy)
+ pub struct CopyFacts {
+diff --git a/compiler/own/types/paths.blood b/compiler/own/types/paths.blood
+index f9dcadb..f6ac179 100644
+--- a/compiler/own/types/paths.blood
++++ b/compiler/own/types/paths.blood
+@@ -117,11 +117,12 @@ priv fn own_path_overlaps(tree: OwnPathTree, a: OwnPathId, b: OwnPathId) -> bool
+     blood.place.steps_alias(tree.paths[ia].steps, tree.paths[ib].steps)
+ }
+ 
+-priv fn view_visited(stack: Vec<ViewVisit>, id: u32, seen_elem: bool) -> bool {
+-    for v in stack {
+-        if v.id == id && (!seen_elem || v.seen_elem) { return true }
++/// The place in `stack` of the outermost visit of `id` that a visit with `seen_elem` repeats.
++priv fn view_visited(stack: Vec<ViewVisit>, id: u32, seen_elem: bool) -> Option<u64> {
++    for i in 0..stack.len() {
++        if stack[i].id == id && (!seen_elem || stack[i].seen_elem) { return Option.Some(i) }
+     }
+-    false
++    Option.None
+ }
+ 
+ /// Pruned `ViewPaths(T)` per census (Plan §8 Risk #1):
+@@ -198,6 +199,7 @@ priv fn collect_view_paths_walk_with(ctx: ViewWalkCtx, mut m: TypeMemo, pos: Vie
+         if !out.contains(prefix) { out.push(prefix.clone()) }
+         return true
+     }
++    m.view_deepest = std.num.max<u32>(m.view_deepest, pos.depth)
+     let a = try { tm_arg(ctx.dh, ctx.types, ctx.env, 0, m, pos.home, pos.ty)? } catch { blood.Unsupported { .. } => return true }
+     let cl_own = false
+     let cl_refused = cl_refused_in
+@@ -268,7 +270,18 @@ priv fn collect_view_paths_walk_with(ctx: ViewWalkCtx, mut m: TypeMemo, pos: Vie
+         }
+         ViewNode.Nominal => {
+             let id = try { tm_open(ctx.dh, ctx.types, ctx.env, 0, mut m, a)? } catch { blood.Unsupported { .. } => return true }
+-            if view_visited(stack, id, pos.seen_elem) { return true }
++            if view_visited(stack, id, pos.seen_elem) is Option.Some(at) {
++                m.view_met = std.num.min<u64>(m.view_met, at)
++                return true
++            }
++            // A large state is reached along many ways, and most of it holds no view. Outside a closure's own fields and
++            // below the root, whether anything is emitted there does not depend on the way.
++            let viewless_key = id.to_u64() * 2 + (if pos.seen_elem { 1u64 } else { 0u64 })
++            let keep = !next_cl && prefix.len() > 0
++            if keep && m.viewless.get_cloned(viewless_key) is Option.Some(known) && pos.depth + known.levels < MAX_TYPE_DEPTH {
++                m.view_deepest = std.num.max<u32>(m.view_deepest, pos.depth + known.levels)
++                return known.cut
++            }
+             let ki = id.to_u64()
+             let row = match m.keys[ki].table { TypeTable.Sig { row } => row, TypeTable.Body => return true }
+             let scope = m.keys[ki].scope
+@@ -282,6 +295,10 @@ priv fn collect_view_paths_walk_with(ctx: ViewWalkCtx, mut m: TypeMemo, pos: Vie
+             }
+             if m.keys[ki].args.len() != sig.generics.len() { return true }
+             stack.push(ViewVisit { id, seen_elem: pos.seen_elem })
++            let emitted = out.len()
++            let (deepest, met) = (m.view_deepest, m.view_met)
++            m.view_deepest = pos.depth
++            m.view_met = std.u64.MAX
+             match sig.node {
+                 blood.SigNode.Struct { fields, repr, .. } => {
+                     let is_union = repr is blood.StructRepr.Union
+@@ -310,6 +327,12 @@ priv fn collect_view_paths_walk_with(ctx: ViewWalkCtx, mut m: TypeMemo, pos: Vie
+                 _ => ()
+             }
+             stack.truncate(stack.len() - 1)
++            // One that met a nominal opened outside of it was cut short there, and goes further on another way.
++            if keep && out.len() == emitted && m.view_met >= stack.len() {
++                m.viewless.insert(viewless_key, Viewless { levels: m.view_deepest - pos.depth, cut })
++            }
++            m.view_deepest = std.num.max<u32>(m.view_deepest, deepest)
++            m.view_met = std.num.min<u64>(m.view_met, met)
+         }
+     }
+     if is_concrete_agg && cl_own && !cl_refused && prefix.len() > 0 && !pos.seen_elem && !cut && out.len() < MAX_VIEW_PATHS && !uncut_cl.contains(prefix) {
+diff --git a/compiler/own/types_tests.blood b/compiler/own/types_tests.blood
+index 1004115..6a48a8a 100644
+--- a/compiler/own/types_tests.blood
++++ b/compiler/own/types_tests.blood
+@@ -2741,6 +2741,48 @@ test "own types: materialize_enum_places skips non-field prefixes without aborti
+     assert d.place_crosses_cell.len() == 3
+ }
+ 
++test "own types: a nominal without views is walked once, one cut short by the way to it is not taken for such" {
++    let u64_node = blood.TyNode.Int { signed: false, bits: 64 }
++    // 0: Leaf { n: u64, m: u64 }, 1: Ring { back: buf<Hub>, leaf: Leaf }, 2: Hub { ring: Ring, seen: view u64 },
++    // 3: Loop { again: buf<Loop>, leaf: Leaf }, 4: Top { hub: Hub, rings: buf<Ring>, loop: Loop, loops: buf<Loop>, leaf: Leaf }
++    let sigs: Vec<blood.Sig> = [
++        tt_cell_struct(1, [], [u64_node.clone()], [tt_cell_field("n", 0), tt_cell_field("m", 0)]),
++        tt_cell_struct(2, [], [tt_named0(2), blood.TyNode.Buf { elem: blood.Ordinal.of(0) }, tt_named0(0)], [tt_cell_field("back", 1), tt_cell_field("leaf", 2)]),
++        tt_cell_struct(3, [], [tt_named0(1), u64_node, blood.TyNode.View { elem: blood.Ordinal.of(1) }], [tt_cell_field("ring", 0), tt_cell_field("seen", 2)]),
++        tt_cell_struct(4, [], [tt_named0(3), blood.TyNode.Buf { elem: blood.Ordinal.of(0) }, tt_named0(0)], [tt_cell_field("again", 1), tt_cell_field("leaf", 2)]),
++        tt_cell_struct(5, [], [tt_named0(2), tt_named0(1), blood.TyNode.Buf { elem: blood.Ordinal.of(1) }, tt_named0(3), blood.TyNode.Buf { elem: blood.Ordinal.of(3) }, tt_named0(0)],
++            [tt_cell_field("hub", 0), tt_cell_field("rings", 2), tt_cell_field("loop", 3), tt_cell_field("loops", 4), tt_cell_field("leaf", 5)]),
++    ]
++    let env = blood.Sigs {
++        slot: [0, 1, 2, 3, 4],
++        defs: [blood.Hash { a: 97, b: i, c: 0, d: 0 } for i in 1..6],
++        sigs,
++        edges: [[Option.Some(0), Option.Some(1), Option.Some(2), Option.Some(3), Option.Some(4)] for _i in 0..5],
++        names: ["p.Leaf", "p.Ring", "p.Hub", "p.Loop", "p.Top"],
++    }
++    // 0: Top, 1: Ring, 2: buf<Ring>, 3: Loop
++    let ctx = type_ctx_new(blood.zero_hash(), blood.Types { nodes: [tt_named0(4), tt_named0(1), blood.TyNode.Buf { elem: blood.Ordinal.of(1) }, tt_named0(3)] }, env, [])
++    let m = type_memo_new()
++    let own = type_own_table(ctx, mut m)
++    let (top, cut_top) = collect_view_paths(ctx.def_hash, ctx.types, ctx.env, own, mut m, blood.Ordinal.of(0))
++    assert cut_top && m.viewless.len() > 0
++    // On the way through `hub` a ring behind an element ends at the hub it is in. The one in `rings` goes on to a hub.
++    let fresh = type_memo_new()
++    let (rings, _) = collect_view_paths(ctx.def_hash, ctx.types, ctx.env, own, mut fresh, blood.Ordinal.of(2))
++    assert rings == [[blood.PathStep.Element, blood.PathStep.Field { index: 0 }, blood.PathStep.Field { index: 1 }]]
++    for path in rings {
++        let below: Vec<blood.PathStep> = [blood.PathStep.Field { index: 1 }]
++        for step in path { below.push(step) }
++        assert top.contains(below)
++    }
++    // What a memo holds from other types changes no answer: neither the paths, nor whether a recursion was cut.
++    for ti in 0u64..4u64 {
++        let alone = type_memo_new()
++        let ty: blood.TyId = blood.Ordinal.of(ti)
++        assert collect_view_paths(ctx.def_hash, ctx.types, ctx.env, own, mut m, ty) == collect_view_paths(ctx.def_hash, ctx.types, ctx.env, own, mut alone, ty)
++    }
++}
++
+ test "own types: collect_view_paths cut flag, unused-type vpath skip, and seed_oracle parity" {
+     let unit_ty: blood.TyId = blood.Ordinal.of(0)
+     let u64_ty: blood.TyId = blood.Ordinal.of(1)
