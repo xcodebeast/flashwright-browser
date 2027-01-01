@@ -1,0 +1,77 @@
+/// What keys do to the caret of editable content. Every value is Chromium's.
+namespace web
+
+priv const WHERE: str = """
+at=(n,i)=>n===null?'none':(n.nodeType===3?n.data.slice(0,4):n.nodeName.toLowerCase()+([...n.parentNode.children].indexOf(n)))+':'+i;
+where=()=>{const s=getSelection();return s.isCollapsed?at(s.focusNode,s.focusOffset):at(s.anchorNode,s.anchorOffset)+'>'+at(s.focusNode,s.focusOffset)};
+begin=(html,last)=>{e.innerHTML=html;e.focus();const w=document.createTreeWalker(e,4);let n=w.nextNode();for(let m;last&&(m=w.nextNode());)n=m;getSelection().collapse(n,last?n.data.length:0);seen=[]}
+"""
+
+priv fn caret_page_of(html: str) -> Page fails { LoadError } {
+    let p = input_page("<style>p,h1,pre{margin:4px 0}img{width:20px;height:20px}#e{font:16px/20px monospace;width:400px}</style>$html<div id=e contenteditable></div>")?
+    let _ = p.evaluate("${WHERE};0")?
+    p
+}
+
+test "editable content: where keys take the caret" {
+    let p = caret_page_of("")?
+    defer p.close()
+    for v in [
+        ("<p>one two</p><p>it's 3.14, x.org</p>", false, "Control+ArrowRight", 9, "one :3 one :7 it's:0 it's:4 it's:9 it's:10 it's:12 it's:13 it's:16"),
+        ("<p>one two</p><p>four</p>", true, "Control+ArrowLeft", 5, "four:0 one :7 one :4 one :0 one :0"),
+        ("<p>ab<img>cd</p><p>e</p>", false, "ArrowRight", 6, "ab:1 ab:2 p0:2 cd:1 cd:2 e:0"),
+        ("<p>ab<span contenteditable=false>XYZ</span>cd</p>", false, "Control+ArrowRight", 1, "cd:2"),
+        ("<p>ab</p><div contenteditable=false>XYZ</div><p>cd</p>", false, "ArrowRight", 4, "ab:1 ab:2 cd:0 cd:1"),
+        ("<p>ab</p><div contenteditable=false>XYZ</div><p>cd</p>", false, "ArrowDown", 2, "cd:0 cd:2"),
+        ("<p dir=rtl>\u{5d0}\u{5d1}\u{5d2}</p>", false, "ArrowLeft", 2, "\u{5d0}\u{5d1}\u{5d2}:1 \u{5d0}\u{5d1}\u{5d2}:2"),
+        ("<p>a</p><p><br></p><p>bcd</p><p><br></p>", true, "ArrowUp", 4, "p1:0 a:1 a:0 a:0"),
+        ("<p>one two</p><p>four</p>", false, "PageDown", 1, "four:4"),
+        ("<p style=width:6ch>aaaa bbbb cccc</p><p>x</p>", false, "ArrowDown", 4, "aaaa:5 aaaa:10 x:0 x:1"),
+        ("<p style=width:6ch>aaaa bbbb cccc</p><p>x</p>", false, "End", 2, "aaaa:5 aaaa:5"),
+        ("<p>ab<br>cd</p><p>ef</p>", false, "Shift+ArrowRight", 7, "ab:0>ab:1 ab:0>ab:2 ab:0>p0:2 ab:0>cd:1 ab:0>cd:2 ab:0>p1:0 ab:0>ef:1"),
+        ("<pre>ab\ncd\n</pre>", false, "ArrowDown", 3, "ab\nc:3 ab\nc:5 ab\nc:5")
+    ] {
+        let _ = p.evaluate("begin(`${v.0}`,${v.1});0")?
+        for _i in 0..v.3 { p.press(v.2)?; let _ = p.evaluate("seen.push(where());0")? }
+        assert p.evaluate("`${v.2} in ${v.0}: `+seen.join(' ')")? == p.evaluate("`${v.2} in ${v.0}: ${v.4}`")?
+    }
+}
+
+test "editable content: what keys delete and split" {
+    let p = caret_page_of("")?
+    defer p.close()
+    for v in [
+        ("<p>a</p><p><br></p><p>b</p>", true, "ArrowLeft Backspace", "<p>a</p><p>b</p>", "b:0"),
+        ("<p>a</p><p>b</p>", true, "Backspace Backspace", "<p>a</p>", "a:1"),
+        ("<p>ab<br>cd</p>", true, "ArrowLeft ArrowLeft Backspace", "<p>abcd</p>", "ab:2"),
+        ("<p>ab<br>c</p>", true, "Backspace", "<p>ab<br><br></p>", "p0:2"),
+        ("<p>ab<b>c</b>d</p>", true, "ArrowLeft Backspace", "<p>abd</p>", "ab:2"),
+        ("<p>ab</p><div contenteditable=\"false\">X</div><p>cd</p>", true, "Home Backspace", "<p>abcd</p>", "abcd:2"),
+        ("<p>one two</p>", false, "Control+ArrowRight Enter", "<p>one</p><p>&nbsp;two</p>", "\u{a0}two:0"),
+        ("<p>one two</p>", false, "Control+ArrowRight Shift+Enter", "<p>one<br>&nbsp;two</p>", "\u{a0}two:0"),
+        ("<p>a  b   c</p>", true, "Backspace Backspace", "<p>a  b</p>", "a  b:4")
+    ] {
+        let _ = p.evaluate("begin(`${v.0}`,${v.1});0")?
+        for key in v.2.split(" ") { p.press(key)? }
+        assert p.evaluate("`${v.2} in ${v.0}: `+e.innerHTML+' '+where()")? == p.evaluate("`${v.2} in ${v.0}: ${v.3} ${v.4}`")?
+    }
+}
+
+/// Lexical puts the selection back after a click on its toolbar and relies on getting the focus with it.
+test "a selection in editable content gives it the focus" {
+    let p = caret_page_of("<button id=b>b</button><input id=i><p id=plain>plain</p>")?
+    defer p.close()
+    let _ = p.evaluate("t=s=>document.querySelector(s).firstChild;on=()=>document.activeElement.id||document.activeElement.nodeName;L=[];for(const k of ['focusin','selectionchange'])document.addEventListener(k,x=>L.push(k+':'+(x.target.id||'doc')));begin('<p>one</p><ul><li id=li tabindex=-1>two</li></ul>');0")?
+    for v in [
+        ("b.focus();getSelection().collapse(t('#e p'),1)", "e one:1"),
+        ("i.focus();getSelection().setBaseAndExtent(t('#li'),1,t('#li'),2)", "e two:1>two:2"),
+        // What is selected already stays as it is, and the focus too.
+        ("getSelection().collapse(t('#e p'),2);b.focus();getSelection().collapse(t('#e p'),2)", "b one:2"),
+        ("e.focus();li.focus()", "li one:2"),
+        ("getSelection().setBaseAndExtent(null,0,null,0)", "li none")
+    ] { assert p.evaluate("${v.0};on()+' '+where()")? == p.evaluate("'${v.1}'")? }
+    // Keys do nothing while something else is selected.
+    let _ = p.evaluate("e.focus();getSelection().collapse(t('#plain'),1);0")?
+    p.press("x")?
+    assert p.evaluate("e.textContent+plain.textContent+on()")? == "\"onetwoplaine\""
+}
