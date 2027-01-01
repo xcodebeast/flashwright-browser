@@ -1,6 +1,7 @@
 // run.mjs NAME SHARD DIR PROGRAM OUT: a project's Playwright suite in Chromium's headless shell and in PROGRAM, and what differs.
 // Both run with the project's own Playwright: PROGRAM takes the place of the headless shell in a copy of its browsers.
-import { spawnSync } from 'node:child_process';
+// TRACE="FILE:LINE …" runs only these tests, with traces.
+import { spawn, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -41,6 +42,18 @@ function installBrowsers({ cli }) {
   fs.chmodSync(path.join(browsers.ours, shells[0]), 0o755);
   // Without the full Chromium no test can run in it unnoticed.
   for (const folder of fs.globSync('chromium-*', { cwd: browsers.ours })) fs.rmSync(path.join(browsers.ours, folder), { recursive: true });
+}
+
+/** The site under test, for projects whose Playwright config doesn't start it. */
+async function startServer({ command, url }) {
+  console.log(`server: ${command}`);
+  const log = fs.openSync(path.join(out, 'server.log'), 'w');
+  spawn('bash', ['-c', command], { cwd: dir, env, detached: true, stdio: ['ignore', log, log] }).unref();
+  for (let second = 0; second < 180; second++) {
+    if (await fetch(url).then(response => response.ok, () => false)) return;
+    await new Promise(done => setTimeout(done, 1000));
+  }
+  throw new Error(`${url} didn't answer\n${fs.readFileSync(path.join(out, 'server.log'), 'utf8').slice(-4000)}`);
 }
 
 /** Runs the suite. Gives each test's result by its name, and the time all of it took. */
@@ -89,8 +102,16 @@ function failsOnlyIn(browser, runs) {
 function repeat(playwright, ids, runs, label) {
   const places = [...new Set(ids.map(id => runs.find(run => run.tests[id]).tests[id].at))].slice(0, MOST_REPEATED);
   if (!places.length) return [];
-  const filters = places.map(place => place.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-  return ['chromium', 'ours'].map(browser => runSuite(playwright, browser, `${label}-${browser}`, [...filters, `--repeat-each=${REPEATS}`]));
+  return ['chromium', 'ours'].map(browser => runSuite(playwright, browser, `${label}-${browser}`, [...places.map(asFilter), `--repeat-each=${REPEATS}`]));
+}
+
+function asFilter(place) { return place.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
+
+function traceTests(playwright, places) {
+  for (const browser of ['chromium', 'ours']) {
+    runSuite(playwright, browser, `trace-${browser}`, [...places.map(asFilter), '--trace=on']);
+    fs.cpSync(path.join(temp, `output-trace-${browser}`), path.join(out, `trace-${browser}`), { recursive: true });
+  }
 }
 
 function report({ version }, runs, onlyOurs, onlyChromium, again) {
@@ -116,8 +137,17 @@ shell(project.install);
 const playwright = playwrightCli();
 installBrowsers(playwright);
 if (project.build) shell(project.build);
+if (project.server) await startServer(project.server);
+if (process.env.TRACE) {
+  traceTests(playwright, process.env.TRACE.split(' '));
+  process.exit();
+}
 const share = shard.endsWith('/1') ? [] : [`--shard=${shard}`];
 const runs = [];
-for (let round = 1; round <= (project.rounds ?? 1); round++) for (const browser of ['chromium', 'ours']) runs.push(runSuite(playwright, browser, `${browser}-${round}`, share));
+for (let round = 1; round <= (project.rounds ?? 1); round++) {
+  // Each goes first as often as the other, so that caches the first run fills don't decide the times.
+  const order = round % 2 ? ['chromium', 'ours'] : ['ours', 'chromium'];
+  for (const browser of order) runs.push(runSuite(playwright, browser, `${browser}-${round}`, share));
+}
 const onlyOurs = failsOnlyIn('ours', runs), onlyChromium = failsOnlyIn('chromium', runs);
 report(playwright, runs, onlyOurs, onlyChromium, repeat(playwright, [...onlyOurs, ...onlyChromium], runs, 'again'));
