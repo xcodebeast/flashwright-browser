@@ -194,9 +194,11 @@ priv fn observer_clip(h: Host, b: u32, o: IntersectionObserver, r: base.Rect, ov
     .Some(out)
 }
 
-/// What shows of the target inside the root, in client coordinates.
-priv fn shared_rect(h: Host, o: IntersectionObserver, target: base.NodeId, bounds: base.Rect) -> Option<base.Rect> {
-    let b = h.view.tree.of_node[target.ix]
+/// What shows of the target inside the root, in client coordinates. `part` is where a target without a box is, and
+/// `holder` the drawing it's in.
+priv fn shared_rect(h: Host, o: IntersectionObserver, target: base.NodeId, bounds: base.Rect, holder: base.NodeId = base.NO_NODE, part: base.Rect = base.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }) -> Option<base.Rect> {
+    let inner = holder.is_some() && holder != target
+    let b = h.view.tree.of_node[(if inner { holder } else { target }).ix]
     let explicit = o.root.is_some() && o.root != h.doc.root
     let top = if explicit { h.view.tree.of_node[o.root.ix] } else { layout.NONE }
     if explicit && (o.root == target || !host_including_ancestor(h.doc, o.root, target)) { return .None }
@@ -206,7 +208,8 @@ priv fn shared_rect(h: Host, o: IntersectionObserver, target: base.NodeId, bound
     let r = if inline { bounds_of(frag_rects(h, b, at)) } else { base.Rect { x: 0.0, y: 0.0, w: h.view.tree.boxes[b].w, h: h.view.tree.boxes[b].h } }
     // Inline fragments are relative to the line owner's unscrolled content.
     if inline { r = r.offset(-h.view.tree.boxes[at].scroll_x, -h.view.tree.boxes[at].scroll_y) }
-    r = observer_clip(h, at, o, r, inline && at != top)?
+    if inner { r = map_bounds(turned_back(box_matrix(h, b, layout.NONE))?, part) }
+    r = observer_clip(h, at, o, r, (inline || inner) && at != top)?
     while at != top {
         r = map_bounds(box_matrix_step(h, at), r)
         let up = h.view.tree.boxes[at].origin
@@ -269,6 +272,19 @@ priv fn seen_window(mut h: Host, depth: u32) -> Option<base.Rect> {
     if shows is .Some(r) { meet(own, r) } else { .None }
 }
 
+/// Flashwright: whether `n` is inside something that skips its contents, as a closed `<details>` does. It has a box, which scripts can
+/// measure, but it isn't drawn, and observers are told that it isn't there.
+priv fn content_skipped(h: Host, n: base.NodeId) -> bool {
+    let at = n
+    while at.is_some() {
+        if in_skipped_slot(h, at) { return true }
+        at = flat_parent(h.doc, at)
+        let style = if at.is_some() { style_of(h, at) } else { css.NO_STYLE }
+        if style < h.view.styles.pool.len() && h.view.styles.pool[style].content_visibility_hidden { return true }
+    }
+    false
+}
+
 priv fn look(mut rt: js.Runtime, o: Handle, i: u64, stamp: f64, framed: bool, window: Option<base.Rect>) {
     let t = rt.host.slots.intersection_observer.at[o.ix].targets[i]
     let zero = base.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
@@ -276,12 +292,13 @@ priv fn look(mut rt: js.Runtime, o: Handle, i: u64, stamp: f64, framed: bool, wi
     let bounds = zero
     let shared = zero
     let inside = false
-    let shown = t.node.ix < rt.host.view.tree.of_node.len() && rt.host.view.tree.of_node[t.node.ix] != layout.NONE && connected(rt.host.doc, t.node)
-    if shown {
-        rect = bounding_rect(mut rt.host, t.node)
+    let here = t.node.ix < rt.host.view.tree.of_node.len() && connected(rt.host.doc, t.node)
+    let holder = if here { box_holder(mut rt.host, t.node) } else { base.NO_NODE }
+    if holder.is_some() && !content_skipped(rt.host, t.node) {
+        rect = drawn_rect(mut rt.host, t.node)
         if root_rect(rt.host, io(rt, o)) is .Some(r) {
             bounds = r
-            let part = shared_rect(rt.host, io(rt, o), t.node, bounds)
+            let part = shared_rect(rt.host, io(rt, o), t.node, bounds, holder, rect)
             let implicit = io(rt, o).root.is_none()
             if framed && implicit && part is .Some(s) { part = if window is .Some(w) { meet(s, w) } else { .None } }
             if part is .Some(s) { shared = s; inside = true }
@@ -341,6 +358,7 @@ pub fn IntersectionObserverEntry_target(rt: js.Runtime, this: Handle) -> base.No
 priv fn target_visible(mut h: Host, n: base.NodeId, r: base.Rect) -> bool {
     if r.w <= 0.0 || r.h <= 0.0 { return false }
     let b = h.view.tree.of_node[n.ix]
+    if b == layout.NONE { return false }
     let m = box_matrix(h, b, layout.NONE)
     if m.a < 1.0 || m.a != m.d || m.b != 0.0 || m.c != 0.0 { return false }
     let at = b

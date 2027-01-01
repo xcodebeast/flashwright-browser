@@ -8,7 +8,7 @@ const SVG_LETTERS: u64 = 20_000
 priv struct TextPart { node: base.NodeId, pen: Pen, hidden: bool, path: base.NodeId = base.NO_NODE }
 
 /// A letter after white space is collapsed. `x` and `y` are NaN unless the page places it.
-priv struct TextCell { at: u32, raw: u32, part: u32, x: f32, y: f32, dx: f32, dy: f32 }
+priv struct TextCell { at: u32, raw: u32, part: u32, node: base.NodeId, x: f32, y: f32, dx: f32, dy: f32 }
 
 priv struct TextWalk {
     text: str = ""
@@ -19,7 +19,8 @@ priv struct TextWalk {
 }
 
 /// A shaped piece on its line. `x` counts from its chunk's start until the chunk is anchored.
-priv struct TextRun { run: fonts.Run, part: u32, from: u32, to: u32, x: f32, y: f32, first: u32, ascent: f32, scale:f32 = 1.0, spacing:f32 = 0.0 }
+/// `top` and `high` are of its line: how far above the baseline the font's letters go, and their whole height.
+priv struct TextRun { run: fonts.Run, part: u32, from: u32, to: u32, x: f32, y: f32, first: u32, ascent: f32, top: f32, high: f32, scale:f32 = 1.0, spacing:f32 = 0.0 }
 
 priv struct TextChunk { first: u64, last: u64, part: u32, width: f32 }
 
@@ -52,7 +53,7 @@ priv fn walk_text(mut w: TextWalk, g: Svg, n: base.NodeId, a: Pen, hidden: bool,
             for c in d.at(child).text.chars() {
                 let blank = c is ' ' | '\n' | '\t' | '\r'
                 if w.cells.len() < SVG_LETTERS && !(blank && !keep && w.space) {
-                    w.cells.push(TextCell { at: w.text.len().to_u32(), raw: base_raw + i, part, x: std.f32.NAN, y: std.f32.NAN, dx: 0.0, dy: 0.0 })
+                    w.cells.push(TextCell { at: w.text.len().to_u32(), raw: base_raw + i, part, node: child, x: std.f32.NAN, y: std.f32.NAN, dx: 0.0, dy: 0.0 })
                     if blank { w.text.push(" ") } else { w.text.push_char(c) }
                 }
                 w.space = blank
@@ -158,16 +159,16 @@ priv fn shrink_run(mut run: fonts.Run, k: f32) {
     run.width /= k
 }
 
-priv fn svg_text(mut p: Painter,mut db: fonts.FontDb,g: Svg,n: base.NodeId,a: Pen,depth: u32,mut budget: u32) {
-    if !(a.em > 0.0 && a.em < 20000.0) { return }
+/// The letters of a `text` and where each shaped piece of them goes, for who paints and for who asks.
+priv fn lay_svg_text(mut db: fonts.FontDb,g: Svg,n: base.NodeId,a: Pen,zoom: f32) -> Option<(TextWalk,Vec<TextRun>)> {
+    if !(a.em > 0.0 && a.em < 20000.0) { return .None }
     let w = TextWalk {}
     walk_text(mut w,g,n,a,a.hidden,0)
     if w.cells.len() > 0 && w.space && w.text.ends_with(" ") {
         w.cells.truncate(w.cells.len()-1)
         w.text = base.own(w.text[..w.text.len()-1])
     }
-    if w.cells.is_empty() { return }
-    let zoom = font_scale(p.m,a)
+    if w.cells.is_empty() { return .None }
     let runs: Vec<TextRun> = []
     let chunks: Vec<TextChunk> = []
     let drops: Vec<f32> = []
@@ -227,7 +228,7 @@ priv fn svg_text(mut p: Painter,mut db: fonts.FontDb,g: Svg,n: base.NodeId,a: Pe
             let run = db.shape(piece[span.start..span.end],span.face,opts)
             shrink_run(mut run,zoom)
             let width = run.width
-            runs.push(TextRun { run: move run, part: c.part, from: (from+span.start).to_u32(), to: (from+span.end).to_u32(), x, y: y+drop, first: i.to_u32(), ascent: fonts.whole(line.ascent) })
+            runs.push(TextRun { run: move run, part: c.part, from: (from+span.start).to_u32(), to: (from+span.end).to_u32(), x, y: y+drop, first: i.to_u32(), ascent: fonts.whole(line.ascent), top: line.ascent/zoom, high: (line.ascent+line.descent)/zoom })
             x += width
         }
         // Flashwright: a stretch of letters takes whole 64ths of a pixel, rounded up, as everywhere in Blink.
@@ -271,6 +272,11 @@ priv fn svg_text(mut p: Painter,mut db: fonts.FontDb,g: Svg,n: base.NodeId,a: Pe
         for k in c.first..c.last { runs[k].x -= shift }
     }
     cut_starts(mut runs,w,zoom)
+    .Some((w,runs))
+}
+
+priv fn svg_text(mut p: Painter,mut db: fonts.FontDb,g: Svg,n: base.NodeId,a: Pen,depth: u32,mut budget: u32) {
+    let .Some((w,runs)) = lay_svg_text(mut db,g,n,a,font_scale(p.m,a)) else { return }
     let chosen: Option<(u64,u64)> = if g.external { .None } else { svg_selected(g.d,n,p.cache.selection) }
     // Gradients span the whole text's box.
     let bounds = rect(0.0,0.0,0.0,0.0)

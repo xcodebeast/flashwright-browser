@@ -1,0 +1,167 @@
+/// Flashwright: where a page that loads is scrolled: to what the fragment of its address names, or back to where it was when its entry
+/// in the history was left. Both hold while it loads, as more of it comes. The rules are what Chromium does.
+namespace web
+
+/// Where a page was scrolled: the offset, and something in view with its distance from the top, which still finds the place when what
+/// is above it has another height.
+@derive(Eq)
+pub struct ScrollSpot {
+    at: base.Point = base.Point { x: 0.0, y: 0.0 }
+    /// The child to take at each level from the document down.
+    way: Vec<u32> = []
+    tag: str = ""
+    y: f32 = 0.0
+}
+
+priv fn scrolled_spot(h: Host) -> ScrollSpot {
+    let out = ScrollSpot { at: h.view.scroll }
+    if out.at.y == 0.0 || h.view.tree.boxes.len() < 2 { return out }
+    let .Some(a) = anchor_in(h, .Viewport) else { return out }
+    if !connected(h.doc, a.node) { return out }
+    let n = a.node
+    while h.doc.at(n).parent.is_some() {
+        out.way.push(h.doc.index_of(n))
+        n = h.doc.at(n).parent
+    }
+    // It's inside a shadow tree.
+    if n != h.doc.root { out.way.clear(); return out }
+    out.way.reverse()
+    out.tag = base.own(html_tag(h.doc, a.node))
+    out.y = a.y
+    out
+}
+
+/// The offset that shows `s` in the document as it is now.
+priv fn spot_offset(h: Host, s: ScrollSpot) -> base.Point {
+    if s.way.is_empty() { return s.at }
+    let n = h.doc.root
+    for i in s.way {
+        n = h.doc.at(n).first
+        for _ in 0..i { if n.is_some() { n = h.doc.at(n).next } }
+        if n.is_none() { return s.at }
+    }
+    if html_tag(h.doc, n) != s.tag || n.ix >= h.view.tree.of_node.len() || h.view.tree.of_node[n.ix] == layout.NONE { return s.at }
+    let .Some(r) = spot(h, h.view.tree.of_node[n.ix], layout.NONE) else { return s.at }
+    base.Point { x: s.at.x, y: r.y - s.y }
+}
+
+/// After a layout of a page that loads.
+priv fn hold_arrival(mut h: Host) {
+    if move (std.mem.take(mut h.view.scroll_pending)) is .Some(s) {
+        let to = spot_offset(h, s)
+        let end = snapped_end(mut h, .Viewport, within_range(h, .Viewport, to), false)
+        let _ = scroll_to(mut h, .Viewport, end)
+        h.view.scroll_pending = .Some(move s)
+        return
+    }
+    if h.view.text_at is .Some(t) { h.view.text_at = .None; show_text(mut h, t); h.view.text_at = .Some(t); return }
+    let n = h.view.fragment_at
+    if n.is_none() { return }
+    h.view.fragment_at = base.NO_NODE
+    if !connected(h.doc, n) { return }
+    if !smooth_for(h, .Viewport, .Auto) { scroll_to_show(mut h, n, .None, .Start, .Nearest, false, false) }
+    h.view.fragment_at = n
+}
+
+/// The page has loaded: once more, and from here on it stays where it is.
+priv fn end_arrival(mut h: Host) {
+    if h.view.scroll_pending.is_some() || h.view.fragment_at.is_some() || h.view.text_at.is_some() {
+        h.layout_for("scroll")
+        hold_arrival(mut h)
+    }
+    expect_text(mut h)
+    take_over_scroll(mut h)
+}
+
+/// The same for a page whose scripts don't run.
+priv fn arrive_still(mut h: Host) {
+    mark_target(mut h)
+    if !h.view.returned { h.view.fragment_at = h.view.target }
+    end_arrival(mut h)
+}
+
+/// A person scrolls: nothing takes them back.
+priv fn take_over_scroll(mut h: Host) {
+    h.view.scroll_pending = .None
+    h.view.fragment_at = base.NO_NODE
+    h.view.text_at = .None
+}
+
+/// The page has been parsed. What its fragment names is looked for now and never again.
+priv fn arrive_at_fragment(mut rt: js.Runtime) {
+    if rt.host.view.returned { mark_target(mut rt.host); return }
+    if text_fragment_scroll(mut rt) { return }
+    let n = fragment_target(rt.host)
+    if fragment_scroll(mut rt) { rt.host.view.fragment_at = n }
+}
+
+/// Navigations to a fragment and steps through the history decide what is `:target`. `pushState` doesn't.
+priv fn mark_target(mut h: Host) {
+    let n = fragment_target(h)
+    set_target(mut h, n)
+}
+priv fn set_target(mut h: Host, n: base.NodeId) {
+    let old = h.view.target
+    if n == old { return }
+    if old.is_some() { html_flag(mut h.doc, old, dom.F_TARGET, false) }
+    if n.is_some() { html_flag(mut h.doc, n, dom.F_TARGET, true) }
+    h.view.target = n
+}
+
+/// The element that the fragment of the address names.
+priv fn fragment_target(h: Host) -> base.NodeId {
+    let at = h.doc.url.find("#") ?? return base.NO_NODE
+    let name = base.own(h.doc.url[at + 1..h.doc.url.find(":~:") ?? h.doc.url.len()])
+    if name.is_empty() { return base.NO_NODE }
+    let n = named_element(h.doc, name)
+    if n.is_some() { return n }
+    let plain = ""
+    std.url.decode_segment(name, mut plain) catch { std.Malformed { .. } => return base.NO_NODE }
+    named_element(h.doc, plain)
+}
+priv fn named_element(d: dom.Document, name: str) -> base.NodeId {
+    let n = html_by_id(d, d.root, name)
+    if n.is_some() { return n }
+    at_first(d) { x => html_tag(d, x) == "a" && ha(d, x, "name") == name }
+}
+priv fn at_first(d: dom.Document, wanted: base.NodeId -> bool) -> base.NodeId {
+    let n = d.next_in(d.root, d.root)
+    while n.is_some() {
+        if d.at(n).kind is .Element && wanted(n) { return n }
+        n = d.next_in(n, d.root)
+    }
+    base.NO_NODE
+}
+
+/// To the element or the top that the fragment of the address names. False if it names nothing here.
+priv fn fragment_scroll(mut rt: js.Runtime) -> bool {
+    let at = rt.host.doc.url.find("#") ?? return false
+    if text_fragment_scroll(mut rt) { take_over_scroll(mut rt.host); return true }
+    let name = lower(rt.host.doc.url[at + 1..rt.host.doc.url.find(":~:") ?? rt.host.doc.url.len()])
+    mark_target(mut rt.host)
+    let n = rt.host.view.target
+    if n.is_none() {
+        if !(name is "" | "top") { return false }
+        if !at_scroll_origin(rt.host) { let _ = Window_scroll_to_2(mut rt, 0.0, 0.0) }
+        return true
+    }
+    reveal(mut rt, n)
+    let _ = try Element_scroll_into_view(mut rt, n, js.UNDEFINED)
+    // Who goes on with the keyboard goes on from there.
+    if input_focusable(mut rt.host, n) { input_focus_options(mut rt, n, rt.host.events.input.keyboard_focus) } else {
+        focus_lost(mut rt)
+        start_tab_at(mut rt.host, n)
+    }
+    true
+}
+
+/// Open what hides `n` only until someone looks for it.
+priv fn reveal(mut rt: js.Runtime, n: base.NodeId) {
+    let inner = n
+    let at = rt.host.doc.at(n).parent
+    while at.is_some() {
+        if html_tag(rt.host.doc, at) == "details" && !has_html(rt.host.doc, at, "open") && !(html_tag(rt.host.doc, inner) == "summary") { HTMLDetailsElement_set_open(mut rt, at, true) }
+        inner = at
+        at = flat_parent(rt.host.doc, at)
+    }
+}

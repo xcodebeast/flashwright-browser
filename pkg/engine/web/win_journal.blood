@@ -32,7 +32,9 @@ pub struct Showing {
     id: str = ""
     /// `navigation.navigate(url, {state})`.
     kept: Option<WireGraph> = .None
-    scroll: base.Point = base.Point { x: 0.0, y: 0.0 }
+    scroll: ScrollSpot = ScrollSpot {}
+    /// Flashwright: entries with the same number are of one document, also after that was loaded again.
+    serial: u64 = 0
     /// Of the document, as last told by `name_page`.
     title: str = ""
     /// User-entered state for non-sensitive controls, saved before a document leaves.
@@ -55,7 +57,7 @@ priv fn history_input_value(h: Host, n: base.NodeId) -> str {
     if (t == "radio" || t == "checkbox") && !has_html(h.doc, n, "value") { return "on" }
     if h.html_api.fields.get_view(html_key(h, n)) is .Some(i) {
         let f = h.html_api.data[i.to_owned()]
-        if f.dirty { return input_clean(h.doc, n, t, f.value) }
+        if f.dirty { return dirty_value(h.doc, n, t, f) }
     }
     input_clean(h.doc, n, t, base.own(ha(h.doc, n, "value")))
 }
@@ -261,7 +263,7 @@ priv fn journal_begin(mut h: Host, doc: u32, url: str, text: Option<str>) {
     let context = context_of(h, doc)
     let j = take_journal(mut h, doc)
     j.first.retain { x => x.context != context }
-    j.first.push(Showing { context, url: base.own(url), doc, text: text.clone() })
+    j.first.push(Showing { context, url: base.own(url), doc, text: text.clone(), serial: std.perf.now_ns() })
     put_journal(mut h, doc, move j)
 }
 
@@ -280,11 +282,14 @@ priv fn journal_arrive(mut h: Host, doc: u32, how: Arrival, from: str, blank: bo
         if how is .Traverse { h.view_at(doc) { v => { v.form_restore = form.clone(); v.form_restore_url = e.url.clone() } } }
         let manual = e.manual
         h.view_at(doc) { v => v.manual_scroll = manual }
-        if how is .Reload { let to = e.scroll; h.view_at(doc) { v => v.scroll_due = .Some(to) } }
+        let to = e.scroll.clone()
+        h.view_at(doc) { v => { v.returned = true; if !manual && to.at != (base.Point { x: 0.0, y: 0.0 }) { v.scroll_pending = .Some(to.clone()) } } }
         j.set_entry(move now)
+        for x in mut j.first { if x.context == context && x.serial == e.serial { x.doc = doc } }
+        for x in mut j.steps { if x.context == context && x.serial == e.serial { x.doc = doc } }
         h.came.insert(context, Came { how, from: .None })
     } else {
-        let e = Showing { context, url: base.own(url), doc, text: text.clone() }
+        let e = Showing { context, url: base.own(url), doc, text: text.clone(), serial: std.perf.now_ns() }
         if move (std.mem.take(mut h.carry)) is .Some(c) && c.0 == context { e.kept = .Some(move c.1) }
         let instead = old.is_none() || blank || how is .Replace | .Reload | .Traverse || (how is .Auto && from == url)
         let before: Option<Showing> = if !blank && old is .Some(x) && same_origin_url(x.url, url) { .Some(x.clone()) } else { .None }
@@ -307,7 +312,7 @@ priv fn journal_address(mut h: Host, doc: u32, url: str) {
             h.view_at(doc) { v => { v.restore = .None; v.form_restore.clear(); v.form_restore_url = "" } }
             now.form.clear()
         }
-        h.view_at(doc) { v => { v.scroll_due = .None; v.scroll_pending = .None } }
+        h.view_at(doc) { v => v.scroll_pending = .None }
         now.url = base.own(url)
         j.set_entry(move now)
     }
@@ -321,7 +326,8 @@ priv fn journal_write(mut h: Host, url: str, state: Option<WireGraph>, replace: 
     let e = Showing { context, url: base.own(url), doc, manual: h.view.manual_scroll, from: h.view.referrer.clone() }
     if state is .Some(g) { e.has_state = true; e.state = g.clone() }
     let j = take_journal(mut h, doc)
-    if j.entry(context, j.at).is_none() { j.first.push(Showing { context, url: h.doc.url.clone(), doc }) }
+    if j.entry(context, j.at).is_none() { j.first.push(Showing { context, url: h.doc.url.clone(), doc, serial: std.perf.now_ns() }) }
+    if j.entry(context, j.at) is .Some(old) { e.serial = old.serial }
     if replace { j.set_entry(move e) } else {
         if j.entry(context, j.at) is .Some(old) && old.doc == doc && old.from != e.from {
             let now = old.to_owned()
@@ -470,7 +476,7 @@ priv fn ask_pages(mut p: Page, j: Journal, changed: [u32], window: u32, to: u64)
 priv fn journal_scroll(mut h: Host) {
     save_form_state(mut h)
     let context = context_of(h, h.at)
-    let p = h.view.scroll
+    let p = scrolled_spot(h)
     let manual = h.view.manual_scroll
     let j = take_journal(mut h, h.at)
     if j.entry(context, j.at) is .Some(e) && e.url == h.doc.url && e.doc == h.at && (e.scroll != p || e.manual != manual || e.from != h.view.referrer) {
@@ -483,22 +489,6 @@ priv fn journal_scroll(mut h: Host) {
     put_journal(mut h, h.at, move j)
 }
 
-/// A page that was loaded again goes back to where it was scrolled, unless it does that by itself.
-priv fn reload_scroll(mut h: Host) {
-    let .Some(to) = std.mem.take(mut h.view.scroll_due) else { return }
-    if h.view.manual_scroll || to == h.view.scroll { return }
-    h.layout_for("scroll")
-    apply_reload_scroll(mut h, to)
-}
-
-/// Remember the same snap target as a normal scroll. Retry only if the
-/// document was too small, never to override an intentional snap offset.
-priv fn apply_reload_scroll(mut h: Host, to: base.Point) {
-    let clamped = within_range(h, .Viewport, to)
-    let end = snapped_end(mut h, .Viewport, clamped, false)
-    let _ = scroll_to(mut h, .Viewport, end)
-    if clamped != to { h.view.scroll_pending = .Some(to) }
-}
 
 /// Show entry `e` where document `doc` is: in that document if it was its, else by loading it again.
 priv fn arrive_at(mut p: Page, doc: u32, e: Showing) {
@@ -553,7 +543,10 @@ priv fn resume_journal(mut live: Host, mut frozen: Host, save: bool) {
         let here = e.to_owned()
         here.doc = 0
         here.cached = ""
+        let serial = here.serial
         j.set_entry(move here)
+        for x in mut j.first { if x.context == 0 && x.serial == serial { x.doc = 0 } }
+        for x in mut j.steps { if x.context == 0 && x.serial == serial { x.doc = 0 } }
     }
     frozen.view.arrival = .Auto
     put_journal(mut frozen, 0, move j)

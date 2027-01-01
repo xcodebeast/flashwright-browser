@@ -84,6 +84,8 @@ priv struct Watch {
     valid: bool = true
     /// Flashwright: what the files say about families, in their order.
     rules: Vec<base.FontRule> = []
+    /// Flashwright: only the folders are wanted, so a file that names none needn't be read tag by tag.
+    places_only: bool = false
 }
 
 /// Flashwright: `stat` says what a link is, not what it leads to. The files of `/etc/fonts/conf.d` are all links.
@@ -139,6 +141,7 @@ priv fn font_config(c: Config, path: str, mut dirs: Vec<str>, mut seen: Set<str>
     }
     if !(s.kind is .File) || s.len > 1_000_000 { return }
     let xml = std.sys.Fs.read_text(path) catch { _ => { watch.valid = false; return } }
+    if watch.places_only && !xml.contains("<dir") && !xml.contains("<include") { return }
     let parent = std.path.parent(path) ?? "/etc/fonts"
     let pos: u64 = 0
     let reader = RuleReader {}
@@ -172,7 +175,7 @@ priv fn font_config(c: Config, path: str, mut dirs: Vec<str>, mut seen: Set<str>
 pub fn font_places(c: Config) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
     let seen: Set<str> = Set.new()
-    let watch = Watch {}
+    let watch = Watch { places_only: true }
     font_config(c, c.font_config, mut out, mut seen, mut watch, 0)
     for e in watch.entries { out.push(e.path.clone()) }
     for p in ["${c.home}/.fonts", "${c.data_home}/fonts", c.profile_dir.clone()] { if p.starts_with("/") { out.push(p.clone()) } }
@@ -232,24 +235,28 @@ pub fn system_resources() -> (u64, u64) needs { std.sys.Env, std.sys.Fs, std.sys
 }
 
 /// A file by itself, or every regular file below a folder: at most 10,000 of them and 256 MiB.
-priv fn read_upload(path: str) -> Option<Vec<net.UploadFile>> needs { std.sys.Fs, Door } {
+/// Flashwright: a link to a file counts as that file. With folders it's as in Chrome, so that none gives away what's outside it:
+/// links in one are left out, and a link to one gives no files.
+priv fn read_upload(path: str, folder: bool) -> Option<Vec<net.UploadFile>> needs { std.sys.Fs, Door } {
     let end = path.len()
     while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
     let trimmed = base.own(path[..end])
     let name = base.leaf(trimmed)
     let out: Vec<net.UploadFile> = []
     let room: u64 = 268435456
-    let work: Vec<(str, str)> = [(base.own(path), name)]
-    let single = true
+    let work: Vec<(str, str)> = [(trimmed, name)]
     let first = true
     while (try work.pop()).ok() is .Some(at) {
-        let f = local_file(at.0, room) catch { _ => { if first { return .None }; continue } }
-        if first { single = !f.folder; first = false }
+        let f = local_file(at.0, room, first) catch { _ => { if first { return .None }; continue } }
+        if first && (if folder { !f.folder } else { !f.file }) { return .None }
+        if folder && f.link { continue }
+        first = false
         for name in f.names { if work.len() + out.len() < 10000 { work.push((std.path.join(at.0, name), "${at.1}/$name")) } }
         if !f.file { continue }
-        let .Some(data) = move f.data else { return .None }
-        room -= data.len()
-        out.push(net.UploadFile { path: at.1.clone(), single, modified_ms: f.modified.ns / 1_000_000, data: std.bytes.Bytes.into_vec(move data) })
+        let gone = f.data.is_none()
+        let bytes: Vec<u8> = match move f.data { .Some(d) => std.bytes.Bytes.into_vec(move d), .None => [] }
+        room -= bytes.len()
+        out.push(net.UploadFile { path: at.1.clone(), single: !folder, modified_ms: f.modified.ns / 1_000_000, data: move bytes, gone })
     }
     .Some(move out)
 }

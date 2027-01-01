@@ -1,0 +1,72 @@
+/// The mouse between a page and its frames: an element holds on to it across their edges, and each of them hears when
+/// it comes and goes.
+namespace app
+
+/// The document that has the mouse wherever it goes: a frame in which the button was pressed, or a page whose element captured it.
+priv fn mouse_holder(mut p: web.Page, pressed: Option<u32>) -> Option<u32> {
+    let .Some(doc) = pressed else { return .None }
+    if doc >= p.host.documents() { return .None }
+    p.host.enter(doc)
+    let held = p.host.view.parent != web.NO_SLOT || web.holds_mouse(p.host)
+    p.host.enter(p.top)
+    if held { .Some(doc) } else { .None }
+}
+
+/// The document around a frame, and the frame's element there.
+priv fn frame_owner(mut p: web.Page, doc: u32) -> Option<NodeAt> {
+    p.host.enter(doc)
+    let (up, node) = (p.host.view.parent, p.host.view.owner)
+    p.host.enter(p.top)
+    if up == web.NO_SLOT || up >= p.host.documents() { .None } else { .Some(NodeAt { doc: up, node }) }
+}
+
+/// The frames around a document, the outermost first.
+priv fn frames_around(mut p: web.Page, doc: u32) -> Vec<NodeAt> {
+    let out: Vec<NodeAt> = []
+    let at = doc
+    for _i in 0..32 {
+        let .Some(f) = frame_owner(mut p, at) else { break }
+        out.push(f)
+        at = f.doc
+    }
+    out.reverse()
+    out
+}
+
+/// What of `doc` is under a pointer that is over `inner`: the frame it's shown in, or outside of it `doc`'s root element.
+priv fn frame_element(mut p: web.Page, doc: u32, inner: u32) -> base.NodeId {
+    for f in frames_around(mut p, inner) { if f.doc == doc { return f.node } }
+    p.host.enter(doc)
+    let root = web.root_element(p.host.doc)
+    p.host.enter(p.top)
+    root
+}
+
+/// A point of the window in a frame's own viewport.
+priv fn from_top(mut p: web.Page, doc: u32, x: f32, y: f32) -> base.Point {
+    let m = doc_matrix(mut p, doc)
+    if web.turned_back(m) is .Some(back) { back.apply(x, y) } else { base.Point { x, y } }
+}
+
+/// The mouse leaves one document for another: those it isn't in any more see it go, and those around the new one
+/// have it over a frame.
+priv fn cross_frames(mut p: web.Page, from: u32, to: u32, x: f32, y: f32, q: web.Pointer) {
+    let around = frames_around(mut p, to)
+    let left = from
+    for _i in 0..32 {
+        if left == to || left >= p.host.documents() || around.any({ f => f.doc == left }) { break }
+        let up = frame_owner(mut p, left)
+        cross_into(mut p, NodeAt { doc: left, node: base.NO_NODE }, x, y, q)
+        let .Some(f) = up else { break }
+        left = f.doc
+    }
+    for f in around { cross_into(mut p, f, x, y, q) }
+}
+
+priv fn cross_into(mut p: web.Page, over: NodeAt, x: f32, y: f32, q: web.Pointer) {
+    let here = q.clone()
+    here.at = from_top(mut p, over.doc, x, y)
+    let .Some(h) = p.open_heap(over.doc) else { return }
+    web.user_cross(mut p.runtimes[h.ix], over.node, here)
+    p.close_heap(h)
+}

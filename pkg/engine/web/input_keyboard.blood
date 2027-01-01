@@ -122,19 +122,28 @@ priv fn input_key(mut rt: js.Runtime, n: base.NodeId, text: str) -> bool {
     if k.key != "Escape" { dialog_gesture(mut rt.host) }
     if n.is_some() { input_focus(mut rt, n) }
     let target = key_node(rt.host)
+    rt.host.events.input.spaced = base.NO_NODE
     if key_notify(mut rt, target, "keydown", k) {
+        if k.key == " " { rt.host.events.input.spaced = target }
         let current = key_node(rt.host)
         if k.character == 0 || k.ctrl || k.meta || k.alt || key_notify(mut rt, current, "keypress", k) {
             key_default(mut rt, current, k)
         }
     }
     let up = key_node(rt.host)
-    let allowed = key_notify(mut rt, up, "keyup", k)
-    if allowed && k.key == " " && target == up && (html_tag(rt.host.doc, up) is "button" | "summary" ||
-        (html_tag(rt.host.doc, up) == "input" && input_type(rt.host.doc, up) is "checkbox" | "radio" | "button" | "submit")) {
-        synthetic_click(mut rt, up, true)
-    }
+    if key_notify(mut rt, up, "keyup", k) { space_up(mut rt, k) }
     true
+}
+
+/// Flashwright: Space presses a button when it goes down and clicks it when it goes up, unless the page kept either for itself
+/// or moved the focus meanwhile.
+priv fn space_up(mut rt: js.Runtime, k: KeyStroke) {
+    if k.key != " " { return }
+    let n = rt.host.events.input.spaced
+    rt.host.events.input.spaced = base.NO_NODE
+    if n.is_none() || n != key_node(rt.host) { return }
+    let tag: view str = html_tag(rt.host.doc, n)
+    if tag is "button" | "summary" || tag == "input" && input_type(rt.host.doc, n) is "checkbox" | "radio" | "button" | "submit" | "reset" { synthetic_click(mut rt, n, true) }
 }
 
 /// The newest modal dialog makes every other document subtree inert for focus.
@@ -161,8 +170,9 @@ priv fn modal_focusable(h: Host, modal: base.NodeId, n: base.NodeId) -> bool {
     modal.is_none()
 }
 
-/// What Tab stops at in this document, in order. Shadow trees are where their hosts are.
-priv fn tab_stops(mut h: Host, from: base.NodeId, reverse: bool) -> Vec<base.NodeId> {
+/// What Tab stops at in this document, in order. Shadow trees are where their hosts are. `after`: the way starts behind `from`,
+/// not at it.
+priv fn tab_stops(mut h: Host, from: base.NodeId, reverse: bool, after: bool) -> Vec<base.NodeId> {
     h.ensure_layout()
     let modal = active_modal(h.doc)
     let list: Vec<(i32, base.NodeId)> = []
@@ -171,7 +181,7 @@ priv fn tab_stops(mut h: Host, from: base.NodeId, reverse: bool) -> Vec<base.Nod
     while !todo.is_empty() {
         let at = todo.pop() catch { NotFound {} => break }
         if at == from { start = .Some(list.len()) }
-        if h.doc.at(at).kind is .Element && can_focus(h.doc, at) && input_bounds(mut h, at).is_some() {
+        if h.doc.at(at).kind is .Element && can_focus(h.doc, at) && (input_bounds(mut h, at).is_some() || h.doc.at(at).ns is .Svg && input_focusable(mut h, at)) {
             let rank = HTMLOrSVGOrMathMLElement_tab_index(h.doc, at)
             if rank >= 0 && modal_focusable(h, modal, at) && !quiet_radio(mut h, modal, at) { list.push((if rank == 0 { 2147483647 } else { rank }, at)) }
         }
@@ -197,7 +207,9 @@ priv fn tab_stops(mut h: Host, from: base.NodeId, reverse: bool) -> Vec<base.Nod
     // The position was recorded during the shadow-aware walk, before
     // positive tabindex sorting. An omitted stop has a directional neighbor
     // in tree order, or reaches the normal document boundary.
-    if start is .Some(i) && (i == list.len() || list[i].1 != from) {
+    if start is .Some(first) && (after || first == list.len() || list[first].1 != from) {
+        let i = first
+        if after && i < list.len() && list[i].1 == from { i += 1 }
         if reverse {
             if i == 0 { return [] }
             return [list[i-1].1]
@@ -223,9 +235,9 @@ priv fn quiet_radio(mut h: Host, modal: base.NodeId, n: base.NodeId) -> bool {
 
 /// Tab from `from`, or into this document when that is nothing. Going past an end leaves a frame, and
 /// from the page itself goes to the browser, which leaves nothing focused.
-priv fn input_tab(mut rt: js.Runtime, from: base.NodeId, reverse: bool) {
-    if player_tab(mut rt, from, reverse) { return }
-    let list = tab_stops(mut rt.host, from, reverse)
+priv fn input_tab(mut rt: js.Runtime, from: base.NodeId, reverse: bool, after: bool = false) {
+    if from == input_focused(rt.host) && player_tab(mut rt, from, reverse) { return }
+    let list = tab_stops(mut rt.host, from, reverse, after)
     if reverse { list.reverse() }
     let modal = active_modal(rt.host.doc)
     let next: u64 = 0
@@ -250,8 +262,30 @@ priv fn input_tab(mut rt: js.Runtime, from: base.NodeId, reverse: bool) {
     }
 }
 
+/// Flashwright: Tab goes on from the focus, or from where that was last.
+priv fn tab_key(mut rt: js.Runtime, reverse: bool) {
+    let from = input_focused(rt.host)
+    if from.is_some() { input_tab(mut rt, from, reverse); return }
+    let start = rt.host.view.tab_start
+    let there = start.is_some() && connected(rt.host.doc, start)
+    input_tab(mut rt, if there { start } else { base.NO_NODE }, reverse, there && rt.host.view.tab_after)
+}
+priv fn start_tab_at(mut h: Host, n: base.NodeId) {
+    h.view.tab_start = n
+    h.view.tab_after = false
+}
+/// `n` is about to go, or all its children. If Tab would start in there, it starts behind what is before that.
+priv fn tab_start_leaves(mut h: Host, n: base.NodeId, children: bool) {
+    let start = h.view.tab_start
+    if start.is_none() || children && start == n || !host_including_ancestor(h.doc, n, start) { return }
+    let before = if children { n } else if h.doc.at(n).prev.is_some() { h.doc.at(n).prev } else { h.doc.at(n).parent }
+    if !children && h.doc.at(n).prev.is_some() { while h.doc.at(before).last.is_some() { before = h.doc.at(before).last } }
+    h.view.tab_start = before
+    h.view.tab_after = true
+}
+
 priv fn key_default(mut rt: js.Runtime, n: base.NodeId, k: KeyStroke) {
-    if k.key == "Tab" && !k.ctrl && !k.alt && !k.meta { let from = input_focused(rt.host); input_tab(mut rt, from, k.shift); return }
+    if k.key == "Tab" && !k.ctrl && !k.alt && !k.meta { tab_key(mut rt, k.shift); return }
     if run_commands(mut rt, n, k) || edit_shortcut(mut rt, n, k) { return }
     if k.key == "Escape" {
         if drop_drag(mut rt) { return }
@@ -267,8 +301,15 @@ priv fn key_default(mut rt: js.Runtime, n: base.NodeId, k: KeyStroke) {
     }
     let editing_host = tag != "textarea" && tag != "input" && ElementContentEditable_is_content_editable(rt.host.doc, n)
     if k.key == "Enter" && tag != "textarea" && !editing_host {
-        if (tag is "button" | "summary" | "a") || typ is "submit" | "button" | "reset" {
-            synthetic_click(mut rt, n, true)
+        if (tag is "button" | "summary" | "a") || svg_link(rt.host.doc, n) || typ is "submit" | "button" | "reset" {
+            // With the keys that open a link in a tab of its own.
+            let (held, button) = (rt.host.events.input.mods, rt.host.events.input.button)
+            let keys = (if k.shift { 1u32 } else { 0 }) | (if k.ctrl { 2u32 } else { 0 }) | (if k.alt { 4u32 } else { 0 }) | (if k.meta { 8u32 } else { 0 })
+            rt.host.events.input.mods = keys
+            rt.host.events.input.button = 0
+            synthetic_click(mut rt, n, true, keys)
+            rt.host.events.input.mods = held
+            rt.host.events.input.button = button
         } else if tag == "input" {
             input_commit(mut rt, n)
             if typ == "search" {
@@ -293,6 +334,7 @@ priv fn key_default(mut rt: js.Runtime, n: base.NodeId, k: KeyStroke) {
         return
     }
     if editing_host { rich_key(mut rt, n, k); return }
+    if scroll_key(mut rt.host, n, tag, typ, k) { return }
     if tag != "textarea" && !(typ is "text" | "password" | "search" | "url" | "email" | "tel" | "number") { control_key(mut rt, n, typ, k); return }
     edit_key(mut rt, n, k)
 }
@@ -336,6 +378,7 @@ priv fn select_all(mut rt: js.Runtime, n: base.NodeId) {
 
 priv fn rich_key(mut rt: js.Runtime, n: base.NodeId, k: KeyStroke) {
     let top = editing_host(rt.host.doc, n)
+    if !selection_has_focus(rt, n, top) { return }
     if rich_move(mut rt, top, k) { return }
     let kind = edit_kind(k, true)
     if kind == "" { return }
@@ -381,12 +424,15 @@ priv fn step_input(mut rt: js.Runtime, n: base.NodeId, up: bool) {
     let old = HTMLInputElement_value(rt, n)
     if up { HTMLInputElement_step_up(mut rt, n, 1) catch { js.Throw { .. } => return } }
     else { HTMLInputElement_step_down(mut rt, n, 1) catch { js.Throw { .. } => return } }
-    if HTMLInputElement_value(rt, n) != old { input_changed(mut rt, n) }
+    if HTMLInputElement_value(rt, n) == old { return }
+    input_changed(mut rt, n)
+    // That told of what was typed before too.
+    if rt.host.events.input.edited == n { rt.host.events.input.edited = base.NO_NODE }
 }
 
 priv fn edit_value(rt: js.Runtime, n: base.NodeId) -> str {
     if rt.host.doc.is_element(n, base.atom.TEXTAREA) { return HTMLTextAreaElement_value(rt, n) }
-    if rt.host.doc.is_element(n, base.atom.INPUT) { return HTMLInputElement_value(rt, n) }
+    if rt.host.doc.is_element(n, base.atom.INPUT) { return field_text(rt.host, n) }
     rt.host.doc.text_content(n)
 }
 
@@ -423,7 +469,8 @@ priv fn edit_key(mut rt: js.Runtime, n: base.NodeId, k: KeyStroke) {
     let anchor = if back { end } else { start }
     let focus = caret_index(rt.host.doc, c, Bound { node: n, at: if back { start } else { end } })
     let word = k.ctrl || k.alt
-    if caret_move(mut rt.host, c, focus, k.key, word) is .Some(to) {
+    let walk = CaretWalk {}
+    if caret_move(mut rt.host, c, focus, k.key, word, mut walk) is .Some(to) {
         let next = caret_place(c, to).at
         if !k.shift && !word && start != end && k.key is "ArrowLeft" | "ArrowRight" { next = if k.key == "ArrowRight" { end } else { start } }
         edit_set(mut rt.host, n, if k.shift { anchor } else { next }, next)
@@ -499,7 +546,7 @@ priv fn field_edit(mut rt: js.Runtime, n: base.NodeId, kind: str, mut data: Opti
     }
     let insert = if kind is "insertLineBreak" | "insertParagraph" { "\n" } else { data.clone() ?? "" }
     // One line stays one: line breaks in what is pasted become spaces.
-    if tag == "input" { if insert == "\n" { return false }; insert = insert.replace("\r\n", " ").replace("\n", " ") }
+    if tag == "input" { if insert == "\n" { return false }; insert = insert.replace("\r\n", " ").replace("\n", " ").replace("\r", "") }
     let added = html_units(insert)
     let max = web.bind.integer(ha(rt.host.doc, n, "maxlength")) ?? -1
     if added > 0 && max >= 0 && !(tag == "input" && input_type(rt.host.doc, n) == "number") {
@@ -517,17 +564,21 @@ priv fn field_edit(mut rt: js.Runtime, n: base.NodeId, kind: str, mut data: Opti
     let l = rt.substring(text, 0, a)
     let r = rt.substring(text, b, units)
     let next = rt.to_utf8(l)
+    let rest = rt.to_utf8(r)
+    if added > 0 && tag == "input" && input_type(rt.host.doc, n) == "number" {
+        insert = number_text(next, rest, insert)
+        if insert.is_empty() && a == b { return false }
+        added = html_units(insert)
+        data = .Some(insert.clone())
+    }
     next.push(insert)
-    next.push(rt.to_utf8(r))
+    next.push(rest)
     // The same text over itself is an edit all the same: the caret goes behind it.
     if next == current && added == 0 { return false }
-    if tag == "textarea" { HTMLTextAreaElement_set_value(mut rt, n, next) }
-    else { HTMLInputElement_set_value(mut rt, n, next) catch { js.Throw { .. } => return false } }
+    begin_edit(mut rt, n)
+    field_typed(mut rt, n, move next)
     let caret = std.num.min(a.to_u64() + added.to_u64(), html_units(edit_value(rt, n)).to_u64()).to_u32()
     edit_set(mut rt.host, n, caret, caret)
-    rt.host.events.input.edited = n
-    rt.host.html_api.data[i].user_edited = true
-    rt.host.html_api.data[i].bad_input = tag == "input" && input_type(rt.host.doc, n) == "number" && next != "" && !input_num(next).is_finite()
     true
 }
 
