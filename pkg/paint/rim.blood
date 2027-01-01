@@ -1,0 +1,88 @@
+/// Flashwright: a box with round corners whose border lets what's under it through. Chromium paints background and border
+/// in a layer that goes past the corners and cuts that along the box's edge once (kBackgroundBleedClipLayer), where each
+/// of them with a soft edge of its own lets the page show through twice.
+namespace paint
+
+/// BoxDecorationData::ComputeBleedAvoidance. `bordered`: the border is painted with the background.
+priv fn cuts_rim(v: View, s: css.ComputedStyle, b: u32, box: BgBox, bordered: bool) -> bool {
+    if !is_round(box.shape) { return false }
+    let e = box.border
+    if e.t > 0.0 || e.r > 0.0 || e.b > 0.0 || e.l > 0.0 {
+        if !bordered && has_border(s) { return false }
+        if b != NONE && resolved(v.css,v.tree.boxes[b].style,css.prop.BORDER_IMAGE_SOURCE) is .Some(.Url(_)) | .Some(.Fn { .. }) { return false }
+        // Sides without a width count too.
+        return !s.border.all({ x => x.color.a == 255 && !(x.style is .Hidden | .Dotted | .Dashed) })
+    }
+    let n = pictures(s)
+    n > 1 || n == 1 && s.background.a > 0 && !solid_gradient(s)
+}
+
+priv fn pictures(s: css.ComputedStyle) -> u64 {
+    let n: u64 = 0
+    for l in s.bg_layers { if !(l.image is .None) { n += 1 } }
+    n
+}
+
+/// Whether all there is to paint is one colour or picture, which can be cut without a layer.
+priv fn one_coat(s: css.ComputedStyle, bordered: bool) -> bool {
+    let n = pictures(s)
+    if s.background.a > 0 { n += 1 }
+    if bordered { n += 1 }
+    for x in s.box_shadows { if x.inset && x.color.a > 0 { n += 1 } }
+    n == 1
+}
+
+/// A box in pieces: those with round corners, which get a clip and a layer, and the rest, which needs neither.
+priv fn rim_pieces(p: Painter, b: RBox) -> Vec<(base.Rect,bool)> {
+    let r = b.r
+    if !(p.m.a > 0.0) || !(p.m.d > 0.0) || !on_grid(p,r,even_edges(0.0)) { return [(grow(r,1.0),true)] }
+    let out: Vec<(base.Rect,bool)> = []
+    let top = whole_up(max2(b.ry[0],b.ry[1]),p.m.d)
+    let bottom = whole_up(max2(b.ry[2],b.ry[3]),p.m.d)
+    if top + bottom >= r.h { rim_band(p,r,max2(b.rx[0],b.rx[3]),max2(b.rx[1],b.rx[2]),mut out); return out }
+    rim_band(p,rect(r.x,r.y,r.w,top),b.rx[0],b.rx[1],mut out)
+    rim_band(p,rect(r.x,r.y + top,r.w,r.h - top - bottom),0.0,0.0,mut out)
+    rim_band(p,rect(r.x,r.bottom() - bottom,r.w,bottom),b.rx[3],b.rx[2],mut out)
+    out
+}
+
+/// `l` and `q`: how far the corners at either end reach in.
+priv fn rim_band(p: Painter, r: base.Rect, l: f32, q: f32, mut out: Vec<(base.Rect,bool)>) {
+    if r.is_empty() || !sees(p,r) { return }
+    let near = whole_up(l,p.m.a)
+    let far = whole_up(q,p.m.a)
+    if near + far >= r.w { out.push((r,near + far > 0.0)); return }
+    if near > 0.0 { out.push((rect(r.x,r.y,near,r.h),true)) }
+    out.push((rect(r.x + near,r.y,r.w - near - far,r.h),false))
+    if far > 0.0 { out.push((rect(r.right() - far,r.y,far,r.h),true)) }
+}
+
+/// Up to the next whole device pixel, of which there are `k` in a unit.
+priv fn whole_up(x: f32, k: f32) -> f32 { std.f32.ceil(x * k - 0.001) / k }
+
+/// Everything outside of `inner`, as far as the clip goes.
+priv fn fill_outside(mut p: Painter, r: base.Rect, inner: RBox, color: base.Color) {
+    let q = raster.Path.new()
+    q.rect(grow(r,40.0))
+    if !inner.r.is_empty() { add_to(inner,mut q,true) }
+    p.c.fill(q,.NonZero,.Solid(color),.SrcOver)
+}
+
+/// A background of one colour with an even border around it.
+priv fn framed(mut p: Painter, shape: RBox, width: f32, fill: base.Color, edge: base.Color) {
+    let hole = shrink(shape,even_edges(width))
+    if edge.a == 255 {
+        fill_box(mut p,shrink(shape,even_edges(width / 2.0)),fill)
+        fill_ring(mut p,shape,hole,edge,true)
+        return
+    }
+    for piece in rim_pieces(p,shape) {
+        save(mut p)
+        clip_rect(mut p,piece.0)
+        if piece.1 { p.c.clip_path(path(shape),.NonZero); p.c.push_layer(1.0,.SrcOver,[]) }
+        p.c.fill_rect(shape.r,fill)
+        fill_outside(mut p,shape.r,hole,edge)
+        if piece.1 { p.c.pop_layer() }
+        restore(mut p)
+    }
+}
