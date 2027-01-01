@@ -578,6 +578,30 @@ static void do_frame(Lane *l, Job *j) {
     }
 }
 
+// Flashwright: what the file has that Chromium plays and this browser leaves out, unless another track of its kind plays.
+enum { LACKS_H264 = 1, LACKS_AAC = 2, LACKS_HLS = 4 };
+static uint8_t lacking(Lane *l, bool has_sound, bool has_video) {
+    uint8_t lacks = 0;
+    if (l->fmt) {
+        for (unsigned i = 0; i < l->fmt->nb_streams; i++) {
+            enum AVCodecID id = l->fmt->streams[i]->codecpar->codec_id;
+            if (id == AV_CODEC_ID_H264 && !has_video) lacks |= LACKS_H264;
+            if (id == AV_CODEC_ID_AAC && !has_sound) lacks |= LACKS_AAC;
+        }
+        return lacks;
+    }
+    // There's no demuxer for bare AAC and for playlists.
+    Source *s = l->s;
+    pthread_mutex_lock(&s->lock);
+    uint64_t end = span_end(s, 0), at = 0;
+    const uint8_t *b = s->data;
+    if (end >= 10 && !memcmp(b, "ID3", 3)) at = 10 + ((uint64_t)(b[6] & 127) << 21 | (b[7] & 127) << 14 | (b[8] & 127) << 7 | (b[9] & 127));
+    if (at + 2 <= end && b[at] == 0xff && (b[at + 1] & 0xf6) == 0xf0) lacks = LACKS_AAC;
+    else if (end >= 7 && !memcmp(b, "#EXTM3U", 7)) lacks = LACKS_HLS;
+    pthread_mutex_unlock(&s->lock);
+    return lacks;
+}
+
 enum { INFO_UNREADABLE, INFO_PLAYS, INFO_NOTHING }; // the last: no track there's a decoder for
 static void do_info(Lane *l) {
     Out o; out_begin(&o, OUT_INFO, l->s->id);
@@ -585,6 +609,7 @@ static void do_info(Lane *l) {
     int a = ok ? best(l->fmt, false) : -1, v = l->stream;
     bool plays = ok && (a >= 0 || v >= 0);
     out_u8(&o, !ok ? INFO_UNREADABLE : plays ? INFO_PLAYS : INFO_NOTHING);
+    out_u8(&o, lacking(l, a >= 0, v >= 0));
     if (plays) {
         double d = l->fmt->duration == AV_NOPTS_VALUE ? INFINITY : l->fmt->duration / (double)AV_TIME_BASE;
         uint32_t w = 0, h = 0;
@@ -679,7 +704,7 @@ static void *whole_work(void *arg) {
         uint8_t *at = (uint8_t *)to;
         for (int c = 0; c < ch; c++) for (size_t i = 0; i < n; i++, at += 4) memcpy(at, &l->fifo[(l->fifo_at + i) * ch + c], 4);
         o.len -= 3;
-    }
+    } else out_u8(&o, lacking(l, false, false));
     out_send(port, &o);
     source_unref(s);
     free(w);
