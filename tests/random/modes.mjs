@@ -2,7 +2,7 @@
 // their values with V8's. JSPROBE says which way: tests/test262/main.blood. Programs that V8 doesn't finish, in time or in its memory, don't count.
 import vm from 'node:vm'; import { execFile } from 'node:child_process'; import { availableParallelism, tmpdir } from 'node:os'; import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'; import { join } from 'node:path'; import { fileURLToPath } from 'node:url';
 import { program } from './make.mjs';
-const [, , probe, from, count] = process.argv, MODES = ['machine', 'warm', 'quick', 'checked'], BATCH = 100;
+const [, , probe, from, count] = process.argv, MODES = ['machine', 'warm', 'tight', 'quick', 'checked'], BATCH = 100;
 if (probe === '--v8') {
   for (let s = +from; s < +from + +count; s++) { let r; try { r = 'result: ' + vm.runInNewContext(program(s), {}, { timeout: 2000 }); } catch (e) { r = e.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT' ? null : 'throw'; } await new Promise(done => process.stdout.write(JSON.stringify(r) + '\n', done)); }
   process.exit(0);

@@ -19,8 +19,8 @@ priv fn print_mod(mut rt: js.Runtime, _id: u32, base: u32, argc: u32) -> bool {
     true
 }
 
-/// `quick`: `web.PageOptions.quick_at`.
-priv fn run_case(parts: Vec<str>, quick: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+/// `quick`: `web.PageOptions.quick_at`. `tight`: collect garbage all the time.
+priv fn run_case(parts: Vec<str>, quick: u64, tight: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let file = parts[0]
     let mode = parts[1]
     let phase = parts[2]
@@ -44,6 +44,10 @@ priv fn run_case(parts: Vec<str>, quick: u64) -> str needs { std.sys.Fs } fails 
     if phase == "parse" || phase == "early" { return "expected early error" }
     let rt = js.Runtime.new()?
     rt.host.o.quick_at = quick
+    if tight {
+        rt.gc_at = 65536
+        rt.gc_min = 65536
+    }
     defer rt.close()
     let m = rt.add_mod(js.NativeMod { f: print_mod })
     let printer = rt.new_native_with(m, 0, "print", 1, [js.UNDEFINED])
@@ -127,12 +131,12 @@ priv fn run_case(parts: Vec<str>, quick: u64) -> str needs { std.sys.Fs } fails 
 
 /// JSPROBE=checked runs scripts in the loop that checks every access, alone; JSPROBE=quick in
 /// the quick loop, without machine code; JSPROBE=machine makes every function machine code at its first call;
-/// JSPROBE=warm after a few, so that functions with and without it call each other. Nothing runs them as users get it. One line per completed variant. The supervisor restarts at the first unread variant after a trap.
+/// JSPROBE=warm after a few, so that functions with and without it call each other; JSPROBE=tight is warm with garbage collected all the time. Nothing runs them as users get it. One line per completed variant. The supervisor restarts at the first unread variant after a trap.
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let args = std.os.args()
     let quick = if std.sys.Env.var("JSPROBE") == .Some("checked") { 0 } else { provide { loops.Native } {
         let way = std.sys.Env.var("JSPROBE") ?? ""
-        if way != "" { loops.Native.quick_heat(if way == "machine" { 0 } else if way == "warm" { 40 } else { 0x7FFF_FFFF }) }
+        if way != "" { loops.Native.quick_heat(if way == "machine" { 0 } else if way == "warm" || way == "tight" { 40 } else { 0x7FFF_FFFF }) }
         loops.Native.quick_at()
     } }
     if args.len() == 0 { return 2 }
@@ -141,7 +145,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std
         let parts = line.split("\t")
         if parts.len() < 5 { return 2 }
         let start = std.perf.now_ns()
-        let status = run_case(parts, quick)?
+        let status = run_case(parts, quick, std.sys.Env.var("JSPROBE") == .Some("tight"))?
         let ns = std.perf.now_ns() - start
         std.sys.Stdio.write_out("$ns\t${std.json.encode(status)}\n")?
     }
