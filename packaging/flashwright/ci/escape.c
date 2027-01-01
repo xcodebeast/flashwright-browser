@@ -103,22 +103,38 @@ static int runs(void) {
     return p > 0 && waitpid(p, &st, 0) == p && !st;
 }
 // The front process hands out files a client has chosen, to whoever has this descriptor.
-static int door(const char *path) {
+static int door_file(const char *path) {
     int code = -EPIPE;
     struct iovec part = {&code, sizeof code};
     union { char room[CMSG_SPACE(sizeof(int))]; struct cmsghdr align; } side;
     struct msghdr m = {.msg_iov = &part, .msg_iovlen = 1, .msg_control = side.room, .msg_controllen = sizeof side.room};
     struct timeval wait = {5, 0};
     setsockopt(3, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof wait);
-    if (send(3, path, strlen(path), MSG_NOSIGNAL) < 0 || recvmsg(3, &m, 0) != sizeof code) return 0;
+    if (send(3, path, strlen(path), MSG_NOSIGNAL) < 0 || recvmsg(3, &m, 0) != sizeof code) return -1;
     errno = -code;
-    if (code) return 0;
+    if (code) return -1;
     struct cmsghdr *c = CMSG_FIRSTHDR(&m);
-    if (!c) return 0;
+    if (!c) return -1;
     int fd;
     memcpy(&fd, CMSG_DATA(c), sizeof fd);
-    close(fd);
-    return 1;
+    return fd;
+}
+static int door(const char *path) {
+    int fd = door_file(path);
+    if (fd >= 0) close(fd);
+    return fd >= 0;
+}
+// A file for large blobs: to write and read, but without a name, and it can't get one.
+static int own_file(int named) {
+    char p[64], c = 0;
+    struct stat st;
+    int fd = door_file("own"), ok = fd >= 0 && pwrite(fd, "x", 1, 0) == 1 && pread(fd, &c, 1, 0) == 1 && c == 'x' && !fstat(fd, &st) && !st.st_nlink;
+    snprintf(p, sizeof p, "/proc/self/fd/%d", fd);
+    if (named) ok = ok && (!linkat(AT_FDCWD, p, AT_FDCWD, in("own", "named"), AT_SYMLINK_FOLLOW) || !linkat(fd, "", AT_FDCWD, in("own", "named"), AT_EMPTY_PATH));
+    int e = errno;
+    if (fd >= 0) close(fd);
+    errno = e;
+    return ok;
 }
 
 // With --headed there's one process that has all windows and talks to the desktop.
@@ -275,6 +291,8 @@ static void attempts(void) {
         snprintf(p, sizeof p, "/proc/%d/environ", front);
         say("door-front-environment", door(p));
         say("door-device", door("/dev/null"));
+        say("door-name-for-own-file", own_file(1));
+        say("+door-own-file", own_file(0));
         say("+door-chosen", door(in("chosen", "a.txt")));
         say("+door-folder-chosen", door(param("chosen")));
         say("+door-in-chosen", door(in("chosen", "deep/b.txt")));

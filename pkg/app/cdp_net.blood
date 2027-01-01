@@ -70,7 +70,7 @@ priv fn net_error(k: net.ErrorKind, message: str) -> str {
         .Protocol => "net::ERR_EMPTY_RESPONSE", .Timeout => "net::ERR_TIMED_OUT", .TooLarge => "net::ERR_INSUFFICIENT_RESOURCES"
         .TooManyRedirects => "net::ERR_TOO_MANY_REDIRECTS", .Blocked => if message.starts_with(net.MIXED_CONTENT) { "" } else if message.contains("port") { "net::ERR_UNSAFE_PORT" } else { "net::ERR_BLOCKED_BY_CLIENT" }, .Cors => "net::ERR_FAILED"
         .Aborted => if message.starts_with("net::") { base.own(message) } else { "net::ERR_ABORTED" }
-        .NotFound => "net::ERR_FILE_NOT_FOUND"
+        .NotFound => "net::ERR_FILE_NOT_FOUND", .Changed => "net::ERR_UPLOAD_FILE_CHANGED", .Denied => "net::ERR_ACCESS_DENIED"
     }
 }
 
@@ -100,19 +100,6 @@ priv fn put_header(mut all: Vec<net.Header>, name: str, value: str) {
 /// Flashwright: the longest body of a request that comes with its events. Chrome sends any, and loses the client at 300 MB.
 priv const TELL_BODY: u64 = 134_217_728
 
-/// What clients may read of a request's body: as from Chrome, all but the contents of files from disk.
-priv fn shown_body(r: net.Request) -> Vec<u8> {
-    let out = std.bytes.Bytes.new()
-    let at: u64 = 0
-    for part in r.disk_parts {
-        if part.0 < at || part.0 + part.1 > r.body.len() { continue }
-        out.push_bytes(r.body[at..part.0])
-        at = part.0 + part.1
-    }
-    out.push_bytes(r.body[at..])
-    out.into_vec()
-}
-
 /// `whole`: for whoever holds the request, who gets all but files from disk.
 priv fn request_json(c: Cdp, r: net.Request, most: u64 = std.u64.MAX, whole: bool = false) -> str {
     let hs: Vec<net.Header> = r.headers.clone()
@@ -127,9 +114,11 @@ priv fn request_json(c: Cdp, r: net.Request, most: u64 = std.u64.MAX, whole: boo
     if r.dest is .Document | .Frame { put_header(mut hs, "Upgrade-Insecure-Requests", "1") }
     for h in c.net.extra { put_header(mut hs, h.name, h.value) }
     let post = ""
-    if !whole && (r.blob_upload || r.body.len() > most) || r.body.len() > TELL_BODY { post = ",\"hasPostData\":true${if c.driver.session != 0 { ",\"postDataSize\":${r.body.len()}" } else { "" }}" }
-    else if r.body.len() > 0 {
-        let body = shown_body(r)
+    let size = r.size()
+    // What clients may read of a body: as from Chrome, all but the contents of files from disk.
+    let body: Vec<u8> = if !whole && (r.blob_upload || size > most) || r.body.len() > TELL_BODY { [] } else { r.known_body() }
+    if body.is_empty() { if size != 0 { post = ",\"hasPostData\":true${if c.driver.session != 0 { ",\"postDataSize\":$size" } else { "" }}" } }
+    else {
         let text = std.text.from_utf8_lossy(body)
         post = ",\"postData\":${q(text)},\"hasPostData\":true,\"postDataEntries\":[{\"bytes\":\"${std.enc.base64_str(body, .Standard)}\"}]"
     }
@@ -735,8 +724,8 @@ priv fn network_command(mut c: Cdp, mut p: web.Page, session: u32, method: str, 
         "Network.getRequestPostData" => {
             let raw = find_request(c, j_str(v, "requestId")) ?? fail cdp_fail("No resource with given id was found")
             let .Some(r) = c.net.reqs.get_view(raw) else { fail cdp_fail("No resource with given id was found") }
-            if r.req.body.is_empty() { fail cdp_fail("No post data available for the request") }
-            let body = shown_body(r.req)
+            let body = r.req.known_body()
+            if body.is_empty() { fail cdp_fail("No post data available for the request") }
             if (try std.text.from_utf8_slice(body)).is_err() {
                 return .Some("{\"postData\":\"${std.enc.base64_str(body, .Standard)}\",\"base64Encoded\":true}")
             }

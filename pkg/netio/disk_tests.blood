@@ -1,0 +1,89 @@
+namespace net
+
+test "parts of a body keep to where they are on disk" {
+    let all = [Piece.of([1, 2, 3]), Piece { own: 2, from: 10, len: 5 }, Piece { path: "/a", modified: .Some(7), len: 4 }]
+    let cut = cut_pieces(all, 2, 9)
+    assert pieces_len(all) == 12 && pieces_len(cut) == 7 && cut.len() == 3
+    assert cut[0].bytes == [3u8] && cut[1].from == 10 && cut[1].len == 5
+    assert cut[2].path == "/a" && cut[2].from == 0 && cut[2].len == 1 && cut[2].modified == .Some(7)
+    let inner = cut_pieces(all, 4, 6)
+    assert inner.len() == 1 && inner[0].own == 2 && inner[0].from == 11 && inner[0].len == 2
+    assert cut_pieces(all, 5, 5).is_empty()
+    let r = net.Request { url: "", pieces: [Piece.of([1]), Piece { own: 1, len: 9 }, Piece.of([2])] }
+    assert r.size() == 11 && r.known_body() == [1u8, 2]
+}
+
+/// Takes one upload and tells how long it was, with the sum of its bytes.
+priv fn take_upload(port: std.sync.Sink<u16>) -> (u64, u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer { std.sys.Net.close_quiet(move listener) }
+    let _ = port.send(std.sys.Net.local_port(listener)?)
+    let peer = std.sys.Net.accept(listener)?
+    defer { std.sys.Net.close_quiet(move peer) }
+    let (head, want, got, sum): (bool, u64, u64, u64) = (true, 1, 0, 0)
+    let data = std.bytes.Bytes.new()
+    while head || got < want {
+        let n = std.sys.Net.recv_upto(peer, mut data, 65_536)?
+        if n == 0 { break }
+        if head {
+            let end = data.view_of().find_seq(b"\r\n\r\n") ?? continue
+            let text = std.text.from_utf8_lossy(data[..end])
+            for line in text.split("\r\n") { if line.to_ascii_lower().starts_with("content-length:") { want = std.num.parse_u64(line[15..].trim_view()) ?? 0 } }
+            head = false
+            let rest = data.slice(end + 4, data.len())
+            data.clear()
+            data.push_bytes(rest)
+        }
+        for b in data.view_of() { sum += b.to_u64() }
+        got += data.len()
+        data.clear()
+    }
+    std.sys.Net.send(peer, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")?
+    (got, sum)
+}
+
+test "a body goes out from disk, unless its file was changed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let file = std.fs_ops.TempFile.create("blood-disk")?
+        defer file.remove()
+        let path = base.own(file.path())
+        std.sys.Fs.write_atomic(path, Vec.filled(700_000, 2u8))?
+        let ports: std.sync.Channel<u16> = std.sync.Channel.unbounded()
+        let sink = ports.sink()
+        scope {
+            let server: std.tasks.Task<(u64, u64), std.tasks.NoError> = fork { take_upload(sink) ?? (0, 0) }
+            let port = (try ports.recv()).ok() ?? 0
+            let (sent, again, kind) = with_io(net.Config { temp_dir: "/var/tmp" }, { move h =>
+                let look = h.local_id()
+                h.send(.Look { id: look, path: path.clone() })
+                let when: i64 = 0
+                while h.next(5_000_000_000) is .Some(e) { if e is .Looked { modified_us, .. } { when = modified_us; break } }
+                let store = h.local_id()
+                h.send(.Store { id: store, file: 0, bytes: Vec.filled(1_000_000, 1u8) })
+                let own: u64 = 0
+                while h.next(5_000_000_000) is .Some(e) { if e is .Stored { file: number, .. } { own = number; break } }
+                let chosen = Piece { path: path.clone(), modified: .Some(when), from: 100_000, len: 600_000 }
+                let parts = [Piece.of([3]), Piece { own, len: 1_000_000 }, chosen.clone(), Piece.of([4])]
+                let _ = h.start(net.Request { url: "http://127.0.0.1:$port/", method: "POST", pieces: move parts })
+                let sent = false
+                while h.next(5_000_000_000) is .Some(e) { if e is .Done { .. } { sent = true; break }; if e is .Failed { .. } { break } }
+                // The same once more, but nobody is there to take it: it has to fail before it asks.
+                let _ = try std.sys.Fs.write_atomic(path, Vec.filled(700_000, 5u8))
+                let read = h.local_id()
+                h.send(.ReadPieces { id: read, pieces: [Piece { own, from: 999_998, len: 2 }] })
+                let again: Vec<u8> = []
+                while h.next(5_000_000_000) is .Some(e) { if e is .Done { bytes, .. } { again = bytes.clone(); break } }
+                let _ = h.start(net.Request { url: "http://127.0.0.1:$port/", method: "POST", pieces: [move chosen] })
+                let kind: Option<ErrorKind> = .None
+                while h.next(5_000_000_000) is .Some(e) { if e is .Failed { kind: k, .. } { kind = .Some(k); break } }
+                h.close()
+                (sent, again, kind)
+            })
+            assert sent && again == [1u8, 1]
+            assert kind is .Some(.Changed)
+            assert std.tasks.Task.join_ok(move server) == (1_600_002, 1_000_000 + 1_200_000 + 7)
+        }
+        sink.release()
+        ports.release()
+    }
+}

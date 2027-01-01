@@ -38,6 +38,8 @@ pub struct ReadableStream {
     pub response_epoch: u32 = 0
     /// The response whose bytes this stream carries, kept through forks. Unlike net_id it receives no packets.
     pub response_id: u64 = 0
+    /// Flashwright: what follows from disk, read as somebody asks for it.
+    pub parts: Vec<net.Piece> = []
 }
 @derive(Copy)
 pub struct ReadWait {
@@ -227,6 +229,7 @@ pub fn ReadableStream_new(mut rt: js.Runtime, source: js.Value, strategy: Queuin
 priv fn read_pull(mut rt: js.Runtime, h: Handle) {
     let i = h.ix
     if rt.host.slots.readable_stream.at[i].ended { return }
+    if !rt.host.slots.readable_stream.at[i].parts.is_empty() { if !rt.host.slots.readable_stream.at[i].pending.is_empty() { read_disk(mut rt,h) }; return }
     let tee = rt.host.slots.readable_stream.at[i].fork_state
     if tee.is_object() { fork_demand(mut rt,tee); return }
     let upstream = rt.host.slots.readable_stream.at[i].upstream
@@ -246,6 +249,21 @@ priv fn read_pull(mut rt: js.Runtime, h: Handle) {
     let result = rt.call(f,source,[c]) catch { js.Throw { v } => fetch_err(mut rt,v) }
     stream_watch(mut rt,h,result)
 }
+
+/// Flashwright: the next of a stream's bytes on disk.
+priv fn read_disk(mut rt: js.Runtime, h: Handle) {
+    let all = std.mem.take(mut rt.host.slots.readable_stream.at[h.ix].parts)
+    let size = net.pieces_len(all)
+    let n = std.num.min(size, READ_DISK)
+    let data = read_pieces(mut rt.host, net.cut_pieces(all, 0, n)) catch { _ => { let e = rt.type_error("network error"); read_fail(mut rt,h,e.v); return } }
+    if n < size { rt.host.slots.readable_stream.at[h.ix].parts = net.cut_pieces(all, n, size) }
+    if !data.is_empty() {
+        let v = rt.bytes_object(move data,true) catch { js.Throw { v } => { read_fail(mut rt,h,v); return } }
+        if (try read_enqueue(mut rt,h,v)) is .Err(e) { read_fail(mut rt,h,e.v); return }
+    }
+    if n == size { let _ = try read_close(mut rt,h) }
+}
+priv const READ_DISK: u64 = 262144
 
 priv fn read_drop(mut s: ReadableStream) {
     s.total = std.num.max(s.total-s.sizes[s.first],0.0)
@@ -274,6 +292,7 @@ priv fn read_fail(mut rt: js.Runtime, h: Handle, e: js.Value) {
         rt.reject(consumer,e)
     }
     rt.host.slots.readable_stream.at[i].ended = true
+    rt.host.slots.readable_stream.at[i].parts = []
     rt.host.slots.readable_stream.at[i].queue.clear()
     rt.host.slots.readable_stream.at[i].sizes.clear()
     rt.host.slots.readable_stream.at[i].first = 0
@@ -432,6 +451,7 @@ priv fn read_cancel(mut rt: js.Runtime, h: Handle, reason: js.Value) -> js.Value
     rt.host.slots.readable_stream.at[i].queue.clear()
     rt.host.slots.readable_stream.at[i].sizes.clear()
     rt.host.slots.readable_stream.at[i].first = 0
+    rt.host.slots.readable_stream.at[i].parts = []
     rt.host.slots.readable_stream.at[i].ended = true
     read_invalidate(mut rt,h)
     for pending in mut rt.host.slots.readable_stream.at[i].pending { pending.buffer = js.UNDEFINED }
@@ -718,9 +738,17 @@ priv fn bytes_stream(mut rt: js.Runtime, move data: Vec<u8>) -> Handle fails { j
     add_readable_stream(mut rt, move s)
 }
 pub fn Blob_stream(mut rt: js.Runtime, this: Handle) -> Handle fails { js.Throw } {
-    let b = rt.host.slots.blob.at[this.ix].data.clone()
-    bytes_stream(mut rt,move b)?
+    let old: view Blob = rt.host.slots.blob.at[this.ix]
+    if !old.parts.is_empty() || old.gone { let body = blob_body(mut rt,this); return body_stream(mut rt,move body)? }
+    bytes_stream(mut rt,old.data.clone())?
 }
+/// Flashwright: a stream of `b`, of which only what is asked for comes from disk.
+priv fn body_stream(mut rt: js.Runtime, move b: RawBody) -> Handle fails { js.Throw } {
+    if b.pieces.is_empty() { return bytes_stream(mut rt,std.mem.take(mut b.data))? }
+    add_readable_stream(mut rt,ReadableStream { bytes:true,high:0.0,parts:std.mem.take(mut b.pieces) })
+}
+/// Flashwright: whether all of it is on disk still, and nobody has begun to read.
+priv fn stream_on_disk(s: ReadableStream) -> bool { !s.parts.is_empty() && !s.ended && !read_available(s) && s.pending.is_empty() }
 
 /// The two branches share a reader and one cancel promise. The faster
 /// branch drives the source, not a loop that drains it before the first read.
@@ -837,6 +865,17 @@ priv fn stream_fork(mut rt: js.Runtime, h: Handle, both: bool, clone_second: boo
     let bytes = rt.host.slots.readable_stream.at[h.ix].bytes
     let high:f64 = if bytes { 0.0 } else { 1.0 }
     let owning = rt.host.slots.readable_stream.at[h.ix].owning
+    if stream_on_disk(rt.host.slots.readable_stream.at[h.ix]) {
+        // Flashwright: each reads for itself, so that none has to wait for the other with what it has read.
+        let parts = std.mem.take(mut rt.host.slots.readable_stream.at[h.ix].parts)
+        rt.host.slots.readable_stream.at[h.ix].disturbed = true
+        let left = add_readable_stream(mut rt,ReadableStream { bytes,high:0.0,parts:parts.clone() })
+        let a = wrap_readable_stream(mut rt,left)
+        if !both { return (a,js.NULL) }
+        let right = add_readable_stream(mut rt,ReadableStream { bytes,high:0.0,parts:move parts })
+        let b = wrap_readable_stream(mut rt,right)
+        return (a,b)
+    }
     let response_id = rt.host.slots.readable_stream.at[h.ix].response_id
     let response_epoch = rt.host.slots.readable_stream.at[h.ix].response_epoch
     let left = add_readable_stream(mut rt,ReadableStream { bytes,owning,high,response_id,response_epoch })

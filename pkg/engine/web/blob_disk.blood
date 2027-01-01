@@ -1,0 +1,170 @@
+/// Flashwright: blobs whose bytes aren't in memory (`net.Piece`). Chosen files stay where they are and are read when somebody needs
+/// them, as in Chrome. What scripts make goes to a file of the I/O thread's own once it's large. Reading waits for that thread.
+namespace web
+
+/// From here on a blob is on disk. Smaller ones are quicker in memory.
+priv const ON_DISK: u64 = 16_777_216
+/// Files that nothing has any more are kept for so long: a message or a navigation may be on its way with one.
+priv const FORGET_NS: u64 = 5_000_000_000
+
+/// A file of the I/O thread's with parts of blobs. `seen`: when somebody last had it.
+pub struct OwnFile { file: u64, size: u64, seen: u64 }
+
+@derive(Copy, Eq)
+priv enum BlobTrouble { Gone, Unreadable }
+
+priv fn trouble_error(mut rt: js.Runtime, t: BlobTrouble, where: str = "") -> js.Throw {
+    if t == .Gone { return dom_error(mut rt, "NotFoundError", "${where}A requested file or directory could not be found at the time an operation was processed.") }
+    dom_error(mut rt, "NotReadableError", "${where}The requested file could not be read, typically due to permission problems that have occurred after a reference to a file was acquired.")
+}
+
+priv fn disk_look(mut h: Host, path: str) -> Option<(u64, i64)> {
+    if h.io.waker.is_none() { return .None }
+    let id = h.io.local_id()
+    h.io.send(.Look { id, path: base.own(path) })
+    if kept_answer(mut h, id) is .Some(.Looked { len, modified_us, .. }) { .Some((len, modified_us)) } else { .None }
+}
+
+priv fn read_pieces(mut h: Host, pieces: Vec<net.Piece>) -> Vec<u8> fails { BlobTrouble } {
+    if h.io.waker.is_none() { fail .Gone }
+    let id = h.io.local_id()
+    h.io.send(.ReadPieces { id, pieces: pieces.clone() })
+    let answer = move kept_answer(mut h, id)
+    if answer is .Some(.Failed { kind: .NotFound, .. }) { fail .Gone }
+    let .Some(.Done { bytes, .. }) = move answer else { fail .Unreadable }
+    bytes
+}
+
+/// Adds to an own file, or a new one. The number of the file, or 0 and the bytes again.
+priv fn store_bytes(mut h: Host, file: u64, move bytes: Vec<u8>) -> (u64, Vec<u8>) {
+    if h.io.waker.is_none() { return (0, bytes) }
+    let n = bytes.len()
+    let id = h.io.local_id()
+    h.io.send(.Store { id, file, bytes: move bytes })
+    let .Some(.Stored { file: to, bytes: back, .. }) = move kept_answer(mut h, id) else { return (0, []) }
+    if to == 0 { return (0, back) }
+    if h.own_files.find_index({ f => f.file == to }) is .Some(i) { h.own_files[i].size += n; h.own_files[i].seen = now() }
+    else { h.own_files.push(OwnFile { file: to, size: n, seen: now() }) }
+    (to, [])
+}
+
+priv fn blob_len(b: Blob) -> u64 { b.data.len() + net.pieces_len(b.parts) }
+
+/// Of a chosen file, what the disk says now.
+priv fn fresh_blob(mut h: Host, move b: Blob) -> Blob {
+    if !b.disk || b.parts.is_empty() { return b }
+    let found = disk_look(mut h, b.parts[0].path)
+    b.gone = found.is_none()
+    let (len, modified) = found ?? (0, h.io.now_ms().to_i64() * 1000)
+    b.parts[0].len = len
+    b.modified = modified / 1000
+    b
+}
+priv fn fresh_slot(mut rt: js.Runtime, h: Handle) {
+    if !rt.host.slots.blob.at[h.ix].disk { return }
+    let b = rt.host.slots.blob.at[h.ix].clone()
+    let now = fresh_blob(mut rt.host, move b)
+    rt.host.slots.blob.at[h.ix] = move now
+}
+
+/// Whether reading it would fail because of what happened to its files.
+priv fn blob_trouble(mut h: Host, b: Blob) -> Option<BlobTrouble> {
+    if b.gone { return .Some(.Gone) }
+    for p in b.parts {
+        if p.path == "" { continue }
+        let .Some((_, modified)) = disk_look(mut h, p.path) else { return .Some(.Gone) }
+        if p.modified is .Some(then) && then != modified { return .Some(.Unreadable) }
+    }
+    .None
+}
+
+priv fn blob_all(mut h: Host, move b: Blob) -> Vec<u8> fails { BlobTrouble } {
+    let b = fresh_blob(mut h, move b)
+    if b.gone { fail .Gone }
+    if b.parts.is_empty() { return b.data.clone() }
+    read_pieces(mut h, b.parts)?
+}
+/// The bytes of a blob, wherever they are.
+priv fn blob_bytes(mut rt: js.Runtime, h: Handle) -> Vec<u8> fails { BlobTrouble } {
+    if rt.host.slots.blob.at[h.ix].parts.is_empty() && !rt.host.slots.blob.at[h.ix].gone { return rt.host.slots.blob.at[h.ix].data.clone() }
+    let b = rt.host.slots.blob.at[h.ix].clone()
+    let bytes = blob_all(mut rt.host, move b)?
+    rt.charge(bytes.len())
+    bytes
+}
+priv fn blob_read(mut rt: js.Runtime, h: Handle, where: str = "") -> Vec<u8> fails { js.Throw } {
+    blob_bytes(mut rt, h) catch { t => fail trouble_error(mut rt, t, where) }
+}
+
+/// Puts bytes together, and on disk as soon as they are many.
+priv struct Maker { text: std.bytes.Bytes, parts: Vec<net.Piece> = [], file: u64 = 0, full: bool = false }
+priv fn new_maker() -> Maker { Maker { text: std.bytes.Bytes.new() } }
+
+priv fn Maker.add(mut m: Maker, mut h: Host, bytes: [u8]) {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let n = if m.full { bytes.len() - at } else { std.num.min(bytes.len() - at, ON_DISK - std.num.min(m.text.len(), ON_DISK)) }
+        m.text.push_bytes(bytes[at..at + n])
+        at += n
+        if m.text.len() >= ON_DISK && !m.full { m.store(mut h) }
+    }
+}
+priv fn Maker.store(mut m: Maker, mut h: Host) {
+    let bytes = std.mem.replace(mut m.text, std.bytes.Bytes.new()).into_vec()
+    let len = bytes.len()
+    let (file, back) = store_bytes(mut h, m.file, move bytes)
+    // No room: from here on it's in memory, as far as that goes.
+    if file == 0 { m.text = std.bytes.Bytes.from_vec(move back); m.full = true; return }
+    m.file = file
+    let at = h.own_files.find_index({ f => f.file == file }) ?? return
+    let size = h.own_files[at].size
+    let last = m.parts.len()
+    if last != 0 && m.parts[last - 1].own == file && m.parts[last - 1].from + m.parts[last - 1].len == size - len { m.parts[last - 1].len += len }
+    else { m.parts.push(net.Piece { own: file, from: size - len, len }) }
+}
+priv fn Maker.add_parts(mut m: Maker, parts: Vec<net.Piece>) {
+    if parts.is_empty() { return }
+    m.settle()
+    for p in parts { m.parts.push(p.clone()) }
+}
+priv fn Maker.settle(mut m: Maker) {
+    if !m.text.is_empty() { m.parts.push(net.Piece.of(std.mem.replace(mut m.text, std.bytes.Bytes.new()).into_vec())) }
+}
+/// All of it, either in memory or in parts.
+priv fn Maker.done(mut m: Maker) -> (Vec<u8>, Vec<net.Piece>) {
+    if m.parts.is_empty() { return (std.mem.replace(mut m.text, std.bytes.Bytes.new()).into_vec(), []) }
+    m.settle()
+    ([], std.mem.take(mut m.parts))
+}
+
+/// Puts a large one on disk. What memory it takes then is counted as little, so that collections still find it.
+priv fn stored_blob(mut rt: js.Runtime, move b: Blob) -> Blob {
+    if b.data.len() < ON_DISK { return b }
+    let len = b.data.len()
+    let (file, back) = store_bytes(mut rt.host, 0, std.mem.take(mut b.data))
+    if file == 0 { b.data = move back } else { b.parts = [net.Piece { own: file, len }]; rt.charge(len / 8) }
+    b
+}
+
+/// Tell the I/O thread which of its files nobody has any more. `busy`: those of requests that may be made again.
+pub fn Page.forget_files(mut p: Page, busy: Vec<u64>) {
+    if p.host.own_files.is_empty() || now() - p.host.own_looked < 1_000_000_000 { return }
+    p.host.own_looked = now()
+    let used: Set<u64> = Set.new()
+    for f in busy { let _ = used.insert(f) }
+    let h: view Host = p.host
+    for b in h.slots.blob.at { for x in b.parts { let _ = used.insert(x.own) } }
+    for s in h.slots.readable_stream.at { for x in s.parts { let _ = used.insert(x.own) } }
+    for r in h.slots.request.at { for x in r.pieces { let _ = used.insert(x.own) } }
+    for o in h.network.objects { for x in o.1.parts { let _ = used.insert(x.own) } }
+    for o in h.network.leaving { for x in o.1.parts { let _ = used.insert(x.own) } }
+    for o in h.network.lazy { if h.loads.contains(o.0) { for x in o.1 { let _ = used.insert(x.own) } } }
+    for d in h.tools.downloads { if d.2 is .Some(parts) { for x in parts { let _ = used.insert(x.own) } } }
+    let t = now()
+    for f in mut p.host.own_files { if used.contains(f.file) { f.seen = t } }
+    let over: Vec<u64> = []
+    for f in p.host.own_files { if t - f.seen > FORGET_NS { over.push(f.file) } }
+    if over.is_empty() { return }
+    p.host.own_files.retain { f => !over.contains(f.file) }
+    p.host.io.send(.Forget(move over))
+}
