@@ -16,6 +16,8 @@ priv const PAGE_READS: [str; 41] = [
 ]
 
 priv const TAG_DOOR: u64 = 1u64 << 60
+/// How long after a page the next process starts ahead of its own, so that the page needn't share the processor with it while it loads.
+priv const WARM_NS: u64 = 25_000_000
 
 /// Why page processes can't have a sandbox here, or nothing.
 priv fn sandbox_problem() -> str needs { Sys } {
@@ -101,7 +103,12 @@ priv fn sandboxed_page(mut f: Front, t: u64) needs { std.sys.Host, std.os.Libc, 
     let tag = f.targets[t].tag
     let token = std.sys.Token { raw: tag }
     let used = take_used(mut f, t)
-    if used.is_none() && !f.cfg.process_per_page && !is_kept(f, t) { f.warm_at = std.perf.now_ns() + warm_ns() }
+    if used.is_none() && !f.cfg.process_per_page && !is_kept(f, t) {
+        // A second context tells that there will be more. Most clients that have one never need the next process.
+        let ctx = f.targets[t].ctx.clone()
+        if f.served != "" && f.served != ctx { f.warm_at = std.perf.now_ns() + WARM_NS }
+        f.served = move ctx
+    }
     let ready = if used.is_some() { move used } else { take_warm(mut f, t) }
     let (pid, fd, door) = match move ready {
         .Some(s) => { std.sys.Poll.modify(mut f.poller, s.fd, token, std.sys.Interest.of(.Readable)) ?? (); (s.pid, s.fd, s.door) }
@@ -117,9 +124,6 @@ priv fn sandboxed_page(mut f: Front, t: u64) needs { std.sys.Host, std.os.Libc, 
     f.targets[t].door = door
     std.sys.Poll.register(mut f.poller, door, std.sys.Token { raw: (tag & ~TAG_TARGET) | TAG_DOOR }, std.sys.Interest.of(.Readable)) ?? ()
 }
-
-/// How long after a page the next process starts ahead of its own.
-priv fn warm_ns() -> u64 needs { std.sys.Env } { 1000 * (std.num.parse_u64(std.sys.Env.var("BLOOD_BROWSER_WARM_US") ?? "") ?? 25_000) }
 
 priv fn is_kept(f: Front, t: u64) -> bool { if find_context(f, f.targets[t].ctx) is .Some(c) { f.contexts[c].keep.dir != "" } else { true } }
 
