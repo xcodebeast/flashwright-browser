@@ -10,7 +10,7 @@ It protects against a page that takes over its process through a bug, for exampl
 
 **It still can:**
 
-- use the network, including `localhost`, private addresses and the metadata services of cloud providers. An X server that listens on TCP and asks nobody for a password (`xhost +`) is among that
+- use the network, including `localhost`, private addresses and the metadata services of cloud providers. An X server that listens on TCP and asks nobody for a password (`xhost +`) is among that, and so is this browser's own debugging port if it has one: whoever reaches that without a `--token` can open `file:` pages. Use `--remote-debugging-pipe`
 - read all cookies and storage of its context. With a profile, that's every login in it. Sites aren't separated from each other
 - change cookies of any site in its context, because the front process believes what a page process says about them
 - see which files exist and how large they are, but not what's in them

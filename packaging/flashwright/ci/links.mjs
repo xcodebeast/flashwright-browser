@@ -26,6 +26,7 @@ link('tree/itself', '.', 'dir'); link('tree/sub/up', '..', 'dir'); link('tree/no
 link('by-link', 'tree', 'dir'); fs.mkdirSync(at('empty'));
 
 file('types/page', '<!DOCTYPE html><title>none</title>'); file('types/latin', Buffer.from('gr\xF6\xDFer', 'latin1')); file('types/wide', Buffer.from('\uFEFFwide', 'utf16le'));
+file('types/.html', '<title>dot</title>'); file('types/run.sh', '#!/bin/sh');
 file('types/print', '%!PS-Adobe-3.0'); file('types/table.csv', 'a,b'); file('types/control', 'a\x01b');
 file('folder/10.txt', 'x'.repeat(10240)); file('folder/9.txt', ''); file('folder/a%<b>#.txt'.replace(/[<>]/g, process.platform === 'win32' ? '_' : '$&'), 'abc'); file('folder/Z.txt', 'x'.repeat(1023)); file('folder/b.txt', 'b'); file('folder/one two/c.txt');
 link('folder/gone', 'nowhere'); link('folder/to-file', 'b.txt'); link('folder/to-folder', 'one two', 'dir');
@@ -65,6 +66,7 @@ for (const args of rounds) {
   assert.deepEqual(await open('links/page.txt'), ['text/html', 'page', 'the link']);
   assert.deepEqual(await open('links/text.html'), ['text/plain', '', null]);
   for (const from of ['types/page', 'types/latin', 'types/wide']) assert.deepEqual(await open(from), ['text/plain', '', null], from);
+  assert.deepEqual([await open('types/.html'), await open('types/run.sh')], [['text/html', 'dot', null], ['text/x-sh', '', null]]);
   for (const from of ['types/print', 'types/table.csv', 'types/control']) assert.equal(await open(from), 'net::ERR_ABORTED', `${from} is saved`);
   assert.deepEqual(await open('folder', 'folder/'), [['one two/', 'one%20two/', '', true], ['to-folder/', 'to-folder/', '', true], ['10.txt', '10.txt', '10.0 kB', true], ['9.txt', '9.txt', '0 B', true],
     [...strange, '3 B', true], ['b.txt', 'b.txt', '1 B', true], ['to-file', 'to-file', '1 B', true], ['Z.txt', 'Z.txt', '1023 B', true]]);
