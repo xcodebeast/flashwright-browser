@@ -47,6 +47,8 @@ typedef struct Win {
     XIC ic;
     int left, top, w, h, state;        // what shows the page, on the screen
     int edge_l, edge_t, edge_r, edge_b; // the desktop's frame around it
+    bool framed;                       // whether the desktop has told of it
+    int outer_w, outer_h;              // the size with the frame that was asked for before that, or 0
     bool mapped, focused;
     // The picture, which the page's process writes.
     const Share *share; int pw, ph;
@@ -248,17 +250,21 @@ static void set_state(Port *p, Win *w, int state) {
 // X11 has 16 bits for each.
 static int on_desk(int v) { return v == ANYWHERE ? v : v < -32000 ? -32000 : v > 32000 ? 32000 : v; }
 static int size_of(int v) { return v < 1 ? 1 : v > LARGEST ? LARGEST : v; }
+static void set_outer(Port *p, Win *w, int width, int height) {
+    XResizeWindow(p->d, w->x, size_of(width - w->edge_l - w->edge_r), size_of(height - w->edge_t - w->edge_b));
+}
 static void place(Port *p, Win *w, int x, int y, int width, int height, int state) {
     set_state(p, w, state);
     if (state != NORMAL) return;
     if (x != ANYWHERE && y != ANYWHERE) XMoveWindow(p->d, w->x, on_desk(x), on_desk(y));
     if (width == ANYWHERE || height == ANYWHERE) return;
-    XResizeWindow(p->d, w->x, size_of(size_of(width) - w->edge_l - w->edge_r), size_of(size_of(height) - w->edge_t - w->edge_b));
+    if (p->managed && !w->framed) { w->outer_w = size_of(width); w->outer_h = size_of(height); }
+    set_outer(p, w, size_of(width), size_of(height));
 }
 static void learn(Port *p, Win *w) {
     Atom is; uint8_t *data;
     unsigned long n = read_property(p, w->x, atoms[NET_FRAME], XA_CARDINAL, 0, &is, &data);
-    if (n == 4) { long *e = (long *)data; w->edge_l = e[0]; w->edge_r = e[1]; w->edge_t = e[2]; w->edge_b = e[3]; }
+    if (n == 4) { long *e = (long *)data; w->edge_l = e[0]; w->edge_r = e[1]; w->edge_t = e[2]; w->edge_b = e[3]; w->framed = true; }
     if (data) XFree(data);
     int state = NORMAL, tall = 0;
     n = read_property(p, w->x, atoms[NET_STATE], XA_ATOM, 0, &is, &data);
@@ -271,6 +277,7 @@ static void learn(Port *p, Win *w) {
     if (data) XFree(data);
     if (state == NORMAL && tall == 2) state = MAXIMIZED;
     if (p->managed) w->state = state;
+    if (w->framed && w->outer_w) { if (state == NORMAL) set_outer(p, w, w->outer_w, w->outer_h); w->outer_w = 0; }
 }
 
 static void name_window(Port *p, Win *w, Msg *m) {
@@ -606,7 +613,7 @@ static void on_message(Port *p, Page *from, Msg *m) {
     case IN_CLOSE: close_window(p, w); break;
     case IN_ASK: ask(p, w, m); break;
     case IN_PLACE: { int x = get_i32(m), y = get_i32(m), width = get_i32(m), height = get_i32(m); place(p, w, x, y, width, height, get_u8(m) & 3); break; }
-    case IN_SIZE: { int width = get_i32(m), height = get_i32(m); XResizeWindow(p->d, w->x, size_of(width), size_of(height)); break; }
+    case IN_SIZE: { int width = get_i32(m), height = get_i32(m); w->outer_w = 0; XResizeWindow(p->d, w->x, size_of(width), size_of(height)); break; }
     case IN_TITLE: name_window(p, w, m); break;
     case IN_CURSOR: { char *s = get_text(m, 32, NULL); set_cursor(p, w, s); free(s); break; }
     case IN_RAISE: XMapRaised(p->d, w->x); if (p->managed) tell_root(p, w, atoms[NET_ACTIVE], 1, p->last, 0); else XSetInputFocus(p->d, w->x, 1, 0); break;
