@@ -179,9 +179,15 @@ priv fn blob_request(mut h: Host, req: net.Request, navigation: bool) -> net.Req
     let id = h.io.fresh_id()
     let url = strip_fragment(req.url)
     let going = req.dest is .Frame | .Document && navigation
-    let found: Option<BlobParcel> = if req.method == "GET" && (going || blob_access(h,url)) { blob_parcel(h,url,going) } else { .None }
-    if move found is .Some(p) {
-        blob_response(mut h,id,req,Blob { data: p.data.clone(), mime: p.mime.clone() },move url)
+    if going && req.method == "GET" && blob_parcel(h,url,going) is .Some(p) {
+        if blob_head(mut h,id,req,p.data.len(),p.mime,move url) is .Some(r) { h.service_emit(.Done { id,bytes:p.data.slice(r.0,r.1) }) }
+    } else if !going && req.method == "GET" && blob_access(h,url) && h.network.objects.get_view(url) is .Some(b) {
+        // Flashwright: a player asks for many parts of a large object, so only the part is copied.
+        let (len,mime) = (b.data.len(),b.mime.clone())
+        if blob_head(mut h,id,req,len,mime,url.clone()) is .Some(r) {
+            let bytes: Vec<u8> = if h.network.objects.get_view(url) is .Some(o) { o.data.slice(r.0,r.1) } else { [] }
+            h.service_emit(.Done { id,bytes:move bytes })
+        }
     } else if h.services.home && req.method == "GET" && blob_access(h,url) { want_object(mut h,id,req,url) }
     else { blob_missing(mut h,id,req) }
     id
@@ -198,18 +204,17 @@ priv fn blob_asked(mut h: Host, id: net.ReqId, req: net.Request) {
     h.io.tap.notes.push(.Start { id,req:req.clone(),held:false,at })
 }
 
-/// Answer from the object.
-priv fn blob_response(mut h: Host, id: net.ReqId, req: net.Request, b: Blob, move url: str) {
+/// Answer from the object: the head, and which of its bytes have to follow.
+priv fn blob_head(mut h: Host, id: net.ReqId, req: net.Request, len: u64, mime: str, move url: str) -> Option<(u64,u64)> {
     blob_asked(mut h,id,req)
-    let len = b.data.len()
     let start: u64 = 0
     let end = len
     let status: u16 = 200
-    let headers: Vec<net.Header> = [net.Header { name:"content-type",value:net.normalized_mime(b.mime) ?? "" }]
+    let headers: Vec<net.Header> = [net.Header { name:"content-type",value:net.normalized_mime(mime) ?? "" }]
     if fetch_header(req.headers,"range") is .Some(range) {
         let .Some(bounds) = blob_range(range,len) else {
             h.service_emit(.Failed { id,kind:.Protocol,message:"Invalid blob range" })
-            return
+            return .None
         }
         start = bounds.0
         end = bounds.1
@@ -220,7 +225,7 @@ priv fn blob_response(mut h: Host, id: net.ReqId, req: net.Request, b: Blob, mov
     let text = if status == 200 { "OK" } else { "Partial Content" }
     let head = net.Head { status, status_text:move text, url:move url, redirected:false, headers:move headers, protocol:"blob" }
     h.service_emit(.Head { id,head:move head })
-    h.service_emit(.Done { id,bytes:b.data.slice(start,end) })
+    .Some((start,end))
 }
 
 /// Resolving a blob: URL captures the object at Request construction or
@@ -251,8 +256,11 @@ priv fn submit_raw(mut rt: js.Runtime, move req: net.Request, api: u32, token: u
     if !snapshot.is_object() || req.method != "GET" { return rt.host.fetch(move req,api,token) }
     let b = value_handle(rt,snapshot)
     let id = rt.host.io.fresh_id()
-    let part = rt.host.slots.blob.at[b.ix].clone()
-    blob_response(mut rt.host,id,req,part,strip_fragment(req.url))
+    let (len,mime) = (rt.host.slots.blob.at[b.ix].data.len(),rt.host.slots.blob.at[b.ix].mime.clone())
+    if blob_head(mut rt.host,id,req,len,mime,strip_fragment(req.url)) is .Some(r) {
+        let bytes = rt.host.slots.blob.at[b.ix].data.slice(r.0,r.1)
+        rt.host.service_emit(.Done { id,bytes:move bytes })
+    }
     rt.host.loads.insert(id.raw,Pending { doc:rt.host.at,what:.Bound { api,token } })
     rt.host.active += 1
     id

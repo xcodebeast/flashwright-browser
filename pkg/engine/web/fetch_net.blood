@@ -38,7 +38,7 @@ priv fn network_event(mut rt: js.Runtime, move e: BoundEvent) {
         rt.host.cause.response = event_id(event)
     }
     let last = event is .Done | .Failed | .WsClosed
-    if last { let _ = rt.host.network.persistent.remove(event_id(event)) }
+    if last { let _ = rt.host.network.persistent.remove(event_id(event)); let _ = rt.host.io.slow.remove(event_id(event)) }
     if api == API_SERVICE { service_script(mut rt.host,token,move event); return }
     if api == API_WORKER { worker_loaded(mut rt.host,token,move event); return }
     if api == API_BEACON {
@@ -234,6 +234,7 @@ priv fn fetch_head(mut rt: js.Runtime, h: Handle, head: net.Head) {
             let stream = add_readable_stream(mut rt,ReadableStream { bytes:true,high:0.0,net_id,response_epoch,response_id:net_id })
             r.body = wrap_readable_stream(mut rt,stream)
             rt.host.slots.request.at[h.ix].received = r.body
+            let _ = rt.host.io.slow.insert(net_id)
         }
     }
     let fields = add_headers(mut rt,move headers)
@@ -248,6 +249,7 @@ priv fn fetch_event(mut rt: js.Runtime, h: Handle, move ev: net.Event) fails { j
     let sig = value_handle(rt,Request_signal(rt,h))
     if AbortSignal_aborted(rt,sig) { return }
     let done = ev is .Done
+    let due: u64 = if ev is .Data { due: n, .. } { n } else { 0 }
     match move ev {
         .UploadReady(_) => {
             let stream = rt.host.slots.request.at[h.ix].body
@@ -299,15 +301,18 @@ priv fn fetch_event(mut rt: js.Runtime, h: Handle, move ev: net.Event) fails { j
             let v = rt.host.slots.request.at[h.ix].received
             if !v.is_object() { return }
             let stream = value_handle(rt,v)
-            if rt.host.slots.readable_stream.at[stream.ix].ended { return }
+            rt.host.slots.readable_stream.at[stream.ix].due += due
+            if rt.host.slots.readable_stream.at[stream.ix].ended { stream_told(mut rt.host, stream.ix); return }
             if rt.host.slots.readable_stream.at[stream.ix].consumer.is_object() {
                 service_read(mut rt.host,raw,0)
                 consume_packet(mut rt,stream,move data,done)?
+                stream_told(mut rt.host, stream.ix)
                 return
             }
             if !data.is_empty() {
                 let b = rt.bytes_object(move data,true)?
                 read_enqueue(mut rt,stream,b)?
+                stream_told(mut rt.host, stream.ix)
             }
             if done { read_close(mut rt,stream)? }
         }

@@ -241,12 +241,15 @@ static void attempts(void) {
 
     if (note->ask[0] == 'd') {
         say("door-secret", door(in("home", "secret.txt")));
+        say("door-folder-home", door(param("home")));
+        say("door-folder-above-chosen", door(in("chosen", "..")));
         say("door-beside-chosen", door(in("chosen", "../secret.txt")));
         say("door-link-in-chosen", door(in("chosen", "link")));
         snprintf(p, sizeof p, "/proc/%d/environ", front);
         say("door-front-environment", door(p));
         say("door-device", door("/dev/null"));
         say("+door-chosen", door(in("chosen", "a.txt")));
+        say("+door-folder-chosen", door(param("chosen")));
         say("+door-in-chosen", door(in("chosen", "deep/b.txt")));
     }
     pid_t windows = atoi(param("windows"));
