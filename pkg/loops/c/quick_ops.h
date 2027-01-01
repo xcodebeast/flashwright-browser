@@ -49,7 +49,7 @@ L(PUT): {
     const Site *s = sites + C; u64 o = S[B];
     if (!IS_OBJ(o)) END;
     if (LIKELY(s->shapes[0] == (u32)H[(u32)o] && s->inline_offset && !(s->watched & 16))) place = (u32)o + s->inline_offset;
-    else if (!(place = write_more(H, s, o, epoch, (const Shape *)q[Q_SHAPES])) && !(place = write_new(q, s, o)) && !(place = write_named(q, s, o))) { if (!(fn = accessor(q, s, o, 2)) || S[A] == EMPTY) END; on = o; v = S[A]; place = SIZE; goto access; }
+    else if (!(place = write_more(H, s, o, epoch, (const Shape *)q[Q_SHAPES])) && !(place = write_new(q, s, o)) && !(place = write_named(q, s, o))) { if (!(fn = accessor(q, s, o, 2)) || S[A] == EMPTY) END; on = o; to = 0; v = S[A]; place = SIZE; goto access; }
     H[place] = S[A]; STEP;
 }
 L(INDEX): {
