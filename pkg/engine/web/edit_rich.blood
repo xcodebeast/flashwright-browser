@@ -415,6 +415,15 @@ priv fn rich_edit(mut rt: js.Runtime, top: base.NodeId, kind: str, data: str) ->
     let (a, b) = edit_bounds(mut rt, top, kind)
     let deletes = kind.starts_with("delete")
     if a == b && deletes { return false }
+    if kind == "insertText" && a != b && a.node == b.node && text_node(rt.host.doc, a.node) && in_one_piece(data) {
+        // Flashwright: Chromium puts such text right in the place of the other, so a link or formatting around all of that stays.
+        rt.host.events.input.styles.clear()
+        replace_data(mut rt, a.node, a.at, b.at - a.at, data)?
+        let end = Bound { node: a.node, at: a.at + html_units(data) }
+        if !space_kept(mut rt, a.node) { show_spaces(mut rt, a.node, a.at, end.at)? }
+        select_between(mut rt, end, end)
+        return true
+    }
     // Only the edit after the one that emptied it brings formatting back.
     let kept = std.mem.take(mut rt.host.events.input.styles)
     let at = if a != b { delete_between(mut rt, top, a, b)? } else { a }
@@ -475,6 +484,11 @@ priv fn rich_edit(mut rt: js.Runtime, top: base.NodeId, kind: str, data: str) ->
     true
 }
 
+priv fn in_one_piece(text: str) -> bool {
+    for c in text.chars() { if c is ' ' | '\t' | '\n' | '\r' { return false } }
+    !text.is_empty()
+}
+
 priv fn last_after_break(d: dom.Document, b: Bound) -> bool {
     if b.node.is_none() || !(d.at(b.node).kind is .Element) || b.at == 0 || html_tag(d, d.child_at(b.node, b.at - 1)) != "br" { return false }
     let next = d.child_at(b.node, b.at)
@@ -533,22 +547,28 @@ priv fn selection_has_focus(rt: js.Runtime, n: base.NodeId, top: base.NodeId) ->
 /// A key that moves the caret of an editable element, or selects.
 priv fn rich_move(mut rt: js.Runtime, top: base.NodeId, k: KeyStroke) -> bool {
     let c = caret_spots(mut rt.host, top)
-    let (anchor, focus) = edit_ends(mut rt, top)
+    let (_, focus) = edit_ends(mut rt, top)
     let i = caret_index(rt.host.doc, c, focus)
     let word = k.ctrl || k.alt
     let key = k.key.clone()
     if key is "ArrowLeft" | "ArrowRight" && reads_left(rt.host, block_of(rt.host.doc, focus.node, top)) { key = if key == "ArrowLeft" { "ArrowRight" } else { "ArrowLeft" } }
+    walk_to(mut rt, top, c, i, key, word, k.shift)
+}
+
+/// Move the focus of the selection from `i` in `c` as `key` does. The anchor comes along, or stays with `extend`.
+priv fn walk_to(mut rt: js.Runtime, top: base.NodeId, c: Spots, i: u64, key: str, word: bool, extend: bool) -> bool {
+    let (anchor, focus) = edit_ends(mut rt, top)
     let walk = rt.host.events.input.walk
     if walk.at != focus { walk = CaretWalk {} }
     let .Some(to) = caret_move(mut rt.host, c, i, key, word, mut walk) else { return false }
     let j = caret_index(rt.host.doc, c, anchor)
-    if !k.shift && !word && anchor != focus && key is "ArrowLeft" | "ArrowRight" {
+    if !extend && !word && anchor != focus && key is "ArrowLeft" | "ArrowRight" {
         to = if key == "ArrowLeft" { std.num.min(i, j) } else { std.num.max(i, j) }
     }
-    let b = if k.shift && to != j { range_place(rt.host.doc, c, to, to > j, top) } else { caret_place(c, to) }
+    let b = if extend && to != j { range_place(rt.host.doc, c, to, to > j, top) } else { caret_place(c, to) }
     rt.host.events.input.styles.clear()
     walk.at = b
     rt.host.events.input.walk = walk
-    select_between(mut rt, if k.shift { anchor } else { b }, b)
+    select_between(mut rt, if extend { anchor } else { b }, b)
     true
 }
