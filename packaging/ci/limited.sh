@@ -17,7 +17,8 @@ export BLOOD_JOBSERVER_SLOTS=${BLOOD_JOBSERVER_SLOTS:-$(nproc)}
 # The next job has another machine, so what the checker found out isn't written down: 40 seconds and 0.6 GB less.
 export BLOOD_QUERY_KEEP=${BLOOD_QUERY_KEEP:-0}
 state() { echo "$1 after $((SECONDS / 60)) minutes: $(ps -eo pcpu,rss,args --sort=-pcpu --no-headers | head -1 | cut -c1-120)"; free -m; cat /proc/swaps; cat /sys/block/zram*/mm_stat 2>/dev/null || true; } >&2
-(while sleep 5m; do state "Still busy"; done) &
+# Without the command's stdout: what reads that in a pipe would wait for the sleep to end, minutes after the command.
+(while sleep 5m; do state "Still busy"; done) >/dev/null &
 busy=$!
 least=$(mktemp)
 (
@@ -26,7 +27,7 @@ least=$(mktemp)
     now=$(awk '/^MemAvailable/ { print int($2 / 1024) }' /proc/meminfo)
     if ((now < low)); then low=$now; echo "$now $((SECONDS / 60))" >"$least"; fi
   done
-) &
+) >/dev/null &
 trap 'kill $busy $! 2>/dev/null || true; rm -f "$least"' EXIT
 code=0
 timeout --kill-after=60 "${minutes}m" "$@" || code=$?
