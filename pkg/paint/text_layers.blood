@@ -147,12 +147,12 @@ priv fn plan_item(mut plan: LayerPlan, mut db: fonts.FontDb, v: View, ix: u32, u
             if layer_bits(v.tree,v.css,b) & css.LAYER_ROAMS != 0 { roams = b; range = shown_part(v,b,plan.layers[0].area) }
             plan.layers.push(PageLayer { area: reach, pinned, group: at, moves: hints_transform(v,b) || plan.layers[under].moves, roams, range })
         } else {
-            let own = part_alone(plan,mut db,v,ix,reach)
+            let own = if plan.dense || judged_whole(plan,v,ix) { part_alone(plan,mut db,v,ix,reach) } else { first_chunk(mut plan,mut db,v,ix) }
             at = layer_above(mut plan,v,under,own)
             // What needn't be painted together with the layer can stay out of it.
             if at == under && spoils_text(plan,plan.layers[under],own) && starts_chunk(plan,v,ix,reach) {
                 at = plan.layers.len()
-                plan.layers.push(atop(plan.layers[under],reach))
+                plan.layers.push(atop(plan.layers[under],own.area))
             }
         }
     }
@@ -170,7 +170,7 @@ priv fn plan_item(mut plan: LayerPlan, mut db: fonts.FontDb, v: View, ix: u32, u
         plan.of[b] = at.to_u32()
     }
     // On dense screens nothing is kept apart for its text, only what follows a scrolled box.
-    let own = plan.caret is .Some(c) && v.scene.layer[c.box] == ix || plan.moving.keys_view().any({ m => v.scene.layer[m] == ix })
+    let own = judged_whole(plan,v,ix)
     let ported = false
     for i in 0..count {
         let k = plan.boxes[ix][i]
@@ -213,6 +213,11 @@ priv fn plan_item(mut plan: LayerPlan, mut db: fonts.FontDb, v: View, ix: u32, u
         }
     }
     end_effect(mut plan,effect,first)
+}
+
+/// Whether something in the item has a layer of its own for other reasons than its text.
+priv fn judged_whole(plan: LayerPlan, v: View, ix: u32) -> bool {
+    plan.caret is .Some(c) && v.scene.layer[c.box] == ix || plan.moving.keys_view().any({ m => v.scene.layer[m] == ix })
 }
 
 /// An item without those in it, as a layer of its own.
@@ -443,10 +448,28 @@ priv fn note_solid(mut l: PageLayer, v: View, b: u32) {
     if s.background.a != 255 && !solid_gradient(s) || !(v.css.texts[s.text].visibility is .Visible) { return }
     let r = snap(border_box(v,b),v.scale)
     let round = radii(v.css,s,border_box(v,b),r)
+    if cuts_ground(v,s,b,is_round(round)) { return }
     // What's surely inside of round corners (DrawingDisplayItem::CalculateRectKnownToBeOpaqueForRecord).
     r = ltrb(r.x + corner_cut(round.rx[0],round.rx[3]),r.y + corner_cut(round.ry[0],round.ry[1]),r.right() - corner_cut(round.rx[1],round.rx[2]),r.bottom() - corner_cut(round.ry[2],round.ry[3]))
     if r.w <= 0.0 || r.h <= 0.0 { return }
     l.solid = most_covered(l.solid,r)
+}
+
+/// Whether the background is drawn inside of a clip, past which Chromium doesn't look either (BoxDecorationData::ComputeBleedAvoidance
+/// and CanUseBottomLayerFastPath).
+priv fn cuts_ground(v: View, s: css.ComputedStyle, b: u32, round: bool) -> bool {
+    let n = s.bg_layers.len()
+    if n > 0 && !(s.bg_layers[n - 1].clip is .BorderBox) { return true }
+    if !round { return false }
+    let pictures: u64 = 0
+    for l in s.bg_layers { if !(l.image is .None) { pictures += 1 } }
+    let e = v.tree.boxes[b].border
+    let framed = resolved(v.css,v.tree.boxes[b].style,css.prop.BORDER_IMAGE_SOURCE) is .Some(.Url(_)) | .Some(.Fn { .. })
+    if (e.t > 0.0 || e.r > 0.0 || e.b > 0.0 || e.l > 0.0) && !framed && !(v.tree.boxes[b].kind is .TableCell | .Table && text_style(v,b).border_collapse is .Collapse) {
+        // A border that hides the edge of what's under it doesn't need one, unless that is a picture. Sides without a width count.
+        return pictures > 0 || !s.border.all({ x => x.color.a == 255 && !(x.style is .Hidden | .Dotted | .Dashed) })
+    }
+    pictures > 1 || pictures == 1 && s.background.a > 0 && !solid_gradient(s)
 }
 
 priv fn corner_cut(a: f32, b: f32) -> f32 { std.f32.ceil(max2(a,b) * 0.3 - 0.0001) }

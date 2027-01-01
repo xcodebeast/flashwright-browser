@@ -15,12 +15,44 @@ priv struct Chunking {
     first: bool = true
     own: PageLayer
     boxes: Vec<u32> = []
+    /// Only the first chunk is asked for, and whether it's there.
+    probe: bool = false
+    done: bool = false
+    found: PageLayer = PageLayer { group: 0 }
 }
 
 /// Puts the content of item `ix` into layer `at`, or into others above.
 priv fn plan_chunks(mut plan: LayerPlan, mut db: fonts.FontDb, v: View, ix: u32, at: u64) {
     let b = v.scene.items[ix].box
     let c = Chunking { ix, at, own: PageLayer { group: 0 } }
+    run_chunks(mut plan,mut db,mut c,v,b)
+}
+
+/// The chunk item `ix` starts with, which decides what layer the item goes to. Each of the others finds its own.
+priv fn first_chunk(mut plan: LayerPlan, mut db: fonts.FontDb, v: View, ix: u32) -> PageLayer {
+    let b = v.scene.items[ix].box
+    let at = plan.layers.len()
+    let ports = plan.ports.len()
+    for i in 0..plan.boxes[ix].len() {
+        let k = plan.boxes[ix][i]
+        let up = v.tree.boxes[k].parent
+        plan.of[k] = if k == b || up == NONE || v.scene.layer[up] != ix { at.to_u32() } else { plan.of[up] }
+        if (port_of(v,k,plan.dense) || editor_port(mut db,v,k,plan.dense)) && !shown_part(v,k,border_box(v,k)).is_empty() {
+            plan.of[k] = at.to_u32() + 1
+            plan.ports.push(k)
+        }
+    }
+    let last = plan.last
+    let c = Chunking { ix, at, own: PageLayer { group: 0 }, probe: true }
+    run_chunks(mut plan,mut db,mut c,v,b)
+    plan.last = last
+    plan.ports.truncate(ports)
+    let Chunking { found, .. } = move c
+    found
+}
+
+priv fn run_chunks(mut plan: LayerPlan, mut db: fonts.FontDb, mut c: Chunking, v: View, b: u32) {
+    let ix = c.ix
     if ix != 0 { chunk_ground(mut plan,mut c,v,b,if own_state(v,b) { b * 2 } else { state_over(v,b) }) }
     if v.tree.boxes[b].kind is .Inline {
         chunk_walk(mut plan,mut db,mut c,v,b,.Blocks,state_in(v,b),0)
@@ -100,7 +132,7 @@ priv fn chunk_inside(mut plan: LayerPlan, mut db: fonts.FontDb, mut c: Chunking,
         c.own.text = true
         c.own.grey = c.own.grey || !within(area,grow(c.own.solid,0.01))
         c.boxes.push(b)
-        plan.judged.insert(b,true)
+        if !c.probe { plan.judged.insert(b,true) }
     }
     if plan.of[b] != c.at.to_u32() && plan.ports.contains(b) { cut_chunk(mut plan,mut c,v) }
     chunk_walk(mut plan,mut db,mut c,v,b,.Blocks,state,depth)
@@ -141,7 +173,7 @@ priv fn chunk_atomic(mut plan: LayerPlan, mut db: fonts.FontDb, mut c: Chunking,
 }
 
 priv fn chunk_walk(mut plan: LayerPlan, mut db: fonts.FontDb, mut c: Chunking, v: View, b: u32, phase: Phase, state: u32, depth: u32) {
-    if depth >= MAX_DEPTH { return }
+    if depth >= MAX_DEPTH || c.done { return }
     let atomic_kids = v.tree.boxes[b].kind is .Flex | .Grid
     let k = v.tree.boxes[b].first
     while k != NONE {
@@ -167,7 +199,7 @@ priv fn chunk_walk(mut plan: LayerPlan, mut db: fonts.FontDb, mut c: Chunking, v
 }
 
 priv fn chunk_lines(mut plan: LayerPlan, mut db: fonts.FontDb, mut c: Chunking, v: View, b: u32, state: u32, depth: u32) {
-    if v.tree.boxes[b].kind is .Marker { return }
+    if v.tree.boxes[b].kind is .Marker || c.done { return }
     for l in v.tree.boxes[b].lines_from..v.tree.boxes[b].lines_to {
         for f in v.tree.lines[l].from..v.tree.lines[l].to {
             if v.scene.layer[v.tree.frags[f].box] == c.ix { chunk_frag(mut plan,mut db,mut c,v,f,b,state,depth) }
@@ -183,6 +215,7 @@ priv fn chunk_frag(mut plan: LayerPlan, mut db: fonts.FontDb, mut c: Chunking, v
     }
     if fr.w <= 0.0 || !visible(text_style(v,fr.box)) { return }
     let home = plan.of[fr.box].to_u64()
+    if home != c.at && c.probe { return }
     if home != c.at { note_letters(mut plan.layers[home],mut db,v,block,f); return }
     enter_state(mut plan,mut c,v,state)
     note_reach(mut plan,mut c,text_spot(v,block,f))
@@ -194,6 +227,7 @@ priv fn chunk_frag(mut plan: LayerPlan, mut db: fonts.FontDb, mut c: Chunking, v
 priv fn cut_chunk(mut plan: LayerPlan, mut c: Chunking, v: View) {
     if plan.last.any { end_chunk(mut plan,mut c,v) }
     c.first = false
+    c.done = c.probe
 }
 
 /// Joins the chunk to a layer: the item's, one above that it's near, or a new one.
@@ -202,7 +236,9 @@ priv fn end_chunk(mut plan: LayerPlan, mut c: Chunking, v: View) {
     let own = c.own
     let b = plan.last.state / 2
     if plan.last.state % 2 == 1 && clips(v,b) { own.area = shown_part(v,b,own.area.intersect(overflow_box(v,b).r)) }
-    if c.first { join_layer(mut plan.layers[c.at],own) } else if !own.area.is_empty() {
+    if c.probe {
+        if !c.done { c.found = own; c.done = true }
+    } else if c.first { join_layer(mut plan.layers[c.at],own) } else if !own.area.is_empty() {
         let apart = spoils_text(plan,plan.layers[c.at],own)
         let into = layer_above(mut plan,v,c.at,own)
         if into == c.at && apart {
