@@ -1,41 +1,63 @@
 #!/usr/bin/env bash
-# Temporary. run.sh WHAT: what the phases of a compile take, and how much of it the next compile can reuse.
+# Temporary. run.sh WHAT: what the phases of a compile take.
 set -uo pipefail
 command -v /usr/bin/time >/dev/null || sudo apt-get install -qy time >/dev/null
 export BLOOD_QUERY_PROFILE=1
 grep -m1 'model name' /proc/cpuinfo; nproc
-size() { du -sh .blood "$HOME"/.blood/* 2>/dev/null | tr '\n' ';'; echo; }
+here=$PWD/packaging/ci/trial
+size() { du -sh .blood 2>/dev/null | tr '\n' ';'; echo; }
 step() { # step NAME COMMAND...
-  local name=$1 a b; shift; echo "== $name"; a=$(date +%s)
+  local name=$1 a; shift; echo "== $name"; a=$(date +%s); : >"$CLANG_LOG"
+  if test -n "${WATCH:-}"; then python3 "$here/watch.py" 15 >watch.txt & watch=$!; fi
   /usr/bin/time -f 'TIME wall %e s, user %U s, sys %S s, peak %M KB, major faults %F' packaging/ci/limited.sh 60 "$@" >out.txt 2>err.txt; echo "ended with $?, took $(($(date +%s) - a)) s"
-  grep -hE '^TIME|^Least' err.txt; grep -v '^Still busy' err.txt | grep -A45 '^stage  ' | cut -c1-150; tail -3 out.txt | cut -c1-200; size; }
+  if test -n "${WATCH:-}"; then kill $watch; cat watch.txt; fi
+  grep -hE '^TIME|^Least' err.txt; grep -v '^Still busy' err.txt | grep -A30 '^stage  ' | cut -c1-150; tail -2 out.txt | cut -c1-200
+  awk '{n[$1]++; w[$1]+=$2; u[$1]+=$3; s[$1]+=$4; if ($5>m[$1]) m[$1]=$5; if ($2>l[$1]) l[$1]=$2} END {for (k in n) print "CLANG", k, n[k], "wall", w[k], "user", u[k], "sys", s[k], "longest", l[k], "peak MB", m[k]/1024}' "$CLANG_LOG"; size; }
+export CLANG_LOG=$PWD/clang.log
 export ORDER_CLANG="$BLOOD_CC"
 linux() { env BLOOD_CC="$PWD/tools/order/clang" BLOOD_DIRECT_LD=0 blood build app.main -o program --self-profile; }
 export -f linux
 build=(bash -c linux)
-edit() { sed -i "s/$2/$3/" "$1"; git diff --stat | tail -1; }
+installed=$(dirname "$(readlink -f "$(command -v blood)")"); case $installed in */bin) installed=$(echo "$HOME"/.blood/toolchains/v*);; esac
+use() { # use VARIANT: puts that compiler in place of ours
+  test -d "$installed.ours" || cp -R "$installed" "$installed.ours"
+  rm -rf "$installed/std-store"; local from=$installed.ours; test "$1" = ours || from=$PWD/made/$1
+  cp -R "$from/std-store" "$installed/std-store"; cp "$from/blood" "$installed/blood.new"; mv "$installed/blood.new" "$installed/blood"; chmod +x "$installed/blood"; blood --version; }
+fresh() { rm -rf .blood; if test -d clean; then cp -R clean .blood; fi; }
+blood pkg fetch >/dev/null 2>&1; if test -d .blood; then cp -R .blood clean; fi
 case $1 in
-  linux-cold) BLOOD_QUERY_V2_COLD=1 step cold "${build[@]}"; sha256sum program ;;
-  linux-again)
-    step first "${build[@]}"; sha256sum program
-    step "nothing changed" "${build[@]}"; sha256sum program
-    edit pkg/engine/web/canvas_apart.blood 'APART_FROM: u32 = 64' 'APART_FROM: u32 = 65'; step "a constant of the web engine" "${build[@]}"
-    edit pkg/raster/apart.blood 'BATCH_WORK: u32 = 64' 'BATCH_WORK: u32 = 65'; step "a constant of a small package" "${build[@]}"
-    git checkout -q pkg; step "back to the first" "${build[@]}"; sha256sum program
-    tar -cf - .blood | zstd -3 -T0 | wc -c
-    step "check after it" blood check ;;
-  web-1-again)
-    packaging/ci/unit_tests.py plan reports >/dev/null 2>&1
-    python3 - <<'P' >args
+  compare)
+    tar -C made --zstd -xf made/made.tar.zst
+    case $2 in
+      linux) order=(ours pgo lto) ;; linux2) order=(pgo ours v3) ;; *) order=(ours pgo lto) ;;
+    esac
+    if test "$2" = web-1; then
+      packaging/ci/unit_tests.py plan reports >/dev/null 2>&1
+      python3 - <<'P'
 import json, sys
 sys.path.insert(0, "packaging/ci")
 import unit_tests
 groups = unit_tests.plan(json.load(open("reports/tests.json")))
-for name in ("web-1", "web-2"):
-    open(name, "w").write("\0".join(x for row in groups[name] for x in ("-k", row["name"])))
+open("web-1", "w").write("\0".join(x for row in groups["web-1"] for x in ("-k", row["name"])))
 P
-    for g in web-1 web-2; do mapfile -d '' -t names <$g; step $g blood test --all-reaching --exact "${names[@]}" --self-profile; done
-    mapfile -d '' -t names <web-1; step "web-1 again" blood test --all-reaching --exact "${names[@]}" --self-profile ;;
-  windows) step windows env BLOOD_CPU=generic blood build app.main --emit-ir --target x86_64-pc-windows-msvc -o ir --all-errors --self-profile ;;
+      mapfile -d '' -t names <web-1
+    fi
+    for v in "${order[@]}"; do
+      use $v; fresh
+      case $2 in
+        linux*) step "$v" "${build[@]}"; sha256sum program ;;
+        web-1) step "$v" blood test --all-reaching --exact "${names[@]}" --self-profile ;;
+        windows) rm -rf ir; step "$v" env BLOOD_CPU=generic blood build app.main --emit-ir --target x86_64-pc-windows-msvc -o ir --all-errors --self-profile; find ir -type f | sort | xargs cat | sha256sum ;;
+      esac
+    done ;;
+  watch)
+    export WATCH=1 GLIBC_CLANG=$here/clang PATH=$here/bin:$PATH
+    step now "${build[@]}"; sha256sum program
+    sudo apt-get install -qy libjemalloc2 >/dev/null; export CLANG_PRELOAD=$(ls /usr/lib/x86_64-linux-gnu/libjemalloc.so.2)
+    fresh; step jemalloc "${build[@]}"; sha256sum program ;;
+  cold)
+    export WATCH=1 GLIBC_CLANG=$here/clang PATH=$here/bin:$PATH
+    BLOOD_QUERY_V2_COLD=1 step cold "${build[@]}"; sha256sum program
+    fresh; step now "${build[@]}"; sha256sum program ;;
 esac
 exit 0
