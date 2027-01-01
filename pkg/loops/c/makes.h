@@ -172,16 +172,18 @@ ALSO u64 read_named(u64 *q, const Site *s, u64 v) {
     }
     return EMPTY;
 }
-/* Where to write it, of an object where `s` doesn't know it. 0: not here. A new property that `s` could still remember is for `dispatch`. */
+/* Where to write it, of an object where `s` doesn't know it. 0: not here. A new property that `s` could still remember is for `dispatch`, which remembers
+ * none that the prototypes have, too. */
 ALSO u32 write_named(u64 *q, const Site *s, u64 v) {
     const u64 *H = HEAP; u64 key = s->key, h = H[(u32)v]; u32 o = (u32)v, shape = (u32)h, p; if (TAG(key) != T_STRING || !named(q, key) || !ordinary(q, CLASS(h), h, key)) return 0;
     if ((p = find_prop(q, shape, key)) != NIL) { const Prop *x = props_of(q, shape) + p; if ((x->flags & (PF_ACCESSOR | PF_WRITABLE)) != PF_WRITABLE) return 0; if (!(SHAPES[shape].flags & SF_DICT)) fill(q, s, shape, x); else if (!s->shapes[3]) return 0; return slot_at(q, o, shape, x->slot); }
-    if (!s->inherited || s->inherited == shape || CLASS(h) != C_OBJECT) return 0;
+    if (CLASS(h) != C_OBJECT) return 0;
+    int kept = s->inherited && s->inherited != shape;
     for (u32 up = SHAPES[shape].proto, n = 0; up; up = SHAPES[(u32)H[up]].proto) {
         u64 k = H[up]; if (++n > 12 || !ordinary(q, CLASS(k), k, key)) return 0;
-        if ((p = find_prop(q, (u32)k, key)) != NIL) { if ((props_of(q, (u32)k)[p].flags & (PF_ACCESSOR | PF_WRITABLE)) != PF_WRITABLE) return 0; break; }
+        if ((p = find_prop(q, (u32)k, key)) != NIL) { if ((props_of(q, (u32)k)[p].flags & (PF_ACCESSOR | PF_WRITABLE)) != PF_WRITABLE) return 0; kept = 1; break; }
     }
-    return grown(q, o, key);
+    return kept ? grown(q, o, key) : 0;
 }
 /* The rest of `index_fast`. */
 ALSO u64 index_more(u64 *q, u64 o, u64 key) {
