@@ -2,11 +2,12 @@
  * of plain functions. `dispatch` in pkg/engine/js/interpreter.blood does all the rest, can do all of this as well, and says what is right. An instruction that
  * isn't as usual ends this loop before it has changed anything.
  *
- * Nothing here can move memory: it never makes an object, compiles or calls out. So every address stays in a register, and each instruction jumps straight
- * to the next one's code. There are no checks of bounds: registers and places come from the compiler and the inline caches. Tests and a page whose coverage
+ * Nothing here can move memory: new objects only take room that is there already (makes.h), and it never compiles or calls out. So every address stays in a
+ * register, and each instruction jumps straight to the next one's code. There are no checks of bounds: registers and places come from the compiler and the inline caches. Tests and a page whose coverage
  * is recorded run in `dispatch` alone, which checks every access. */
 #include <stddef.h>
 #include "machine.h"
+#include "makes.h"
 
 uint64_t fwlp_quick(uint64_t *q, uint64_t words) {
     if (words == 1) { machine_free((Machine *)q[0]); return 0; }
@@ -22,7 +23,9 @@ uint64_t fwlp_quick(uint64_t *q, uint64_t words) {
         BOTH(14, EQ), BOTH(15, NE), BOTH(16, SEQ), BOTH(17, SNE), BOTH(18, LT), BOTH(19, LE), BOTH(20, GT), BOTH(21, GE), BOTH(O_UN, UN), BOTH(O_JMP, JMP), BOTH(O_JF, JF), BOTH(O_JT, JT), BOTH(O_JNULL, JNULL),
         BOTH(O_JDEF, JDEF), BOTH(O_JEMPTY, JEMPTY), BOTH(O_GET, GET), BOTH(O_PUT, PUT), BOTH(O_INDEX, INDEX), BOTH(O_SETINDEX, SETINDEX), BOTH(O_CALL, CALL), BOTH(O_BARE_CALL, BARE_CALL), BOTH(O_INVOKE, INVOKE),
         BOTH(O_RET, RET), BOTH(O_ARG, ARG), BOTH(O_LEAVE, LEAVE), BOTH(O_TO_KEY, TO_KEY), BOTH(O_AS_NUM, AS_NUM), BOTH(O_UPDATE, UPDATE), BOTH(O_CLEAR, CLEAR), BOTH(O_TOP, TOP), BOTH(O_SET_TOP, SET_TOP),
-        BOTH(O_SCOPED, SCOPED), BOTH(O_SET_SCOPED, SET_SCOPED), BOTH(O_COERCIBLE, COERCIBLE), BOTH(O_LOOP_LT, LOOP_LT), BOTH(O_STEP_LOCAL, STEP_LOCAL), BOTH(O_JFCMP, JFCMP), [O_RARE | 128] = &&w_RARE };
+        BOTH(O_SCOPED, SCOPED), BOTH(O_SET_SCOPED, SET_SCOPED), BOTH(O_COERCIBLE, COERCIBLE), BOTH(O_LOOP_LT, LOOP_LT), BOTH(O_STEP_LOCAL, STEP_LOCAL), BOTH(O_JFCMP, JFCMP), BOTH(O_NEW, NEW),
+        BOTH(O_ENV, MAKE), BOTH(O_OBJECT, MAKE), BOTH(O_RECORD, MAKE), BOTH(O_ARRAY, MAKE), BOTH(O_APPEND, MAKE), BOTH(O_CLOSURE, MAKE), BOTH(O_NEXT, MAKE),
+        BOTH(O_TRY, MAKE), BOTH(O_FINALLY, MAKE), BOTH(O_END_TRY, MAKE), BOTH(O_TO_TEXT, MAKE), BOTH(O_ENUM_NEXT, MAKE), BOTH(O_EXIT, EXIT), [O_RARE | 128] = &&w_RARE };
 #define NEXT do { ins = *ip; goto *go[ins & 255]; } while (0)
 #define GO(to) do { ip = code + (to); NEXT; } while (0)
 #define END goto out
@@ -77,7 +80,8 @@ w_RARE:
     END;
 call: { /* `fn` on `on`, with its window at register `args` and `argc` arguments, the only one in register `param` - 1 unless that's 0. Its value goes to register `to` of
            * this frame. `ip` is still at the call, and `place` says how long that is. */
-    if (!IS_OBJ(fn) || CLASS(H[(u32)fn]) != C_FUNCTION) END;
+    if (!IS_OBJ(fn)) END;
+    if (UNLIKELY(CLASS(H[(u32)fn]) != C_FUNCTION)) { if (CLASS(H[(u32)fn]) != C_NATIVE || (v = native(q, fn, on, param ? S + param - 1 : S + args + 2, argc)) == EMPTY) END; S[to] = v; ip += place; NEXT; }
     u32 n = (u32)H[(u32)fn + 2], is; const Func *g = FUNC(n); u64 self = on;
     is = g->quick; if (!(is & F_READY) || g->unit != q[Q_UNIT] || fuel <= 1) END;
     if (is & F_ARROW) self = is & F_MODULE ? UNDEFINED : BITS(T_OBJECT) | q[Q_GLOBAL];
@@ -97,6 +101,23 @@ call: { /* `fn` on `on`, with its window at register `args` and `argc` arguments
     for (u32 i = 0; i < copied; i++) S[5 + i] = W[2 + i];
     q[Q_TOP] = top + g->regs;
     *f = (Frame){window, (u32)(W - stack) + 2, (u32)q[Q_HANDLERS], g->start + copied, top, n, dst, argc, 0, (u32)q[Q_REALM], UNDEFINED, 0, g->first_site};
+    sites = (const Site *)q[Q_SITES] + g->first_site; ip = code + g->start + copied;
+    mine = machine_entry(q, n); pos = NULL; if (UNLIKELY(!mine)) NEXT;
+    if (mine->code) { pos = mine->pos; goto machine; }
+    if ((mine->heat += HEAT_CALL) < machine_heat || mine->heat >= NO_CODE) NEXT;
+    goto make;
+}
+construct: { /* `new` of the function at register `args`; otherwise like a call. */
+    fn = S[args]; if (!IS_OBJ(fn) || CLASS(H[(u32)fn]) != C_FUNCTION) END;
+    u32 n = (u32)H[(u32)fn + 2], is; const Func *g = FUNC(n); is = g->quick; if (!(is & F_CTOR) || g->unit != q[Q_UNIT] || fuel <= 1) END;
+    u32 top = (u32)q[Q_TOP], dst = (u32)(S - stack) + to; u64 *W = S + args;
+    if (q[Q_FRAMES_N] >= q[Q_FRAMES_MAX] || top + g->regs > q[Q_ROOM] || (v = instance(q, fn, is)) == EMPTY) END;
+    fuel--; f->pc = (u32)(ip - code) + place; f++; q[Q_FRAMES_N]++;
+    S = stack + top; S[0] = UNDEFINED; S[1] = H[(u32)fn + 3]; S[2] = v; S[3] = fn; S[4] = fn;
+    u32 copied = is & 255; if (copied > argc) copied = argc;
+    for (u32 i = 0; i < copied; i++) S[5 + i] = W[2 + i];
+    q[Q_TOP] = top + g->regs;
+    *f = (Frame){NIL, (u32)(W - stack) + 2, (u32)q[Q_HANDLERS], g->start + copied, top, n, dst, argc, FRAME_CONSTRUCT, (u32)q[Q_REALM], fn, (u32)q[Q_REALM], g->first_site};
     sites = (const Site *)q[Q_SITES] + g->first_site; ip = code + g->start + copied;
     mine = machine_entry(q, n); pos = NULL; if (UNLIKELY(!mine)) NEXT;
     if (mine->code) { pos = mine->pos; goto machine; }

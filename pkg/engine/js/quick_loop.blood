@@ -34,14 +34,34 @@ priv const Q_BUFFER_BYTES: u64 = 26
 /// Where the code is, to close it, and what it keeps from one time to the next.
 priv const Q_AT: u64 = 27
 priv const Q_MACHINE: u64 = 28
+/// What new objects need: the room that is open, and where shapes are.
+priv const Q_BUMP: u64 = 29
+priv const Q_BUMP_END: u64 = 30
+priv const Q_TABLES: u64 = 31
+priv const Q_TABLE_BYTES: u64 = 32
+priv const Q_TRANSITIONS: u64 = 33
+priv const Q_TRANSITIONS_N: u64 = 34
+/// Of this realm.
+priv const Q_INTRINSICS: u64 = 35
+priv const Q_NATIVES: u64 = 36
+priv const Q_LATIN: u64 = 37
+priv const Q_WIDE: u64 = 38
+priv const Q_INDEX_PROTOS: u64 = 39
+priv const Q_PROTOTYPE: u64 = 40
+priv const Q_ARRAY_NEXT: u64 = 41
+priv const Q_LATIN_N: u64 = 42
+priv const Q_LATIN_MAX: u64 = 43
+priv const Q_HANDLERS_AT: u64 = 44
+priv const Q_HANDLERS_MAX: u64 = 45
 /// The rest is the code's own.
-priv const Q_WORDS: u64 = 64
+priv const Q_WORDS: u64 = 96
 
 // Bits of `Func.quick` above its `prefix`, as in quick.h.
 priv const QUICK_READY: u32 = 256
 priv const QUICK_STRICT: u32 = 512
 priv const QUICK_ARROW: u32 = 1024
 priv const QUICK_MODULE: u32 = 2048
+priv const QUICK_CTOR: u32 = 4096
 
 /// New frames find room for this many at least.
 priv const QUICK_FRAMES: u64 = 32
@@ -53,6 +73,7 @@ priv fn quick_facts(f: Func, in_module: bool) -> u32 {
     if f.kind is .Arrow { n |= QUICK_ARROW }
     if in_module { n |= QUICK_MODULE }
     if f.index != 0 && !f.async_fn && !f.generator && (f.kind is .Normal | .Method | .Arrow) { n |= QUICK_READY }
+    if f.ctor && (f.kind is .Normal | .ClassConstructor) { n |= QUICK_CTOR | (f.slots.to_u32() << 24) }
     n
 }
 
@@ -65,8 +86,11 @@ priv fn quick_code(rt: Runtime) -> u64 { if rt.host.tools.recording_coverage { 0
 @inline(never)
 @overflow(wrap)
 priv fn run_quick(mut rt: Runtime, at: u64, pc: u32, entry: u64) -> u32 {
+    if rt.loops.shared { own_lists(mut rt) }
     let before = rt.frames.len()
     if rt.frames.cap() - before < QUICK_FRAMES { rt.frames.reserve(QUICK_FRAMES * 2) }
+    let guards = rt.handlers.len()
+    if rt.handlers.cap() - guards < 8 { rt.handlers.reserve(32) }
     let unit = rt.funcs[rt.frames[before - 1].func].unit
     let q = std.mem.take(mut rt.loops.quick)
     if q.is_empty() { q = Vec.filled(Q_WORDS, 0) }
@@ -87,7 +111,7 @@ priv fn run_quick(mut rt: Runtime, at: u64, pc: u32, entry: u64) -> u32 {
     q[Q_EPOCH] = rt.epoch.to_u64()
     q[Q_LEXICAL] = rt.realms[rt.realm].lexical.ix().to_u64()
     q[Q_GLOBAL] = rt.global().ix().to_u64()
-    q[Q_HANDLERS] = rt.handlers.len()
+    q[Q_HANDLERS] = guards
     q[Q_ENTRY] = entry
     q[Q_ROOM] = std.num.min(rt.stack.len(), rt.max_stack.to_u64())
     q[Q_LENGTH] = js.sym.LENGTH.bits
@@ -98,9 +122,38 @@ priv fn run_quick(mut rt: Runtime, at: u64, pc: u32, entry: u64) -> u32 {
     q[Q_BUFFERS] = std.mem.place_of(rt.buffers)
     q[Q_BUFFER_BYTES] = std.mem.size_of<Vec<u8>>()
     q[Q_AT] = at
+    let bump = rt.bump
+    q[Q_BUMP] = bump.to_u64()
+    q[Q_BUMP_END] = rt.bump_end.to_u64()
+    q[Q_TABLES] = std.mem.place_of(rt.tables)
+    q[Q_TABLE_BYTES] = std.mem.size_of<PropTable>()
+    q[Q_TRANSITIONS] = std.mem.place_of(rt.transitions)
+    q[Q_TRANSITIONS_N] = rt.transitions.len()
+    q[Q_INTRINSICS] = std.mem.place_of(rt.intrinsics) + (rt.realm * INTRINSICS).to_u64() * 8
+    q[Q_NATIVES] = if rt.quick.is_empty() { 0 } else { std.mem.place_of(rt.quick) }
+    q[Q_LATIN] = std.mem.place_of(rt.latin)
+    q[Q_WIDE] = std.mem.place_of(rt.wide)
+    q[Q_INDEX_PROTOS] = if rt.index_protos { 1 } else { 0 }
+    q[Q_PROTOTYPE] = js.sym.PROTOTYPE.bits
+    q[Q_ARRAY_NEXT] = rt.proto(F_ARRAY_ITERATOR_NEXT).bits
+    let text = rt.latin.len()
+    q[Q_LATIN_N] = text
+    q[Q_LATIN_MAX] = rt.latin.cap()
+    q[Q_HANDLERS_AT] = std.mem.place_of(rt.handlers)
+    q[Q_HANDLERS_MAX] = rt.handlers.cap()
     let _ = std.mem.enter_code(at, mut q)
     rt.top = q[Q_TOP].to_u32()
     rt.fuel = q[Q_FUEL].to_i64().to_i32()
+    rt.bump = q[Q_BUMP].to_u32()
+    // As `alloc` counts them.
+    if rt.entry.level != 0 { rt.handed += (rt.bump - bump).to_u64() }
+    if q[Q_LATIN_N] != text {
+        std.mem.adopt_bytes(mut rt.latin, q[Q_LATIN_N])
+        rt.charge(q[Q_LATIN_N] - text)
+    }
+    let guarded = q[Q_HANDLERS]
+    if guarded < guards { rt.handlers.truncate(guarded) }
+    for i in guards..guarded { rt.handlers.push(handler_at(q[Q_HANDLERS_AT] + i * std.mem.size_of<Handler>())) }
     let after = q[Q_FRAMES_N]
     if after < before { rt.frames.truncate(after) }
     // The new ones are in the room after the last, where the list doesn't see them yet.
@@ -108,6 +161,28 @@ priv fn run_quick(mut rt: Runtime, at: u64, pc: u32, entry: u64) -> u32 {
     let next = q[Q_PC].to_u32()
     rt.loops.quick = move q
     next
+}
+
+/// Lists are copied when they are written to while somebody else has them, too. The code can't know, so that is done here.
+@inline(never)
+priv fn own_lists(mut rt: Runtime) {
+    rt.loops.shared = false
+    let n = rt.heap.len()
+    rt.heap.push(0)
+    rt.heap.truncate(n)
+    n = rt.stack.len()
+    rt.stack.push(UNDEFINED)
+    rt.stack.truncate(n)
+    n = rt.latin.len()
+    rt.latin.push(0)
+    rt.latin.truncate(n)
+    rt.frames.reserve(QUICK_FRAMES * 2)
+    rt.handlers.reserve(32)
+    for i in 0..rt.buffers.len() {
+        n = rt.buffers[i].len()
+        rt.buffers[i].push(0)
+        rt.buffers[i].truncate(n)
+    }
 }
 
 /// The code gives back what it keeps.
@@ -125,6 +200,13 @@ priv fn frame_at(place: u64) -> Frame {
     Frame { window: w[0].to_u32(), args: (w[0] >> 32).to_u32(), handler: w[1].to_u32(), pc: (w[1] >> 32).to_u32(), base: w[2].to_u32(), func: (w[2] >> 32).to_u32()
         dst: w[3].to_u32(), argc: (w[3] >> 32).to_u32(), flags: w[4].to_u32(), realm: (w[4] >> 32).to_u32(), new_target: Value { bits: w[5] }
         caller_realm: w[6].to_u32(), first_site: (w[6] >> 32).to_u32() }
+}
+
+@overflow(wrap)
+priv fn handler_at(place: u64) -> Handler {
+    let first = std.mem.word_at(place)
+    let last = std.mem.word_at(place + 16)
+    Handler { frame: first.to_u32(), pc: (first >> 32).to_u32(), env: Value { bits: std.mem.word_at(place + 8) }, dst: last.to_u32(), cleanup: (last >> 32) & 255 != 0 }
 }
 
 priv fn halves_at(place: u64, bytes: u64) -> Vec<u32> {
@@ -147,12 +229,31 @@ test "what the quick loop reads is where C has it" {
     assert halves_at(std.mem.place_of(again), 56) == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
     let shapes = [Shape { proto: 1, table: 2, count: 3, class: 4, flags: 5, words: 6, hidden: 7, inline_slots: 8, marked: true }, Shape { proto: 9, table: 0, count: 0, class: 0, flags: 0, words: 0, hidden: 0, inline_slots: 0, marked: false }]
     assert halves_at(std.mem.place_of(shapes), 40)[..6] == [1, 2, 3, 0x0006_0504, 0x0001_0807, 9]
-    let names = [NameIC { scope: 1, owner: 2, slot: 3, module: 4, writable: true, accessor: false }, NameIC { scope: 5, writable: false, accessor: true }]
-    let n = halves_at(std.mem.place_of(names), 40)
+    let found = [NameIC { scope: 1, owner: 2, slot: 3, module: 4, writable: true, accessor: false }, NameIC { scope: 5, writable: false, accessor: true }]
+    let n = halves_at(std.mem.place_of(found), 40)
     assert n[..4] == [1, 2, 3, 4] && n[4] & 0xFFFF == 1 && n[5] == 5 && n[9] & 0xFFFF == 256
-    let funcs = [Func { unit: 1, index: 2, start: 3, regs: 4, end: 5, first_site: 6, scalar: 7, quick: 8, ctor: false, strict: false, kind: .Normal, generator: false, async_fn: false }, Func { unit: 9, index: 0, start: 0, regs: 0, end: 0, ctor: false, strict: false, kind: .Normal, generator: false, async_fn: false }]
+    let funcs = [Func { unit: 1, index: 2, start: 3, regs: 4, end: 5, first_site: 6, scalar: 7, quick: 8, made: 9, ctor: false, strict: false, kind: .Normal, generator: false, async_fn: false }, Func { unit: 9, index: 0, start: 0, regs: 0, end: 0, ctor: false, strict: false, kind: .Normal, generator: false, async_fn: false }]
     let f = halves_at(std.mem.place_of(funcs), std.mem.size_of<Func>() * 2)
-    assert f[..8] == [1, 2, 3, 4, 5, 6, 7, 8] && f[std.mem.size_of<Func>() / 4] == 9
+    assert f[..9] == [1, 2, 3, 4, 5, 6, 7, 8, 9] && f[std.mem.size_of<Func>() / 4] == 9
+    assert std.mem.size_of<Prop>() == 16 && std.mem.size_of<Transition>() == 24 && P_OBJECT == 1 && P_FUNCTION == 2 && P_ARRAY == 3 && FRAME_CONSTRUCT == 2 && STATE_ARRAY_ITERATOR == 1
+    let props = [Prop { key: 0x2_0000_0001, slot: 3, flags: 4 }]
+    assert halves_at(std.mem.place_of(props), 16) == [1, 2, 3, 4]
+    let steps = [Transition { from: 1, to: 2, key: 0x4_0000_0003, flags: 5 }]
+    assert halves_at(std.mem.place_of(steps), 24)[..5] == [1, 2, 3, 4, 5]
+    let tables = [PropTable { props: [Prop { key: 7, slot: 8, flags: 9 }], index: [10, 11], live: 1, marked: false }]
+    let at = std.mem.place_of(tables)
+    assert std.mem.word_at(at) == std.mem.place_of(tables[0].props) && std.mem.word_at(at + std.mem.size_of<Vec<u8>>()) == std.mem.place_of(tables[0].index) && std.mem.word_at(at + std.mem.size_of<Vec<u8>>() + 8) == 2
+    let guards = [Handler { frame: 1, pc: 2, env: Value { bits: 0x4_0000_0003 }, dst: 5, cleanup: true }]
+    assert std.mem.size_of<Handler>() == 24 && halves_at(std.mem.place_of(guards), 24)[..5] == [1, 2, 3, 4, 5]
+    let same = [handler_at(std.mem.place_of(guards))]
+    assert same[0].pc == 2 && same[0].cleanup && same[0].env.bits == 0x4_0000_0003
+    let text: Vec<u8> = [65, 66]
+    text.reserve(30)
+    std.mem.adopt_bytes(mut text, 20)
+    assert text.len() == 20 && text[0] == 65 && text[1] == 66 && text.cap() >= 32
+    let names = [js.sym.NUMBER, js.sym.STRING, js.sym.UNDEFINED, js.sym.OBJECT, js.sym.FUNCTION, js.sym.BOOLEAN, js.sym.SYMBOL, js.sym.BIGINT]
+    let places = [670u64, 672, 658, 666, 668, 674, 676, 678]
+    for i in 0..names.len() { assert names[i].bits == 0xFFFC_0000_0000_0000 + places[i] }
     let buffers: Vec<Vec<u8>> = [[1, 2, 3], [4]]
     for i in 0u64..2 {
         let at = std.mem.place_of(buffers) + i * std.mem.size_of<Vec<u8>>()

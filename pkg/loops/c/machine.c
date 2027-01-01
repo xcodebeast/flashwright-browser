@@ -3,6 +3,7 @@
 #include <string.h>
 #include "code.h"
 #include "machine.h"
+#include "makes.h"
 u32 machine_heat = 600;
 void fwlp_heat(uint32_t n) { machine_heat = n; }
 #include "pieces.h"
@@ -31,11 +32,14 @@ HELPER static u64 read_help(u64 *q, u64 s, u64 o, u64 c) {
     (void)c; const Site *site = (const Site *)s; const u64 *H = (const u64 *)q[Q_HEAP]; u32 p = read_more(H, site, o, (u32)q[Q_EPOCH], q[Q_LENGTH]);
     return p ? H[p] : IS_STR(o) && site->key == q[Q_LENGTH] ? uintv((u32)H[(u32)o]) : EMPTY;
 }
-HELPER static u64 write_help(u64 *q, u64 s, u64 o, u64 c) { (void)c; return write_more((u64 *)q[Q_HEAP], (const Site *)s, o, (u32)q[Q_EPOCH], (const Shape *)q[Q_SHAPES]); }
+HELPER static u64 write_help(u64 *q, u64 s, u64 o, u64 c) { (void)c; u32 p = write_more((u64 *)q[Q_HEAP], (const Site *)s, o, (u32)q[Q_EPOCH], (const Shape *)q[Q_SHAPES]); return p ? p : write_new(q, (const Site *)s, o); }
 HELPER static u64 top_help(u64 *q, u64 S, u64 at, u64 c) { return top_place((const u64 *)q[Q_HEAP], (const u64 *)S, q, (u32)(at / sizeof(NameIC)), (u32)c & 0x7FFFFFFF, c >> 31 & 1); }
-HELPER static u64 typed_get_help(u64 *q, u64 o, u64 i, u64 c) { const u64 *H = (const u64 *)q[Q_HEAP]; (void)c; return CLASS(H[(u32)o]) == C_TYPED && (int32_t)i >= 0 ? typed_get(q, H, (u32)o, (u32)i) : EMPTY; }
-HELPER static u64 typed_set_help(u64 *q, u64 o, u64 i, u64 x) { const u64 *H = (const u64 *)q[Q_HEAP]; return CLASS(H[(u32)o]) == C_TYPED && (int32_t)i >= 0 && typed_set(q, H, (u32)o, (u32)i, x); }
-HELPER static u64 same_help(u64 *q, u64 k, u64 x, u64 y) { return same((const u64 *)q[Q_HEAP], (u32)k, x, y); }
+HELPER static u64 index_help(u64 *q, u64 o, u64 i, u64 c) { (void)c; return index_more(q, o, i); }
+HELPER static u64 set_index_help(u64 *q, u64 o, u64 i, u64 x) { return (u64)set_index_more(q, o, i, x); }
+HELPER static u64 native_help(u64 *q, u64 window, u64 argc, u64 c) { const u64 *W = (const u64 *)window; (void)c; return CLASS(((const u64 *)q[Q_HEAP])[(u32)W[0]]) == C_NATIVE ? native(q, W[0], W[1], W + 2, (u32)argc) : EMPTY; }
+HELPER static u64 instance_help(u64 *q, u64 fn, u64 is, u64 c) { (void)c; return instance(q, fn, (u32)is); }
+HELPER static u64 extra_help(u64 *q, u64 S, u64 pc, u64 f) { const u32 *ip = (const u32 *)q[Q_CODE] + pc; u32 i = *ip; return i & 128 ? makes(q, (u64 *)S, (const Frame *)f, i & 127, ip[1], ip[2], ip[3]) : makes(q, (u64 *)S, (const Frame *)f, i & 127, i >> 8 & 255, i >> 16 & 255, i >> 24); }
+HELPER static u64 same_help(u64 *q, u64 k, u64 x, u64 y) { return other(q, (const u64 *)q[Q_HEAP], (u32)k, x, y); }
 HELPER static u64 mod_help(u64 *q, u64 x, u64 y, u64 c) { (void)q; (void)c; return MOD(num(x), num(y)); }
 HELPER static u64 switch_help(u64 *q, u64 v, u64 pc, u64 f) {
     const u32 *code = (const u32 *)q[Q_CODE]; const Entry *e = (const Entry *)q[Q_ENTRIES] + ((const Frame *)f)->func;
@@ -96,14 +100,14 @@ static int instruction(Draft *d, const u64 *q, const u32 *code, const u64 *K, u3
     switch (op) {
         case O_MOV: if (a != b) piece(d, P_mov); return 1;
         case O_LOAD: { u64 v = K[b | c << 8]; V(hi, v >> 32); V(lo, v); V(n, v); piece(d, IS_INT(v) ? P_load_int : P_load); return 1; }
-        case 2: case 3: case 4: case 5: case 6: case 8: case 9: case 10: case 11: case 12: case 13: r = right(d, K, c); if (r == 3) return 0; piece(d, binary[op - 2] + r); return 1;
+        case 2: case 3: case 4: case 5: case 6: case 8: case 9: case 10: case 11: case 12: case 13: r = right(d, K, c); if (r == 3 && op != 2) return 0; piece(d, binary[op - 2] + r); return 1;
         case 14: case 15: case 16: case 17: case 18: case 19: case 20: case 21:
             k = op - 14; r = right(d, K, c); if (r == 3) { if (k > 3) return 0; piece(d, P_eq_k + 2 * (int)k); return 1; } piece(d, compares[k] + 2 * r); return 1;
         case O_JFCMP:
             k = (ins >> 24) - 12; if (k > 7) return 0;
             if (c == NIL) { if (k > 3) return 0; piece(d, P_jeq_null + (int)k); return 1; }
             r = right(d, K, c); if (r == 3) { if (k > 3) return 0; piece(d, P_jeq_k + 2 * (int)k); return 1; } piece(d, compares[k] + 2 * r + 1); return 1;
-        case O_UN: switch (c) { case 0: piece(d, P_neg); return 1; case 1: piece(d, P_plus); return 1; case 2: piece(d, P_not); return 1; case 3: piece(d, P_flip); return 1; case 5: piece(d, P_void); return 1; } return 0;
+        case O_UN: switch (c) { case 0: piece(d, P_neg); return 1; case 1: piece(d, P_plus); return 1; case 2: piece(d, P_not); return 1; case 3: piece(d, P_flip); return 1; case 4: V(n, pc); piece(d, P_make); return 1; case 5: piece(d, P_void); return 1; } return 0;
         case O_JMP: JUMPS(jump);
         case O_JF: JUMPS(jf);
         case O_JT: JUMPS(jt);
@@ -125,6 +129,9 @@ static int instruction(Draft *d, const u64 *q, const u32 *code, const u64 *K, u3
             V(n, pc); V(m, c); V(a, a * 8 | (size == 4)); if (op == O_INVOKE) { V(c, c * sizeof(Site)); V(m, ((const Site *)(q[Q_SITES]) + d->from + c)->parameter != 0); }
             piece(d, (op == O_CALL ? P_call : op == O_BARE_CALL ? P_bare : P_invoke) + (ends ? P_call_tail - P_call : 0)); return 1;
         }
+        case O_EXIT: if (back) return 0; V(m, c); piece(d, P_exit); return 1;
+        case O_NEW: V(n, pc); V(m, c); V(a, a * 8 | (size == 4)); piece(d, P_new); return 1;
+        case O_ENV: case O_OBJECT: case O_RECORD: case O_ARRAY: case O_APPEND: case O_CLOSURE: case O_NEXT: case O_TRY: case O_FINALLY: case O_END_TRY: case O_TO_TEXT: case O_ENUM_NEXT: V(n, pc); piece(d, P_make); return 1;
         case O_RET: V(n, pc); piece(d, P_ret); return 1;
         case O_LOOP_LT: if ((c < 128 ? c : c >= 0x80000000u ? c & 0x7FFFFFFF : NIL) == a) return 0; r = right(d, K, c); if (r > 1) return 0; piece(d, P_loop_lt_r + r); return 1;
         case O_STEP_LOCAL: V(b, a * 8); piece(d, c == 0 ? P_more : P_less); return 1;
@@ -151,8 +158,8 @@ static Space *space_for(Machine *m, size_t n) {
     Space *s = realloc(m->spaces, (m->n + 1) * sizeof *s); if (!s) return NULL;
     m->spaces = s; s += m->n; memset(s, 0, sizeof *s);
     /* What all functions share comes first. */
-    Draft d = {0}; static const uint8_t shared[][2] = {{P_leave, W_leave}, {P_do_call, W_do_call}, {P_do_tail, W_do_tail}, {P_do_ret, W_do_ret}};
-    for (u32 i = 0; i < 4; i++) { s->ways[shared[i][1]] = (u32)d.n; piece(&d, shared[i][0]); }
+    Draft d = {0}; static const uint8_t shared[][2] = {{P_leave, W_leave}, {P_do_call, W_do_call}, {P_do_tail, W_do_tail}, {P_do_new, W_do_new}, {P_do_ret, W_do_ret}};
+    for (u32 i = 0; i < sizeof shared / sizeof *shared; i++) { s->ways[shared[i][1]] = (u32)d.n; piece(&d, shared[i][0]); }
     u32 enter = (u32)d.n; piece(&d, P_enter);
     for (u32 i = 0; i < d.jn; i++) aim(d.p, d.jumps[i].at, s->ways[d.jumps[i].what]);
     size_t size = d.n + n > SPACE ? d.n + n : SPACE; s->at = d.failed ? NULL : code_space(size, &s->size);
@@ -195,7 +202,8 @@ Entry *machine_entry(u64 *q, u32 n) {
     Machine *m = (Machine *)q[Q_MACHINE];
     if (!m) {
         m = calloc(1, sizeof *m); if (!m) return NULL;
-        q[Q_MACHINE] = (u64)m; q[Q_READ] = (u64)read_help; q[Q_WRITE] = (u64)write_help; q[Q_TOP_PLACE] = (u64)top_help; q[Q_TYPED_GET] = (u64)typed_get_help; q[Q_TYPED_SET] = (u64)typed_set_help;
+        q[Q_MACHINE] = (u64)m; q[Q_READ] = (u64)read_help; q[Q_WRITE] = (u64)write_help; q[Q_TOP_PLACE] = (u64)top_help; q[Q_INDEX] = (u64)index_help; q[Q_SET_INDEX] = (u64)set_index_help;
+        q[Q_NATIVE] = (u64)native_help; q[Q_INSTANCE] = (u64)instance_help; q[Q_EXTRA] = (u64)extra_help;
         q[Q_SAME] = (u64)same_help; q[Q_SWITCH] = (u64)switch_help; q[Q_MOD] = (u64)mod_help;
     }
     u32 room = n * 2 + 64; Entry *e = realloc(m->entries, room * sizeof *e); if (!e) return NULL;

@@ -5,9 +5,9 @@ CLANG is clang 19 or newer, which knows `preserve_none`: `zig clang` of zig 0.17
 or quick.h. The same compiler makes the same files, so a build needs none."""
 import pathlib, struct, subprocess, sys, tempfile
 C = pathlib.Path(__file__).resolve().parent.parent / 'pkg/loops/c'
-FLAGS = '-ffreestanding -nostdlibinc -std=gnu11 -O2 -fno-pic -fno-pie -fomit-frame-pointer -fno-asynchronous-unwind-tables -fno-stack-protector -fno-jump-tables -ffunction-sections -Wall -Wno-gnu'.split()
+FLAGS = '-ffreestanding -nostdlibinc -std=gnu11 -O2 -fno-pic -fno-pie -fomit-frame-pointer -fno-asynchronous-unwind-tables -fno-stack-protector -fno-jump-tables -ffunction-sections -Wall -Wno-gnu -Wno-uninitialized -Xclang -no-enable-noundef-analysis'.split()
 HOLES = ['a', 'b', 'c', 'n', 'm', 'hi', 'lo']
-WAYS = ['next', 'target', 'other', 'leave', 'do_call', 'do_tail', 'do_ret']
+WAYS = ['next', 'target', 'other', 'leave', 'do_call', 'do_tail', 'do_new', 'do_ret']
 # How a hole is filled: 32 bits; 32 bits that the processor takes as signed; what a jump has to add; the two halves on arm64, and its jump.
 HOW = {(62, 10): 'H_WORD', (62, 11): 'H_SIGNED', (62, 4): 'H_JUMP', (62, 2): 'H_JUMP', (183, 275): 'H_LOW', (183, 277): 'H_HIGH', (183, 282): 'H_JUMP'}
 

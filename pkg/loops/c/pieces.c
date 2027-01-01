@@ -17,8 +17,9 @@
 #define PIECE(name) KIND void p_##name(STATE); KIND void p_##name(STATE)
 typedef KIND void (*Code)(STATE);
 /* Where a piece goes on. The linker in tools/pieces.py knows these names. */
-KIND void next(STATE); KIND void target(STATE); KIND void other(STATE); KIND void leave(STATE); KIND void do_call(STATE); KIND void do_tail(STATE); KIND void do_ret(STATE);
-#define JUMP(to) do { u64 x_, y_, z_; __asm__("" : "=r"(x_)); __asm__("" : "=r"(y_)); __asm__("" : "=r"(z_)); __attribute__((musttail)) return to(KEEP, x_, y_, z_); } while (0)
+KIND void next(STATE); KIND void target(STATE); KIND void other(STATE); KIND void leave(STATE); KIND void do_call(STATE); KIND void do_tail(STATE); KIND void do_new(STATE); KIND void do_ret(STATE);
+/* Their last three mean nothing to most, and the compiler may leave anything there: tools/pieces.py tells it so with -no-enable-noundef-analysis. */
+#define JUMP(to) do { u64 any_; __attribute__((musttail)) return to(KEEP, any_, any_, any_); } while (0)
 #define WITH(to, x, y, z) __attribute__((musttail)) return to(KEEP, x, y, z)
 #define STEP JUMP(next)
 #define GO JUMP(target)
@@ -52,8 +53,10 @@ PIECE(jump) { GO; }
 #define INTEGER INTV(NUM(n))
 #define DOUBLE ({ u64 d_ = CONST; if (IS_INT(d_) || !IS_NUM(d_)) __builtin_unreachable(); d_; })
 #define BINARY(name, k, kind, right) PIECE(name##_##kind) { u64 x = R(b), y = right; u64 v = arith(k, x, y); if (UNLIKELY(v == EMPTY)) END; R(a) = v; STEP; }
+#define ADD(kind, right) PIECE(add_##kind) { u64 x = R(b), y = right; u64 v = arith(0, x, y); if (UNLIKELY(v == EMPTY) && (v = HELP(Q_SAME, 0, x, y)) == EMPTY) END; R(a) = v; STEP; }
+ADD(r, REGISTER) ADD(i, INTEGER) ADD(d, DOUBLE) ADD(k, CONST)
 #define BINARIES(name, k) BINARY(name, k, r, REGISTER) BINARY(name, k, i, INTEGER) BINARY(name, k, d, DOUBLE)
-BINARIES(add, 0) BINARIES(sub, 1) BINARIES(mul, 2) BINARIES(div, 3) BINARIES(shl, 6) BINARIES(sar, 7) BINARIES(shr, 8) BINARIES(and, 9) BINARIES(or, 10) BINARIES(xor, 11)
+BINARIES(sub, 1) BINARIES(mul, 2) BINARIES(div, 3) BINARIES(shl, 6) BINARIES(sar, 7) BINARIES(shr, 8) BINARIES(and, 9) BINARIES(or, 10) BINARIES(xor, 11)
 #define REMAINDER(kind, right) PIECE(mod_##kind) { u64 x = R(b), y = right; u64 v = arith(4, x, y); if (UNLIKELY(v == EMPTY)) { if (!IS_NUM(x) || !IS_NUM(y)) END; v = HELP(Q_MOD, x, y, 0); } R(a) = v; STEP; }
 REMAINDER(r, REGISTER) REMAINDER(i, INTEGER) REMAINDER(d, DOUBLE)
 /* Comparing. Two numbers are done here, the rest of `==` to `!==` by a function. */
@@ -80,9 +83,11 @@ PIECE(flip) { u32 i; u64 x = R(b); if (!IS_NUM(x) || !bits_of(x, &i)) END; R(a) 
 PIECE(void) { R(a) = UNDEFINED; STEP; }
 PIECE(more) { int32_t n; u64 v = R(b); if (!IS_INT(v) || __builtin_add_overflow((int32_t)v, 1, &n)) END; R(a) = INTV(n); STEP; }
 PIECE(less) { int32_t n; u64 v = R(b); if (!IS_INT(v) || __builtin_sub_overflow((int32_t)v, 1, &n)) END; R(a) = INTV(n); STEP; }
-PIECE(to_key) { u64 v = R(b); if (!IS_STR(v) || !(H[(u32)v] & HF_ATOM)) END; R(a) = v; STEP; }
+PIECE(to_key) { u64 v = R(b); if (!is_key(H, v)) END; R(a) = v; STEP; }
 PIECE(clear) { R(a) = UNDEFINED; STEP; }
 PIECE(clear_empty) { R(a) = EMPTY; STEP; }
+/* Out of scopes that closures keep, unless something has to be cleaned up first. */
+PIECE(exit) { if ((u32)q[Q_HANDLERS] > f->handler + NUM(m)) END; S[1] = R(a); GO; }
 PIECE(coercible) { if (NULLISH(R(a))) END; STEP; }
 
 /* Jumps, and the same backwards, where a loop pays for its turns. */
@@ -108,8 +113,8 @@ LOOP_ENV(scope0, ) LOOP_ENV(scope1, OUT1) LOOP_ENV(scope2, OUT2) LOOP_ENV(scope,
 PIECE(out) { R(a) = H[(u32)R(a) + 2]; STEP; }
 /* Top-level names, in the script's scope or the global object. */
 INLINE u32 top_fast(const u64 *H, u64 *q, const u64 *S, int read) {
-    const NameIC *n = (const NameIC *)(q[Q_NAMES] + NUM(n)); u32 e = (u32)q[Q_LEXICAL], shape = n->scope;
-    if (LIKELY(q[Q_NAMES] && !NUM(m) && shape && (u32)H[e] == shape && (read ? !n->accessor : n->writable) && !n->module)) {
+    const NameIC *n = (const NameIC *)(q[Q_NAMES] + NUM(n)); u32 e = (u32)q[Q_LEXICAL], shape;
+    if (LIKELY(q[Q_NAMES] && !NUM(m) && (shape = n->scope) && (u32)H[e] == shape && (read ? !n->accessor : n->writable) && !n->module)) {
         if (n->owner) { e = (u32)q[Q_GLOBAL]; shape = n->owner; }
         const Shape *s = (const Shape *)q[Q_SHAPES] + shape;
         if (LIKELY((u32)H[e] == shape && n->slot < s->inline_slots)) return e + 2 + s->hidden + n->slot;
@@ -127,15 +132,17 @@ PIECE(put) {
     u64 p = HELP(Q_WRITE, s, o, 0); if (!p) END; H[p] = R(a); STEP;
 }
 PIECE(index) {
-    u64 i = R(c), o = R(b), v; if (UNLIKELY(!IS_INT(i) || !IS_OBJ(o))) END; u32 list;
-    if (LIKELY(CLASS(H[(u32)o]) == C_ARRAY)) { list = (u32)H[(u32)o + 1]; if ((u32)i >= (u32)H[list]) END; v = H[list + 1 + (u32)i]; } else v = HELP(Q_TYPED_GET, o, i, 0);
-    if (UNLIKELY(v == EMPTY)) END; R(a) = v; STEP;
+    u64 i = R(c), o = R(b), v; u32 list;
+    if (LIKELY(IS_INT(i) && IS_OBJ(o) && CLASS(H[(u32)o]) == C_ARRAY && (list = (u32)H[(u32)o + 1], (u32)i < (u32)H[list]) && (v = H[list + 1 + (u32)i]) != EMPTY)) { R(a) = v; STEP; }
+    if ((v = HELP(Q_INDEX, o, i, 0)) == EMPTY) END; R(a) = v; STEP;
 }
 PIECE(set_index) {
-    u64 i = R(c), o = R(b); if (UNLIKELY(!IS_INT(i) || !IS_OBJ(o))) END; u32 list;
-    if (LIKELY(CLASS(H[(u32)o]) == C_ARRAY)) { list = (u32)H[(u32)o + 1]; if ((u32)i >= (u32)H[list] || H[list + 1 + (u32)i] == EMPTY || H[(u32)o] & HF_FROZEN) END; H[list + 1 + (u32)i] = R(a); STEP; }
-    if (!HELP(Q_TYPED_SET, o, i, R(a))) END; STEP;
+    u64 i = R(c), o = R(b); u32 list;
+    if (LIKELY(IS_INT(i) && IS_OBJ(o) && CLASS(H[(u32)o]) == C_ARRAY && (list = (u32)H[(u32)o + 1], (u32)i < (u32)H[list]) && H[list + 1 + (u32)i] != EMPTY && !(H[(u32)o] & HF_FROZEN))) { H[list + 1 + (u32)i] = R(a); STEP; }
+    if (!HELP(Q_SET_INDEX, o, i, R(a))) END; STEP;
 }
+/* New objects and the rest of makes.h. */
+PIECE(make) { u64 v = HELP(Q_EXTRA, S, NUM(n), f); if (UNLIKELY(v == EMPTY)) END; R(a) = v; STEP; }
 
 /* Calls. X: the window of the call in bytes from S, and above that how many arguments; Y: the register for the value in bytes, 1 more when the instruction has 4 words,
  * and above that the place of the instruction. The function and its receiver are in the window. That is only for the call, so a piece that leaves may have written there. */
@@ -149,34 +156,49 @@ PIECE(set_index) {
         u64 *W = S + s->scratch; W[0] = v; W[1] = o; if (NUM(m)) W[2] = S[s->parameter - 1]; CALL(to, s->scratch * 8); \
     }
 CALLS(, do_call) CALLS(_tail, do_tail)
+PIECE(new) { CALL(do_new, HOLE(b)); }
 #define ENTRY(n) ((const Entry *)q[Q_ENTRIES] + (n))
 /* What both kinds need to know. */
 #define CALLEE \
     u64 *W = (u64 *)((char *)S + (u32)X), fn = W[0], on = W[1]; u32 argc = (u32)(X >> 32), n; const Entry *e; \
-    if (UNLIKELY(!IS_OBJ(fn) || CLASS(H[(u32)fn]) != C_FUNCTION || (n = (u32)H[(u32)fn + 2]) >= q[Q_ENTRIES_N])) WITH(leave, Y >> 32, 0, 0); \
+    if (UNLIKELY(!IS_OBJ(fn))) WITH(leave, Y >> 32, 0, 0); \
+    if (UNLIKELY(CLASS(H[(u32)fn]) != C_FUNCTION)) { \
+        u64 v = HELP(Q_NATIVE, W, argc, 0); if (v == EMPTY) WITH(leave, Y >> 32, 0, 0); \
+        *(u64 *)((char *)S + (u32)(Y & 0xFFFFFFF8)) = v; e = ENTRY(f->func); WITH(((Code)(e->code + e->pos[(u32)(Y >> 32) + (Y & 1 ? 4 : 1) - e->pc])), 0, 0, 0); \
+    } \
+    if (UNLIKELY((n = (u32)H[(u32)fn + 2]) >= q[Q_ENTRIES_N])) WITH(leave, Y >> 32, 0, 0); \
     e = ENTRY(n); u32 is = e->flags; \
     if (UNLIKELY(!e->code || e->unit != (u32)q[Q_UNIT] || fuel <= 1)) WITH(leave, Y >> 32, 0, 0); \
     if (is & F_ARROW) on = is & F_MODULE ? UNDEFINED : BITS(T_OBJECT) | q[Q_GLOBAL]; \
     else if (!(is & F_STRICT) && !IS_OBJ(on)) { if (!NULLISH(on)) WITH(leave, Y >> 32, 0, 0); on = BITS(T_OBJECT) | q[Q_GLOBAL]; } \
     u64 *stack = (u64 *)q[Q_STACK]; u32 copied = is & 255; if (copied > argc) copied = argc;
-#define BEGIN(window_, top, dst_) \
-    S = stack + (top); S[0] = UNDEFINED; S[1] = H[(u32)fn + 3]; S[2] = on; S[3] = fn; S[4] = UNDEFINED; for (u32 i = 0; i < copied; i++) S[5 + i] = W[2 + i]; \
-    q[Q_TOP] = (top) + e->regs; *f = (Frame){window_, (u32)(W - stack) + 2, (u32)q[Q_HANDLERS], e->pc + copied, top, n, dst_, argc, 0, (u32)q[Q_REALM], UNDEFINED, 0, e->first_site}; \
+#define BEGIN(window_, top, dst_, how, target) \
+    S = stack + (top); S[0] = UNDEFINED; S[1] = H[(u32)fn + 3]; S[2] = on; S[3] = fn; S[4] = target; for (u32 i = 0; i < copied; i++) S[5 + i] = W[2 + i]; \
+    q[Q_TOP] = (top) + e->regs; *f = (Frame){window_, (u32)(W - stack) + 2, (u32)q[Q_HANDLERS], e->pc + copied, top, n, dst_, argc, how, (u32)q[Q_REALM], target, (how) ? (u32)q[Q_REALM] : 0, e->first_site}; \
     sites = (const char *)q[Q_SITES] + (u64)e->first_site * sizeof(Site); WITH(((Code)(e->code + e->pos[copied])), 0, 0, 0)
 PIECE(do_call) {
     CALLEE u32 top = (u32)q[Q_TOP]; if (UNLIKELY(top + e->regs > q[Q_ROOM] || (u64)f >= q[Q_LAST_FRAME])) WITH(leave, Y >> 32, 0, 0);
-    fuel--; f->pc = (u32)(Y >> 32) + (Y & 1 ? 4 : 1); f++; u32 dst = (u32)(S - stack) + ((u32)Y >> 3); BEGIN(NIL, top, dst);
+    fuel--; f->pc = (u32)(Y >> 32) + (Y & 1 ? 4 : 1); f++; u32 dst = (u32)(S - stack) + ((u32)Y >> 3); BEGIN(NIL, top, dst, 0, UNDEFINED);
+}
+PIECE(do_new) {
+    u64 *W = (u64 *)((char *)S + (u32)X), fn = W[0], on; u32 argc = (u32)(X >> 32), n; const Entry *e;
+    if (UNLIKELY(!IS_OBJ(fn) || CLASS(H[(u32)fn]) != C_FUNCTION || (n = (u32)H[(u32)fn + 2]) >= q[Q_ENTRIES_N])) WITH(leave, Y >> 32, 0, 0);
+    e = ENTRY(n); u32 is = e->flags, top = (u32)q[Q_TOP];
+    if (UNLIKELY(!e->code || e->unit != (u32)q[Q_UNIT] || fuel <= 1 || top + e->regs > q[Q_ROOM] || (u64)f >= q[Q_LAST_FRAME] || (on = HELP(Q_INSTANCE, fn, is, 0)) == EMPTY)) WITH(leave, Y >> 32, 0, 0);
+    u64 *stack = (u64 *)q[Q_STACK]; u32 copied = is & 255; if (copied > argc) copied = argc;
+    fuel--; f->pc = (u32)(Y >> 32) + (Y & 1 ? 4 : 1); f++; u32 dst = (u32)(S - stack) + ((u32)Y >> 3); BEGIN(NIL, top, dst, FRAME_CONSTRUCT, fn);
 }
 /* The value of this call is what its caller returns, so its frame takes the caller's place. */
 PIECE(do_tail) {
     if (UNLIKELY(f->flags || f->handler != (u32)q[Q_HANDLERS])) WITH(do_call, X, Y, 0);
     CALLEE u32 window = f->window == NIL ? f->base : f->window, top = window + argc + 2; if (UNLIKELY(top + e->regs > q[Q_ROOM])) WITH(leave, Y >> 32, 0, 0);
-    fuel--; u64 *t = stack + window; for (u32 i = 0; i < argc + 2; i++) t[i] = W[i]; W = t; u32 dst = f->dst; BEGIN(window, top, dst);
+    fuel--; u64 *t = stack + window; for (u32 i = 0; i < argc + 2; i++) t[i] = W[i]; W = t; u32 dst = f->dst; BEGIN(window, top, dst, 0, UNDEFINED);
 }
 PIECE(ret) { WITH(do_ret, R(a), NUM(n), 0); }
 PIECE(do_ret) {
     const Entry *e;
-    if (UNLIKELY(f->flags || (u64)f <= q[Q_FIRST_FRAME] || f->handler != (u32)q[Q_HANDLERS] || f[-1].realm != (u32)q[Q_REALM] || f[-1].func >= q[Q_ENTRIES_N])) WITH(leave, Y, 0, 0);
+    if (UNLIKELY(f->flags)) { if (f->flags != FRAME_CONSTRUCT) WITH(leave, Y, 0, 0); if (!IS_OBJ(X)) { if (X != UNDEFINED || S[2] == EMPTY) WITH(leave, Y, 0, 0); X = S[2]; } }
+    if (UNLIKELY((u64)f <= q[Q_FIRST_FRAME] || f->handler != (u32)q[Q_HANDLERS] || f[-1].realm != (u32)q[Q_REALM] || f[-1].func >= q[Q_ENTRIES_N])) WITH(leave, Y, 0, 0);
     e = ENTRY(f[-1].func); if (UNLIKELY(!e->code || e->unit != (u32)q[Q_UNIT])) WITH(leave, Y, 0, 0);
     u64 *stack = (u64 *)q[Q_STACK]; stack[f->dst] = X; q[Q_TOP] = f->window == NIL ? f->base : f->window; f--;
     S = stack + f->base; sites = (const char *)q[Q_SITES] + (u64)f->first_site * sizeof(Site); WITH(((Code)(e->code + e->pos[f->pc - e->pc])), 0, 0, 0);

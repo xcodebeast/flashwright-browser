@@ -1,0 +1,215 @@
+/* Flashwright: what takes more than a few steps and is usual all the same: new objects, arrays, functions and scopes, `new`, built-in functions that only calculate,
+ * elements that aren't there yet, and loops over arrays. quick.c and the machine code of pieces.c call these, and they do what pkg/engine/js does, or nothing.
+ *
+ * Objects come from the room that `Runtime.alloc` has open. When that's full, or anything else isn't as usual, the answer is that it's not for here. So nothing
+ * is collected meanwhile, and no script runs. */
+#pragma once
+#include <string.h>
+#include "values.h"
+#define ALSO static __attribute__((noinline, unused))
+/* `Prop`, `Transition` and the start of `PropTable`; a list is its address and its length, and Q_BUFFER_BYTES long. */
+typedef struct { u64 key; u32 slot, flags; } Prop;
+typedef struct { u32 from, to; u64 key; u32 flags; } Transition;
+typedef struct { u32 frame, pc; u64 env; u32 dst; uint8_t cleanup; } Handler;
+_Static_assert(sizeof(Prop) == 16 && sizeof(Transition) == 24 && sizeof(Handler) == 24, "layouts");
+enum { PF_WRITABLE = 1, PF_ENUMERABLE = 2, PF_ACCESSOR = 8, SF_NO_EXTEND = 2, SF_INDEXES = 4, C_NATIVE = 19, C_STATE = 41, K_LIST = 1, CHARS = 4, STATE_ARRAY_ITERATOR = 1 };
+enum { I_GLOBAL, I_OBJECT, I_FUNCTION, I_ARRAY };
+#define HF_WIDE 0x010000000000ull
+#define HF_ROPE 0x020000000000ull
+#define HF_PROTO 0x040000000000ull
+#define HF_SEALED 0x100000000000ull
+#define HF_NO_EXTEND 0x200000000000ull
+#define HF_FIXED_LENGTH 0x400000000000ull
+#define HEAP ((u64 *)q[Q_HEAP])
+#define SHAPES ((const Shape *)q[Q_SHAPES])
+#define HEAD(kind, low, words) ((u64)(low) | (u64)(kind) << 32 | (u64)(words) << 48)
+#define OBJ(o) (BITS(T_OBJECT) | (o))
+
+INLINE const u64 *table_of(const u64 *q, u32 shape) { return (const u64 *)(q[Q_TABLES] + SHAPES[shape].table * q[Q_TABLE_BYTES]); }
+INLINE const Prop *props_of(const u64 *q, u32 shape) { return (const Prop *)table_of(q, shape)[0]; }
+/* `find_prop`, or NIL. */
+ALSO u32 find_prop(const u64 *q, u32 shape, u64 key) {
+    u32 count = SHAPES[shape].count; if (!count) return NIL;
+    const u64 *t = table_of(q, shape); const Prop *props = (const Prop *)t[0];
+    if (count <= 8) { for (u32 i = 0; i < count; i++) if (props[i].key == key) return i; return NIL; }
+    const u64 *list = (const u64 *)((const char *)t + q[Q_BUFFER_BYTES]); const u32 *index = (const u32 *)list[0]; u64 mask = list[1] - 1;
+    for (u64 i = ((key ^ key >> 41) * 0x9E3779B97F4A7C15ull >> 32) & mask;; i = (i + 1) & mask) { u32 e = index[i]; if (!e) return NIL; if (e <= count && props[e - 1].key == key) return e - 1; }
+}
+INLINE u32 slot_at(const u64 *q, u32 o, u32 shape, u32 slot) { const Shape *s = SHAPES + shape; return slot < s->inline_slots ? o + 2 + s->hidden + slot : (u32)(HEAP[o + 1] >> 32) + 1 + slot - s->inline_slots; }
+/* `root_shape` of an object whose prototype is at `proto`, or 0. */
+INLINE u32 root_shape(const u64 *q, u32 proto, u32 cls, u32 hidden, u32 slots) {
+    u32 words = (2 + hidden + (slots < 120 ? slots : 120) + 1) & 0xFFFE, id = words << 16 | hidden << 8 | cls, from = proto | 0x80000000u; const Transition *t = (const Transition *)q[Q_TRANSITIONS]; u64 mask = q[Q_TRANSITIONS_N] - 1;
+    for (u64 i = (from * 0x9E3779B97F4A7C15ull ^ id * 0x165667B19E3779F9ull) >> 29 & mask;; i = (i + 1) & mask) { if (!t[i].to) return 0; if (t[i].from == from && !t[i].key && t[i].flags == id) return t[i].to; }
+}
+/* `n` words, or 0. */
+INLINE u32 room(u64 *q, u32 n) { u64 at = q[Q_BUMP]; if (UNLIKELY(q[Q_BUMP_END] - at < n)) return 0; q[Q_BUMP] = at + n; return (u32)at; }
+INLINE u32 new_cell(u64 *q, u32 shape) {
+    const Shape *s = SHAPES + shape; u32 n = s->words, o = room(q, n); u64 *c = HEAP + o; if (UNLIKELY(!o)) return 0;
+    c[0] = HEAD(s->cls, shape, n); c[1] = 0; for (u32 i = 2; i < n; i += 2) c[i] = c[i + 1] = UNDEFINED; return o;
+}
+INLINE u32 new_list(u64 *q, u32 cap) { u32 n = cap | 1, at = room(q, n + 1); u64 *c = HEAP + at; if (UNLIKELY(!at)) return 0; c[0] = n | (u64)K_LIST << 32; for (u32 i = 1; i <= n; i++) c[i] = EMPTY; return at; }
+/* An array of length `n` with room for that, or 0. */
+INLINE u32 new_array(u64 *q, u32 n) {
+    u64 before = q[Q_BUMP]; u32 shape = root_shape(q, (u32)((const u64 *)q[Q_INTRINSICS])[I_ARRAY], C_ARRAY, 1, 0), o, list; if (!shape || n > 0x1000 || !(o = new_cell(q, shape))) return 0;
+    HEAP[o + 2] = INTV(n); if (n) { if (!(list = new_list(q, n))) { q[Q_BUMP] = before; return 0; } HEAP[o + 1] = list; } return o;
+}
+/* Where a property goes that `o` doesn't have yet and that has no room in its own cell, when `s` knows the shape it gives. 0: not here. */
+ALSO u32 write_new(u64 *q, const Site *s, u64 v) {
+    u64 *H = HEAP; u32 o = (u32)v, shape = (u32)H[o], n = SHAPES[shape].count, list = (u32)(H[o + 1] >> 32), i;
+    if (s->inherited != shape || s->epoch != (u32)q[Q_EPOCH] || s->holder || n < SHAPES[shape].inline_slots || H[o] & (HF_WATCHED | HF_LAZY)) return 0;
+    i = n - SHAPES[shape].inline_slots; if (i >= (u32)H[list]) { if (i || !(list = new_list(q, 4))) return 0; H[o + 1] = (u32)H[o + 1] | (u64)list << 32; }
+    H[o] = (H[o] & 0xFFFFFFFF00000000ull) | s->slot; return list + 1 + i;
+}
+/* Strings. Text is Latin-1 or UTF-16 and lies in two long lists; a rope is two strings that aren't put together yet. New text goes to the end of `latin`, as far as
+ * there is room. */
+#define LATIN ((uint8_t *)q[Q_LATIN])
+typedef struct { const uint8_t *at; u32 n, from; } Text; /* `from`: where in `latin`, or NIL. */
+INLINE u64 string_cell(u64 *q, u32 from, u32 n) { u32 at = room(q, 2); if (!at) return EMPTY; HEAP[at] = HEAD(2, n, 2); HEAP[at + 1] = from; return BITS(T_STRING) | at; }
+/* The text of a flat Latin-1 string or a whole number, which goes to `own`. */
+INLINE int text_of(const u64 *q, u64 v, char *own, Text *to) {
+    if (IS_STR(v)) { u64 h = HEAP[(u32)v]; if (h & (HF_WIDE | HF_ROPE)) return 0; u32 from = (u32)HEAP[(u32)v + 1]; *to = (Text){LATIN + from, (u32)h, from}; return 1; }
+    if (!IS_INT(v)) return 0;
+    char *p = own + 12; u32 n = (int32_t)v < 0 ? 0u - (u32)v : (u32)v; do *--p = (char)('0' + n % 10); while (n /= 10); if ((int32_t)v < 0) *--p = '-';
+    *to = (Text){(const uint8_t *)p, (u32)(own + 12 - p), NIL}; return 1;
+}
+/* `concat`, of strings and whole numbers, at least one of which is a string. EMPTY: not here. */
+ALSO u64 join(u64 *q, u64 x, u64 y) {
+    char own[12]; Text a, b; u64 n = q[Q_LATIN_N], room_ = q[Q_LATIN_MAX] - n;
+    if (IS_STR(x) && IS_STR(y)) { if (!(u32)HEAP[(u32)x]) return y; if (!(u32)HEAP[(u32)y]) return x; } else if (!IS_STR(x) && !IS_STR(y)) return EMPTY;
+    if (!text_of(q, x, own, &a) || !text_of(q, y, own, &b)) { a = b = (Text){0, 0, NIL}; goto rope; }
+    if (a.from != NIL && (u64)a.from + a.n == n && a.n + b.n < 1u << 28) { if (b.n > room_) return EMPTY; u64 v = string_cell(q, a.from, a.n + b.n); if (v == EMPTY) return v; memmove(LATIN + n, b.at, b.n); q[Q_LATIN_N] = n + b.n; return v; }
+    if (a.n + b.n <= 256) { if (a.n + b.n > room_) return EMPTY; u64 v = string_cell(q, (u32)n, a.n + b.n); if (v == EMPTY) return v; memmove(LATIN + n, a.at, a.n); memmove(LATIN + n + a.n, b.at, b.n); q[Q_LATIN_N] = n + a.n + b.n; return v; }
+rope:
+    if (!IS_STR(x) || !IS_STR(y)) return EMPTY;
+    u64 h = HEAP[(u32)x], k = HEAP[(u32)y]; if (((h | k) & (HF_ROPE | HF_WIDE)) == HF_WIDE || (u64)(u32)h + (u32)k >= 1u << 24) return EMPTY;
+    u32 at = room(q, 2); if (!at) return EMPTY; HEAP[at] = HEAD(2, (u32)h + (u32)k, 2) | HF_ROPE | ((h | k) & HF_WIDE); HEAP[at + 1] = (u32)x | (u64)(u32)y << 32; return BITS(T_STRING) | at;
+}
+/* `==` to `!==` of two strings by their text. EMPTY: a rope. */
+ALSO u64 same_text(const u64 *q, u32 k, u64 x, u64 y) {
+    u64 a = HEAP[(u32)x], b = HEAP[(u32)y]; u32 n = (u32)a, i = (u32)HEAP[(u32)x + 1], j = (u32)HEAP[(u32)y + 1]; int yes = n == (u32)b; if ((a | b) & HF_ROPE) return EMPTY;
+    const uint16_t *W = (const uint16_t *)q[Q_WIDE]; if (!yes) goto done;
+    if (!((a | b) & HF_WIDE)) yes = !memcmp(LATIN + i, LATIN + j, n); else if (a & b & HF_WIDE) yes = !memcmp(W + i, W + j, n * 2ull);
+    else { if (a & HF_WIDE) { u32 t = i; i = j; j = t; } for (u32 l = 0; l < n && yes; l++) yes = LATIN[i + l] == W[j + l]; }
+done: return BOOLV(yes == !(k & 1));
+}
+/* What `arith` leaves: adding strings, and comparing what aren't two numbers. */
+ALSO u64 other(u64 *q, const u64 *H, u32 k, u64 x, u64 y) {
+    if (k == 0) return join(q, x, y);
+    if (k < 12 || k > 15 || (IS_NUM(x) && IS_NUM(y))) return EMPTY;
+    u64 v = same(H, k, x, y); return v == EMPTY && IS_STR(x) && IS_STR(y) ? same_text(q, k, x, y) : v;
+}
+/* `typeof`. EMPTY: a proxy. */
+ALSO u64 type_of(const u64 *q, u64 v) {
+    u32 name = 672; if (IS_NUM(v)) name = 670; else if (IS_OBJ(v)) { u32 c = CLASS(HEAP[(u32)v]); if (c == 39) return EMPTY; name = c == C_HOST_ALL ? 658 : c >= C_FUNCTION && c <= 20 ? 668 : 666; }
+    else if (v == UNDEFINED) name = 658; else if (v == NULLV) name = 666; else if (v == TRUEV || v == FALSEV) name = 674; else if (TAG(v) == T_SYMBOL) name = 676; else if (TAG(v) == T_BIGINT) name = 678; else if (!IS_STR(v)) return EMPTY;
+    return BITS(T_STRING) | name;
+}
+/* Element `i` of array `o`, which isn't there yet: a hole, or the next one. */
+ALSO int append(u64 *q, u32 o, u32 i, u64 v) {
+    u64 *H = HEAP; u64 h = H[o], len = H[o + 2]; u32 list = (u32)H[o + 1], cap = (u32)H[list];
+    if (h & (HF_FROZEN | HF_SEALED | HF_NO_EXTEND | HF_FIXED_LENGTH | HF_PROTO) || q[Q_INDEX_PROTOS] || SHAPES[(u32)h].flags & (SF_INDEXES | SF_NO_EXTEND) || !IS_INT(len) || i > (u32)len || i >= 0x7FFFFFFF) return 0;
+    if (UNLIKELY(i >= cap)) { if (cap || i || !(list = new_list(q, 4))) return 0; H[o + 1] = (H[o + 1] & 0xFFFFFFFF00000000ull) | list; }
+    if (i == (u32)len) H[o + 2] = INTV(i + 1);
+    H[list + 1 + i] = v; return 1;
+}
+/* The rest of `index_fast`. */
+ALSO u64 index_more(u64 *q, u64 o, u64 key) {
+    const u64 *H = HEAP; u32 at = (u32)o, i = (u32)key;
+    if (IS_INT(key)) {
+        if ((int32_t)i < 0) return EMPTY;
+        if (IS_STR(o)) {
+            u64 h = H[at]; if (i >= (u32)h || h & HF_ROPE) return EMPTY;
+            u32 from = (u32)H[at + 1], u = h & HF_WIDE ? ((const uint16_t *)q[Q_WIDE])[from + i] : ((const uint8_t *)q[Q_LATIN])[from + i]; return u < 256 ? BITS(T_STRING) | (CHARS + u * 2) : EMPTY;
+        }
+        if (!IS_OBJ(o)) return EMPTY;
+        u32 cls = CLASS(H[at]), list = (u32)H[at + 1];
+        if (cls == C_TYPED) return typed_get(q, H, at, i);
+        if (cls != C_ARRAY && cls != C_OBJECT) return EMPTY;
+        if (i < (u32)H[list] && H[list + 1 + i] != EMPTY) return H[list + 1 + i];
+        return cls == C_ARRAY && !q[Q_INDEX_PROTOS] && !(SHAPES[(u32)H[at]].flags & SF_INDEXES) ? UNDEFINED : EMPTY;
+    }
+    if (!IS_OBJ(o) || !IS_STR(key) || !(H[i] & HF_ATOM)) return EMPTY;
+    for (int n = 0; n < 8; n++) {
+        if (CLASS(H[at]) != C_OBJECT || H[at] & HF_LAZY) return EMPTY;
+        u32 shape = (u32)H[at], p = find_prop(q, shape, key);
+        if (p != NIL) { const Prop *x = props_of(q, shape) + p; return x->flags & PF_ACCESSOR ? EMPTY : H[slot_at(q, at, shape, x->slot)]; }
+        if (!(at = SHAPES[shape].proto)) return UNDEFINED;
+    }
+    return EMPTY;
+}
+/* The rest of `set_index_fast`. */
+ALSO int set_index_more(u64 *q, u64 o, u64 key, u64 v) {
+    u64 *H = HEAP; u32 at = (u32)o; if (!IS_OBJ(o)) return 0;
+    if (IS_INT(key)) { if ((int32_t)key < 0) return 0; u32 cls = CLASS(H[at]); return cls == C_TYPED ? typed_set(q, H, at, (u32)key, v) : cls == C_ARRAY && append(q, at, (u32)key, v); }
+    if (!IS_STR(key) || CLASS(H[at]) != C_OBJECT || !(H[(u32)key] & HF_ATOM)) return 0;
+    u32 shape = (u32)H[at], p = find_prop(q, shape, key); if (p == NIL) return 0;
+    const Prop *x = props_of(q, shape) + p; if ((x->flags & (PF_ACCESSOR | PF_WRITABLE)) != PF_WRITABLE) return 0;
+    H[slot_at(q, at, shape, x->slot)] = v; return 1;
+}
+/* `quick_native`: the built-in function `fn` of `on` with `argc` arguments at `args`. EMPTY: not here. */
+ALSO u64 native(u64 *q, u64 fn, u64 on, const u64 *args, u32 argc) {
+    const u64 *H = HEAP; u64 raw = H[(u32)fn + 2], m = raw & 4095, id = raw >> 12 & 65535; const uint8_t *known = (const uint8_t *)q[Q_NATIVES]; if (!known || m >= 32 || id >= 128) return EMPTY;
+    u64 x = argc ? args[0] : UNDEFINED, y = argc > 1 ? args[1] : UNDEFINED; u32 which = known[m << 7 | id], l, r; double d, e;
+    switch (which) {
+        case 1: case 2: {
+            if (!IS_STR(on) || !(IS_INT(x) || !argc)) return EMPTY;
+            u64 h = H[(u32)on]; u32 i = argc ? (u32)x : 0; if (h & HF_ROPE) return EMPTY; if (i >= (u32)h) return which == 2 ? BITS(T_STRING) | 2 : NANV;
+            i += (u32)H[(u32)on + 1]; u32 u = h & HF_WIDE ? ((const uint16_t *)q[Q_WIDE])[i] : ((const uint8_t *)q[Q_LATIN])[i];
+            return which == 1 ? INTV(u) : u < 256 ? BITS(T_STRING) | (CHARS + u * 2) : EMPTY;
+        }
+        case 3: return IS_NUM(x) && IS_NUM(y) && bits_of(x, &l) && bits_of(y, &r) ? INTV(l * r) : EMPTY;
+        case 4: return IS_NUM(x) ? numv(sqrt(num(x))) : EMPTY;
+        case 5: return IS_INT(x) ? x : IS_NUM(x) ? numv(floor(num(x))) : EMPTY;
+        case 6: return IS_INT(x) ? x : IS_NUM(x) ? numv(ceil(num(x))) : EMPTY;
+        case 7: return IS_NUM(x) ? numv(fabs(num(x))) : EMPTY;
+        case 8: case 9: if (argc != 2 || !IS_NUM(x) || !IS_NUM(y)) return EMPTY; d = num(x); e = num(y); return d < e ? which == 8 ? x : y : e < d ? which == 8 ? y : x : IS_INT(x) && IS_INT(y) ? x : EMPTY;
+        case 10: if (argc != 1 || !IS_OBJ(on) || CLASS(H[(u32)on]) != C_ARRAY || !IS_INT(H[(u32)on + 2])) return EMPTY; l = (u32)H[(u32)on + 2]; return append(q, (u32)on, l, x) ? INTV(l + 1) : EMPTY;
+        case 11: return !IS_OBJ(x) ? FALSEV : CLASS(H[(u32)x]) == C_ARRAY ? TRUEV : CLASS(H[(u32)x]) == C_OBJECT ? FALSEV : EMPTY;
+        case 12: return !IS_OBJ(on) || !IS_STR(x) || !(H[(u32)x] & HF_ATOM) || CLASS(H[(u32)on]) != C_OBJECT || H[(u32)on] & HF_LAZY ? EMPTY : BOOLV(find_prop(q, (u32)H[(u32)on], x) != NIL);
+        case 13: return argc == 1 && IS_INT(x) && ((u32)x & 0xFFFF) < 256 ? BITS(T_STRING) | (CHARS + ((u32)x & 0xFFFF) * 2) : EMPTY;
+        case 17: if (IS_INT(x)) return x; if (!IS_NUM(x)) return EMPTY; d = num(x); e = floor(d); if (d - e >= 0.5) e += 1; return numv(copysign(e, d));
+        case 18: return IS_INT(x) ? x : IS_NUM(x) ? numv(trunc(num(x))) : EMPTY;
+    }
+    return EMPTY;
+}
+/* The object that `new fn` starts with, or EMPTY. `is`: `Func.quick`. */
+ALSO u64 instance(u64 *q, u64 fn, u32 is) {
+    const u64 *H = HEAP; u32 f = (u32)fn, shape = (u32)H[f], p, o; if (!(is & F_CTOR) || H[f] & HF_LAZY || IS_OBJ(H[f + 5]) || (p = find_prop(q, shape, q[Q_PROTOTYPE])) == NIL) return EMPTY;
+    const Prop *x = props_of(q, shape) + p; if (x->flags & PF_ACCESSOR) return EMPTY;
+    u64 proto = H[slot_at(q, f, shape, x->slot)]; if (!IS_OBJ(proto)) return EMPTY;
+    u32 slots = is >> 24, made = root_shape(q, (u32)proto, C_OBJECT, 0, slots < 4 ? 4 : slots); return made && (o = new_cell(q, made)) ? OBJ(o) : EMPTY;
+}
+/* Instructions of their own, with their operands: what goes to register `a`, or EMPTY. */
+ALSO u64 makes(u64 *q, u64 *S, const Frame *f, u32 op, u32 a, u32 b, u32 c) {
+    u64 *H = HEAP; u32 o, n;
+    switch (op) {
+        case O_ENV: {
+            const Shape *s = SHAPES + b; n = s->count; if (n > ENV_INLINE || !(o = new_cell(q, b))) return EMPTY;
+            H[o + 2] = S[a]; H[o + 4] = c & 127; if (c & 128) { const Prop *p = props_of(q, b); for (u32 i = 0; i < n; i++) if (!(p[i].flags & PF_ENUMERABLE)) H[o + ENV_FIRST + i] = EMPTY; } return OBJ(o);
+        }
+        case O_OBJECT: { u32 s = root_shape(q, (u32)((const u64 *)q[Q_INTRINSICS])[I_OBJECT], C_OBJECT, 0, 4); return s && (o = new_cell(q, s)) ? OBJ(o) : EMPTY; }
+        case O_RECORD: n = SHAPES[b].count; if (!(o = new_cell(q, b))) return EMPTY; for (u32 i = 0; i < n; i++) H[o + 2 + i] = S[c + i]; return OBJ(o);
+        case O_ARRAY: { if (!(o = new_array(q, b))) return EMPTY; u32 list = (u32)H[o + 1]; for (u32 i = 0; i < b; i++) H[list + 1 + i] = S[c + i]; return OBJ(o); }
+        case O_APPEND: { u64 v = S[a], len; if (!IS_OBJ(v) || CLASS(H[(u32)v]) != C_ARRAY || !IS_INT(len = H[(u32)v + 2]) || !append(q, (u32)v, (u32)len, S[b])) return EMPTY; return v; }
+        case O_CLOSURE: {
+            const Func *g = (const Func *)(q[Q_FUNCS] + b * q[Q_FUNC_BYTES]); u32 s; if (!g->made || !(s = root_shape(q, (u32)((const u64 *)q[Q_INTRINSICS])[I_FUNCTION], C_FUNCTION, 6, 0)) || !(o = new_cell(q, s))) return EMPTY;
+            H[o] |= HF_LAZY; H[o + 2] = b; H[o + 3] = S[1]; H[o + 6] = BITS(T_STRING) | g->made; return OBJ(o);
+        }
+        case O_UN: return c == 4 ? type_of(q, S[b]) : EMPTY;
+        case O_TO_TEXT: { char own[12]; Text t; u64 v = S[b]; if (IS_STR(v)) return v; if (!text_of(q, v, own, &t) || t.n > q[Q_LATIN_MAX] - q[Q_LATIN_N]) return EMPTY; if (t.n == 1) return BITS(T_STRING) | (CHARS + *t.at * 2);
+            if ((v = string_cell(q, (u32)q[Q_LATIN_N], t.n)) != EMPTY) { memcpy(LATIN + q[Q_LATIN_N], t.at, t.n); q[Q_LATIN_N] += t.n; } return v; }
+        case O_ENUM_NEXT: { /* The next key of `for (key in object)`, as long as the object keeps its shape. */
+            u64 state = S[c], from = S[c + 1]; u32 shape = (u32)state, i = (u32)(state >> 32); if (IS_OBJ(state) || state >> 48 || !IS_OBJ(from) || i >= SHAPES[shape].count || (u32)H[(u32)from] != shape) return EMPTY;
+            S[c] = state + (1ull << 32); return props_of(q, shape)[i].key;
+        }
+        case O_TRY: case O_FINALLY: { u64 i = q[Q_HANDLERS]; if (i >= q[Q_HANDLERS_MAX]) return EMPTY; ((Handler *)q[Q_HANDLERS_AT])[i] = (Handler){(u32)(f - (const Frame *)q[Q_FRAMES]), b, S[1], (u32)(S - (u64 *)q[Q_STACK]) + a, op == O_FINALLY}; q[Q_HANDLERS] = i + 1; return S[a] == EMPTY ? UNDEFINED : S[a]; }
+        case O_END_TRY: if (q[Q_HANDLERS] > f->handler) q[Q_HANDLERS]--; return S[a] == EMPTY ? UNDEFINED : S[a];
+        case O_NEXT: { /* The next element of an array, for its own iterator. */
+            u64 state = S[b], it, list, i, v; if (!IS_OBJ(state) || c > 1 || (c == 1 && H[(u32)state + 5] == TRUEV) || H[(u32)state + 4] != q[Q_ARRAY_NEXT] || !IS_OBJ(it = H[(u32)state + 3])) return EMPTY;
+            u32 t = (u32)it; if (CLASS(H[t]) != C_STATE || H[t + 2] != STATE_ARRAY_ITERATOR || H[t + 5] != 3 || !IS_OBJ(list = H[t + 3]) || CLASS(H[(u32)list]) != C_ARRAY || !IS_INT(i = H[t + 4])) return EMPTY;
+            u32 l = (u32)H[(u32)list + 1]; if ((u32)i >= (u32)H[l] || (v = H[l + 1 + (u32)i]) == EMPTY) return EMPTY;
+            H[t + 4] = INTV((u32)i + 1); return v;
+        }
+    }
+    return EMPTY;
+}

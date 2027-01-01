@@ -39,7 +39,7 @@ enum { C_OBJECT = 16, C_ARRAY = 17, C_FUNCTION = 18, C_TYPED = 36, C_HOST_ALL = 
 enum { ENV_INLINE = 121, ENV_FIRST = 5 };
 enum { O_MOV = 0, O_LOAD = 1, O_BIN = 2, O_UN = 24, O_JMP, O_JF, O_JT, O_JNULL, O_JDEF, O_GET, O_PUT, O_INDEX, O_SETINDEX, O_CALL = 41, O_RET = 43, O_ARG = 45, O_LEAVE = 48, O_TO_KEY = 61,
     O_AS_NUM = 66, O_UPDATE, O_CLEAR = 74, O_TOP, O_JEMPTY = 77, O_SCOPED = 82, O_SET_SCOPED, O_SET_TOP = 85, O_COERCIBLE = 112, O_INVOKE = 114, O_BARE_CALL, O_LOOP_LT = 117, O_STEP_LOCAL,
-    O_RARE = 126, O_JFCMP, O_SWITCH = 133, O_LOOP_GT, O_LOOP_ENV };
+    O_OBJECT = 35, O_ARRAY, O_APPEND, O_CLOSURE = 40, O_NEW = 42, O_NEXT = 57, O_ENV = 84, O_RECORD = 116, O_TRY = 54, O_END_TRY, O_TO_TEXT = 60, O_FINALLY = 79, O_EXIT = 81, O_ENUM_NEXT = 113, O_RARE = 126, O_JFCMP, O_SWITCH = 133, O_LOOP_GT, O_LOOP_ENV };
 #define LIKELY(x) __builtin_expect(!!(x), 1)
 #define UNLIKELY(x) __builtin_expect(!!(x), 0)
 #define INLINE static inline __attribute__((always_inline))
@@ -133,7 +133,7 @@ SLOW u32 write_more(u64 *H, const Site *s, u64 v, u32 epoch, const Shape *shapes
     u32 o = (u32)v, shape = (u32)H[o];
     if (s->inherited == shape && s->epoch == epoch) {
         if (s->holder) { if (s->slot >= ACCESS_SLOT) return 0; }
-        else if (!(H[o] & (HF_WATCHED | HF_LAZY))) { H[o] = (H[o] & 0xFFFFFFFF00000000ull) | s->slot; return o + 2 + shapes[shape].count; }
+        else if (!(H[o] & (HF_WATCHED | HF_LAZY)) && shapes[shape].count < shapes[shape].inline_slots) { H[o] = (H[o] & 0xFFFFFFFF00000000ull) | s->slot; return o + 2 + shapes[shape].count; }
     }
     for (int i = 0; i < 4; i++) if (s->shapes[i] == shape) {
         u32 off = s->slots[i];
@@ -141,6 +141,7 @@ SLOW u32 write_more(u64 *H, const Site *s, u64 v, u32 epoch, const Shape *shapes
     }
     return 0;
 }
+INLINE int is_key(const u64 *H, u64 v) { return IS_INT(v) ? (int32_t)v >= 0 : IS_STR(v) && H[(u32)v] & HF_ATOM; }
 INLINE u32 env_slot(const u64 *H, u32 e, u32 c) { return LIKELY(c < ENV_INLINE) ? e + ENV_FIRST + c : (u32)(H[e + 1] >> 32) + 1 + c - ENV_INLINE; }
 /* Where a top-level name is, or 0: `top_slot`. */
 SLOW u32 top_place(const u64 *H, const u64 *S, const u64 *q, u32 b, u32 c, int read) {
