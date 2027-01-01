@@ -2,7 +2,7 @@
 // their values with V8's. JSPROBE says which way: tests/test262/main.blood.
 import vm from 'node:vm'; import { execFile } from 'node:child_process'; import { availableParallelism, tmpdir } from 'node:os'; import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'; import { join } from 'node:path';
 import { program } from './make.mjs';
-const [, , probe, from, count] = process.argv, MODES = ['quick', 'checked'], BATCH = 100, work = mkdtempSync(join(tmpdir(), 'random-'));
+const [, , probe, from, count] = process.argv, MODES = ['machine', 'quick', 'checked'], BATCH = 100, work = mkdtempSync(join(tmpdir(), 'random-'));
 const expected = text => { try { return 'result: ' + vm.runInNewContext(text, {}, { timeout: 5000 }); } catch { return 'throw'; } };
 const run = (mode, cases) => new Promise(done => execFile(probe, [cases], { env: { ...process.env, JSPROBE: mode }, timeout: 120000, maxBuffer: 1 << 28 }, (e, out) => done({ e, lines: out.split('\n').filter(Boolean).map(l => JSON.parse(l.slice(l.indexOf('\t') + 1))) })));
 let differ = 0, ran = 0, next = +from; const end = next + +count;
