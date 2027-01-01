@@ -37,12 +37,14 @@ function installBrowsers({ cli }) {
   env.PLAYWRIGHT_BROWSERS_PATH = browsers.chromium;
   shell(`node "${cli}" install --with-deps chromium`, cwd);
   fs.cpSync(browsers.chromium, browsers.ours, { recursive: true });
-  const shells = fs.globSync('chromium_headless_shell-*/*/{headless_shell,chrome-headless-shell}', { cwd: browsers.ours });
+  // Older Node versions have no `fs.globSync`.
+  const files = fs.readdirSync(browsers.ours, { recursive: true });
+  const shells = files.filter(file => /^chromium_headless_shell-[^/]*\/[^/]*\/(chrome-headless-shell|headless_shell)$/.test(file));
   if (shells.length !== 1) throw new Error(`Expected one headless shell, got ${shells}`);
   fs.copyFileSync(program, path.join(browsers.ours, shells[0]));
   fs.chmodSync(path.join(browsers.ours, shells[0]), 0o755);
   // Without the full Chromium no test can run in it unnoticed.
-  for (const folder of fs.globSync('chromium-*', { cwd: browsers.ours })) fs.rmSync(path.join(browsers.ours, folder), { recursive: true });
+  for (const folder of files.filter(file => /^chromium-[^/]*$/.test(file))) fs.rmSync(path.join(browsers.ours, folder), { recursive: true });
 }
 
 /** The site under test, for projects whose Playwright config doesn't start it. */
