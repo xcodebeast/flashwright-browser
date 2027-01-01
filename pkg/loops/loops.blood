@@ -134,3 +134,26 @@ test "a pool of a thread's own says when that has begun, and ends it by closing"
         std.sync.Channel.close_drain(move servers, { move s => s.close() })
     }
 }
+
+priv fn scribble(move v: Vec<u8>) {
+    for i in 0..200000u64 { v[i % 64] = (i % 251).to_u8() }
+    std.sync.block_return(mut v)
+}
+test "temporary: a race that the detector has to find" {
+    provide { std.tasks.PoolTasks } {
+        let owner = std.sync.block_new(64, 64)
+        let a = std.sync.block_lend(owner)
+        let b = std.sync.block_lend(owner)
+        let blocks: std.sync.Channel<Vec<u8>> = std.sync.Channel.new(1)
+        let to = blocks.sink()
+        match move to.send(move b) { .Ok(_) => {}, .Err(e) => match move e { .Full { item } => scribble(move item), .Closed { item } => scribble(move item) } }
+        to.release()
+        scope {
+            let task = fork { match move (try blocks.recv()) { .Ok(v) => scribble(move v), .Err(_) => {} } }
+            scribble(move a)
+            std.tasks.Task.join_ok(move task)
+        }
+        std.sync.Channel.close_drain(move blocks, { move v => scribble(move v) })
+        assert owner.len() > 64
+    }
+}
