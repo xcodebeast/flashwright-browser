@@ -28,6 +28,14 @@ priv const Q_LENGTH: u64 = 20
 priv const Q_PC: u64 = 21
 priv const Q_TOP: u64 = 22
 priv const Q_FUEL: u64 = 23
+priv const Q_CODE_N: u64 = 24
+priv const Q_BUFFERS: u64 = 25
+priv const Q_BUFFER_BYTES: u64 = 26
+/// Where the code is, to close it, and what it keeps from one time to the next.
+priv const Q_AT: u64 = 27
+priv const Q_MACHINE: u64 = 28
+/// The rest is the code's own.
+priv const Q_WORDS: u64 = 64
 
 // Bits of `Func.quick` above its `prefix`, as in quick.h.
 priv const QUICK_READY: u32 = 256
@@ -60,7 +68,8 @@ priv fn run_quick(mut rt: Runtime, at: u64, pc: u32, entry: u64) -> u32 {
     let before = rt.frames.len()
     if rt.frames.cap() - before < QUICK_FRAMES { rt.frames.reserve(QUICK_FRAMES * 2) }
     let unit = rt.funcs[rt.frames[before - 1].func].unit
-    let q: [u64; 24] = [0; 24]
+    let q = std.mem.take(mut rt.loops.quick)
+    if q.is_empty() { q = Vec.filled(Q_WORDS, 0) }
     q[Q_STACK] = std.mem.place_of(rt.stack)
     q[Q_HEAP] = std.mem.place_of(rt.heap)
     q[Q_CODE] = std.mem.place_of(rt.code)
@@ -85,6 +94,10 @@ priv fn run_quick(mut rt: Runtime, at: u64, pc: u32, entry: u64) -> u32 {
     q[Q_PC] = pc.to_u64()
     q[Q_TOP] = rt.top.to_u64()
     q[Q_FUEL] = rt.fuel.to_i64().to_u64()
+    q[Q_CODE_N] = rt.code.len()
+    q[Q_BUFFERS] = std.mem.place_of(rt.buffers)
+    q[Q_BUFFER_BYTES] = std.mem.size_of<Vec<u8>>()
+    q[Q_AT] = at
     let _ = std.mem.enter_code(at, mut q)
     rt.top = q[Q_TOP].to_u32()
     rt.fuel = q[Q_FUEL].to_i64().to_i32()
@@ -92,7 +105,17 @@ priv fn run_quick(mut rt: Runtime, at: u64, pc: u32, entry: u64) -> u32 {
     if after < before { rt.frames.truncate(after) }
     // The new ones are in the room after the last, where the list doesn't see them yet.
     for i in before..after { rt.frames.push(frame_at(q[Q_FRAMES] + i * std.mem.size_of<Frame>())) }
-    q[Q_PC].to_u32()
+    let next = q[Q_PC].to_u32()
+    rt.loops.quick = move q
+    next
+}
+
+/// The code gives back what it keeps.
+fn close_quick(mut rt: Runtime) {
+    let q = std.mem.take(mut rt.loops.quick)
+    if q.is_empty() || q[Q_MACHINE] == 0 { return }
+    let kept = [q[Q_MACHINE]]
+    let _ = std.mem.enter_code(q[Q_AT], mut kept)
 }
 
 @overflow(wrap)
@@ -122,7 +145,12 @@ test "what the quick loop reads is where C has it" {
     let names = [NameIC { scope: 1, owner: 2, slot: 3, module: 4, writable: true, accessor: false }, NameIC { scope: 5, writable: false, accessor: true }]
     let n = words(std.mem.place_of(names), 40)
     assert n[..4] == [1, 2, 3, 4] && n[4] & 0xFFFF == 1 && n[5] == 5 && n[9] & 0xFFFF == 256
-    let funcs = [Func { unit: 1, index: 2, start: 3, regs: 4, end: 5, first_site: 6, quick: 7, ctor: false, strict: false, kind: .Normal, generator: false, async_fn: false }, Func { unit: 8, index: 0, start: 0, regs: 0, end: 0, ctor: false, strict: false, kind: .Normal, generator: false, async_fn: false }]
+    let funcs = [Func { unit: 1, index: 2, start: 3, regs: 4, end: 5, first_site: 6, scalar: 7, quick: 8, ctor: false, strict: false, kind: .Normal, generator: false, async_fn: false }, Func { unit: 9, index: 0, start: 0, regs: 0, end: 0, ctor: false, strict: false, kind: .Normal, generator: false, async_fn: false }]
     let f = words(std.mem.place_of(funcs), std.mem.size_of<Func>() * 2)
-    assert f[..7] == [1, 2, 3, 4, 5, 6, 7] && f[std.mem.size_of<Func>() / 4] == 8
+    assert f[..8] == [1, 2, 3, 4, 5, 6, 7, 8] && f[std.mem.size_of<Func>() / 4] == 9
+    let buffers: Vec<Vec<u8>> = [[1, 2, 3], [4]]
+    for i in 0u64..2 {
+        let at = std.mem.place_of(buffers) + i * std.mem.size_of<Vec<u8>>()
+        assert std.mem.word_at(at) == std.mem.place_of(buffers[i]) && std.mem.word_at(at + 8) == buffers[i].len()
+    }
 }

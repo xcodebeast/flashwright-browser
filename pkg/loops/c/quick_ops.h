@@ -53,13 +53,17 @@ L(PUT): {
 }
 L(INDEX): {
     u64 i = S[C], o = S[B]; u32 list;
-    if (!IS_INT(i) || !IS_OBJ(o) || CLASS(H[(u32)o]) != C_ARRAY || (list = (u32)H[(u32)o + 1], (u32)i >= (u32)H[list])) END;
+    if (!IS_INT(i) || !IS_OBJ(o)) END;
+    if (UNLIKELY(CLASS(H[(u32)o]) != C_ARRAY)) { if (CLASS(H[(u32)o]) != C_TYPED || (int32_t)i < 0 || (v = typed_get(q, H, (u32)o, (u32)i)) == EMPTY) END; S[A] = v; STEP; }
+    list = (u32)H[(u32)o + 1]; if ((u32)i >= (u32)H[list]) END;
     v = H[list + 1 + (u32)i]; if (UNLIKELY(v == EMPTY)) END;
     S[A] = v; STEP;
 }
 L(SETINDEX): {
     u64 i = S[C], o = S[B]; u32 list;
-    if (!IS_INT(i) || !IS_OBJ(o) || CLASS(H[(u32)o]) != C_ARRAY || (list = (u32)H[(u32)o + 1], (u32)i >= (u32)H[list]) || H[list + 1 + (u32)i] == EMPTY || H[(u32)o] & HF_FROZEN) END;
+    if (!IS_INT(i) || !IS_OBJ(o)) END;
+    if (UNLIKELY(CLASS(H[(u32)o]) != C_ARRAY)) { if (CLASS(H[(u32)o]) != C_TYPED || (int32_t)i < 0 || !typed_set(q, H, (u32)o, (u32)i, S[A])) END; STEP; }
+    list = (u32)H[(u32)o + 1]; if ((u32)i >= (u32)H[list] || H[list + 1 + (u32)i] == EMPTY || H[(u32)o] & HF_FROZEN) END;
     H[list + 1 + (u32)i] = S[A]; STEP;
 }
 L(SCOPED): { u32 e = (u32)S[1]; for (u32 i = B; i; i--) e = (u32)H[e + 2]; v = H[env_slot(H, e, C)]; if (UNLIKELY(v == EMPTY)) END; S[A] = v; STEP; }
