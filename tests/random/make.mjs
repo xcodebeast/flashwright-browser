@@ -13,6 +13,8 @@ const turn = () => { if (++T > 30000) throw 'enough'; };
 class P { constructor(a, b) { this.p0 = a; this.p1 = b; } m0(x) { return this.p0 + 1; } m1(x) { this.p1 = x; return this; } get g() { return this.p1; } set g(v) { this.p0 = v; } static z(x) { return x; } }
 class Q extends P { constructor(a, b) { super(b, a); this.p2 = a; } m0(x) { return super.m0(x) - 2; } }
 class R extends Q { p4 = T & 3; } class V extends P { constructor(...a) { if (a[0] === 3) return { p0: 5, p1: new.target === V }; const f = () => super(...a, 1); f(); this.p3 = this.p0; } } class W extends Q { constructor(a) { try { super(a); super(a); } catch (e) { log(e.name); } } }
+const KINDS_OF = Array.from({ length: 16 }, (_, i) => { const o = i & 8 ? Object.create({ z: i, m() { return this.b; } }) : i & 4 ? new Q(i, i) : {}; for (let k = 0; k < i; k++) o['k' + k] = k; if (i & 1) o.a = i; else o.b = -i; return o; });
+function many(i, j) { const o = KINDS_OF[i], r = [o.a, o.b, o.z, o.k2, typeof o.m, o.none]; if (j !== undefined) { o.a = j; o['k' + j] = i; o.extra = j; if (j > 12) KINDS_OF[i] = { m: j }; } const [x, y = 3, ...z] = r; return S([x, y, z]) + Object.keys(o).length; }
 class X extends P { constructor(a) { if (a === 7) return; super(a, a); } }
 `;
 export function program(seed) {
@@ -36,7 +38,10 @@ export function program(seed) {
   const array = (c, d) => { const a = of(c, 'a'); if (a && chance(50)) return a; return `[${Array.from({ length: rnd(7) }, (_, i) => chance(6) ? '' : chance(70) ? n(c, 0) : any(c, d - 1)).join(', ')}]`; };
   // Whatever there is.
   const any = (c, d) => { if (d <= 0) { const v = c.vars.filter(v => !'f'.includes(v[0])); return v.length && chance(65) ? pick(v) : pick(chance(50) ? INTS : chance(50) ? DOUBLES : OTHER); } size++;
-    switch (rnd(19)) {
+    switch (rnd(22)) {
+      case 19: { const s = chance(70) ? of(c, 's') ?? pick(STRINGS) : pick(["' aBc\\tde\\xe9 '", "'\\u0161\\u0161xyz'", "'the cat and the hat'"]), i = () => chance(80) ? n(c, 0) : pick(['undefined', '1.5', "'1'"]), t = pick([...STRINGS, "'he'", "'t'", 'undefined', "'c\\t'"]); return `${s}.${pick([`slice(${i()}, ${i()})`, `slice(${i()})`, `substring(${i()}, ${i()})`, `indexOf(${t})`, `indexOf(${t}, ${i()})`, `includes(${t})`, `startsWith(${t}, ${i()})`, `endsWith(${t})`, `endsWith(${t}, ${i()})`, 'toUpperCase()', 'toLowerCase()', 'trim()'])}`; }
+      case 20: { const a = of(c, 'a'); return a ? `${a}.${pick([`indexOf(${any(c, 0)})`, `includes(${any(c, 0)})`, `at(${n(c, 0)})`, 'pop()', `slice(${n(c, 0)}, 3)`])}` : `Number.${pick(['isNaN', 'isFinite'])}(${any(c, 0)})`; }
+      case 21: return `many(${n(c, 0)} & 15${chance(50) ? `, ${n(c, 0)} & 15` : ''})`;
       case 16: return pick([`M.get(${any(c, 0)})`, `M.has(${any(c, 0)})`, `E.has(${any(c, 0)})`, `(M.size + E.size)`, `M.set(${any(c, 0)}, ${n(c, 0)}).size`]);
       case 17: { const o = of(c, 'o'), a = of(c, 'a'); return pick([o ? `({ ...${o}, ${pick(KEYS)}: ${any(c, d - 1)} })` : '({ ...null })', `({ [${pick([...STRINGS, any(c, 0)])}]: ${any(c, 0)}, ${pick(KEYS)}: 1 })`, a ? `[...${a}, ${n(c, 0)}]` : '[...\'ab\']']); }
       case 18: { if (!functions.length || c.depth > 3) return n(c, d); const f = pick(functions), args = Array.from({ length: f.args }, () => any(c, d - 1)).join(', '); return pick([`${f.name}.call(${[of(c, 'o') ?? 'null', ...args ? [args] : []].join(', ')})`, `${f.name}.apply(null, [${args}])`, `${f.name}(...[${args}])`, `${f.name}(...${array(c, 0)})`, `((...r) => r.length + ${n(c, 0)})(${args})`, `(function () { return arguments.length + ${f.name}.apply(this, arguments); })(${args})`]); }
@@ -59,7 +64,7 @@ export function program(seed) {
       case 13: { if (c.loops.length) { const l = pick(c.loops); return `if (${condition(c, 1)}) ${pick(['break', 'continue'])}${l && chance(60) ? ' ' + l : ''};`; } return c.inside ? `if (${condition(c, 1)}) return ${any(c, 1)};` : ''; } case 17: if (c.yields) { const v = of(c, 'x', true); return `${v && chance(50) ? v + ' = ' : ''}${c.yields} ${any(c, 1)};`; }
       // Many open `try` at once, and what only `new` may call.
       case 18: { const f = fresh('f'), x = fresh('x'), i = inner(c, [x]); i.fixed.add(x); i.loops = []; i.yields = ''; i.inside = true; return `const ${f} = ${chance(50) ? `function (${x})` : `(${x}) =>`} { turn(); if (${x} > ${rnd(chance(50) ? 12 : 80)}) ${pick(['return', 'throw'])} ${any(i, 1)}; try { ${chance(50) ? `return ${f}(${x} + 1);` : `const r = ${f}(${x} + 1); return ${chance(50) ? 'r' : n(i, 1)};`} } ${pick([`catch (e) { return ${any(i, 1)}; }`, `catch (e) { if (${x} & 1) throw e; return ${n(i, 1)}; }`, `finally { ${statement({ ...i, depth: 5 })} }`, `catch { ${statement({ ...i, depth: 5 })} } finally { ${statement({ ...i, depth: 5 })} }`])} }; log(${f}(0));`; }
-      case 19: return `try { log(${pick(['P', 'Q', 'V', 'X'])}${pick(['(', '.call(' + (of(c, 'o') ?? 'null') + ', '])}${any(c, 1)})); } catch (e) { log(e.name); }`;
+      case 19: if (chance(40)) { const list = array(c, 1), a = fresh('x'), b = fresh('x'); c.vars.push(a, b); return `let [${a}${chance(30) ? ' = 5' : ''}, ${chance(30) ? ', ' : ''}${b}${chance(20) ? ', ...x_' + a : ''}] = ${list};`; } return `try { log(${pick(['P', 'Q', 'V', 'X'])}${pick(['(', '.call(' + (of(c, 'o') ?? 'null') + ', '])}${any(c, 1)})); } catch (e) { log(e.name); }`;
       case 14: if (c.depth < 3 && functions.length < 9) { const f = fn({ ...c, inside: true }); return f; } default: return `log(${any(c, 2)}${chance(40) ? ', ' + any(c, 1) : ''});`;
     } };
   const fn = c => { const name = fresh('f'), args = Array.from({ length: rnd(4) }, () => fresh(chance(85) ? 'x' : 'n')), strict = chance(30) ? "'use strict'; " : '', bad = args.filter(a => a[0] === 'n'); const i = { vars: [...c.vars, ...args], fixed: new Set(c.fixed), depth: c.depth + 1, loops: [], inside: true }, how = chance(12) ? 'async ' : chance(12) ? '*' : ''; i.yields = { 'async ': 'await', '*': 'yield' }[how];

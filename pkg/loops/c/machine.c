@@ -30,9 +30,9 @@ typedef struct { uint8_t *p; size_t n, room; Jump *jumps; u32 jn, jroom; u32 fro
 
 HELPER static u64 read_help(u64 *q, u64 s, u64 o, u64 c) {
     (void)c; const Site *site = (const Site *)s; const u64 *H = (const u64 *)q[Q_HEAP]; u32 p = read_more(H, site, o, (u32)q[Q_EPOCH], q[Q_LENGTH]);
-    return p ? H[p] : IS_STR(o) && site->key == q[Q_LENGTH] ? uintv((u32)H[(u32)o]) : EMPTY;
+    return p ? H[p] : read_named(q, site, o);
 }
-HELPER static u64 write_help(u64 *q, u64 s, u64 o, u64 c) { (void)c; u32 p = write_more((u64 *)q[Q_HEAP], (const Site *)s, o, (u32)q[Q_EPOCH], (const Shape *)q[Q_SHAPES]); return p ? p : write_new(q, (const Site *)s, o); }
+HELPER static u64 write_help(u64 *q, u64 s, u64 o, u64 c) { (void)c; u32 p = write_more((u64 *)q[Q_HEAP], (const Site *)s, o, (u32)q[Q_EPOCH], (const Shape *)q[Q_SHAPES]); return p || (p = write_new(q, (const Site *)s, o)) ? p : write_named(q, (const Site *)s, o); }
 HELPER static u64 top_help(u64 *q, u64 S, u64 at, u64 c) { return top_place((const u64 *)q[Q_HEAP], (const u64 *)S, q, (u32)(at / sizeof(NameIC)), (u32)c & 0x7FFFFFFF, c >> 31 & 1); }
 HELPER static u64 index_help(u64 *q, u64 o, u64 i, u64 c) { (void)c; return index_more(q, o, i); }
 HELPER static u64 set_index_help(u64 *q, u64 o, u64 i, u64 x) { return (u64)set_index_more(q, o, i, x); }
@@ -133,7 +133,8 @@ static int instruction(Draft *d, const u64 *q, const u32 *code, const u64 *K, u3
         }
         case O_EXIT: if (back) return 0; V(m, c); piece(d, P_exit); return 1;
         case O_NEW: V(n, pc); V(m, c); V(a, a * 8 | (size == 4)); piece(d, P_new); return 1;
-        case O_ENV: case O_OBJECT: case O_RECORD: case O_ARRAY: case O_APPEND: case O_CLOSURE: case O_NEXT: case O_TRY: case O_FINALLY: case O_END_TRY: case O_TO_TEXT: case O_ENUM_NEXT: case O_INSTANCEOF: case O_IN: case O_DEFINE: case O_COPY: case O_INIT_INSTANCE: case O_REST: case O_SPREAD: case O_TO_ARGS: V(n, pc); piece(d, P_make); return 1;
+        case O_ENV: case O_OBJECT: case O_RECORD: case O_ARRAY: case O_APPEND: case O_CLOSURE: case O_ITER: case O_CLOSE_ITER: case O_RESUME: case O_REENV: case O_FOR_KEYS: case O_TRY: case O_FINALLY: case O_END_TRY: case O_TO_TEXT: case O_ENUM_NEXT: case O_INSTANCEOF: case O_IN: case O_DEFINE: case O_COPY: case O_INIT_INSTANCE: case O_REST: case O_SPREAD: case O_TO_ARGS: V(n, pc); piece(d, P_make); return 1;
+        case O_NEXT: V(n, pc); piece(d, P_next); return 1;
         case O_RET: V(n, pc); piece(d, P_ret); return 1;
         case O_LOOP_LT: if ((c < 128 ? c : c >= 0x80000000u ? c & 0x7FFFFFFF : NIL) == a) return 0; r = right(d, K, c); if (r > 1) return 0; piece(d, P_loop_lt_r + r); return 1;
         case O_STEP_LOCAL: V(b, a * 8); piece(d, c == 0 ? P_more : P_less); return 1;

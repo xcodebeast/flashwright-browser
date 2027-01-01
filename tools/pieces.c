@@ -143,6 +143,7 @@ PIECE(set_index) {
 }
 /* New objects and the rest of makes.h. */
 PIECE(make) { u64 v = HELP(Q_EXTRA, S, NUM(n), f); if (UNLIKELY(v == EMPTY)) END; R(a) = v; STEP; }
+PIECE(next) { u64 v = HELP(Q_EXTRA, S, NUM(n), f); if (UNLIKELY(v == EMPTY)) END; R(a) = v == NOTHING ? EMPTY : v; STEP; }
 
 /* Calls. X: the window of the call in bytes from S, and above that how many arguments; Y: the register for the value in bytes, 1 more when the instruction has 4 words,
  * and above that the place of the instruction. The function and its receiver are in the window. That is only for the call, so a piece that leaves may have written there. */

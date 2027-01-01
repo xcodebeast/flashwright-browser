@@ -41,15 +41,14 @@ BRANCH(JMP, 1) BRANCH(JF, !holds(H, v)) BRANCH(JT, holds(H, v)) BRANCH(JNULL, NU
 L(GET): {
     const Site *s = sites + C; u64 o = S[B];
     if (LIKELY((place = read_place(H, s, o, epoch, q[Q_LENGTH])) != 0)) S[A] = H[place];
-    else if (IS_STR(o) && s->key == q[Q_LENGTH]) S[A] = uintv((u32)H[(u32)o]);
-    else END;
+    else { if ((v = read_named(q, s, o)) == EMPTY) END; S[A] = v; }
     STEP;
 }
 L(PUT): {
     const Site *s = sites + C; u64 o = S[B];
     if (!IS_OBJ(o)) END;
     if (LIKELY(s->shapes[0] == (u32)H[(u32)o] && s->inline_offset && !(s->watched & 16))) place = (u32)o + s->inline_offset;
-    else if (!(place = write_more(H, s, o, epoch, (const Shape *)q[Q_SHAPES])) && !(place = write_new(q, s, o))) END;
+    else if (!(place = write_more(H, s, o, epoch, (const Shape *)q[Q_SHAPES])) && !(place = write_new(q, s, o)) && !(place = write_named(q, s, o))) END;
     H[place] = S[A]; STEP;
 }
 L(INDEX): {
@@ -67,7 +66,10 @@ L(SETINDEX): {
     else if (!set_index_more(q, o, i, S[A])) END;
     STEP;
 }
-L(MAKE): if ((v = makes(q, S, f, ins & 127, A, B, C)) == EMPTY) END; S[A] = v; STEP;
+L(MAKE): if ((v = makes(q, S, f, ins & 127, A, B, C)) == EMPTY) END; S[A] = v == NOTHING ? EMPTY : v; STEP;
+L(ENUM): /* As MAKE, and out of the loop after the last key. */
+    v = S[C]; if (!IS_OBJ(v) && !(v >> 48) && IS_OBJ(S[C + 1]) && (u32)H[(u32)S[C + 1]] == (u32)v && (u32)(v >> 32) >= ((const Shape *)q[Q_SHAPES])[(u32)v].count) GO(B);
+    goto L(MAKE);
 L(SCOPED): { u32 e = (u32)S[1]; for (u32 i = B; i; i--) e = (u32)H[e + 2]; v = H[env_slot(H, e, C)]; if (UNLIKELY(v == EMPTY)) END; S[A] = v; STEP; }
 L(SET_SCOPED): { u32 b = B, e = (u32)S[1]; for (u32 i = b >> 1; i; i--) e = (u32)H[e + 2]; place = env_slot(H, e, C); if (!(b & 1) && H[place] == EMPTY) END; H[place] = S[A]; STEP; }
 L(TOP): if (!(place = top_place(H, S, q, B, C, 1)) || (v = H[place]) == EMPTY) END; S[A] = v; STEP;
@@ -75,7 +77,7 @@ L(SET_TOP): if (!(place = top_place(H, S, q, B, C, 0)) || H[place] == EMPTY) END
 L(ARG): { u32 b = B; S[A] = b < f->argc ? stack[f->args + b] : UNDEFINED; STEP; }
 L(CALL): args = B; argc = C; to = A; fn = S[args]; on = S[args + 1]; param = 0; place = SIZE; goto call;
 L(BARE_CALL): args = B; argc = C; to = A; fn = S[args]; on = UNDEFINED; param = 0; place = SIZE; goto call;
-L(INVOKE): { const Site *s = sites + C; if (!(place = read_place(H, s, S[B], epoch, q[Q_LENGTH]))) END; fn = H[place]; on = S[B]; args = s->scratch; param = s->parameter; argc = param != 0; to = A; place = SIZE; goto call; }
+L(INVOKE): { const Site *s = sites + C; on = S[B]; if ((place = read_place(H, s, on, epoch, q[Q_LENGTH]))) fn = H[place]; else if ((fn = read_named(q, s, on)) == EMPTY) END; args = s->scratch; param = s->parameter; argc = param != 0; to = A; place = SIZE; goto call; }
 L(CALL_LIST): args = B; to = A; fn = S[args]; on = S[args + 1]; v = S[C]; place = SIZE; if (NULLISH(v)) END; goto listed;
 L(EXIT): if (q[Q_HANDLERS] > f->handler + C) END; S[1] = S[A]; GO(B);
 L(NEW): args = B; fn = on = S[args]; argc = C; to = A; place = SIZE; goto construct;
