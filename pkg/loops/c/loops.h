@@ -15,13 +15,13 @@ enum {
     AND_I, OR_I, XOR_I, SHL_I, SAR_I, SHR_I, IMUL_I, NOT_I,
     ADD_D, SUB_D, MUL_D, DIV_D, MIN_D, MAX_D, MOD_D, NEG_D, ABS_D, SQRT_D, FLOOR_D, CEIL_D, TRUNC_D, ROUND_D,
     JMP, J_I, J_D, /* to x; kind: relation, plus 8 to jump when it doesn't hold */ SET_I, SET_D,
-    LOAD, STORE, /* a: address, a + 1: how many elements; b: index; kind: element; exit x outside. STORE's value is d. */
+    LOAD, STORE, /* a: address, a + 1: how many elements, at most 2^30; b: index; kind: element; exit x outside. STORE's value is d. */
     TURN, /* back to x, or exit a when no turns are left */ EXIT, /* x */ OPS
 };
 enum { LT, LE, GT, GE, EQ, NE, TRUTHY };
 /* As in typed.blood. BOXED is an element of an array; CLAMPED + 16 takes a double. */
 enum { INT8, UINT8, CLAMPED, INT16, UINT16, INT32, UINT32, FLOAT32 = 10, FLOAT64, BOXED, CLAMPED_D = CLAMPED + 16 };
-typedef struct { uint8_t op, kind; int32_t d, a, b; uint32_t x; } Ins;
+typedef struct { uint8_t op, kind; int32_t d, a, b; uint32_t x; bool sure; /* It never takes the exit x. */ } Ins;
 typedef struct Code { struct Code *next; uint32_t id; uint8_t *mem; size_t len; } Code;
 
 uint64_t fwlp_open(void);
