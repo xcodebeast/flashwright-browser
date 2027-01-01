@@ -63,6 +63,11 @@ uint64_t fww_open(void) {
     p->bell = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     p->fd = -1;
     watch(p, p->bell, EPOLL_CTL_ADD, EPOLLIN);
+    // In the page sandbox this is no door but the page's own connection, the only one it gets: pkg/app/c/sandbox.c.
+    int type = 0;
+    socklen_t n = sizeof type;
+    getsockopt(DOOR, SOL_SOCKET, SO_TYPE, &type, &n);
+    if (type == SOCK_STREAM) { p->fd = DOOR; watch(p, p->fd, EPOLL_CTL_ADD, EPOLLIN); return (uint64_t)(uintptr_t)p; }
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, two)) return (uint64_t)(uintptr_t)p;
     struct iovec part = { "", 1 };
     union { struct cmsghdr c; char space[CMSG_SPACE(sizeof(int))]; } with = { .c = { .cmsg_len = CMSG_LEN(sizeof(int)), .cmsg_level = SOL_SOCKET, .cmsg_type = SCM_RIGHTS } };
