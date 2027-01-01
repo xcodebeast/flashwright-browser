@@ -116,6 +116,8 @@ priv struct LoopPlan {
     /// Variables by number: registers, then those of outer scopes.
     regs: u32 = 0
     outer: Vec<Source> = []
+    /// Those of outer scopes that it changes.
+    written: Vec<Source> = []
     from: u32 = 0
     text: Vec<u32> = []
 }
@@ -252,6 +254,7 @@ priv fn hot_run(mut rt: Runtime, mut h: HotLoop, frame: Frame, at: u32, to: u32,
         values.clear()
         if !hot_fits(mut rt, h, frame, mut values) { return NIL }
     }
+    if one_place_twice(mut rt, h, frame, values) { h.off = true; h.plan = LoopPlan {}; return NIL }
     let slots = h.plan.frame.clone()
     let turns = slots.len() - 1
     slots[turns] = HOT_TURNS
@@ -326,6 +329,21 @@ priv fn hot_fits(mut rt: Runtime, h: HotLoop, frame: Frame, mut values: Vec<Valu
         if k != x.kind && !(k == K_INT && x.kind == K_DBL) { return false }
     }
     true
+}
+
+/// Whether something else that the loop takes is where it writes a variable: a `var` of a script is a property of the global object, which
+/// others inherit from, and a module can import what it exports. The loop would have each in a place of its own.
+priv fn one_place_twice(mut rt: Runtime, h: HotLoop, frame: Frame, values: Vec<Value>) -> bool {
+    let p: view LoopPlan = h.plan
+    for w in p.written {
+        let at = outer_slot(rt, frame, w)
+        for x in p.inputs {
+            if x.of == w { continue }
+            let other = match x.of.from { IN_PROP => cached_slot(mut rt, x.of.b, values[x.of.a], true), IN_SCOPED | IN_TOP => outer_slot(rt, frame, x.of), _ => 0 }
+            if other == at { return true }
+        }
+    }
+    false
 }
 
 priv fn outer_slot(rt: Runtime, frame: Frame, s: Source) -> u32 {
@@ -471,7 +489,9 @@ priv fn hot_plan(rt: Runtime, move d: Draft) -> LoopPlan {
     for x in d.out { words.push(x) }
     let frame = d.frame.clone()
     frame.push(0)
-    LoopPlan { words, frame, inputs: d.inputs.clone(), exits: d.exits.clone(), saves: d.saves.clone(), regs: d.regs, outer: d.outer.clone(), from: d.lo, text: rt.code.slice(d.lo.to_u64(), d.hi.to_u64()) }
+    let written: Vec<Source> = []
+    for s in d.saves { if s.loc >= d.regs && !written.contains(d.outer[s.loc - d.regs]) { written.push(d.outer[s.loc - d.regs]) } }
+    LoopPlan { written, words, frame, inputs: d.inputs.clone(), exits: d.exits.clone(), saves: d.saves.clone(), regs: d.regs, outer: d.outer.clone(), from: d.lo, text: rt.code.slice(d.lo.to_u64(), d.hi.to_u64()) }
 }
 
 priv fn new_slot(mut d: Draft, kind: u32, bits: u64) -> u32 { d.kinds.push(kind); d.frame.push(bits); d.kinds.len().to_u32() - 1 }

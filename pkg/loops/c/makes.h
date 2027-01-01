@@ -364,11 +364,12 @@ ALSO u64 of_text(u64 *q, u32 which, u64 on, u64 x, u64 y) {
     }
     if (!IS_STR(x) || H[(u32)x] & (HF_ROPE | HF_WIDE) || !(IS_INT(y) || (y == UNDEFINED))) return EMPTY;
     const uint8_t *w = LATIN + (u32)H[(u32)x + 1]; int64_t m = (u32)H[(u32)x]; a = IS_INT(y) ? (int32_t)y : 0; a = a < 0 ? 0 : a > n ? n : a;
-    if (which == NATIVE_LAST_INDEX_OF) { b = IS_INT(y) && a < n - m ? a : n - m; while (b >= 0 && memcmp(t + b, w, m)) b--; return INTV(b < 0 ? -1 : b); }
+    /* A pattern that nearly fits everywhere would take its length times the text's, with nobody asking whether that has to end. find.blood and string.blood know a shorter way. */
+    if (which == NATIVE_LAST_INDEX_OF) { if (m >= 32 && n - m >= 64) return EMPTY; b = IS_INT(y) && a < n - m ? a : n - m; while (b >= 0 && memcmp(t + b, w, m)) b--; return INTV(b < 0 ? -1 : b); }
     if (which == NATIVE_ENDS_WITH) { b = IS_INT(y) ? a : n; return BOOLV(m <= b && !memcmp(t + b - m, w, m)); }
     if (which == NATIVE_STARTS_WITH) return BOOLV(m <= n - a && !memcmp(t + a, w, m));
     if (!m) b = a;
-    else for (b = -1; a + m <= n; a++) { const uint8_t *c = memchr(t + a, *w, n - m - a + 1); if (!c) break; a = c - t; if (!memcmp(c, w, m)) { b = a; break; } }
+    else { int64_t from = a, spent = 0; for (b = -1; a + m <= n; a++) { const uint8_t *c = memchr(t + a, *w, n - m - a + 1); if (!c) break; a = c - t; if (!memcmp(c, w, m)) { b = a; break; } if ((spent += m) > (a - from) * 8 + 8192) return EMPTY; } }
     return which == NATIVE_INDEX_OF ? INTV(b) : BOOLV(b >= 0);
 }
 /* Built-in functions of arrays. */
@@ -384,9 +385,10 @@ ALSO u64 of_array(u64 *q, u32 which, u64 on, u64 x, u32 argc) {
     if (argc != 1) return EMPTY;
     if (which == NATIVE_AT) { if (!IS_INT(x)) return EMPTY; int64_t i = (int32_t)x; if (i < 0) i += n; return i < 0 || i >= n ? UNDEFINED : H[list + 1 + i]; }
     if (x == NANV || TAG(x) == T_BIGINT) return EMPTY;
+    u64 spent = 0; /* Long texts of the same length: array.blood looks at the clock between them. */
     for (u32 i = 0; i < n; i++) {
         v = H[list + 1 + i]; if (v == EMPTY) return EMPTY;
-        if (v != x) { if (IS_NUM(x) ? !IS_NUM(v) || num(v) != num(x) : !IS_STR(x) || !IS_STR(v)) continue; if (IS_STR(x)) { if ((r = same_text(q, 14, v, x)) == EMPTY) return EMPTY; if (r != TRUEV) continue; } }
+        if (v != x) { if (IS_NUM(x) ? !IS_NUM(v) || num(v) != num(x) : !IS_STR(x) || !IS_STR(v)) continue; if (IS_STR(x)) { if ((u32)H[(u32)v] == (u32)H[(u32)x] && (spent += (u32)H[(u32)x]) > 1 << 22) return EMPTY; if ((r = same_text(q, 14, v, x)) == EMPTY) return EMPTY; if (r != TRUEV) continue; } }
         return which == NATIVE_FIND ? INTV(i) : TRUEV;
     }
     return which == NATIVE_FIND ? INTV(-1) : FALSEV;
@@ -436,7 +438,8 @@ ALSO u64 native(u64 *q, u64 fn, u64 on, const u64 *args, u32 argc) {
         case 12: return !IS_OBJ(on) || !IS_STR(x) || !(H[(u32)x] & HF_ATOM) || CLASS(H[(u32)on]) != C_OBJECT || H[(u32)on] & HF_LAZY ? EMPTY : BOOLV(find_prop(q, (u32)H[(u32)on], x) != NIL);
         case NATIVE_OWN: return !IS_OBJ(x) || !IS_STR(y) || !(H[(u32)y] & HF_ATOM) || CLASS(H[(u32)x]) != C_OBJECT || H[(u32)x] & HF_LAZY ? EMPTY : BOOLV(find_prop(q, (u32)H[(u32)x], y) != NIL);
         case NATIVE_IS: return x == y ? TRUEV : same_value(q, x, y);
-        case NATIVE_KEYS: case NATIVE_VALUES: return listing(q, x, which == NATIVE_VALUES);
+        /* The array belongs to the function's realm. */
+        case NATIVE_KEYS: case NATIVE_VALUES: return H[(u32)fn + 2] >> 40 != q[Q_REALM] ? EMPTY : listing(q, x, which == NATIVE_VALUES);
         case 13: return argc == 1 && IS_INT(x) && ((u32)x & 0xFFFF) < 256 ? BITS(T_STRING) | (CHARS + ((u32)x & 0xFFFF) * 2) : EMPTY;
         case 17: if (IS_INT(x)) return x; if (!IS_NUM(x)) return EMPTY; d = num(x); e = floor(d); if (d - e >= 0.5) e += 1; return numv(copysign(e, d));
         case 18: return IS_INT(x) ? x : IS_NUM(x) ? numv(trunc(num(x))) : EMPTY;

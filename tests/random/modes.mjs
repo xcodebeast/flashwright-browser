@@ -11,12 +11,14 @@ const work = mkdtempSync(join(tmpdir(), 'random-'));
 const lines = text => text.split('\n').slice(0, -1).map(l => { try { return JSON.parse(l); } catch { return null; } });
 const v8 = (at, n) => new Promise(done => execFile(process.execPath, ['--max-old-space-size=300', '--unhandled-rejections=none', fileURLToPath(import.meta.url), '--v8', at, n], { maxBuffer: 1 << 28 }, (e, out) => done(lines(out))));
 const expected = async (at, n) => { const all = []; while (all.length < n) { all.push(...await v8(at + all.length, n - all.length)); if (all.length < n) all.push(null); } return all; };
-const run = (mode, cases) => new Promise(done => execFile(probe, [cases], { env: { ...process.env, JSPROBE: mode }, timeout: 120000, maxBuffer: 1 << 28 }, (e, out) => done({ e, got: lines(out.replace(/^[^\t\n]*\t/gm, '')) })));
+const run = (mode, cases) => new Promise(done => execFile(probe, [cases], { env: { ...process.env, JSPROBE: mode }, timeout: 120000, maxBuffer: 1 << 28 }, (e, out) => done({ e, got: lines(out.replace(/^[^\t\n]*\t/gm, '')), took: out.split('\n').map(l => parseInt(l) / 1e6) })));
 let differ = 0, deep = 0, ran = 0, skipped = 0, next = +from; const end = next + +count;
 const worker = async () => { while (next < end) { const at = next, n = Math.min(BATCH, end - at); next += n;
   const want = await expected(at, n), seeds = want.flatMap((w, i) => w === null ? [] : [at + i]), files = seeds.map(s => join(work, s + '.js')), cases = join(work, at + '.cases');
   files.forEach((f, i) => writeFileSync(f, program(seeds[i]))); writeFileSync(cases, files.map(f => `${f}\teval\t\t\t\n`).join(''));
-  const all = []; for (const mode of MODES) { const { e, got } = await run(mode, cases); all.push(got); if (got.length < seeds.length) { differ++; console.log(`${seeds[got.length]} ${mode}: ended with ${e?.signal ?? e?.code}`); } }
+  const all = [], times = []; for (const mode of MODES) { const { e, got, took } = await run(mode, cases); all.push(got); times.push(took); if (got.length < seeds.length) { differ++; console.log(`${seeds[got.length]} ${mode}: ended with ${e?.signal ?? e?.code}`); } }
+  // No way may take far longer than the checked one, which is the slowest and looks at the clock everywhere.
+  seeds.forEach((seed, i) => MODES.forEach((mode, m) => { if (times[m][i] > 5 * times.at(-1)[i] + 700) { differ++; console.log(`${seed} ${mode}: took ${Math.round(times[m][i])} ms, and ${Math.round(times.at(-1)[i])} ms checked`); } }));
   seeds.forEach((seed, i) => { const w = want[seed - at], ours = all.map(got => got[i]).map(l => /^(throw|parse)/.test(l) ? 'throw' : l); const first = l => { const a = String(l).split('\n'), b = w.split('\n'), k = a.findIndex((x, j) => x !== b[j]); return [k, a[k], b[k]]; };
     // How deep natives may call each other is the engine's choice, but the same in each way.
     if (ours.every(l => l === ours[0]) && ours[0] !== w && /"RangeError"/.test(first(ours[0])[1])) { deep++; return; }

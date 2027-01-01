@@ -195,7 +195,7 @@ SLOW u64 typed_get(const u64 *q, const u64 *H, u32 o, u32 i) {
 /* `typed_set_quick`. 0: not here. */
 SLOW int typed_set(const u64 *q, const u64 *H, u32 o, u32 i, u64 x) {
     u32 kind, raw; if (!IS_NUM(x) || H[(u32)H[o + 2] + 5] == TRUEV) return 0;
-    uint8_t *p = element(q, H, o, i, &kind); if (p == (uint8_t *)1 || (kind >= 7 && kind <= 9 && p)) return 0;
+    uint8_t *p = element(q, H, o, i, &kind); if (p == (uint8_t *)1 || (kind >= 7 && kind <= 9)) return 0;
     if (!p) return 1;
     if (kind == 2) { if (!IS_INT(x)) return 0; int32_t n = (int32_t)x; *p = n < 0 ? 0 : n > 255 ? 255 : (uint8_t)n; return 1; }
     if (kind == 10) { float f = (float)num(x); __builtin_memcpy(p, &f, 4); return 1; }
