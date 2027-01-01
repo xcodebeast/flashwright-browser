@@ -145,7 +145,7 @@ pub fn user_move(mut rt: js.Runtime, n: base.NodeId, p: Pointer) {
         return
     }
     if rt.host.events.input.list.owner.is_some() && p.buttons & 1 != 0 { list_drag(mut rt, n); return }
-    if rt.host.events.input.press is .Some(span) && p.buttons & 1 != 0 { drag_select(mut rt, span, p.at) }
+    if rt.host.events.input.press is .Some(span) && p.buttons & 1 != 0 { drag_select(mut rt, span, n, p.at) }
 }
 
 /// What a press on `n` would drag.
@@ -167,11 +167,15 @@ priv fn start_drag(mut rt: js.Runtime, n: base.NodeId) -> bool {
     let items = DataTransfer_items(rt, store)
     rt.host.events.input.transfer = store
     rt.host.slots.data_transfer.at[store.ix].allowed = "uninitialized"
+    // Flashwright: drag_data.blood, also below.
+    let pressed = rt.host.events.input.pressed
+    fill_drag(mut rt, store, if pressed.is_some() && connected(rt.host.doc, pressed) { pressed } else { n })
     let go = mouse_notify(mut rt, n, "dragstart", 0, base.NO_NODE)
     // The page may only look at what is carried once it's dropped.
     rt.host.slots.data_transfer_item_list.at[items.ix].writable = false
     rt.host.slots.data_transfer_item_list.at[items.ix].protected = true
     if !go { rt.host.events.input.transfer = NO_HANDLE; return false }
+    order_drag(mut rt, store)
     let _ = mouse_notify(mut rt, n, "pointercancel", 0, base.NO_NODE)
     end_mouse_capture(mut rt)
     rt.host.events.input.dragging = true
@@ -201,8 +205,8 @@ priv fn drag_enter(mut rt: js.Runtime, n: base.NodeId) {
     let last = rt.host.events.input.over
     if last == n { return }
     rt.host.events.input.over = n
-    let _ = mouse_notify(mut rt, n, "dragenter", 0, last)
-    if last.is_some() { let _ = mouse_notify(mut rt, last, "dragleave", 0, n) }
+    let _ = tell_target(mut rt, n, "dragenter", last, usual_effect(drag_mask(rt)))
+    if last.is_some() { let _ = tell_target(mut rt, last, "dragleave", n, "none") }
 }
 
 priv fn drag_over(mut rt: js.Runtime, n: base.NodeId, at: base.Point) {
@@ -211,17 +215,15 @@ priv fn drag_over(mut rt: js.Runtime, n: base.NodeId, at: base.Point) {
     let _ = mouse_notify(mut rt, source, "drag", 0, base.NO_NODE)
     drag_enter(mut rt, n)
     let store = rt.host.events.input.transfer
-    // "" says that the page didn't choose.
-    rt.host.slots.data_transfer.at[store.ix].effect = ""
-    let took = n.is_some() && !mouse_notify(mut rt, n, "dragover", 0, base.NO_NODE)
+    let took = n.is_some() && !tell_target(mut rt, n, "dragover", base.NO_NODE, usual_effect(drag_mask(rt)))
     let mask = drag_mask(rt)
     let effect: str = match rt.host.slots.data_transfer.at[store.ix].effect {
-        "" => if mask == 19 { "copy" } else if mask & 16 != 0 { "move" } else if mask & 1 != 0 { "copy" } else if mask & 2 != 0 { "link" } else { "none" }
         "copy" => if mask & 1 != 0 { "copy" } else { "none" }
         "link" => if mask & 2 != 0 { "link" } else { "none" }
         "move" => if mask & 16 != 0 { "move" } else { "none" }
         _ => "none"
     }
+    if !took && mask & 17 != 0 && takes_drops(rt, n) { took = true; effect = if mask & 1 != 0 { "copy" } else { "move" } }
     rt.host.events.input.accepts = took && effect != "none"
     rt.host.slots.data_transfer.at[store.ix].effect = if took { effect } else { "none" }
 }
@@ -234,7 +236,10 @@ priv fn end_drag(mut rt: js.Runtime, n: base.NodeId, drop: bool) {
     let items = DataTransfer_items(rt, store)
     rt.host.slots.data_transfer_item_list.at[items.ix].protected = !ok
     // One that is given up just ends.
-    if n.is_some() && drop { let _ = mouse_notify(mut rt, n, if ok { "drop" } else { "dragleave" }, 0, base.NO_NODE) }
+    if n.is_some() && drop {
+        let effect = if ok { rt.host.slots.data_transfer.at[store.ix].effect.clone() } else { "none" }
+        if tell_target(mut rt, n, if ok { "drop" } else { "dragleave" }, base.NO_NODE, effect) && ok { take_drop(mut rt, n, store) }
+    }
     if !ok { rt.host.slots.data_transfer.at[store.ix].effect = "none" }
     let _ = mouse_notify(mut rt, source, "dragend", 0, base.NO_NODE)
     rt.host.slots.data_transfer_item_list.at[items.ix].protected = true
@@ -573,6 +578,12 @@ priv fn activate(mut h: Host) {
 }
 pub fn Page.user_gesture(mut p: Page) { activate(mut p.host) }
 priv fn user_active(h: Host) -> bool { h.html_api.activated != 0 && now() - h.html_api.activated < 5_000_000_000 }
+/// Flashwright: a client's input gives the page the focus first. As in Chromium that brings back the caret of an editor or a field that has
+/// lost its selection to a script.
+pub fn user_returns(mut rt: js.Runtime) {
+    let n = input_focused(rt.host)
+    if n.is_some() && selected(rt).is_none() && connected(rt.host.doc, n) { focus_selection(mut rt, n) }
+}
 /// Use the activation up, if there is one.
 priv fn take_activation(mut h: Host) -> bool {
     let yes = user_active(h)
