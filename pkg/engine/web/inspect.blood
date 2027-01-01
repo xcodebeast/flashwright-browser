@@ -86,6 +86,8 @@ pub linear struct Tools {
     /// keep their own starting epochs, even when they share a JS heap.
     pub coverage_epoch: u64 = 0
     pub recording_coverage: bool = false
+    /// Flashwright: look_out.blood
+    pub look: LookOut = LookOut {}
     /// Scripts for every new document, before its own.
     pub preload: Vec<ToolScript> = []
     /// Names of functions that report their call as `ToolEvent.Binding`.
@@ -219,6 +221,9 @@ pub fn ToolWriter.send(w: ToolWriter, move bytes: Vec<u8>) -> bool {
     w.sink.send(move bytes).is_ok()
 }
 
+/// Flashwright: have a thread read what the client sends, without anything to say.
+fn ToolWriter.rouse(w: ToolWriter) { if w.queued.with({ a => a.swap(1, .Relaxed) }) == 0 { start_relay(w.relay) } }
+
 pub fn ToolWriter.used(w: ToolWriter) -> bool { w.queued.with({ a => a.load(.Relaxed) }) != 0 }
 
 /// Turn the tools on, with the way out to the front process.
@@ -277,6 +282,7 @@ pub fn Page.open_heap(mut p: Page, doc: u32) -> Option<Heap> {
     p.runtimes[0].set_deadline(0)
     // Flashwright: what a client does is a task: animations have moved since the last one.
     tick(mut p.runtimes[0].host, false)
+    p.runtimes[0].host.tools.look.begin()
     // Nothing outside of the heap holds bare values now.
     p.runtimes[0].tidy()
     p.runtimes[0].no_gc += 1
@@ -299,8 +305,10 @@ pub fn Page.close_heap(mut p: Page, h: Heap) {
     p.runtimes[h.ix].no_gc -= 1
     p.runtimes[h.ix].tidy()
     p.runtimes[h.ix].realm = 0
+    go_on_after_cut(mut p.runtimes[h.ix]) // Flashwright
     tools_jobs(mut p.runtimes[h.ix])
     after_task(mut p.runtimes[h.ix])
+    p.runtimes[h.ix].host.tools.look.end()
     p.runtimes[h.ix].safepoint()
     return_peers(mut p, h.realm)
     leave_heap(mut p, h.realm)
@@ -417,10 +425,10 @@ pub fn Page.name_zone(mut p: Page) {
     p.host.tools.zone = .Some(move zone)
 }
 
-/// A local file or folder for an `<input>`. Waits for it.
-pub fn Page.read_upload(mut p: Page, path: str) -> Option<Vec<net.UploadFile>> {
+/// A local file for an `<input>`, or with `folder` those in a folder. Waits for it.
+pub fn Page.read_upload(mut p: Page, path: str, folder: bool) -> Option<Vec<net.UploadFile>> {
     let id = p.host.io.fresh_id()
-    p.host.io.send(.ReadUpload { id, path: base.own(path) })
+    p.host.io.send(.ReadUpload { id, path: base.own(path), folder })
     let until = now() + 20_000_000_000
     loop {
         let .Some(ev) = p.host.io.next_until(until) else { return .None }

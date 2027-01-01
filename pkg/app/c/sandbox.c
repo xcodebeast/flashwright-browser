@@ -1,7 +1,9 @@
 // Flashwright: takes away from a page process what it doesn't need, before its first thread, and hands it the files a client has
 // chosen: docs/SANDBOX.md. Linux only: Landlock for files, signals and local sockets, seccomp for system calls.
 #ifdef __linux__
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -9,6 +11,7 @@
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <pthread.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -35,8 +38,9 @@
 #define THIS_ARCH AUDIT_ARCH_AARCH64
 #endif
 
-enum { DOOR = 3, NO_DOOR = -1000000 };
-static int inside;
+// WINDOWS: what pkg/window/c/desk.h calls its door.
+enum { DOOR = 3, WINDOWS = 200, NO_DOOR = -1000000 };
+static int inside, windows;
 static pthread_mutex_t one_asks = PTHREAD_MUTEX_INITIALIZER;
 
 // Rights of Landlock, by the version that brought them.
@@ -70,7 +74,7 @@ static void allow(int rules, const char *path, uint64_t what) {
     close(fd);
 }
 
-// `places`: strings one after another, each beginning with r (read) or w (write too).
+// `places`: strings one after another, each beginning with r (read) or w (write too), or just W: the page may have windows.
 static int files(const char *places, size_t size) {
     int version = landlock_version();
     if (version < 1) return -ENOSYS;
@@ -84,7 +88,7 @@ static int files(const char *places, size_t size) {
     if (rules < 0) return -errno;
     const uint64_t reading = FS_READ_FILE | FS_READ_DIR;
     const uint64_t writing = reading | FS_WRITE_FILE | FS_REMOVE_FILE | FS_REMOVE_DIR | FS_MAKE_DIR | FS_MAKE_REG | (all.fs & FS_TRUNCATE_3);
-    for (const char *p = places; p < places + size; p += strlen(p) + 1) if (*p) allow(rules, p + 1, *p == 'w' ? writing : reading);
+    for (const char *p = places; p < places + size; p += strlen(p) + 1) if (*p == 'r' || *p == 'w') allow(rules, p + 1, *p == 'w' ? writing : reading);
     int bad = syscall(NR_landlock_restrict_self, rules, 0) ? -errno : 0;
     close(rules);
     return bad;
@@ -134,6 +138,8 @@ static int system_calls(void) {
         IS(SYS_ioctl, 0, 8), ARGUMENT(0 + 1), IS(0x541B, 4, 0), IS(0x5421, 3, 0), IS(0x5401, 2, 0), BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 0x8910, 0, 2), BPF_JUMP(BPF_JMP | BPF_JGT | BPF_K, 0x8942, 1, 0), YES, NO(EPERM),
         // Everything but whom a descriptor sends signals to, which could be any process of the user.
         IS(SYS_fcntl, 0, 6), ARGUMENT(1), IS(8 /* F_SETOWN */, 3, 0), IS(10 /* F_SETSIG */, 2, 0), IS(15 /* F_SETOWN_EX */, 1, 0), YES, NO(EPERM),
+        // Memory for the pictures of windows: closed when a program starts, and sealable. No other kind.
+        IS(SYS_memfd_create, 0, 4), ARGUMENT(1), IS(windows ? 3 : 0xffffffff, 0, 1), YES, NO(EPERM),
         // The process itself only.
         IS(SYS_prlimit64, 0, 4), ARGUMENT(0), IS(0, 0, 1), YES, NO(EPERM),
         IS(SYS_tgkill, 0, 4), ARGUMENT(0), IS(getpid(), 0, 1), YES, NO(EPERM),
@@ -151,6 +157,34 @@ static int system_calls(void) {
     return syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &program) ? -errno : 0;
 }
 
+static bool give(int to, const void *what, size_t size, int file, int how) {
+    struct iovec part = {(void *)what, size};
+    union { char room[CMSG_SPACE(sizeof(int))]; struct cmsghdr align; } side = {0};
+    struct msghdr m = {.msg_iov = &part, .msg_iovlen = 1};
+    if (file >= 0) {
+        m.msg_control = side.room;
+        m.msg_controllen = sizeof side.room;
+        struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+        c->cmsg_level = SOL_SOCKET;
+        c->cmsg_type = SCM_RIGHTS;
+        c->cmsg_len = CMSG_LEN(sizeof(int));
+        memcpy(CMSG_DATA(c), &file, sizeof file);
+    }
+    return sendmsg(to, &m, how | MSG_NOSIGNAL) == (ssize_t)size;
+}
+
+// The way to the process with the windows is for all pages. This one gets a connection of its own in its place, and no second. The s
+// says that it's in the sandbox.
+static void own_windows(void) {
+    int two[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, two) || !give(WINDOWS, "s", 1, two[1], 0)) close(WINDOWS);
+    else dup2(two[0], WINDOWS);
+}
+
+static void shut(unsigned from, unsigned to) {
+    if (syscall(NR_close_range, from, to, 0)) for (unsigned fd = from; fd <= to && fd < 65536; fd++) close(fd);
+}
+
 // 0 when all of it is in place. A page process that gets anything else has to end.
 int32_t fwb_sandbox(const char *places, size_t size) {
     // Landlock is for the thread that asks and those it starts, so there may be no other yet.
@@ -160,8 +194,11 @@ int32_t fwb_sandbox(const char *places, size_t size) {
     for (struct dirent *e; (e = readdir(tasks));) threads += e->d_name[0] != '.';
     closedir(tasks);
     if (threads != 1) return -EBUSY;
-    // Whatever else was open where we were started: the wire, the null device twice and the door are ours.
-    if (syscall(NR_close_range, DOOR + 1, ~0U, 0)) for (int fd = DOOR + 1; fd < 65536; fd++) close(fd);
+    for (const char *p = places; p < places + size; p += strlen(p) + 1) if (!strcmp(p, "W")) windows = 1;
+    if (windows) own_windows();
+    // Whatever else was open where we were started: the wire, the null device twice, the door and the windows are ours.
+    shut(DOOR + 1, windows ? WINDOWS - 1 : ~0U);
+    if (windows) shut(WINDOWS + 1, ~0U);
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) return -errno;
     int bad = files(places, size);
     if (!bad) bad = system_calls();
@@ -218,20 +255,15 @@ int64_t fwb_door_place(int32_t fd, uint8_t *into, size_t room) {
 // Gives away `file`, or says why not when it's a negative error.
 void fwb_door_give(int32_t door, int32_t file) {
     int32_t code = file < 0 ? file : 0;
-    struct iovec part = {&code, sizeof code};
-    union { char room[CMSG_SPACE(sizeof(int))]; struct cmsghdr align; } side = {0};
-    struct msghdr m = {.msg_iov = &part, .msg_iovlen = 1};
-    if (file >= 0) {
-        m.msg_control = side.room;
-        m.msg_controllen = sizeof side.room;
-        struct cmsghdr *c = CMSG_FIRSTHDR(&m);
-        c->cmsg_level = SOL_SOCKET;
-        c->cmsg_type = SCM_RIGHTS;
-        c->cmsg_len = CMSG_LEN(sizeof(int));
-        memcpy(CMSG_DATA(c), &file, sizeof file);
-    }
-    sendmsg(door, &m, MSG_DONTWAIT | MSG_NOSIGNAL);
+    give(door, &code, sizeof code, file, MSG_DONTWAIT);
     if (file >= 0) close(file);
+}
+
+// What the process with the windows says: the number of a page's process, and the files that a person chose there, one on each line.
+// Its length, 0 when that process is gone, or an error.
+int64_t fwb_windows_told(uint8_t *into, size_t room) {
+    ssize_t n = recv(WINDOWS, into, room, MSG_DONTWAIT);
+    return n < 0 ? -errno : n;
 }
 
 static int32_t ask(const char *path, size_t size) {

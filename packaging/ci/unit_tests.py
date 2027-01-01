@@ -5,8 +5,9 @@ unit_tests.py plan OUT_DIR [--only FILE...]  writes tests.json, all tests or tho
 unit_tests.py run GROUP DIR [--minutes N]    runs a group and writes DIR/GROUP.json
 unit_tests.py count DIR                      compares the reports in DIR with tests.json
 
-A test of the web engine or of the app compiles the whole engine, however few tests are run: about ten minutes and most of a
-runner's memory. All other packages together take a few minutes. So those two have jobs of their own, split by file.
+A test of the web engine, of the script engine or of the app compiles that whole part, however few tests are run: about ten
+minutes and most of a runner's memory. One process that compiles two of them has the first in memory during the second. So each
+has jobs of its own, split by file. All other packages together take a few minutes.
 """
 
 import argparse
@@ -17,7 +18,13 @@ import subprocess
 import sys
 
 # Groups by path, and the number of jobs for each. What no other group takes goes to "rest".
-GROUPS = {"web": ("pkg/engine/web/", 2), "app": ("pkg/app/", 1)}
+GROUPS = {
+    "web": (("pkg/engine/web/",), 2),
+    "scripts": (("pkg/engine/js/",), 1),
+    "app": (("pkg/app/",), 1),
+    # Two tests, but of a program of its own around the engine.
+    "apps": (("tests/apps/",), 1),
+}
 # A workspace of its own, for a tool that is run by hand, and what compiler.sh adds to the library and tests there.
 NOT_OURS = ("tools/idl/", "packaging/flashwright/std/")
 # More tests than this in one job are worth another one.
@@ -51,7 +58,7 @@ def plan(rows):
         raise ValueError("two tests have the same name")
     pools = {name: [] for name in (*GROUPS, "rest")}
     for row in rows:
-        pools[next((name for name, (path, _) in GROUPS.items() if row["file"].startswith(path)), "rest")].append(row)
+        pools[next((name for name, (paths, _) in GROUPS.items() if row["file"].startswith(paths)), "rest")].append(row)
     groups = {}
     for name, pool in pools.items():
         parts = split(pool, GROUPS[name][1] if name in GROUPS else 1) if pool else []

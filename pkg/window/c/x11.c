@@ -37,7 +37,8 @@ X_FUNCTIONS(DECLARE)
 SHM_FUNCTIONS(DECLARE)
 static XID (*XcursorLibraryLoadCursor)(Display *, const char *);
 
-typedef struct Page { struct Page *next; int fd, passed, windows; bool gone; Stream in; Queue out; size_t owed; } Page;
+// `sandboxed`: the number of its process if that can't open files by itself, or 0.
+typedef struct Page { struct Page *next; int fd, passed, windows; pid_t sandboxed; bool gone; Stream in; Queue out; size_t owed; } Page;
 
 typedef struct Win {
     struct Win *next;
@@ -600,6 +601,23 @@ static void ask(Port *p, Win *w, Msg *m) {
 done:
     free(names); free(now_is);
 }
+// Files for a page in the sandbox come from the browser's first process. That hears of a person's choice here, before the page does and
+// never from it.
+static void tell_browser(pid_t of, const char *text, size_t n) {
+    char b[1 << 15];
+    size_t at = 4;
+    memcpy(b, &of, 4);
+    for (const char *line = text, *end = text + n, *stop; line < end; line = stop + 1) {
+        if (!(stop = memchr(line, '\n', end - line))) stop = end;
+        size_t len = stop - line;
+        if (*line != '/' || len > 4096) continue;
+        if (at + len + 1 > sizeof b) { send(0, b, at, MSG_NOSIGNAL); at = 4; }
+        memcpy(b + at, line, len);
+        b[at + len] = '\n';
+        at += len + 1;
+    }
+    if (at > 4) send(0, b, at, MSG_NOSIGNAL);
+}
 static void on_answer(Port *p) {
     uint8_t b[4096]; ssize_t n;
     while ((n = read(p->answer, b, sizeof b)) > 0) put(p->answered, b, n);
@@ -607,7 +625,9 @@ static void on_answer(Port *p) {
     int status = 0;
     while (waitpid(p->asking, &status, 0) < 0 && errno == EINTR) {}
     close(p->answer);
-    say_answer(p->asked_by, WIFEXITED(status) && !WEXITSTATUS(status) && p->answered->len ? CHOSEN : CANCELLED, (char *)p->answered->data, p->answered->len);
+    bool chosen = WIFEXITED(status) && !WEXITSTATUS(status) && p->answered->len;
+    if (chosen && p->asked_by->page->sandboxed) tell_browser(p->asked_by->page->sandboxed, (char *)p->answered->data, p->answered->len);
+    say_answer(p->asked_by, chosen ? CHOSEN : CANCELLED, (char *)p->answered->data, p->answered->len);
     msg_free(p->answered); p->answered = NULL; p->asking = 0; p->asked_by = NULL;
 }
 static void on_message(Port *p, Page *from, Msg *m) {
@@ -636,7 +656,8 @@ static void on_door(Port *p) {
     static Stream s;
     int fd = -1;
     receive(&s, 0, &fd);
-    s.at = s.len; // what is said there means nothing
+    bool sandboxed = s.len > s.at && s.data[s.at] == 's'; // nothing else is said there
+    s.at = s.len;
     if (fd < 0) return;
     int domain = 0, type = 0, count = 0;
     socklen_t n = sizeof(int);
@@ -646,6 +667,10 @@ static void on_door(Port *p) {
     if (domain != AF_UNIX || type != SOCK_STREAM || count == MOST_PAGES) { close(fd); return; }
     Page *g = need(calloc(1, sizeof *g));
     g->fd = fd; g->passed = -1; g->next = p->pages; p->pages = g;
+    // The kernel says whose it is, so that no page gets what was chosen in another.
+    struct ucred who = { 0 };
+    n = sizeof who;
+    if (sandboxed && !getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &who, &n)) g->sandboxed = who.pid;
 }
 static void on_page(Port *p, Page *g) {
     bool bad = false;
@@ -675,6 +700,7 @@ int32_t fww_serve(void) {
     struct { int32_t scale; char why[200]; } answer = { p.d ? scale_of(p.d) : 1000, "" };
     if (why) snprintf(answer.why, sizeof answer.why, "%s", why);
     if (send(0, &answer, 4 + strlen(answer.why), MSG_NOSIGNAL) < 0 || why) return 1;
+    setsockopt(0, SOL_SOCKET, SO_SNDTIMEO, &(struct timeval){ .tv_sec = 2 }, sizeof(struct timeval));
     for (int door = 0;;) {
         while (XPending(p.d)) {
             XEvent e;
