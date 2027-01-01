@@ -12,13 +12,18 @@ priv const LOOK_LATER: u64 = 1
 /// asked or told that it goes.
 priv const GUEST_WAIT_NS: u64 = 10_000_000_000
 
-/// For a command to a page whose script still runs: how long the script may go on, in ns. `NO_HURRY` when the command waits.
-@derive(Copy)
-pub struct WireJudge { pub patience: fn(Host, [u8]) -> u64 }
-pub const NO_HURRY: u64 = std.u64.MAX
+/// Chromium closes a page whose script hasn't ended by then.
+priv const CLOSE_NS: u64 = 500_000_000
+/// Going to the same origin or loading again waits for the script in Chromium, forever if need be. Here it waits long enough for
+/// any script that ends in reasonable time.
+priv const LEAVE_NS: u64 = 10_000_000_000
+priv const NO_HURRY: u64 = std.u64.MAX
+/// What the first byte of a frame on the wire says: a client's command, or the front process.
+priv const WIRE_COMMAND: u8 = 1
+priv const WIRE_FRONT: u8 = 2
 
 pub struct LookOut {
-    pub judge: Option<WireJudge> = .None
+    pub on: bool = false
     /// When to look next, or 0 for never.
     pub next: u64 = 0
     /// Nobody has looked during this task.
@@ -36,7 +41,7 @@ pub struct LookOut {
 
 /// A task begins, or code of the client's. `leaving`: the page's handlers for when it goes.
 fn LookOut.begin(mut l: LookOut, leaving: bool = false) {
-    if l.judge.is_none() { return }
+    if !l.on { return }
     l.next = LOOK_LATER
     l.fresh = true
     l.until = if leaving { now() + GUEST_WAIT_NS } else { NO_HURRY }
@@ -50,20 +55,19 @@ pub fn look_out(mut h: Host, t: u64) -> bool {
     if at_desk(h) { return false }
     if h.tools.look.next == LOOK_LATER { h.tools.look.next = t + FIRST_LOOK_NS; return false }
     h.tools.look.next = t + NEXT_LOOK_NS
-    let .Some(judge) = h.tools.look.judge else { return false }
     let mine: u64 = if h.tools.look.going { 0 } else { NO_HURRY }
     if h.tools.out is .Some(s) { s.tx.rouse() } else { return false }
     if h.tools.look.fresh {
         h.tools.look.fresh = false
-        for i in (h.tools.look.at + 1)..h.tools.look.queued.len() { mine = std.num.min(mine, wait_for(h, judge, h.tools.look.queued[i])) }
-        for f in h.tools.wire { mine = std.num.min(mine, wait_for(h, judge, f)) }
+        for i in (h.tools.look.at + 1)..h.tools.look.queued.len() { mine = std.num.min(mine, wait_for(h, h.tools.look.queued[i])) }
+        for f in h.tools.wire { mine = std.num.min(mine, wait_for(h, f)) }
     }
     let patient = std.mem.replace(mut h.io.tap.patient, true)
     for _ in 0..4096 {
         let .Some(e) = h.io.next(0) else { break }
         match move e {
             .WsMessage { id, text, bytes } if id == net.WIRE => {
-                mine = std.num.min(mine, wait_for(h, judge, bytes))
+                mine = std.num.min(mine, wait_for(h, bytes))
                 h.tools.wire.push(move bytes)
             }
             other => h.backlog.push(move other)
@@ -77,13 +81,39 @@ pub fn look_out(mut h: Host, t: u64) -> bool {
     true
 }
 
-priv fn wait_for(h: Host, judge: WireJudge, f: [u8]) -> u64 {
+/// How long the script that runs may go on when this has come, in ns. `NO_HURRY` when it waits for the script, as most commands do. Measured
+/// in Chromium 159 with pages whose script never ends.
+priv fn wait_for(h: Host, f: [u8]) -> u64 {
     // The front process is gone.
     if f.is_empty() { return 0 }
-    let ask = judge.patience
-    let ns = ask(h, f)
+    let ns = if f.len() < 5 { NO_HURRY } else { patience_for(h, f) }
     if ns == NO_HURRY && is_guest(h) { GUEST_WAIT_NS } else { ns }
 }
+
+priv fn patience_for(h: Host, f: [u8]) -> u64 {
+    let session = std.bytes.load_u32_le(f, 1)
+    // Another window lives in this process, or it would have ended.
+    if f[0] == WIRE_FRONT { return if has_text(f, b"\"close_window\"") && h.window_of(h.at) == session { 0 } else { NO_HURRY } }
+    if f[0] != WIRE_COMMAND || (!has_text(f, b"\"Page.") && !has_text(f, b"\"Runtime.terminateExecution\"")) { return NO_HURRY }
+    let v = std.json.decode_value_bytes(f[5..], 512) ?? return NO_HURRY
+    match json_text(v, "method") {
+        "Runtime.terminateExecution" => 0
+        "Page.close" => CLOSE_NS
+        "Page.reload" | "Page.navigateToHistoryEntry" => LEAVE_NS
+        "Page.navigate" => {
+            let .Some(params) = v.get_view("params") else { return LEAVE_NS }
+            let .Some(at) = h.tools.sessions.find_index({ s => s.ix == session }) else { return LEAVE_NS }
+            let window = h.tools.sessions[at].window
+            let frame = json_text(params, "frameId")
+            let whole = frame == "" || h.tools.names.lookup(window) == .Some(frame)
+            // Chromium gives another origin a process of its own, and doesn't wait for the old one.
+            if whole && h.window_of(h.at) == window && is_foreign(h, json_text(params, "url")) { 0 } else { LEAVE_NS }
+        }
+        _ => NO_HURRY
+    }
+}
+
+priv fn has_text(f: [u8], text: [u8]) -> bool { std.bytes.find(f, 5, f.len(), text) < f.len() }
 
 /// Whether the current document is a frame of another origin than the page.
 priv fn is_guest(h: Host) -> bool {
@@ -93,9 +123,8 @@ priv fn is_guest(h: Host) -> bool {
     top != h.at && frame_origin(h, h.at) != frame_origin(h, top)
 }
 
-/// Whether the script that runs belongs to the window with this number, and whether `url` is of another origin than that window.
-pub fn Host.running_in(h: Host, window: u32) -> bool { h.window_of(h.at) == window }
-pub fn Host.is_foreign(h: Host, url: str) -> bool {
+/// Whether `url` is of another origin than the window whose script runs.
+priv fn is_foreign(h: Host, url: str) -> bool {
     let .Ok(u) = try std.url.parse(url) else { return false }
     u.scheme is "http" | "https" && u.origin() != frame_origin(h, frame_top(h, h.at))
 }
