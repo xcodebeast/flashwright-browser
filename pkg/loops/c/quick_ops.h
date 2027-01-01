@@ -86,7 +86,7 @@ L(RET): {
     v = S[A];
     if (f->flags) { if (f->flags != FRAME_CONSTRUCT) END; if (!IS_OBJ(v)) { if (v != UNDEFINED || (v = S[2]) == EMPTY) END; } }
     if ( q[Q_FRAMES_N] - 1 <= q[Q_ENTRY] || f->handler != q[Q_HANDLERS] || f[-1].realm != q[Q_REALM]) END;
-    if (FUNC(f[-1].func)->unit != q[Q_UNIT]) END;
+    if (!in_unit(q, FUNC(f[-1].func)->unit)) END;
     stack[f->dst] = v; q[Q_TOP] = f->window == NIL ? f->base : f->window; f--; q[Q_FRAMES_N]--;
     S = stack + f->base; sites = (const Site *)q[Q_SITES] + f->first_site; ip = code + f->pc; KNOWN(f->func); if (pos) goto machine; FETCH;
 }

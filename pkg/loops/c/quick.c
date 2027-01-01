@@ -140,7 +140,7 @@ call: { /* `fn` on `on`, with its window at register `args` and `argc` arguments
         S[to] = v; ip += place; NEXT;
     }
     u32 n = (u32)H[(u32)fn + 2], is; const Func *g = FUNC(n); u64 self = on;
-    is = g->quick; if (!(is & F_READY) || g->unit != q[Q_UNIT] || fuel <= 1) END;
+    is = g->quick; if (!(is & F_READY) || !in_unit(q, g->unit) || fuel <= 1) END;
     if (is & F_ARROW) self = is & F_MODULE ? UNDEFINED : BITS(T_OBJECT) | q[Q_GLOBAL];
     else if (!(is & F_STRICT) && !IS_OBJ(on)) { if (!NULLISH(on)) END; self = BITS(T_OBJECT) | q[Q_GLOBAL]; }
     u32 window = NIL, top = (u32)q[Q_TOP], dst = (u32)(S - stack) + to; u64 *W = S + args;
@@ -175,7 +175,7 @@ outside: { /* A built-in function that isn't here, called with `new` unless `v` 
 }
 access: { /* `fn` is the getter of `on`, for register `to`, or the setter, which gets `v`. A getter's `v` is EMPTY. Its window goes to the top of the stack, where nobody needs what a setter gives. */
     u32 n = v != EMPTY, top = (u32)q[Q_TOP], is; u64 *W = stack + top; const Func *g; if (fuel <= 1) END;
-    if (CLASS(H[(u32)fn]) == C_FUNCTION && (g = FUNC((u32)H[(u32)fn + 2]), is = g->quick, is & F_READY) && g->unit == q[Q_UNIT] && q[Q_FRAMES_N] < q[Q_FRAMES_MAX] && top + n + 2 + g->regs <= q[Q_ROOM]) {
+    if (CLASS(H[(u32)fn]) == C_FUNCTION && (g = FUNC((u32)H[(u32)fn + 2]), is = g->quick, is & F_READY) && in_unit(q, g->unit) && q[Q_FRAMES_N] < q[Q_FRAMES_MAX] && top + n + 2 + g->regs <= q[Q_ROOM]) {
         under = top; args = (u32)(W - S); if (n) { W[2] = v; to = args; } argc = n; param = 0; q[Q_TOP] = top + n + 2; goto call;
     }
     /* quick_loop.blood calls it, like the one at `outside`. */
@@ -185,7 +185,7 @@ listed: { /* `fn` on `on` with the arguments that `v` lists. They go to the top 
     const u64 *from = NULL; u32 n, top = (u32)q[Q_TOP], is; u64 *W = stack + top; const Func *g;
     if (!IS_OBJ(fn) || CLASS(H[(u32)fn]) != C_FUNCTION || (n = spread(q, v, &from)) == NIL) END;
     g = FUNC((u32)H[(u32)fn + 2]); is = g->quick;
-    if (!(is & F_READY) || g->unit != q[Q_UNIT] || fuel <= 1 || q[Q_FRAMES_N] >= q[Q_FRAMES_MAX] || top + n + 2 + g->regs > q[Q_ROOM] || !(is & (F_ARROW | F_STRICT) || IS_OBJ(on) || NULLISH(on))) END;
+    if (!(is & F_READY) || !in_unit(q, g->unit) || fuel <= 1 || q[Q_FRAMES_N] >= q[Q_FRAMES_MAX] || top + n + 2 + g->regs > q[Q_ROOM] || !(is & (F_ARROW | F_STRICT) || IS_OBJ(on) || NULLISH(on))) END;
     for (u32 i = 0; i < n; i++) W[2 + i] = from[i];
     under = top; args = (u32)(W - S); argc = n; param = 0; q[Q_TOP] = top + n + 2; goto call;
 }
@@ -193,7 +193,7 @@ construct: { /* `fn` as the constructor of a `new` of `on`; otherwise like a cal
 #define BACK_OUT do { if (under != NIL) { q[Q_TOP] = under; under = NIL; } END; } while (0)
     if (!IS_OBJ(fn)) BACK_OUT;
     if (CLASS(H[(u32)fn]) != C_FUNCTION) { if (CLASS(H[(u32)fn]) != C_NATIVE || under != NIL || fn != on || (ins & 127) != O_NEW) BACK_OUT; on = S[args + 1]; param = 0; v = fn; goto outside; }
-    u32 n = (u32)H[(u32)fn + 2], is; const Func *g = FUNC(n); is = g->quick; if (!(is & (F_CTOR | F_DERIVED)) || g->unit != q[Q_UNIT] || fuel <= 1) BACK_OUT;
+    u32 n = (u32)H[(u32)fn + 2], is; const Func *g = FUNC(n); is = g->quick; if (!(is & (F_CTOR | F_DERIVED)) || !in_unit(q, g->unit) || fuel <= 1) BACK_OUT;
     u32 top = (u32)q[Q_TOP], dst = (u32)(S - stack) + to; u64 *W = S + args;
     if (q[Q_FRAMES_N] >= q[Q_FRAMES_MAX] || top + g->regs > q[Q_ROOM] || (v = is & F_DERIVED ? EMPTY : instance(q, fn, is, on), v == EMPTY && !(is & F_DERIVED))) BACK_OUT;
     fuel--; f->pc = (u32)(ip - code) + place; f++; q[Q_FRAMES_N]++;

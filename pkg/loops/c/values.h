@@ -148,6 +148,12 @@ SLOW u32 write_more(u64 *H, const Site *s, u64 v, u32 epoch, const Shape *shapes
 }
 INLINE int is_key(const u64 *H, u64 v) { return IS_INT(v) ? (int32_t)v >= 0 : IS_STR(v) && H[(u32)v] & HF_ATOM; }
 INLINE u32 env_slot(const u64 *H, u32 e, u32 c) { return LIKELY(c < ENV_INLINE) ? e + ENV_FIRST + c : (u32)(H[e + 1] >> 32) + 1 + c - ENV_INLINE; }
+/* From now on code of unit `n` runs. 0: it belongs to another realm. */
+SLOW int switch_unit(u64 *q, u32 n) {
+    const u64 *t = (const u64 *)(q[Q_TOPS] + n * q[Q_TOP_BYTES]); if (*(const u32 *)((const char *)t + q[Q_BUFFER_BYTES]) != (u32)q[Q_REALM]) return 0;
+    q[Q_UNIT] = n; q[Q_NAMES] = t[1] ? t[0] : 0; return 1;
+}
+INLINE int in_unit(u64 *q, u32 n) { return LIKELY(n == (u32)q[Q_UNIT]) || switch_unit(q, n); }
 /* Where a top-level name is, or 0: `top_slot`. */
 SLOW u32 top_place(const u64 *H, const u64 *S, const u64 *q, u32 b, u32 c, int read) {
     if (!q[Q_NAMES]) return 0;

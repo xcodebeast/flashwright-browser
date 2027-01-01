@@ -7,7 +7,7 @@
 enum { Q_STACK, Q_HEAP, Q_CODE, Q_CONSTS, Q_SITES, Q_FUNCS, Q_FUNC_BYTES, Q_FRAMES, Q_FRAMES_N, Q_FRAMES_MAX, Q_SHAPES, Q_NAMES, Q_UNIT, Q_REALM, Q_EPOCH, Q_LEXICAL, Q_GLOBAL, Q_HANDLERS,
     Q_ENTRY, Q_ROOM, Q_LENGTH, Q_PC, Q_TOP, Q_FUEL, Q_CODE_N, Q_BUFFERS, Q_BUFFER_BYTES, Q_AT, Q_MACHINE,
     Q_BUMP, Q_BUMP_END, Q_TABLES, Q_TABLE_BYTES, Q_TRANSITIONS, Q_TRANSITIONS_N, Q_INTRINSICS, Q_NATIVES, Q_LATIN, Q_WIDE, Q_INDEX_PROTOS, Q_PROTOTYPE, Q_ARRAY_NEXT, Q_LATIN_N, Q_LATIN_MAX,
-    Q_HANDLERS_AT, Q_HANDLERS_MAX, Q_MARKS, Q_LOOP, Q_FRESH, Q_OUTSIDE, Q_ARGS, Q_ARGC, Q_TO, Q_TARGET, Q_OWN, Q_WORDS = 96 };
+    Q_HANDLERS_AT, Q_HANDLERS_MAX, Q_MARKS, Q_LOOP, Q_FRESH, Q_OUTSIDE, Q_ARGS, Q_ARGC, Q_TO, Q_TARGET, Q_TOPS, Q_TOP_BYTES, Q_OWN, Q_WORDS = 96 };
 /* `Site`, `Frame`, `Shape`, `NameIC` and the start of `Func` of pkg/engine/js, which have C's layout for this. */
 typedef struct { uint64_t key; uint32_t shapes[4], slots[4]; uint8_t next, scratch, parameter, watched; uint32_t inherited, holder, slot, epoch, inline_offset; } Site;
 typedef struct { uint32_t window, args, handler, pc, base, func, dst, argc, flags, realm; uint64_t new_target; uint32_t caller_realm, first_site; } Frame;
