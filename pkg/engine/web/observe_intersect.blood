@@ -13,6 +13,9 @@ pub struct IntersectionObserver {
     pub callback: js.Value = js.UNDEFINED
     /// The element or document to intersect with, `NO_NODE` for the viewport.
     pub root: base.NodeId = base.NO_NODE
+    /// Flashwright: a root in another document, and what scripts here hold of it. Only the observer's twin there can see anything in it.
+    pub far: Option<(u32, base.NodeId)> = .None
+    pub far_root: js.Value = js.NULL
     pub margin: [Margin; 4] = [Margin {}; 4]
     pub scroll_margin: [Margin; 4] = [Margin {}; 4]
     pub thresholds: Vec<f64> = []
@@ -23,6 +26,7 @@ pub struct IntersectionObserver {
 }
 pub fn IntersectionObserver.trace(o: IntersectionObserver, mut m: Trace) {
     m.value(o.callback)
+    m.value(o.far_root)
     for v in o.queue { m.value(v) }
 }
 pub struct IntersectionObserverEntry {
@@ -94,11 +98,22 @@ pub fn IntersectionObserver_new(mut rt: js.Runtime, callback: js.Value, options:
     if options.track_visibility && options.delay < 100 { fail dom_error(mut rt, "NotSupportedError", "Visibility tracking requires a delay of at least 100ms.") }
     let delay = std.num.max(0, options.delay)
     let root = base.NO_NODE
-    if options.root is .Some(r) { root = match r { .Element(n) => n, .Document(n) => n } }
-    add_intersection_observer(mut rt, IntersectionObserver { callback, root, margin, scroll_margin, thresholds: move thresholds, delay, track: options.track_visibility })
+    let far: Option<(u32, base.NodeId)> = .None
+    if !options.root.is_nullish() {
+        let own = unwrap(rt, options.root)
+        if can_be_root(own.cls) { root = base.NodeId { ix: own.ix } }
+        else if far_ref(rt, options.root) is .Some(r) && can_be_root(r.1.cls) && frame_access(rt.host, rt.host.at, r.0) { far = .Some((r.0, base.NodeId { ix: r.1.ix })) }
+        else { fail web.bind.no_match(mut rt, options.root, "ElementOrDocument") }
+    }
+    let far_root = if far.is_some() { options.root } else { js.NULL }
+    add_intersection_observer(mut rt, IntersectionObserver { callback, root, far, far_root, margin, scroll_margin, thresholds: move thresholds, delay, track: options.track_visibility })
 }
+priv fn can_be_root(cls: u16) -> bool { cls >= CLS_ELEMENT && cls <= CLS_ELEMENT_END || cls >= CLS_DOCUMENT && cls <= CLS_DOCUMENT_END }
 priv fn io(rt: js.Runtime, this: Handle) -> view IntersectionObserver { rt.host.slots.intersection_observer.at[this.ix] }
-pub fn IntersectionObserver_root(rt: js.Runtime, this: Handle) -> base.NodeId { io(rt, this).root }
+pub fn IntersectionObserver_root(mut rt: js.Runtime, this: Handle) -> js.Value {
+    let n = io(rt, this).root
+    if n.is_some() { wrap_node(mut rt, n) } else { io(rt, this).far_root }
+}
 pub fn IntersectionObserver_root_margin(rt: js.Runtime, this: Handle) -> str { margin_text(io(rt, this).margin) }
 pub fn IntersectionObserver_scroll_margin(rt: js.Runtime, this: Handle) -> str { margin_text(io(rt, this).scroll_margin) }
 pub fn IntersectionObserver_thresholds(rt: js.Runtime, this: Handle) -> Vec<f64> { io(rt, this).thresholds.clone() }
@@ -148,6 +163,7 @@ priv fn padding_rect(h: Host, b: u32) -> base.Rect {
 }
 /// The rectangle of the root in client coordinates, with its margins. `None` when it isn't laid out.
 priv fn root_rect(h: Host, o: IntersectionObserver) -> Option<base.Rect> {
+    if o.far.is_some() { return .None }
     if o.root.is_none() || o.root == h.doc.root {
         let size = h.inner_size()
         let r = base.Rect { x: 0.0, y: 0.0, w: size.w, h: size.h }
