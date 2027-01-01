@@ -17,6 +17,7 @@ priv struct Spot {
     end: Bound
     /// The character. '\n' ends a line: a break, or the edge between two blocks.
     ch: u32
+    gate: Gate = .None
 }
 
 priv struct Spots {
@@ -96,13 +97,18 @@ priv fn keeps_space(h: Host, n: base.NodeId) -> bool {
 }
 
 /// Between blocks: the caret goes from the end of one to `to`.
-priv fn add_edge(mut out: Vec<Spot>, to: Bound) {
+priv fn add_edge(mut out: Vec<Spot>, mut beside: BesideTable, to: Bound, gate: Gate = .None) {
+    if beside.at is .Some(at) {
+        out.push(Spot { kind: .Edge, at, end: to, ch: '\n', gate: beside.gate })
+        beside = BesideTable {}
+        return
+    }
     if out.is_empty() { return }
     let last = out[out.len() - 1]
     let at = last.end
     // The break that ends a block, or holds an empty one open, starts no line of its own.
     if last.kind is .Break || last.ch == '\n' && last.kind is .Char { out.truncate(out.len() - 1); at = last.at }
-    out.push(Spot { kind: .Edge, at, end: to, ch: '\n' })
+    out.push(Spot { kind: .Edge, at, end: to, ch: '\n', gate })
 }
 
 /// Everything a caret passes in `top`, which is laid out. With `around`, a place outside of editable content, `top` is a whole page or shadow
@@ -111,6 +117,7 @@ priv fn caret_spots(mut h: Host, top: base.NodeId, around: base.NodeId = base.NO
     h.ensure_layout()
     let out: Vec<Spot> = []
     let edge = false
+    let beside = BesideTable {}
     // After white space, or at the start of a line, more of it isn't shown.
     let spaced = true
     let n = h.doc.at(top).first
@@ -125,7 +132,7 @@ priv fn caret_spots(mut h: Host, top: base.NodeId, around: base.NodeId = base.NO
                 let next = unit + if ch > 65535 { 2 } else { 1 }
                 let blank = !keep && (ch == ' ' || ch == '\n' || ch == '\t' || ch == 13)
                 if !(blank && spaced) {
-                    if edge { add_edge(mut out, Bound { node: n, at: unit }); edge = false }
+                    if edge { add_edge(mut out, mut beside, Bound { node: n, at: unit }); edge = false }
                     else if !out.is_empty() && out[out.len() - 1].ch == APART {
                         let place = out[out.len() - 1].end
                         out.push(Spot { kind: .Object, at: place, end: Bound { node: n, at: unit }, ch: GAP })
@@ -142,19 +149,24 @@ priv fn caret_spots(mut h: Host, top: base.NodeId, around: base.NodeId = base.NO
             let shown = css_box(h, n) != layout.NONE
             let closed = if around.is_none() { edit_atomic(h.doc, n) } else { replaced(h.doc, n) || ElementContentEditable_is_content_editable(h.doc, n) && !h.doc.is_inclusive_ancestor(n, around) }
             if html_tag(h.doc, n) == "br" || (closed && shown) {
-                if edge { add_edge(mut out, here); edge = false }
+                if edge { add_edge(mut out, mut beside, here); edge = false }
                 let br = html_tag(h.doc, n) == "br"
                 let mark = if around.is_none() { island_mark(h, n) } else if replaced(h.doc, n) { PICTURE } else { BLOCK_ISLAND }
                 out.push(Spot { kind: if br { .Break } else { .Object }, at: here, end: Bound { node: p, at: i + 1 }, ch: if br { '\n' } else { mark } })
                 spaced = br
             } else if shown || h.doc.at(n).first.is_some() {
                 inside = h.doc.at(n).first.is_some()
-                if edit_block(h.doc, n) { edge = !out.is_empty(); spaced = true }
+                if around.is_none() && shown && is_table(h.doc, n) && (edge || out.is_empty()) { before_table(mut out, mut beside, here) }
+                if edit_block(h.doc, n) { edge = !out.is_empty() || beside.at.is_some(); spaced = true }
             }
         }
         if inside { n = h.doc.at(n).first; continue }
         loop {
-            if h.doc.at(n).kind is .Element && edit_block(h.doc, n) { edge = !out.is_empty(); spaced = true }
+            if h.doc.at(n).kind is .Element && edit_block(h.doc, n) {
+                if around.is_none() && is_table(h.doc, n) && h.doc.at(n).first.is_some() && css_box(h, n) != layout.NONE { after_table(h.doc, mut out, mut beside, n) }
+                edge = !out.is_empty() || beside.at.is_some()
+                spaced = true
+            }
             if h.doc.at(n).next.is_some() || h.doc.at(n).parent == top { break }
             n = h.doc.at(n).parent
         }
@@ -174,7 +186,7 @@ priv fn first_place(d: dom.Document, top: base.NodeId) -> Bound {
     loop {
         let c = d.at(at).first
         while c.is_some() && !(d.at(c).kind is .Element | .Text) { c = d.at(c).next }
-        if c.is_none() || (d.at(c).kind is .Element && (html_tag(d, c) == "br" || edit_atomic(d, c))) { break }
+        if c.is_none() || (d.at(c).kind is .Element && (html_tag(d, c) is "br" | "table" || edit_atomic(d, c))) { break }
         at = c
         if d.at(c).kind is .Text { break }
     }
@@ -295,8 +307,13 @@ priv fn caret_word(c: Spots, k: u64, right: bool) -> u64 {
     let i = k
     let len = c.list.len()
     if right {
+        while i < len && beside_table(c, i) { i += 1 }
         if i >= len { return i }
-        if c.list[i].ch == '\n' { return past_marks(c, i + 1) }
+        if c.list[i].ch == '\n' {
+            i = past_marks(c, i + 1)
+            while i < len && beside_table(c, i) { i += 1 }
+            return i
+        }
         while i < len && c.list[i].ch != '\n' && letter_class(c, i) == 0 { i += 1 }
         if i >= len || c.list[i].ch == '\n' { return i }
         let class = letter_class(c, i)
@@ -306,7 +323,11 @@ priv fn caret_word(c: Spots, k: u64, right: bool) -> u64 {
         return if class == 4 { from + word_step(c, from, i, true) } else { i }
     }
     if i == 0 { return 0 }
-    if c.list[i - 1].ch == '\n' { return i - 1 }
+    if c.list[i - 1].ch == '\n' {
+        i -= 1
+        while i > 0 && beside_table(c, i) { i -= 1 }
+        return if beside_table(c, i) { k } else { i }
+    }
     while i > 0 && c.list[i - 1].ch != '\n' && letter_class(c, i - 1) == 0 { i -= 1 }
     if i < k && is_mark(c.list[i].ch) && (i == 0 || c.list[i - 1].ch == '\n') { return if i == 0 { past_marks(c, 0) } else { i - 1 } }
     if i == 0 || c.list[i - 1].ch == '\n' { return i }
@@ -421,6 +442,14 @@ priv fn caret_line(mut h: Host, c: Spots, k: u64, down: bool, mut w: CaretWalk) 
             stop = if on { from } else { from - 1 }
             start = line_from(mut h, c, stop, on)
         }
+        // The place beside a table is no line of its own, unless it's all there is that way.
+        if start == stop && beside_table(c, start) {
+            let last = if down { stop >= c.list.len() } else { start == 0 }
+            at = start
+            w.upper = false
+            if last { return at }
+            continue
+        }
         let best = start
         let gap = 1.0e30
         for i in start..=stop {
@@ -454,7 +483,7 @@ priv fn caret_page(mut h: Host, c: Spots, k: u64, down: bool, mut w: CaretWalk) 
     let i = k
     loop {
         let next = caret_line(mut h, c, i, down, mut w)
-        if next == i { return i }
+        if next == i || down && next == c.list.len() && beside_table(c, next) { return i }
         i = next
         if (caret_y(mut h, c, i) - first).abs() >= room { return i }
     }

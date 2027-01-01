@@ -43,6 +43,7 @@ priv fn under(d: dom.Document, top: base.NodeId, n: base.NodeId) -> base.NodeId 
 
 /// Delete from `a` to `b`. Where they are in different blocks, what is left of the second joins the first.
 priv fn delete_between(mut rt: js.Runtime, top: base.NodeId, a: Bound, b: Bound) -> Bound fails { js.Throw } {
+    if cell_of(rt.host.doc, a.node, top) != cell_of(rt.host.doc, b.node, top) { return delete_over_cells(mut rt, top, a, b)? }
     let one = block_of(rt.host.doc, a.node, top)
     let two = block_of(rt.host.doc, b.node, top)
     let start = new_range(mut rt, a, a)
@@ -196,7 +197,7 @@ priv fn put_text(mut rt: js.Runtime, top: base.NodeId, b: Bound, text: str) -> B
         if text_node(rt.host.doc, prev) { n = prev; at = html_units(rt.host.doc.at(prev).text); break }
         if text_node(rt.host.doc, next) { n = next; at = 0; break }
         let into = if next.is_some() { next } else { prev }
-        if into.is_none() || !(rt.host.doc.at(into).kind is .Element) || edit_atomic(rt.host.doc, into) || html_tag(rt.host.doc, into) == "br" {
+        if into.is_none() || is_table(rt.host.doc, into) || !(rt.host.doc.at(into).kind is .Element) || edit_atomic(rt.host.doc, into) || html_tag(rt.host.doc, into) == "br" {
             let owner = rt.host.doc.nodes[top.ix].owner
             let t = new_text(mut rt, "", owner)
             // A break that held an empty line open isn't needed any more.
@@ -375,6 +376,7 @@ priv fn edit_bounds(mut rt: js.Runtime, top: base.NodeId, kind: str) -> (Bound, 
         if to == k { return (a, b) }
         let lo = std.num.min(k, to)
         let hi = std.num.max(k, to)
+        if passes_cell(rt.host.doc, top, c, lo, hi) { return (a, b) }
         let last = c.list[hi - 1]
         // Flashwright: an island goes with everything between the text before and after it.
         a = if c.list[lo].ch is ISLAND | MARK { caret_place(c, lo) } else { c.list[lo].at }
@@ -414,7 +416,11 @@ priv fn edit_target_ranges(mut rt: js.Runtime, n: base.NodeId, kind: str) -> Vec
 priv fn rich_edit(mut rt: js.Runtime, top: base.NodeId, kind: str, data: str) -> bool fails { js.Throw } {
     let (a, b) = edit_bounds(mut rt, top, kind)
     let deletes = kind.starts_with("delete")
-    if a == b && deletes { return false }
+    if a == b {
+        if deletes { return delete_by_table(mut rt, top, a, kind.ends_with("Forward"))? }
+        if after_joined_table(rt.host.doc, a) { a = first_place(rt.host.doc, rt.host.doc.child_at(a.node, a.at)); b = a }
+        if kind is "insertParagraph" | "insertLineBreak" && break_by_table(mut rt, top, a) { return true }
+    }
     if kind == "insertText" && a != b && a.node == b.node && text_node(rt.host.doc, a.node) && in_one_piece(data) {
         // Flashwright: Chromium puts such text right in the place of the other, so a link or formatting around all of that stays.
         rt.host.events.input.styles.clear()
@@ -561,7 +567,12 @@ priv fn key_index(rt: js.Runtime, c: Spots, b: Bound) -> u64 {
 priv fn walk_to(mut rt: js.Runtime, top: base.NodeId, c: Spots, i: u64, key: str, word: bool, extend: bool) -> bool {
     let (anchor, focus) = edit_ends(mut rt, top)
     let walk = rt.host.events.input.walk
-    if walk.at != focus { walk = CaretWalk {} }
+    let i = i
+    if walk.at != focus {
+        walk = CaretWalk {}
+        // Flashwright: only keys stop between a table and the block behind it. A script that puts the caret there means the block.
+        if key == "ArrowRight" && !word && i < c.list.len() && c.list[i].gate is .Joined { i += 1 }
+    }
     let .Some(to) = caret_move(mut rt.host, c, i, key, word, mut walk) else { return false }
     let j = key_index(rt, c, anchor)
     if !extend && !word && anchor != focus && key is "ArrowLeft" | "ArrowRight" {
