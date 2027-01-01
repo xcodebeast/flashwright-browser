@@ -364,12 +364,16 @@ ALSO u64 of_text(u64 *q, u32 which, u64 on, u64 x, u64 y) {
     }
     if (!IS_STR(x) || H[(u32)x] & (HF_ROPE | HF_WIDE) || !(IS_INT(y) || (y == UNDEFINED))) return EMPTY;
     const uint8_t *w = LATIN + (u32)H[(u32)x + 1]; int64_t m = (u32)H[(u32)x]; a = IS_INT(y) ? (int32_t)y : 0; a = a < 0 ? 0 : a > n ? n : a;
-    /* A pattern that nearly fits everywhere would take its length times the text's, with nobody asking whether that has to end. find.blood and string.blood know a shorter way. */
+    /* A pattern that nearly fits everywhere would take its length times the text's, with nobody asking whether that has to end. find.blood and string.blood know a shorter way.
+     * Starting again costs something as well, where a short pattern's first letter is nearly everywhere. */
     if (which == NATIVE_LAST_INDEX_OF) { if (m >= 32 && n - m >= 64) return EMPTY; b = IS_INT(y) && a < n - m ? a : n - m; while (b >= 0 && memcmp(t + b, w, m)) b--; return INTV(b < 0 ? -1 : b); }
     if (which == NATIVE_ENDS_WITH) { b = IS_INT(y) ? a : n; return BOOLV(m <= b && !memcmp(t + b - m, w, m)); }
     if (which == NATIVE_STARTS_WITH) return BOOLV(m <= n - a && !memcmp(t + a, w, m));
     if (!m) b = a;
-    else { int64_t from = a, spent = 0; for (b = -1; a + m <= n; a++) { const uint8_t *c = memchr(t + a, *w, n - m - a + 1); if (!c) break; a = c - t; if (!memcmp(c, w, m)) { b = a; break; } if ((spent += m) > (a - from) * 8 + 8192) return EMPTY; } }
+    else {
+        /* Only so far: find.blood takes longer to begin, and is faster then. */
+        int64_t from = a, spent = 0, last = n - m + 1, end = last > from + 1024 ? from + 1024 : last;
+        for (b = -1;; a++) { const uint8_t *c = a < end ? memchr(t + a, *w, end - a) : NULL; if (!c) { if (end < last) return EMPTY; break; } a = c - t; if (!memcmp(c, w, m)) { b = a; break; } if ((spent += m + 16) > (a - from) * 8 + 8192) return EMPTY; } }
     return which == NATIVE_INDEX_OF ? INTV(b) : BOOLV(b >= 0);
 }
 /* Built-in functions of arrays. */
