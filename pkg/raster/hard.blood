@@ -1,4 +1,5 @@
-/// Flashwright: filling without soft edges by the rules of SkEdge.cpp, for the few parts of controls that Chrome draws so.
+/// Flashwright: filling without soft edges by the rules of SkEdge.cpp, for SVG's `shape-rendering: crispEdges` and the few
+/// parts of controls that Chrome draws so.
 /// A pixel is in the shape when its middle is, give or take the rounding of fixed point.
 namespace raster
 
@@ -9,26 +10,48 @@ pub struct HardSpan { pub from: i32, pub to: i32, pub top: i32, pub bottom: i32 
 @derive(Copy)
 priv struct RowEdge { row: i32, x: i64, turn: i32 }
 
+/// Where the edges of a shape cross the middles of the rows from `top` up to `bottom`.
+struct HardEdges { on: bool = false, top: i64 = 0, bottom: i64 = 0, met: Vec<RowEdge> = [] }
+
 priv const TALLEST: i64 = 65536
 
-/// The pixels of a closed path of lines and parabolas in device pixels, nonzero. Parabolas may not turn back up or down.
+/// The pixels of a closed path in device pixels, nonzero.
 pub fn Path.hard_spans(p: Path) -> Vec<HardSpan> {
-    let met: Vec<RowEdge> = []
-    let at: u64 = 0
-    let start = base.Point { x: 0.0, y: 0.0 }
-    let pen = start
     for q in p.pts { if !(q.x.abs() < 1.0e6 && q.y.abs() < 1.0e6) { return [] } }
-    for v in p.verbs {
-        match v {
-            .Move => { hard_line(mut met, dot6(pen), dot6(start)); start = p.pts[at]; pen = start; at += 1 }
-            .Line => { hard_line(mut met, dot6(pen), dot6(p.pts[at])); pen = p.pts[at]; at += 1 }
-            .Quad => { hard_bend(mut met, dot6(pen), dot6(p.pts[at]), dot6(p.pts[at + 1])); pen = p.pts[at + 1]; at += 2 }
-            .Cubic => return []
-            .Close => { hard_line(mut met, dot6(pen), dot6(start)); pen = start }
-        }
-        if met.len() > 1000000 { return [] }
+    let s = Scan.new()
+    s.hard = HardEdges { on: true, top: -1000000, bottom: 1000000 }
+    s.convex = true
+    if !s.edges_of(p, base.IDENTITY, base.Point { x: 0.0, y: 0.0 }) { return [] }
+    spans_of(s.hard.met, false)
+}
+
+/// The edges of `p` under `m` as `Scan.snapped` adds them, but each pixel is in the shape as a whole or not at all.
+fn Scan.hardened(mut s: Scan, p: Path, m: base.Affine, rule: FillRule) -> bool {
+    for q in p.pts {
+        let t = m.apply(q.x, q.y)
+        if !(t.x.abs() < 1.0e6 && t.y.abs() < 1.0e6) { return s.path(p, m, FLAT) }
     }
-    hard_line(mut met, dot6(pen), dot6(start))
+    s.hard = HardEdges { on: true, top: s.y.to_i64(), bottom: s.y.to_i64() + s.h.to_i64() }
+    // Nothing is left out for being beside the window.
+    s.convex = true
+    let whole = s.edges_of(p, m, base.Point { x: 0.0, y: 0.0 })
+    s.convex = false
+    s.hard.on = false
+    if !whole { return false }
+    for r in spans_of(s.hard.met, rule is .EvenOdd) {
+        let (x0, x1) = ((r.from - s.x).to_f32(), (r.to - s.x).to_f32())
+        let (y0, y1) = ((r.top - s.y).to_f32(), (r.bottom - s.y).to_f32())
+        s.line(x0, y0, x0, y1)
+        s.line(x1, y1, x1, y0)
+    }
+    true
+}
+
+/// A box that's filled without soft edges.
+fn hard_sides(b: Box) -> Box { Box { x0: (b.x0 + 0.5).floor(), y0: (b.y0 + 0.5).floor(), x1: (b.x1 + 0.5).floor(), y1: (b.y1 + 0.5).floor() } }
+
+priv fn spans_of(met: Vec<RowEdge>, odd: bool) -> Vec<HardSpan> {
+    let met = met.clone()
     met.sort_by() { a, b => if a.row != b.row { a.row.cmp(b.row) } else { a.x.cmp(b.x) } }
     let out: Vec<HardSpan> = []
     let turns: i32 = 0
@@ -41,7 +64,7 @@ pub fn Path.hard_spans(p: Path) -> Vec<HardSpan> {
         if i > 0 && met[i - 1].row != c.row { turns = 0; std.mem.swap(mut above, mut here); here.clear() }
         let x = ((c.x + 32768) >> 16).to_i32()
         if turns == 0 { from = x }
-        turns += c.turn
+        turns = if odd { 1 - turns } else { turns + c.turn }
         if turns != 0 || x <= from { continue }
         let k = out.len()
         for j in above { if out[j].bottom == c.row && out[j].from == from && out[j].to == x { k = j; break } }
@@ -57,25 +80,29 @@ priv fn dot6(p: base.Point) -> Two { Two { x: (p.x * 64.0).to_i64(), y: (p.y * 6
 @inline
 priv fn whole_row(y: i64) -> i64 { (y + 32) >> 6 }
 
-priv fn hard_line(mut met: Vec<RowEdge>, a: Two, b: Two) {
+priv fn HardEdges.line(mut h: HardEdges, a: Two, b: Two) {
     let up = a.y > b.y
     let (first, last) = if up { (b, a) } else { (a, b) }
-    let top = whole_row(first.y)
-    let bottom = whole_row(last.y)
-    if top == bottom || bottom - top > TALLEST { return }
+    let top = i64_max(whole_row(first.y), h.top)
+    let bottom = i64_min(whole_row(last.y), h.bottom)
+    if top >= bottom || bottom - top > TALLEST { return }
     let slope = (last.x - first.x << 16) / (last.y - first.y)
     let x = first.x + (slope * ((top << 6) + 32 - first.y) >> 16) << 10
     for row in top..bottom {
-        met.push(RowEdge { row: row.to_i32(), x, turn: if up { -1 } else { 1 } })
+        h.met.push(RowEdge { row: row.to_i32(), x, turn: if up { -1 } else { 1 } })
         x += slope
     }
 }
 
-priv fn hard_bend(mut met: Vec<RowEdge>, a: Two, b: Two, c: Two) {
+/// The lines of a curve run down; those of one that goes up are turned round afterwards.
+priv fn HardEdges.turn_back(mut h: HardEdges, from: u64) { for i in from..h.met.len() { h.met[i].turn = -h.met[i].turn } }
+
+/// A parabola that only goes one way.
+priv fn HardEdges.bend(mut h: HardEdges, a: Two, b: Two, c: Two) {
     if a.y > c.y {
-        let from = met.len()
-        hard_bend(mut met, c, b, a)
-        for i in from..met.len() { met[i].turn = -met[i].turn }
+        let from = h.met.len()
+        h.bend(c, b, a)
+        h.turn_back(from)
         return
     }
     if whole_row(a.y) == whole_row(c.y) { return }
@@ -99,7 +126,40 @@ priv fn hard_bend(mut met: Vec<RowEdge>, a: Two, b: Two, c: Two) {
             sy += ay >> (shift - 1)
             next = Two { x: x >> 10, y: y >> 10 }
         }
-        if whole_row(last.y) != whole_row(next.y) { hard_line(mut met, last, next) }
+        h.line(last, next)
+        last = next
+    }
+}
+
+/// A cubic that only goes one way.
+priv fn HardEdges.curve(mut h: HardEdges, a: Two, b: Two, c: Two, d: Two) {
+    if a.y > d.y {
+        let from = h.met.len()
+        h.curve(d, c, b, a)
+        h.turn_back(from)
+        return
+    }
+    if whole_row(a.y) == whole_row(d.y) { return }
+    let shift = i64_min(6, halvings(bulge(a.x, b.x, c.x, d.x), bulge(a.y, b.y, c.y, d.y)) + 1)
+    let down = if shift < 4 { 0 } else { shift - 4 }
+    let i = differences([a.x, b.x, c.x, d.x], shift, 0)
+    let j = differences([a.y, b.y, c.y, d.y], shift, 0)
+    let x = a.x << 10
+    let y = a.y << 10
+    let last = a
+    let n = 1i64 << shift
+    for k in 1..=n {
+        let next = d
+        if k < n {
+            x += i[0] >> down
+            i[0] += i[1] >> shift
+            i[1] += i[2]
+            y = i64_max(y + (j[0] >> down), y)
+            j[0] += j[1] >> shift
+            j[1] += j[2]
+            next = Two { x: x >> 10, y: y >> 10 }
+        }
+        h.line(last, next)
         last = next
     }
 }
@@ -117,4 +177,26 @@ test "a hard edge takes the pixels whose middle is inside" {
     p.close()
     let r = p.hard_spans()
     assert r.len() == 4 && r[0].to == 5 && r[0].bottom == 3 && r[1].from == 1 && r[1].to == 2 && r[1].bottom == 8 && r[2].from == 4 && r[2].to == 5
+}
+
+test "a shape without soft edges: a line as long as it is, a circle that's round, and holes by either rule" {
+    let c = Canvas.new(20, 20)
+    c.fill_rect(base.Rect { x: 0.0, y: 0.0, w: 20.0, h: 20.0 }, base.WHITE)
+    c.harden(true)
+    let p = Path.new()
+    p.move_to(4.07, 2.5)
+    p.line_to(4.07, 8.5)
+    c.stroke(p, Stroke {}, .Solid(base.BLACK), .SrcOver)
+    let q = Path.new()
+    q.ellipse(13.0, 6.0, 3.0, 3.0)
+    q.rect(base.Rect { x: 11.8, y: 4.8, w: 2.4, h: 2.4 })
+    c.fill(q, .EvenOdd, .Solid(base.BLACK), .SrcOver)
+    let b = c.pixels()
+    let rows: Vec<str> = []
+    for y in 2u64..10 {
+        let row = ""
+        for x in 3u64..17 { row += match b.px[(y * 20 + x) * 4] { 0 => "#", 255 => ".", _ => "?" } }
+        rows.push(row)
+    }
+    assert std.text.join(rows.view(), " ") == ".............. .#......####.. .#.....######. .#.....##..##. .#.....##..##. .#.....######. .#......####.. .............."
 }
