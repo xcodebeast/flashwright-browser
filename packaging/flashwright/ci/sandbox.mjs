@@ -81,7 +81,11 @@ async function round(sandbox) {
 
   const results = {};
   for (const [name, p, own, others] of [['the profile', kept, caches.kept, caches.other], ['another context', other, caches.other, caches.kept]]) {
-    const ask = Object.entries({ door: sandbox ? 1 : undefined, home, tmp: os.tmpdir(), index: `${home}/.cache/blood-browser`, cookies, other: others, own, socket: `${top}/socket`, abstract, chosen, port: server.address().port, windows, desktop: windows && `/tmp/.X11-unix/X${/:(\d+)/.exec(process.env.DISPLAY)[1]}` });
+    const folder = `${top}/downloads/${own === caches.kept ? 'kept' : 'other'}`, victim = `${top}/downloads/victim.crdownload`, there = `${folder}/${'1'.padStart(32, '0')}.crdownload`;
+    fs.mkdirSync(folder, { recursive: true });
+    for (const f of [victim, there]) fs.writeFileSync(f, "somebody else's");
+    await browser.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: folder, ...(own === caches.other && { browserContextId }) });
+    const ask = Object.entries({ door: sandbox ? 1 : undefined, home, tmp: os.tmpdir(), index: `${home}/.cache/blood-browser`, cookies, other: others, own, socket: `${top}/socket`, abstract, chosen, lies: 1, port: server.address().port, windows, desktop: windows && `/tmp/.X11-unix/X${/:(\d+)/.exec(process.env.DISPLAY)[1]}` });
     const text = ask.filter(([, v]) => v !== undefined).map(([k, v]) => `${k}=${v}\n`).join('');
     const file = fs.openSync(p.note, 'r+');
     fs.writeSync(file, text, 2);
@@ -92,6 +96,10 @@ async function round(sandbox) {
     fs.closeSync(file);
     results[name] = b.toString('utf8', 0, b.indexOf(0)).trim().split('\n').map((l) => { const [, what, possible, why] = /^(\S+) (\d) ?(.*)$/.exec(l); return { what, possible: possible === '1', why }; });
     assert.equal(await p.evaluate(`fetch('/').then((r) => r.status)`), 200, 'the page goes on');
+    await wait('the last, honest download', () => fs.existsSync(`${folder}/honest.txt`));
+    assert.deepEqual(fs.readdirSync(folder).sort(), ['.._.._named', path.basename(there), 'honest.txt'], 'downloads');
+    assert.deepEqual(fs.readdirSync(`${top}/downloads`).filter((f) => f.includes('.')), ['victim.crdownload'], 'nothing beside the folder of downloads');
+    for (const f of [victim, there]) assert.equal(fs.readFileSync(f, 'utf8'), "somebody else's");
   }
 
   // A file opened by the client may load what's beside it. The same process may not once it's at a site.
