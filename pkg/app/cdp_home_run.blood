@@ -2,10 +2,12 @@
 /// process like the others, with the same rules, that no client sees. Its worker is a target.
 namespace app
 
-/// Whether the service workers of a new page's context have homes. Where the context is kept in a folder, or WebDriver, BiDi or MCP run
-/// it, each page still has its own.
-priv fn services_apart(f: Front, ctx: u64) -> bool {
-    f.contexts[ctx].keep.dir == "" && !f.cfg.tool_policy.enabled && !f.drivers.any({ d => d.contexts.contains(f.contexts[ctx].id) })
+/// A home in a context that WebDriver or BiDi runs: what the client said about requests goes for the worker's own too.
+priv fn home_driven(mut f: Front, d: u64, t: u32) needs { std.sys.Poll, Sys } {
+    if !f.drivers[d].network && f.drivers[d].headers.is_empty() { return }
+    let _ = control_session(mut f, t)
+    net_setup(mut f, d, t)
+    if !f.drivers[d].headers.is_empty() { send_extra_headers(mut f, d, t) }
 }
 
 /// A process says something of service workers. One that can't be meant ends it, as if it had crashed.
@@ -36,7 +38,10 @@ priv fn run_homes(mut f: Front) needs { std.sys.Host, std.os.Libc, std.sys.ProcS
                         if hears { to_page(mut f, t, web.FRAME_SERVICE, 0, body) }
                     }
                 }
-                .Keep { .. } => {}
+                .Keep { ctx, scope, image } => if find_context(f, ctx) is .Some(c) && f.contexts[c].keep.dir != "" {
+                    let key = web.worker_key(scope)
+                    let _ = kept_write(mut f.contexts[c].keep, "Sites/${web.shared_file(key)}", [(key.clone(), image)])
+                }
             }
         }
     }
@@ -54,7 +59,8 @@ priv fn start_home(mut f: Front, number: u64) needs { std.sys.Host, std.os.Libc,
 /// What a home's process is told when it starts.
 priv fn home_seed(f: Front, number: u64) -> str {
     let i = f.homes.at(number) ?? return ""
-    ",\"home\":{\"scope\":${q(f.homes.list[i].scope)},\"image\":${q(f.homes.list[i].image)}}"
+    let worker = lost_worker(f, number)
+    ",\"home\":{\"scope\":${q(f.homes.list[i].scope)},\"image\":${q(f.homes.list[i].image)},\"worker\":\"${if worker is .Some(w) { f.workers[w].id } else { "" }}\"}"
 }
 
 /// What a page's process hears of the registrations there are.
@@ -67,24 +73,32 @@ priv fn greet_page(mut f: Front, t: u64) {
 /// ended from outside.
 priv fn stop_home(mut f: Front, t: u64) needs { std.sys.Host, std.sys.ProcSys, Sys } {
     if f.targets[t].home == 0 || !f.targets[t].live { return }
-    home_left(mut f, t)
+    let stays = home_left(mut f, t)
     if !park_page(mut f, t) { stop_page(mut f, t) }
-    f.free_targets.push(t.to_u32())
+    if !stays { f.free_targets.push(t.to_u32()) }
 }
 
 priv fn home_crashed(mut f: Front, t: u64) needs { std.sys.Host, std.sys.ProcSys, Sys } {
     if f.targets[t].live {
-        std.sys.Stdio.eprintln("blood-browser: the process of a service worker ended unexpectedly: ${origin_for_log(f.targets[t].url)}")
+        if !f.cfg.tool_policy.enabled { std.sys.Stdio.eprintln("blood-browser: the process of a service worker ended unexpectedly: ${origin_for_log(f.targets[t].url)}") }
         f.homes.home_gone(t.to_u32())
-        home_left(mut f, t)
-        f.free_targets.push(t.to_u32())
+        if !home_left(mut f, t) { f.free_targets.push(t.to_u32()) }
     }
     if f.targets[t].fd >= 0 { stop_page(mut f, t) }
 }
 
-priv fn home_left(mut f: Front, t: u64) needs { std.sys.Host, std.sys.ProcSys, Sys } {
-    for w in 0..f.workers.len() { if f.workers[w].live && f.workers[w].target == t.to_u32() { worker_went(mut f, w.to_u32()) } }
+/// Whether its worker stays a target, which then still needs this one's place.
+priv fn home_left(mut f: Front, t: u64) -> bool needs { std.sys.Host, std.sys.ProcSys, Sys } {
+    let stays = false
+    for w in 0..f.workers.len() {
+        if !f.workers[w].live || f.workers[w].target != t.to_u32() { continue }
+        if outlives(f, w.to_u32()) { stays = true; lose_worker(mut f, w.to_u32()) } else { worker_went(mut f, w.to_u32()) }
+    }
+    // WebDriver's own.
+    for s in 1u32..f.sessions.len().to_u32() { if f.sessions[s].live && f.sessions[s].target == t.to_u32() && f.sessions[s].kind is .Page { end_session(mut f, s, false) } }
+    for d in mut f.drivers { d.traffic.retain { x => x.t != t } }
     f.targets[t].live = false
+    stays
 }
 
 /// What the engine has for the front process. In a page: also which documents workers may see.

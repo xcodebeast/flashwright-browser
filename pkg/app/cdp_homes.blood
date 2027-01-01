@@ -6,6 +6,8 @@ namespace app
 
 /// More than any page has registrations, questions, or requests under way at once.
 priv const MAX_HOMES: u64 = 128
+/// A folder may have more from many sites.
+priv const MAX_KEPT_HOMES: u64 = 2048
 priv const HOME_CALLS: u64 = 4096
 priv const MAX_CLIENTS: u64 = 1024
 /// What is on its way when a body reaches its limit.
@@ -25,6 +27,13 @@ pub struct Home {
     /// What pages know of it, and what its next process needs.
     state: Vec<u8> = []
     image: str = ""
+    /// Names the version in `image`.
+    stamp: u64 = 0
+    /// How many messages its process got, and whether it had nothing to do after all of them.
+    said: u64 = 0
+    idle: bool = false
+    /// From the folder of its context, and nobody has asked yet whether there is a newer script.
+    aged: bool = false
     /// It was unregistered, and stays for the pages it still controls. Who registers the scope now gets another home.
     gone: bool = false
     /// The clients it was told of last.
@@ -92,6 +101,11 @@ priv fn page_call(t: u32, call: u64) -> u64 { (t.to_u64() << 40) | call }
 
 pub fn Homes.to_home(mut h: Homes, i: u64, move body: Vec<u8>) {
     h.rouse(i)
+    h.list[i].idle = false
+    h.send(i, move body)
+}
+priv fn Homes.send(mut h: Homes, i: u64, move body: Vec<u8>) {
+    h.list[i].said += 1
     h.acts.push(.ToHome { home: h.list[i].number, body: move body })
 }
 priv fn Homes.to_page(mut h: Homes, t: u32, op: u8, home: u64, call: u64, rest: [u8]) {
@@ -103,6 +117,7 @@ priv fn Homes.rouse(mut h: Homes, i: u64) {
     if h.list[i].t != NONE_IX || h.acts.any({ a => a is .Start { home } && home == h.list[i].number }) { return }
     h.acts.push(.Start { home: h.list[i].number })
     h.list[i].told = ""
+    h.list[i].said = 0
     h.tell_clients(i)
 }
 
@@ -185,7 +200,7 @@ priv fn Homes.register(mut h: Homes, t: u32, ctx: str, c: web.ServiceCall) -> bo
     if !(u.scheme is "http" | "https") { return false }
     let .Some(number) = h.ask(t, c.call, 0) else { return false }
     let i = h.of_scope(ctx, scope) ?? {
-        if h.list.len() >= MAX_HOMES { h.answer(number, "{\"error\":\"Too many registrations\"}"); return true }
+        if h.list.count({ x => x.ctx == ctx && !x.aged }) >= MAX_HOMES || h.list.len() >= MAX_KEPT_HOMES { h.answer(number, "{\"error\":\"Too many registrations\"}"); return true }
         h.add(ctx, scope, u.origin())
     }
     h.asks.insert(number, HomeAsk { page: t, call: c.call, home: h.list[i].number })
@@ -199,13 +214,15 @@ pub fn Homes.add(mut h: Homes, ctx: str, scope: str, origin: str) -> u64 {
     h.list.len() - 1
 }
 
-/// The registration goes. Its worker stays while it controls a page.
-priv fn Homes.remove(mut h: Homes, i: u64) {
+/// The registration goes. Its worker stays while it controls a page, and `itself`: until it's through with what it does.
+priv fn Homes.remove(mut h: Homes, i: u64, itself: bool = false) {
     h.list[i].gone = true
     h.list[i].image = ""
+    h.list[i].stamp = 0
     let number = h.list[i].number
     h.acts.push(.Keep { ctx: h.list[i].ctx.clone(), scope: h.list[i].scope.clone(), image: "" })
     h.acts.push(.ToAll { ctx: h.list[i].ctx.clone(), body: web.service_call(web.SW_GONE, number, 0, [0]) })
+    if itself { return }
     if h.clients.any({ x => x.home == number }) {
         if h.list[i].t != NONE_IX { h.to_home(i, web.service_call(web.SW_UNREGISTER, 0, 0, [])) }
     } else { h.end(i, true) }
@@ -325,7 +342,23 @@ priv fn Homes.clients_changed(mut h: Homes, ctx: str) {
         let number = h.list[i].number
         if h.list[i].gone && !h.clients.any({ x => x.home == number }) { h.end(i, true); continue }
         if h.list[i].t != NONE_IX { h.tell_clients(i) }
+        if h.list[i].aged && h.clients.any({ x => x.home == number }) {
+            h.list[i].aged = false
+            let asked = h.fresh()
+            h.to_home(i, web.service_call(web.SW_UPDATE, 0, asked, []))
+        }
     }
+}
+
+/// A registration from the folder of a context.
+pub fn Homes.found(mut h: Homes, ctx: str, k: web.KeptWorker, move image: str) {
+    if h.list.len() >= MAX_KEPT_HOMES || h.of_scope(ctx, k.scope).is_some() { return }
+    let i = h.add(ctx, k.scope, k.origin)
+    let number = h.list[i].number
+    h.list[i].state = web.service_call(web.SW_STATE, number, 0, std.bytes.of_str(k.state))
+    h.list[i].image = move image
+    h.list[i].stamp = k.stamp
+    h.list[i].aged = true
 }
 
 priv fn Homes.tell_clients(mut h: Homes, i: u64) {
@@ -341,7 +374,7 @@ priv fn Homes.tell_clients(mut h: Homes, i: u64) {
     }
     let text = "[${std.text.join(all, ",")}]"
     if text == h.list[i].told { return }
-    h.acts.push(.ToHome { home: number, body: web.service_call(web.SW_CLIENTS, 0, 0, std.bytes.of_str(text)) })
+    h.send(i, web.service_call(web.SW_CLIENTS, 0, 0, std.bytes.of_str(text)))
     h.list[i].told = move text
 }
 
@@ -359,7 +392,10 @@ pub fn Homes.home_says(mut h: Homes, t: u32, body: [u8]) -> bool {
         }
         web.SW_IMAGE => {
             if h.list[i].gone { return true }
-            h.list[i].image = std.text.from_utf8_lossy(c.rest)
+            let image = std.text.from_utf8_lossy(c.rest)
+            if image == h.list[i].image { return true }
+            h.list[i].image = move image
+            h.list[i].stamp = c.call
             h.acts.push(.Keep { ctx: h.list[i].ctx.clone(), scope: h.list[i].scope.clone(), image: h.list[i].image.clone() })
             true
         }
@@ -369,7 +405,8 @@ pub fn Homes.home_says(mut h: Homes, t: u32, body: [u8]) -> bool {
         }
         web.SW_OVER => { h.end(i, true); true }
         // The worker unregistered itself.
-        web.SW_UNREGISTER => { if !h.list[i].gone { h.remove(i) }; true }
+        web.SW_UNREGISTER => { if !h.list[i].gone { h.remove(i, true) }; true }
+        web.SW_IDLE => { h.list[i].idle = c.call == h.list[i].said && !h.list[i].image.is_empty(); true }
         web.SW_POST => {
             let at = h.clients.find_index({ x => x.number == c.call && x.ctx == h.list[i].ctx && x.origin == h.list[i].origin }) ?? return h.to_nobody(number, c.rest)
             let page = h.clients[at].page
@@ -456,6 +493,7 @@ pub fn Homes.page_gone(mut h: Homes, t: u32, ctx: str) {
 pub fn Homes.home_gone(mut h: Homes, t: u32) {
     let .Some(i) = h.in_process(t) else { return }
     h.list[i].t = NONE_IX
+    h.list[i].idle = false
     let number = h.list[i].number
     h.holder_gone(number)
     for k in h.asks.keys() { if h.asks.lookup(k) is .Some(a) && a.home == number { h.answer(k, "{\"error\":\"The worker ended unexpectedly\"}") } }
@@ -476,12 +514,16 @@ pub fn Homes.home_gone(mut h: Homes, t: u32) {
 
 /// End the processes of a context's homes. What they were asked goes to the next ones, as when they end by themselves.
 pub fn Homes.halt(mut h: Homes, ctx: str) {
-    let all: Vec<u32> = []
-    for x in h.list { if x.ctx == ctx && x.t != NONE_IX { all.push(x.t) } }
-    for t in all {
-        h.acts.push(.Stop { t })
-        h.home_gone(t)
-    }
+    let all: Vec<u64> = []
+    for x in h.list { if x.ctx == ctx { all.push(x.number) } }
+    for number in all { h.halt_home(number) }
+}
+pub fn Homes.halt_home(mut h: Homes, number: u64) {
+    let i = h.at(number) ?? return
+    let t = h.list[i].t
+    if t == NONE_IX { return }
+    h.acts.push(.Stop { t })
+    h.home_gone(t)
 }
 
 /// What a new page of a context hears of its registrations.

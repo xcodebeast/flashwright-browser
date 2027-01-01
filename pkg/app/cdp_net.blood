@@ -64,6 +64,7 @@ priv fn kind_of(d: net.Dest) -> str {
 /// Chrome's name for what went wrong.
 priv fn net_error(k: net.ErrorKind, message: str) -> str {
     if k is .Protocol && message == "Service worker failed to respond" { return "net::ERR_FAILED" }
+    if k is .Protocol && message == "Service worker body failed" { return "net::ERR_ABORTED" }
     match k {
         .BadUrl => "net::ERR_INVALID_URL", .Dns => "net::ERR_NAME_NOT_RESOLVED", .Connect => "net::ERR_CONNECTION_REFUSED"
         .Tls => "net::ERR_SSL_PROTOCOL_ERROR", .Certificate => "net::ERR_CERT_AUTHORITY_INVALID", .Proxy => if message.contains("SOCKS") { "net::ERR_SOCKS_CONNECTION_FAILED" } else { "net::ERR_PROXY_CONNECTION_FAILED" }, .ProxyAuth => "net::ERR_PROXY_AUTH_REQUESTED"
@@ -389,6 +390,8 @@ priv fn log_failure(mut c: Cdp, raw: u64, kind: net.ErrorKind, message: str, err
 
 priv fn request_started(mut c: Cdp, mut p: web.Page, id: net.ReqId, req: net.Request, held: bool, at: f64) {
     let raw = id.raw
+    // A worker let it go, and it's the page's own again.
+    let again = req.announced && c.net.reqs.contains(raw)
     if !c.net.synchronous && p.host.tools.sync_net.reported.remove(raw) is .Some(owner) {
         let home = c.frame_of_doc(owner.1)
         c.net.reqs.insert(raw, ReqRec { id: "${c.id[..6]}.$raw", frame: home, loader: c.frames[home].loader.clone(),
@@ -425,7 +428,7 @@ priv fn request_started(mut c: Cdp, mut p: web.Page, id: net.ReqId, req: net.Req
         doc_url = req.url.clone()
         // A hop of a redirect: the same request to clients, with the response that sent it on.
         let old: Option<u64> = .None
-        c.net.reqs.for_each { k, r => if r.id == n.loader { old = .Some(k) } }
+        if !again { c.net.reqs.for_each { k, r => if r.id == n.loader { old = .Some(k) } } }
         if old is .Some(k) {
             if c.net.reqs.remove(k) is .Some(r) {
                 if r.head is .Some(h) { redirect = ",\"redirectHasExtraInfo\":${h.wire.is_some()},\"redirectResponse\":${response_json(h, 0, r.started)}" }
@@ -467,7 +470,7 @@ priv fn request_started(mut c: Cdp, mut p: web.Page, id: net.ReqId, req: net.Req
     // enabled Network there. Keep that entire exchange on the parent.
     if service == 0 && frame != owner && !c.sess.any({ s => s.worker == frame && s.network }) { frame = owner }
     let address = if frame == owner { ",\"frameId\":\"$fid\"" } else { "" }
-    let notify = network_audience(c)
+    let notify = network_audience(c) && !again
     let rj = if notify { shown_request(c, mut p, req, held, false) } else { "" }
     let started = mono()
     if notify {
@@ -484,7 +487,7 @@ priv fn request_started(mut c: Cdp, mut p: web.Page, id: net.ReqId, req: net.Req
     }
     let intercept = c.wanted(.Fetch) && c.fetch.patterns.any({ x => x.response && (x.kind == "" || x.kind == kind) && glob(x.url, req.url) })
     let rec = ReqRec { started, intercept, id: name.clone(), frame, loader, url: req.url.clone(), kind: kind.clone(), req: req.clone(), body: std.bytes.Bytes.new() }
-    c.net.reqs.insert(raw, move rec)
+    if !again { c.net.reqs.insert(raw, move rec) }
     if !held { return }
     let blocked = false
     for b in c.net.blocked { if glob(b, req.url) { blocked = true } }

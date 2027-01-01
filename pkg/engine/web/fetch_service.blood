@@ -43,6 +43,8 @@ priv struct Registration {
     /// In a home: the questions that wait for it, and the page that registered it.
     asks: Vec<u64> = []
     page: str = ""
+    /// Events that its worker hasn't finished.
+    busy: u64 = 0
 }
 pub struct ServiceState {
     priv caches: Vec<ObjectCache> = []
@@ -78,6 +80,17 @@ pub struct ServiceState {
     priv name: u64 = 0
     /// The channels that the front process knows somebody listens to here.
     priv channels: Set<str> = Set.new()
+    /// In a home: what came before its worker may get it, and whether that worker is one that a debugger saw end.
+    priv early: Vec<ServiceCall> = []
+    priv revives: bool = false
+    /// The worker removed its own registration.
+    priv leaving: bool = false
+    /// How many messages of the front process came, since when there is nothing to do, whether that was said, and whether a timer runs.
+    priv heard: u64 = 0
+    priv quiet_since: f64 = 0.0
+    priv rests: bool = false
+    priv timed: bool = false
+    pub idle_ms: f64 = 30_000.0
 }
 priv struct ServiceJob {
     reg: u32
@@ -186,12 +199,15 @@ priv fn service_wrapper(mut rt: js.Runtime, id:u32, worker:bool) -> js.Value {
     v
 }
 
+/// Whether pages can have this version. Flashwright: a home keeps what they ask for until its worker is activated.
+priv fn serves(r: Registration) -> bool { r.phase == "activated" || r.remote != 0 && r.phase == "activating" }
+
 priv fn scope_match(h: Host, url:str, active:bool) -> u32 {
     let best = NO_SLOT
     let size:u64 = 0
     for i in 0..h.services.registrations.len() {
         let r: view Registration = h.services.registrations[i]
-        if r.removed || r.phase is "redundant" | "checking" || active && r.phase != "activated" { continue }
+        if r.removed || r.phase is "redundant" | "checking" || active && !serves(r) { continue }
         if r.scope.len() >= size && url.starts_with(r.scope) {
             best = i.to_u32()
             size = r.scope.len()
@@ -336,25 +352,37 @@ pub fn ServiceWorkerContainer_get_registrations(mut rt: js.Runtime) -> js.Value 
 }
 pub fn ServiceWorkerContainer_start_messages() {}
 
-priv fn service_reject(mut rt: js.Runtime, reg:u32, why:str) {
-    service_error(mut rt,reg,why,false)
+priv fn service_reject(mut h: Host, reg:u32, why:str) { service_error(mut h,reg,why,false) }
+priv fn service_error(mut h: Host, reg:u32, why:str, security:bool) {
+    h.services.registrations[reg].phase = "redundant"
+    h.services.registrations[reg].incoming = []
+    h.services.registrations[reg].source = ""
+    let ix = h.services.registrations[reg].worker
+    retire_worker(mut h,ix)
+    let text = if security { base.own(why) } else { "Failed to register a ServiceWorker: $why" }
+    home_settled(mut h,reg,text,security)
+    h.note(why)
+    promise_turn(mut h,reg,16,if security { 1 } else { 0 },text)
 }
-priv fn service_error(mut rt: js.Runtime, reg:u32, why:str, security:bool) {
-    let roots = std.mem.take(mut rt.host.services.registrations[reg].promises)
-    rt.host.services.registrations[reg].phase = "redundant"
-    rt.host.services.registrations[reg].incoming = []
-    rt.host.services.registrations[reg].source = ""
-    let ix = rt.host.services.registrations[reg].worker
-    retire_worker(mut rt.host,ix)
-    let text = "Failed to register a ServiceWorker: $why"
-    home_settled(mut rt.host,reg,if security { why } else { text },security)
-    let err = if security { dom_error(mut rt,"SecurityError",why) } else { rt.type_error(text) }
+/// Who registered has promises, which are settled in a turn of its own.
+priv fn promise_turn(mut h: Host, reg:u32, op:u32, request:u64, text:str) {
+    if h.services.registrations[reg].promises.is_empty() { return }
+    let owner = h.services.registrations[reg].owner
+    service_post(mut h,owner,ServiceJob {reg,op,request,text:base.own(text)})
+}
+priv fn service_settled(mut rt: js.Runtime, task:ServiceJob) {
+    let roots = std.mem.take(mut rt.host.services.registrations[task.reg].promises)
     for root in roots {
         let p = rt.rooted(root)
-        rt.reject(p,err.v)
+        if task.op == 17 {
+            let known = service_wrapper(mut rt,task.request.to_u32(),false)
+            rt.resolve(p,known)
+        } else {
+            let err = if task.request == 1 { dom_error(mut rt,"SecurityError",task.text) } else { rt.type_error(task.text) }
+            rt.reject(p,err.v)
+        }
         rt.unroot(root)
     }
-    rt.host.note(why)
 }
 priv fn service_boot(mut h: Host, reg:u32) -> bool {
     if h.services.registrations[reg].doc < h.documents() { return true }
@@ -372,9 +400,9 @@ priv fn service_boot(mut h: Host, reg:u32) -> bool {
     // service worker before installation. Restarts during fetch must
     // enqueue startup ahead of the request they will handle.
     let waits = h.services.registrations[reg].phase == "checking"
-    let paused = h.platform.pause_workers && waits && !h.services.registrations[reg].unfinished
-    // One that was compared with an older one has its script.
-    let fetched = !paused || h.services.registrations[reg].valid
+    let paused = h.platform.pause_workers && waits && !h.services.registrations[reg].unfinished || h.services.revives
+    // One that was compared with an older one has its script. So has one that was installed.
+    let fetched = !paused || !waits || h.services.registrations[reg].valid
     h.platform.workers.push(WorkerInfo {service:reg,serial:h.platform.next_worker,paused,started:true,fetched,doc,owner,endpoint:NO_SLOT,url:url.clone(),policy_origin:origin.clone(),origin:move origin,name:"",shared:false,module,
         credentials:.SameOrigin,extended:false,source:.Some(move source)})
     h.services.registrations[reg].doc = doc
@@ -391,50 +419,50 @@ priv fn service_boot(mut h: Host, reg:u32) -> bool {
     true
 }
 
-priv fn service_script(mut rt: js.Runtime, reg:u32, move ev:net.Event) {
-    if reg >= rt.host.services.registrations.len() || rt.host.services.registrations[reg].phase != "checking" { return }
-    if compare_worker(mut rt,reg,ev) { return }
+priv fn service_script(mut h: Host, reg:u32, move ev:net.Event) {
+    if reg >= h.services.registrations.len() || h.services.registrations[reg].phase != "checking" { return }
+    if compare_worker(mut h,reg,ev) { return }
     let done = ev is .Done
     match move ev {
         .Head {head,..} => {
             let mime = mime_essence(header(head,"content-type"))
             let allowed = header(head,"service-worker-allowed")
-            let base_url = rt.host.services.registrations[reg].url.clone()
-            if head.status is 301 | 302 | 303 | 307 | 308 { service_error(mut rt,reg,"The script resource is behind a redirect, which is disallowed.",true); return }
-            if head.status < 200 || head.status >= 300 { service_reject(mut rt,reg,"Worker script unavailable"); return }
+            let base_url = h.services.registrations[reg].url.clone()
+            if head.status is 301 | 302 | 303 | 307 | 308 { service_error(mut h,reg,"The script resource is behind a redirect, which is disallowed.",true); return }
+            if head.status < 200 || head.status >= 300 { service_reject(mut h,reg,"Worker script unavailable"); return }
             let .Ok(limit) = try std.url.resolve(base_url,if allowed == "" { "./" } else { base.own(allowed) }) else {
-                service_error(mut rt,reg,"Invalid Service-Worker-Allowed header",true)
+                service_error(mut h,reg,"Invalid Service-Worker-Allowed header",true)
                 return
             }
             if head.redirected || head.opaque || !worker_javascript(mime) ||
                 fetch_origin(head.url) != fetch_origin(base_url) || fetch_origin(limit.text) != fetch_origin(base_url) ||
-                !rt.host.services.registrations[reg].scope.starts_with(limit.text) {
-                service_error(mut rt,reg,"Invalid service worker MIME type, origin or scope",true)
+                !h.services.registrations[reg].scope.starts_with(limit.text) {
+                service_error(mut h,reg,"Invalid service worker MIME type, origin or scope",true)
                 return
             }
-            rt.host.services.registrations[reg].valid = true
+            h.services.registrations[reg].valid = true
             let policies: Vec<CspPolicy> = []
             csp_parse(header_values(head, "content-security-policy"), false, mut policies)
             csp_parse(header_values(head, "content-security-policy-report-only"), true, mut policies)
-            rt.host.services.registrations[reg].csp = move policies
+            h.services.registrations[reg].csp = move policies
         }
         .Data {bytes,..} | .Done {bytes,..} => {
-            if rt.host.services.registrations[reg].incoming.len()+bytes.len()>8388608 { rt.host.services.registrations[reg].valid=false }
-            if rt.host.services.registrations[reg].valid { rt.host.services.registrations[reg].incoming.append_move(move bytes) }
+            if h.services.registrations[reg].incoming.len()+bytes.len()>8388608 { h.services.registrations[reg].valid=false }
+            if h.services.registrations[reg].valid { h.services.registrations[reg].incoming.append_move(move bytes) }
             if !done { return }
-            if !rt.host.services.registrations[reg].valid { service_reject(mut rt,reg,"Invalid service worker response or scope"); return }
-            let data = std.mem.take(mut rt.host.services.registrations[reg].incoming)
-            rt.host.services.registrations[reg].source = fetch_utf8(data)
-            install_service(mut rt,reg)
+            if !h.services.registrations[reg].valid { service_reject(mut h,reg,"Invalid service worker response or scope"); return }
+            let data = std.mem.take(mut h.services.registrations[reg].incoming)
+            h.services.registrations[reg].source = fetch_utf8(data)
+            install_service(mut h,reg)
         }
-        .Failed { kind,message,.. } => service_error(mut rt,reg,message,kind is .TooManyRedirects | .Cors)
+        .Failed { kind,message,.. } => service_error(mut h,reg,message,kind is .TooManyRedirects | .Cors)
         _ => {}
     }
 }
 
-priv fn install_service(mut rt: js.Runtime, reg:u32) {
-    if rt.host.services.registrations[reg].doc < rt.host.documents() { service_start(mut rt.host,reg) }
-    else if !service_boot(mut rt.host,reg) { service_reject(mut rt,reg,"Worker limit reached") }
+priv fn install_service(mut h: Host, reg:u32) {
+    if h.services.registrations[reg].doc < h.documents() { service_start(mut h,reg) }
+    else if !service_boot(mut h,reg) { service_reject(mut h,reg,"Worker limit reached") }
 }
 
 pub fn ServiceWorker_script_url(rt: js.Runtime, this:Handle) -> str {
@@ -471,8 +499,8 @@ pub fn ServiceWorkerRegistration_unregister(mut rt:js.Runtime, this:Handle) -> j
         let r: view Registration = rt.host.services.registrations[i]
         if r.home == home && !r.removed && r.phase != "redundant" { service_remove(mut rt.host,i.to_u32()) }
     }
-    // The front process says when its worker has no page any more.
-    if rt.host.services.home { rt.host.services.out.push(service_call(SW_UNREGISTER,0,0,[])) }
+    // The front process says when its worker has no page any more, and the home when it has nothing to do.
+    if rt.host.services.home { rt.host.services.leaving = true; rt.host.services.out.push(service_call(SW_UNREGISTER,0,0,[])) }
     js.TRUE
 }
 priv fn service_remove(mut h: Host, reg:u32) {
@@ -517,7 +545,7 @@ pub fn ServiceWorkerGlobalScope_service_worker(mut rt:js.Runtime) -> js.Value {
 pub fn ServiceWorkerGlobalScope_clients(mut rt:js.Runtime) -> js.Value { win_object(mut rt,CLS_CLIENTS) }
 pub fn ServiceWorkerGlobalScope_skip_waiting(mut rt:js.Runtime) -> js.Value {
     let reg = service_current(rt.host)
-    if reg != NO_SLOT { rt.host.services.registrations[reg].skip = true }
+    if reg != NO_SLOT { rt.host.services.registrations[reg].skip = true; home_promote(mut rt.host) }
     js.UNDEFINED
 }
 pub fn Clients_claim(mut rt:js.Runtime) -> js.Value fails { js.Throw } {
@@ -612,6 +640,12 @@ pub fn ExtendableEvent_wait_until(mut rt:js.Runtime, this:Handle, p:js.Value) fa
     let _ = rt.then(promise,ok,no)
 }
 
+priv fn lifetime_begin(mut rt:js.Runtime, h:Handle) {
+    event_field(mut rt,h,"pending",js.Value.int(1))
+    let reg = service_current(rt.host)
+    if reg != NO_SLOT { rt.host.services.registrations[reg].busy += 1 }
+}
+
 priv fn lifetime_end(mut rt:js.Runtime, h:Handle, failed:bool) {
     let n = field_or(mut rt,h,"pending",js.Value.int(0)).as_int()
     if n <= 0 { return }
@@ -620,6 +654,7 @@ priv fn lifetime_end(mut rt:js.Runtime, h:Handle, failed:bool) {
     if n > 1 { return }
     let reg = service_current(rt.host)
     if reg == NO_SLOT { return }
+    rt.host.services.registrations[reg].busy = rt.host.services.registrations[reg].busy.saturating_sub(1)
     if rt.host.services.registrations[reg].removed || rt.host.services.registrations[reg].phase == "redundant" { return }
     let owner = rt.host.services.registrations[reg].owner
     let name = Event_type(rt,h)
@@ -631,6 +666,7 @@ priv fn lifetime_end(mut rt:js.Runtime, h:Handle, failed:bool) {
             return
         }
         rt.host.services.registrations[reg].phase = "installed"
+        home_installed(mut rt.host,reg)
         home_news(mut rt.host)
         service_post(mut rt.host,owner,ServiceJob {reg,op:3})
     } else if name == "activate" {
@@ -644,7 +680,6 @@ priv fn lifetime_end(mut rt:js.Runtime, h:Handle, failed:bool) {
                 }
                 rt.host.services.registrations[i].phase = "redundant"
                 rt.host.services.registrations[i].source = ""
-                if rt.host.services.home { let ix = rt.host.services.registrations[i].worker; retire_worker(mut rt.host,ix) }
             }
         }
         rt.host.services.registrations[reg].phase = "activated"
@@ -685,7 +720,7 @@ priv fn service_run(mut rt:js.Runtime, id:u32) fails { js.Throw } {
             if rt.host.services.registrations[reg].phase == "redundant" { return }
             if task.op == 4 { rt.host.services.registrations[reg].phase = "activating" }
             let h = ExtendableEvent_new(mut rt,if task.op == 2 { "install" } else { "activate" },EventInit {})
-            event_field(mut rt,h,"pending",js.Value.int(1))
+            lifetime_begin(mut rt,h)
             let target = unwrap(rt,rt.global())
             let _ = dispatch_event(mut rt,target,h,true)
             lifetime_end(mut rt,h,false)
@@ -694,7 +729,8 @@ priv fn service_run(mut rt:js.Runtime, id:u32) fails { js.Throw } {
         13 => service_stream_pull(mut rt,task.request)
         14 => service_stream_end(mut rt,task.request,true)
         7 | 10 => service_message(mut rt,task)?
-        8 => service_reject(mut rt,reg,"Worker evaluation failed")
+        8 => service_reject(mut rt.host,reg,"Worker evaluation failed")
+        16 | 17 => service_settled(mut rt,task)
         _ => {}
     }
 }

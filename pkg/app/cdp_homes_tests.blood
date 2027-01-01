@@ -178,7 +178,9 @@ test "a page reaches nothing of another context, and nonsense is known for what 
     // Page 5 is in context "two" and knows the number of a home in "one".
     let head: Vec<u8> = Vec.filled(12, 0)
     assert h.page_says(5, "two", web.service_call(web.SW_FETCH, home, 1, head)) && text_of(done(mut h)) == "page 5 fallback 1"
-    assert h.page_says(5, "two", web.service_call(web.SW_MESSAGE, home, 1, [])) && done(mut h).is_empty()
+    // A message begins with its list of ports, which is empty here.
+    let note: Vec<u8> = Vec.filled(12, 0)
+    assert h.page_says(5, "two", web.service_call(web.SW_MESSAGE, home, 1, note)) && done(mut h).is_empty()
     assert h.page_says(5, "two", web.service_call(web.SW_UNREGISTER, home, 2, [])) && text_of(done(mut h)) == "page 5 answered 2" && !h.list[0].gone
     assert h.page_says(5, "two", web.service_call(web.SW_CLEAR, 0, 0, said("https://a.test"))) && done(mut h).is_empty()
     assert h.page_says(5, "two", web.service_call(web.SW_CLIENTS, 0, 0, said("[{\"n\":1,\"origin\":\"https://a.test\",\"home\":\"$home\"}]")))
@@ -191,10 +193,10 @@ test "a page reaches nothing of another context, and nonsense is known for what 
     // Nor can another home.
     assert registers(mut h, 5, "two", 3)
     let _ = done(mut h)
-    assert h.home_says(h.list[1].t, web.service_call(web.SW_HEAD, 0, number, [])) && h.home_says(h.list[1].t, web.service_call(web.SW_POST, 0, h.clients[0].number, [])) && done(mut h).is_empty()
+    assert h.home_says(h.list[1].t, web.service_call(web.SW_HEAD, 0, number, [])) && h.home_says(h.list[1].t, web.service_call(web.SW_POST, 0, h.clients[0].number, note)) && done(mut h).is_empty()
     for bad in [web.service_call(99, 0, 0, []), web.service_call(web.SW_FETCH, home, 1, [1]), web.service_call(web.SW_FETCH, home, std.u64.MAX, head), web.service_call(web.SW_FETCH, home, 3, head)
         web.service_call(web.SW_REGISTER, 0, 1, said("{")), web.service_call(web.SW_REGISTER, 0, 1, said("{\"scope\":\"file:///etc\"}")), web.service_call(web.SW_REGISTER, 0, std.u64.MAX, said("{\"scope\":\"https://a.test/\"}"))
-        web.service_call(web.SW_CREDIT, home, 3, [1]), web.service_call(web.SW_MESSAGE, home, std.u64.MAX, []), web.service_call(web.SW_CLIENTS, 0, 0, said("[{\"n\":-1}]")), web.service_call(web.SW_CLIENTS, 0, 0, said("[{\"n\":1e300}]")), [5]] {
+        web.service_call(web.SW_CREDIT, home, 3, [1]), web.service_call(web.SW_MESSAGE, home, std.u64.MAX, note), web.service_call(web.SW_MESSAGE, home, 1, []), web.service_call(web.SW_CLIENTS, 0, 0, said("[{\"n\":-1}]")), web.service_call(web.SW_CLIENTS, 0, 0, said("[{\"n\":1e300}]")), [5]] {
         assert !h.page_says(1, "one", bad)
     }
     assert !h.home_says(t, web.service_call(web.SW_DATA, 0, number, [1])) && !h.home_says(t, web.service_call(99, 0, 0, [])) && !h.home_says(t, [])
@@ -209,4 +211,46 @@ test "the worker hears of the documents of its origin when they change, with num
     assert documents_say(mut h, 2, 0) && done(mut h).is_empty()
     h.page_gone(2, "one")
     assert text_of(done(mut h)) == "home clients" && h.clients.len() == 1
+}
+
+test "a worker that has had nothing to do for a while ends only if that was its last word" {
+    let h = Homes {}
+    let (home, t) = active_home(mut h)
+    let said_so_far = h.list[0].said
+    let idle = web.service_call(web.SW_IDLE, 0, said_so_far, [])
+    assert h.home_says(t, idle) && h.list[0].idle
+    // Something is on its way to it.
+    assert asked_for(mut h, 1, home, 4) && !h.list[0].idle && h.home_says(t, idle) && !h.list[0].idle
+    let number = h.fetches.keys()[0]
+    assert h.home_says(t, web.service_call(web.SW_FALLBACK, 0, number, [])) && h.home_says(t, web.service_call(web.SW_IDLE, 0, said_so_far + 1, [])) && h.list[0].idle
+    let _ = done(mut h)
+    h.halt_home(home)
+    assert text_of(done(mut h)) == "stop" && h.list.len() == 1 && !h.list[0].idle
+    assert asked_for(mut h, 1, home, 5) && text_of(done(mut h)) == "start, home clients, home fetch" && h.list[0].said == 2
+}
+
+test "a registration that its own worker removes stays until that is through, and its scope is free at once" {
+    let h = Homes {}
+    let (home, t) = active_home(mut h)
+    assert h.home_says(t, web.service_call(web.SW_UNREGISTER, 0, 0, []))
+    assert text_of(done(mut h)) == "forget, all gone" && h.list.len() == 1
+    assert registers(mut h, 1, "one", 3) && h.list.len() == 2 && h.list[1].number != home
+    let _ = done(mut h)
+    assert h.home_says(t, web.service_call(web.SW_OVER, 0, 0, [])) && text_of(done(mut h)) == "all gone, stop" && h.list.len() == 1
+}
+
+test "a worker from a folder is there for the first page, and its script is asked for once when it gets one" {
+    let h = Homes {}
+    h.found("one", web.KeptWorker { scope: SCOPE, origin: "https://a.test", stamp: 5, state: "{}" }, "image")
+    h.found("one", web.KeptWorker { scope: SCOPE, origin: "https://a.test", stamp: 6, state: "{}" }, "other")
+    assert h.list.len() == 1 && h.greet("one").len() == 1 && done(mut h).is_empty()
+    let home = h.list[0].number
+    assert documents_say(mut h, 1, 0) && done(mut h).is_empty()
+    assert asked_for(mut h, 1, home, 1) && text_of(done(mut h)) == "start, home clients, home fetch"
+    assert documents_say(mut h, 1, home) && text_of(done(mut h)) == "home clients, home other"
+    assert h.page_says(2, "one", web.service_call(web.SW_CLIENTS, 0, 0, said("[{\"n\":1,\"url\":\"https://a.test/a/q\",\"origin\":\"https://a.test\",\"home\":\"$home\"}]"))) && text_of(done(mut h)) == "home clients"
+    // The same image again isn't written again.
+    let t = h.list[0].t
+    assert h.home_says(t, web.service_call(web.SW_IMAGE, 0, 5, said("image"))) && done(mut h).is_empty()
+    assert h.home_says(t, web.service_call(web.SW_IMAGE, 0, 7, said("newer"))) && text_of(done(mut h)) == "keep"
 }

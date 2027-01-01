@@ -11,19 +11,51 @@ priv struct HomeVisitor { n: u64, url: str, mine: bool = false, top: bool = true
 priv const HOME_PIECE: u64 = 262_144
 
 /// This process is the home of `scope`. `image` is what an earlier one left of it.
-pub fn Host.begin_home(mut h: Host, scope: str, image: str) {
+/// `revives`: a debugger saw its worker end, and sets up the next one before that does anything.
+pub fn Host.begin_home(mut h: Host, scope: str, image: str, revives: bool) {
     h.services.home = true
     if !image.is_empty() { receive_registration(mut h, scope, image) }
+    h.services.revives = revives && home_active(h) != NO_SLOT
 }
 
+/// Names a version to the front process.
+pub fn Host.service_stamp(h: Host, reg: u32) -> str { if reg < h.services.registrations.len() { h.services.registrations[reg].stamp.clone() } else { "" } }
+
 priv fn home_frame(mut h: Host, c: ServiceCall) {
+    h.services.heard += 1
+    h.services.quiet_since = 0.0
+    h.services.rests = false
+    if h.services.revives && c.op != SW_CLIENTS {
+        let reg = home_active(h)
+        if service_boot(mut h, reg) { home_keeps(mut h, c); return }
+        h.services.revives = false
+    }
+    home_hears(mut h, c)
+}
+
+/// Keep a message until the worker may have it.
+priv fn home_keeps(mut h: Host, c: ServiceCall) {
+    if c.op != SW_CANCEL { h.services.early.push(ServiceCall { op: c.op, home: c.home, call: c.call, rest: c.rest.clone() }); return }
+    h.services.early.retain { x => !(x.op == SW_FETCH && x.call == c.call) }
+}
+priv fn home_kept(mut h: Host) { for c in std.mem.take(mut h.services.early) { home_hears(mut h, c) } }
+
+/// Its debuggers are ready.
+priv fn home_revived(mut h: Host) {
+    if !h.services.revives { return }
+    h.services.revives = false
+    home_kept(mut h)
+}
+
+priv fn home_hears(mut h: Host, c: ServiceCall) {
     match c.op {
         SW_REGISTER => home_register(mut h, c)
         SW_UPDATE => home_update(mut h, c.call)
         SW_UNREGISTER => home_forget(mut h)
         SW_PRELOAD => {
             let v = std.json.decode_value_bytes(c.rest, 4) ?? std.json.Value.Null
-            let reg = home_active(h)
+            let reg = home_in(h, "activating")
+            if reg == NO_SLOT { reg = home_active(h) }
             if reg == NO_SLOT { home_answer(mut h, [c.call], HomeAnswer { error: "There is no active worker" }); return }
             if v.get_view("on") is .Some(x) { h.services.registrations[reg].preload = x.as_bool() ?? false }
             if v.get_view("value") is .Some(x) { h.services.registrations[reg].preload_value = base.own(x.as_str() ?? "true") }
@@ -33,7 +65,7 @@ priv fn home_frame(mut h: Host, c: ServiceCall) {
         }
         SW_CLIENTS => h.services.visitors = std.json.decode<Vec<HomeVisitor>>(std.text.from_utf8_lossy(c.rest)) ?? []
         SW_FETCH => home_fetch(mut h, c)
-        SW_CANCEL => home_cancel(mut h, c.call)
+        SW_CANCEL => { home_keeps(mut h, c); home_cancel(mut h, c.call) }
         SW_CREDIT => if c.rest.len() == 8 { home_credit(mut h, c.call, std.bytes.load_u64_le(c.rest, 0)) }
         SW_MESSAGE => {
             let stamp = mail_stamp(c.rest)
@@ -57,9 +89,116 @@ priv fn home_frame(mut h: Host, c: ServiceCall) {
     }
 }
 
-priv fn home_active(h: Host) -> u32 {
-    for i in 0..h.services.registrations.len() { if h.services.registrations[i].phase == "activated" { return i.to_u32() } }
+/// A step of the worker's life, or an answer to the home itself. Nobody has objects of them here, unlike in a page.
+priv fn home_task(mut h: Host, move task: Task) {
+    match move task {
+        .Network(e) => {
+            let BoundEvent { api, token, event, .. } = move e
+            if event is .Done | .Failed { let _ = h.network.persistent.remove(event_id(event)) }
+            report_blocked_redirect(mut h, api, event)
+            if api == API_SERVICE { service_script(mut h, token, move event) }
+        }
+        .Callback { kind, handle, .. } => {
+            if kind is .Platform { if handle == IDLE_TASK { home_idles(mut h) }; return }
+            let .Some(job) = h.services.work.remove(handle) else { return }
+            let reg = job.reg
+            let doc = h.services.registrations[reg].doc
+            match job.op {
+                1 => { home_settled(mut h, reg); service_post(mut h, doc, ServiceJob { reg, op: 2 }) }
+                3 => home_promote(mut h)
+                8 => service_reject(mut h, reg, "Worker evaluation failed")
+                11 => service_post(mut h, doc, ServiceJob { reg, op: 4 })
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The version that is in `phase`.
+priv fn home_in(h: Host, phase: str) -> u32 {
+    for i in 0..h.services.registrations.len() { if h.services.registrations[i].phase == phase { return i.to_u32() } }
     NO_SLOT
+}
+priv fn home_active(h: Host) -> u32 { home_in(h, "activated") }
+
+/// A version was installed. One that waited until now won't be needed.
+priv fn home_installed(mut h: Host, reg: u32) {
+    if !h.services.home { return }
+    for i in 0..reg.to_u64() { if h.services.registrations[i].phase == "installed" { home_replaced(mut h, i.to_u32()) } }
+}
+priv fn home_replaced(mut h: Host, reg: u32) {
+    h.services.registrations[reg].phase = "redundant"
+    h.services.registrations[reg].source = ""
+    let ix = h.services.registrations[reg].worker
+    retire_worker(mut h, ix)
+}
+
+/// Whether the worker of a version has events or answers to finish.
+priv fn home_works(h: Host, reg: u32) -> bool {
+    if h.services.registrations[reg].busy != 0 { return true }
+    for f in h.services.fetches.values_view() { if f.reg == reg { return true } }
+    for job in h.services.work.values_view() { if job.reg == reg && job.op is 6 | 7 | 13 | 14 { return true } }
+    false
+}
+
+/// A newer version waits while the older one has pages or something to do. `skipWaiting` takes the pages from it.
+priv fn home_promote(mut h: Host) {
+    if !h.services.home { return }
+    let next = home_in(h, "installed")
+    if next == NO_SLOT || h.services.registrations[next].removed || home_in(h, "activating") != NO_SLOT { return }
+    let old = home_active(h)
+    if old != NO_SLOT {
+        if home_works(h, old) || !h.services.registrations[next].skip && h.services.visitors.any({ x => x.mine }) { return }
+        h.services.registrations[next].preload = h.services.registrations[old].preload
+        h.services.registrations[next].preload_value = h.services.registrations[old].preload_value.clone()
+        home_replaced(mut h, old)
+    }
+    h.services.registrations[next].phase = "activating"
+    home_news(mut h)
+    let owner = h.services.registrations[next].owner
+    service_post(mut h, owner, ServiceJob { reg: next, op: 11 })
+}
+
+priv const IDLE_TASK: u32 = 0x7ffffffa
+/// The worker that removed its own registration may still have to say so.
+priv const LEAVE_MS: u32 = 100
+
+/// After every turn of a home's process: what waited goes on, and when there is nothing to do any more, the front process hears of it.
+priv fn home_turn(mut h: Host) {
+    if !h.services.early.is_empty() && !h.services.revives && home_in(h, "activating") == NO_SLOT { home_kept(mut h) }
+    let works = h.services.revives || !h.services.early.is_empty()
+    let unfinished = false
+    for i in 0..h.services.registrations.len() {
+        if home_works(h, i.to_u32()) { works = true }
+        if h.services.registrations[i].phase is "checking" | "installing" | "installed" | "activating" && !h.services.registrations[i].removed { unfinished = true }
+    }
+    if works { h.services.quiet_since = 0.0; h.services.rests = false; return }
+    if unfinished { home_promote(mut h); return }
+    if h.services.timed || h.services.rests { return }
+    if h.services.quiet_since == 0.0 { h.services.quiet_since = h.io.now_ms() }
+    let wait = if h.services.leaving { LEAVE_MS.to_f64() } else { h.services.idle_ms }
+    h.services.timed = true
+    let left = std.f64.max(h.services.quiet_since + wait - h.io.now_ms(), 0.0).ceil().to_u32()
+    // The blank document stays, unlike those of workers.
+    let back = h.at
+    h.enter(0)
+    h.schedule(.Platform, IDLE_TASK, left, false)
+    h.enter(back)
+}
+
+/// The timer rang. Something may have happened since.
+priv fn home_idles(mut h: Host) {
+    h.services.timed = false
+    if h.services.quiet_since == 0.0 { return }
+    let quiet = h.io.now_ms() - h.services.quiet_since
+    if h.services.leaving && quiet >= LEAVE_MS.to_f64() {
+        h.services.rests = true
+        if !h.services.visitors.any({ x => x.mine }) { h.services.out.push(service_call(SW_OVER, 0, 0, [])) }
+    } else if quiet >= h.services.idle_ms {
+        h.services.rests = true
+        h.services.out.push(service_call(SW_IDLE, 0, h.services.heard, []))
+    }
 }
 
 /// A page registers the scope. Who asks for the script that's there, or on its way, gets the same.
@@ -90,9 +229,7 @@ priv fn home_update(mut h: Host, ask: u64) {
     }
     if found == NO_SLOT { home_answer(mut h, [ask], HomeAnswer { error: "Failed to update a ServiceWorker: the registration was removed" }); return }
     let was: view Registration = h.services.registrations[found]
-    let active = was.phase == "activated"
-    let next = Registration { url: was.url.clone(), scope: was.scope.clone(), origin: was.origin.clone(), page: was.page.clone(), owner: h.at, module: was.module, asks: [ask]
-        newer_than: if active { found } else { NO_SLOT } }
+    let next = Registration { url: was.url.clone(), scope: was.scope.clone(), origin: was.origin.clone(), page: was.page.clone(), owner: h.at, module: was.module, asks: [ask], newer_than: found }
     home_version(mut h, move next)
 }
 
@@ -163,6 +300,7 @@ priv fn home_declines(mut h: Host, number: u64) { h.services.out.push(service_ca
 /// The active worker gets a request of a page.
 priv fn home_fetch(mut h: Host, c: ServiceCall) {
     if c.rest.len() < 12 { home_declines(mut h, c.call); return }
+    if home_in(h, "activating") != NO_SLOT { home_keeps(mut h, c); return }
     let client = std.bytes.load_u64_le(c.rest, 0)
     let end = 12 + std.bytes.load_u32_le(c.rest, 8).to_u64()
     let reg = home_active(h)

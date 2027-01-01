@@ -1,0 +1,117 @@
+/// Flashwright: a service worker ends long before its registration does, and starts again when something needs it. Who
+/// debugs it keeps the same target over that, as in Chromium: its sessions hear `Inspector.targetCrashed`, and later
+/// `Inspector.targetReloadedAfterCrash`. What they had set up is there again before the worker does anything.
+namespace app
+
+/// A command of a session of a service worker.
+priv struct WorkerCommand { method: str, id: i64, body: Vec<u8> }
+
+/// More than any client sets up.
+priv const MAX_KEPT: u64 = 256
+
+/// Whether this worker ended only for now, for somebody who debugs it. The version that an update waits with isn't kept.
+priv fn outlives(f: Front, w: u32) -> bool {
+    let i = f.homes.at(f.targets[f.workers[w].target].home) ?? return false
+    f.workers[w].kind is .ServiceWorker && f.workers[w].stamp != 0 && f.workers[w].stamp == f.homes.list[i].stamp && debugged(f, w)
+}
+priv fn debugged(f: Front, w: u32) -> bool { f.sessions.any({ s => s.live && s.worker == w }) }
+
+/// The worker of this home that waits for a process.
+priv fn lost_worker(f: Front, home: u64) -> Option<u32> {
+    if f.lost == 0 { return .None }
+    for w in 0..f.workers.len() { if f.workers[w].live && f.workers[w].lost && f.targets[f.workers[w].target].home == home { return .Some(w.to_u32()) } }
+    .None
+}
+
+priv fn lose_worker(mut f: Front, w: u32) needs { std.sys.Poll, Sys } {
+    f.workers[w].lost = true
+    f.lost += 1
+    for s in 1u32..f.sessions.len().to_u32() {
+        if !f.sessions[s].live || f.sessions[s].worker != w { continue }
+        f.sessions[s].holding = false
+        f.sessions[s].echoes.clear()
+        tell(mut f, s, "Inspector.targetCrashed", "{}")
+        let peer = f.sessions[s].peer
+        let sid = f.sessions[s].sid.clone()
+        for id in std.mem.take(mut f.sessions[s].asked) { reply(mut f, peer, id, sid, .Err(cdp_fail("Target crashed"))) }
+    }
+}
+
+/// It has a process again, in which it is held.
+priv fn worker_back(mut f: Front, w: u32, t: u32, paused: bool) needs { std.sys.Poll, Sys } {
+    found_worker(mut f, w)
+    f.workers[w].target = t
+    f.workers[w].fresh = paused
+    for s in 1u32..f.sessions.len().to_u32() {
+        if !f.sessions[s].live || f.sessions[s].worker != w { continue }
+        f.sessions[s].target = t
+        to_page(mut f, t.to_u64(), FRAME_CTL, s, "{\"op\":\"attach\",\"win\":${f.targets[t].win},\"sid\":\"${f.sessions[s].sid}\",\"worker\":\"${f.workers[w].id}\"}")
+        tell(mut f, s, "Inspector.targetReloadedAfterCrash", "{}")
+        if f.sessions[s].kept.any({ k => k.method == "Runtime.enable" }) { tell(mut f, s, "Runtime.executionContextsCleared", "{}") }
+        for k in 0..f.sessions[s].kept.len() {
+            f.sessions[s].echoes.push(f.sessions[s].kept[k].id)
+            let body = f.sessions[s].kept[k].body.clone()
+            to_page(mut f, t.to_u64(), FRAME_CDP, s, body)
+        }
+        for c in std.mem.take(mut f.sessions[s].later) {
+            to_page(mut f, t.to_u64(), FRAME_CDP, s, c.body)
+            keep_command(mut f.sessions[s], move c)
+        }
+    }
+    run_worker(mut f, w)
+}
+
+/// It's not lost any more. The place of its last process is free.
+priv fn found_worker(mut f: Front, w: u32) {
+    f.workers[w].lost = false
+    f.lost -= 1
+    f.free_targets.push(f.workers[w].target)
+}
+
+/// Whether this command has to wait for the worker's next process. What sets something up is remembered for that one.
+priv fn waits_for_worker(mut f: Front, s: u32, move c: WorkerCommand) -> bool {
+    let w = f.sessions[s].worker
+    if w == NONE_IX { return false }
+    if f.workers[w].lost {
+        f.sessions[s].asked.push(c.id)
+        f.sessions[s].later.push(move c)
+        return true
+    }
+    if f.targets[f.workers[w].target].home != 0 { keep_command(mut f.sessions[s], move c) }
+    false
+}
+
+priv fn keep_command(mut s: Sess, move c: WorkerCommand) {
+    let name = c.method[(c.method.find(".") ?? 0) + 1..]
+    let off = name == "disable"
+    if !(off || name == "enable" || name.starts_with("set") || c.method is "Runtime.addBinding" | "Network.emulateNetworkConditions" | "Network.emulateNetworkConditionsByRule" | "Network.overrideNetworkState") { return }
+    let was = if off { "${c.method[..c.method.len() - 7]}enable" } else { c.method.clone() }
+    // A binding adds to those there are.
+    if c.method != "Runtime.addBinding" { s.kept.retain({ k => k.method != was }) }
+    if !off && s.kept.len() < MAX_KEPT { s.kept.push(move c) }
+}
+
+/// The answer to a command that only the front process sent again.
+priv fn is_echo(mut s: Sess, body: [u8]) -> bool {
+    let (id, _) = answer_id(body) ?? return false
+    let at = s.echoes.find_index({ x => x == id }) ?? return false
+    let _ = try s.echoes.remove(at)
+    true
+}
+
+/// Lost workers go when nobody debugs them any more or their registration has ended, and idle ones that nobody debugs end.
+priv fn settle_workers(mut f: Front) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+    if f.lost != 0 {
+        for w in 0u32..f.workers.len().to_u32() {
+            if !f.workers[w].live || !f.workers[w].lost { continue }
+            if f.homes.at(f.targets[f.workers[w].target].home).is_some() && debugged(f, w) { continue }
+            worker_went(mut f, w)
+            found_worker(mut f, w)
+        }
+    }
+    let idle: Vec<u64> = []
+    for x in f.homes.list { if x.idle && !f.sessions.any({ s => s.live && s.worker != NONE_IX && f.workers[s.worker].target == x.t }) { idle.push(x.number) } }
+    if idle.is_empty() { return }
+    for number in idle { f.homes.halt_home(number) }
+    run_homes(mut f)
+}

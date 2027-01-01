@@ -243,6 +243,8 @@ priv struct Front {
     contexts: Vec<Context> = []
     workers: Vec<WorkerRec> = []
     homes: Homes = Homes {}
+    /// How many service workers ended while somebody debugs them: cdp_worker_life.blood.
+    lost: u64 = 0
     targets: Vec<Target> = []
     /// Places of ended sessions and targets, reused oldest first and only once there are many: a page's
     /// last words to an old session must not reach a new one.
@@ -689,15 +691,21 @@ priv fn watch_page(mut f: Front, t: u64, writable: bool) needs { std.sys.Poll } 
     f.targets[t].writable = writable
 }
 
-/// Take the command this message answers off the list. Our own answers start with their number.
-priv fn answered(mut s: Sess, body: [u8]) {
-    if s.asked.is_empty() || !std.bytes.starts_with(body, "{\"id\":") { return }
+/// The command that this message answers, and where its number ends.
+priv fn answer_id(body: [u8]) -> Option<(i64, u64)> {
+    if !std.bytes.starts_with(body, "{\"id\":") { return .None }
     let id: i64 = 0
     let i: u64 = 6
     let minus = i < body.len() && body[i] == '-'
     if minus { i += 1 }
     while i < body.len() && body[i] >= '0' && body[i] <= '9' { id = id.wrapping_mul(10).wrapping_add((body[i] - '0').to_i64()); i += 1 }
-    if minus { id = 0 - id }
+    .Some((if minus { 0 - id } else { id }, i))
+}
+
+/// Take the command this message answers off the list. Our own answers start with their number.
+priv fn answered(mut s: Sess, body: [u8]) {
+    if s.asked.is_empty() { return }
+    let (id, i) = answer_id(body) ?? return
     // Only successful starts and failed ends keep the reservation. Both
     // envelope layouts here are ours (page_result_frame and cdp_error).
     if s.trace_start == .Some(id) {
@@ -764,6 +772,7 @@ priv fn page_event(mut f: Front, t: u64, ev: std.sys.PollEvent) needs { std.sys.
         let s = session.to_u64()
         if s < f.sessions.len() && f.sessions[s].live && host_of(f, f.sessions[s].target.to_u64()) == t {
             let peer = f.sessions[s].peer
+            if !f.sessions[s].echoes.is_empty() && is_echo(mut f.sessions[s], f.targets[t].rx.view_range(from, end)) { continue }
             answered(mut f.sessions[s], f.targets[t].rx.view_range(from, end))
             if peer == std.u64.MAX {
                 let body = std.slice.to_vec(f.targets[t].rx.view_range(from, end))
@@ -884,6 +893,7 @@ priv fn front_loop(mut f: Front, listeners: Vec<std.os.Fd>, signals: std.sys.Sig
         if !f.calls.is_empty() { driver_expire(mut f) }
         if !f.leaving.is_empty() { expire_leaving(mut f) }
         if !f.homes.acts.is_empty() { run_homes(mut f) }
+        settle_workers(mut f)
         expire_spares(mut f)
         assign_waiters(mut f)
         reap(mut f)

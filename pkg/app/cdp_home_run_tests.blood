@@ -18,6 +18,7 @@ priv fn carry(mut h: Homes, mut a: web.Page, mut b: web.Page, mut home: web.Page
             let calls = if p == 1 { a.host.tell_service_clients(); a.host.take_service_calls() } else { b.host.tell_service_clients(); b.host.take_service_calls() }
             for body in calls { assert h.page_says(p, "one", body) }
         }
+        home.host.tell_service_clients()
         for body in home.host.take_service_calls() { assert h.home_says(3, body) }
         for act in std.mem.take(mut h.acts) {
             match act {
@@ -25,7 +26,7 @@ priv fn carry(mut h: Homes, mut a: web.Page, mut b: web.Page, mut home: web.Page
                     let i = h.at(number) ?? continue
                     h.list[i].t = 3
                     let _ = home.set_content("", h.list[i].scope)
-                    home.host.begin_home(h.list[i].scope, h.list[i].image)
+                    home.host.begin_home(h.list[i].scope, h.list[i].image, false)
                 }
                 .Stop { .. } | .Keep { .. } => {}
                 .ToHome { body, .. } => home.host.service_frame(body)
@@ -277,4 +278,124 @@ test "a channel has pages and workers of all processes, and a page that leaves t
     let _ = a.set_content("<p>next", PLACE)
     carry(mut h, mut a, mut b, mut home)
     assert h.ports.ends.is_empty()
+}
+
+test "a newer version waits while pages use the older one, and takes them over when it asks for that" {
+    let h = Homes {}
+    let a = apart_page()?
+    defer a.close()
+    let b = apart_page()?
+    defer b.close()
+    let home = home_page()?
+    defer home.close()
+    worker_page(mut h, mut a, mut b, mut home, "self.onmessage = e => e.source.postMessage('one');")?
+    let _ = a.evaluate("var reg, states = []; sw.register('/next.js').then(r => { reg = r; r.installing.onstatechange = e => states.push(e.target.state); }); void 0")?
+    carry(mut h, mut a, mut b, mut home, 2)
+    script_comes(mut home, "self.onmessage = e => e.data === 'skip' ? self.skipWaiting() : e.source.postMessage('two');")
+    carry(mut h, mut a, mut b, mut home)
+    assert a.evaluate("[states, !!reg.waiting, reg.active.state, reg.waiting !== sw.controller].join()")? == "\"installed,true,activated,true\""
+    // One page less doesn't change that, and neither does asking again for the script that waits.
+    let _ = b.set_content("<p>next", "https://b.test/")
+    carry(mut h, mut a, mut b, mut home)
+    let _ = a.evaluate("on = false; sw.register('/next.js'); sw.controller.postMessage(''); void 0")?
+    carry(mut h, mut a, mut b, mut home)
+    assert a.evaluate("[states, got, on].join()")? == "\"installed,one,false\""
+    let _ = a.evaluate("reg.waiting.postMessage('skip'); void 0")?
+    carry(mut h, mut a, mut b, mut home)
+    let _ = a.evaluate("sw.controller.postMessage(''); void 0")?
+    carry(mut h, mut a, mut b, mut home)
+    assert a.evaluate("[states, got, on, reg.waiting].join()")? == "\"installed,activating,activated,one,two,true,\""
+    assert home.host.running_workers().len() == 1
+}
+
+test "a waiting version becomes active when the last page of the older one goes" {
+    let h = Homes {}
+    let a = apart_page()?
+    defer a.close()
+    let b = apart_page()?
+    defer b.close()
+    let home = home_page()?
+    defer home.close()
+    worker_page(mut h, mut a, mut b, mut home, "")?
+    let _ = a.evaluate("sw.register('/next.js'); void 0")?
+    carry(mut h, mut a, mut b, mut home, 2)
+    script_comes(mut home, "self.onmessage = e => e.source.postMessage('two');")
+    carry(mut h, mut a, mut b, mut home)
+    let _ = a.set_content("<p>next", "https://b.test/")
+    carry(mut h, mut a, mut b, mut home)
+    assert std.text.from_utf8_lossy(h.list[0].state).contains("\"installed\"")
+    let _ = b.set_content("<p>next", "https://b.test/")
+    carry(mut h, mut a, mut b, mut home)
+    let state = std.text.from_utf8_lossy(h.list[0].state)
+    assert state.contains("next.js") && state.contains("\"activated\"") && !state.contains("sw.js") && !state.contains("\"installed\"")
+}
+
+test "what a page asks while the worker activates waits for that, and a worker without work says so" {
+    let h = Homes {}
+    let a = apart_page()?
+    defer a.close()
+    let b = apart_page()?
+    defer b.close()
+    let home = home_page()?
+    defer home.close()
+    let _ = a.evaluate("var log = [], sw = navigator.serviceWorker; sw.oncontrollerchange = () => { log.push(sw.controller.state); fetch('/x').then(r => r.text()).then(t => log.push(t)); }; sw.register('/sw.js'); void 0")?
+    carry(mut h, mut a, mut b, mut home, 2)
+    home.host.services.idle_ms = 0.0
+    script_comes(mut home, """
+        let go;
+        self.onactivate = e => e.waitUntil(clients.claim().then(() => new Promise(r => go = r)));
+        self.onmessage = () => go();
+        self.onfetch = e => e.respondWith(new Response('mine'));
+        """)
+    carry(mut h, mut a, mut b, mut home)
+    assert a.evaluate("log.join()")? == "\"activating\"" && h.fetches.len() == 1 && !h.list[0].idle
+    let _ = a.evaluate("sw.controller.postMessage(''); void 0")?
+    carry(mut h, mut a, mut b, mut home)
+    assert a.evaluate("log.join()")? == "\"activating,mine\"" && h.fetches.is_empty() && h.list[0].idle
+}
+
+test "a worker that removes its registration can still answer, and ends then" {
+    let h = Homes {}
+    let a = apart_page()?
+    defer a.close()
+    let b = apart_page()?
+    defer b.close()
+    let home = home_page()?
+    defer home.close()
+    let _ = a.evaluate("var got = [], sw = navigator.serviceWorker, reg; sw.onmessage = e => got.push(e.data); sw.register('/sw.js').then(r => reg = r); void 0")?
+    carry(mut h, mut a, mut b, mut home, 2)
+    script_comes(mut home, "self.onmessage = e => e.waitUntil((async () => { const was = await registration.unregister(); await new Promise(r => setTimeout(r, 5)); e.source.postMessage('removed ' + was); })());")
+    carry(mut h, mut a, mut b, mut home)
+    let _ = a.evaluate("reg.active.postMessage(''); void 0")?
+    carry(mut h, mut a, mut b, mut home)
+    assert a.evaluate("got.join()")? == "\"removed true\"" && h.list.len() == 1 && h.list[0].gone
+    carry(mut h, mut a, mut b, mut home, 60)
+    assert h.list.is_empty()
+}
+
+test "a worker that comes back for a debugger does nothing before that lets it run" {
+    let h = Homes {}
+    let a = apart_page()?
+    defer a.close()
+    let b = apart_page()?
+    defer b.close()
+    let home = home_page()?
+    defer home.close()
+    worker_page(mut h, mut a, mut b, mut home, "")?
+    let (scope, image, number) = (h.list[0].scope.clone(), h.list[0].image.clone(), h.list[0].number)
+    // A folder that keeps the image tells pages the same of it.
+    let kept = web.kept_worker(image) ?? web.KeptWorker { scope: "", origin: "", stamp: 0, state: "" }
+    assert kept.scope == scope && kept.stamp == h.list[0].stamp && web.service_call(web.SW_STATE, number, 0, std.bytes.of_str(kept.state)) == h.list[0].state
+    let next = home_page()?
+    defer next.close()
+    let _ = next.set_content("", scope)
+    next.host.begin_home(scope, image, true)
+    assert asked_for(mut h, 1, number, 5000)
+    for act in std.mem.take(mut h.acts) { if act is .ToHome { body, .. } { next.host.service_frame(body) } }
+    for _ in 0..4 { let _ = next.pump(web.deadline_in(2)) }
+    let there = next.host.running_workers()
+    assert there.len() == 1 && there[0].paused && next.host.take_service_calls().is_empty()
+    assert next.host.resume_worker(there[0].serial)
+    for _ in 0..4 { let _ = next.pump(web.deadline_in(2)) }
+    assert next.host.take_service_calls().any({ c => c[0] == web.SW_FALLBACK })
 }

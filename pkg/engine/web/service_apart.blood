@@ -111,7 +111,7 @@ priv fn mirror_state(mut h: Host, home: u64, s: HomeState, tell: bool) {
 priv fn mirror_active(h: Host, home: u64) -> u32 {
     for i in 0..h.services.registrations.len() {
         let r: view Registration = h.services.registrations[i]
-        if r.remote == home && r.phase == "activated" && !r.removed { return i.to_u32() }
+        if r.remote == home && serves(r) && !r.removed { return i.to_u32() }
     }
     NO_SLOT
 }
@@ -264,7 +264,8 @@ priv fn preload_apart(mut h: Host, reg: u32) {
 /// Say which documents a worker may see, if that changed: those of origins with a registration, and of one that is about to
 /// have one.
 pub fn Host.tell_service_clients(mut h: Host) {
-    if !h.services.apart || h.services.home { return }
+    if h.services.home { home_turn(mut h); return }
+    if !h.services.apart { return }
     tell_clients(mut h, "")
     if !h.services.sent.is_empty() { clients_arrived(mut h) }
 }
@@ -365,6 +366,8 @@ priv fn hand_over(mut h: Host, reg: u32, move req: net.Request, external: bool, 
     b.push_bytes(req.body)
     let home = h.services.registrations[reg].remote
     h.services.out.push(service_call(SW_FETCH, home, call, b))
+    // Clients hear of it now, and not again when the worker lets it go.
+    if !(h.io.tap.mode is .Off) { note_start(mut h, net.ReqId { raw }, req); req.announced = true }
     h.services.calls.insert(call, raw)
     h.services.fetches.insert(raw, ServiceFetch { req: move req, reg, external, call, home })
 }
@@ -425,7 +428,6 @@ priv fn handed_answer(mut h: Host, c: ServiceCall) {
             let _ = h.services.calls.remove(c.call)
             let .Some(f) = h.services.fetches.remove(raw) else { return }
             if c.op == SW_END { let ServiceFetch { bytes, .. } = move f; h.service_emit(.Done { id, bytes: move bytes }); return }
-            if !f.begun { note_start(mut h, id, f.req) }
             h.service_emit(.Failed { id, kind: .Protocol, message: if f.begun { "Service worker body failed" } else { "Service worker failed to respond" } })
         }
         _ => {}
@@ -433,7 +435,6 @@ priv fn handed_answer(mut h: Host, c: ServiceCall) {
 }
 
 priv fn note_start(mut h: Host, id: net.ReqId, req: net.Request) {
-    if h.io.tap.mode is .Off { return }
     let at = h.io.now_ms()
     h.io.tap.notes.push(.Start { id, req: req.clone(), held: false, at })
 }
@@ -452,7 +453,6 @@ priv fn handed_head(mut h: Host, raw: u64, rest: [u8]) {
     let i = h.services.fetches.index_of_opt(raw) ?? return
     let req = net.Request { url: "" }
     h.services.fetches.with_value_mut(i, { mut f => f.begun = true; req = f.req.clone() })
-    note_start(mut h, id, req)
     let nav = req.dest is .Document | .Frame
     let HandedHead { status, text, fields, redirected } = move head
     h.service_emit(.Head { id, head: net.Head { status, status_text: move text, url: strip_fragment(req.url), headers: move fields, redirected: req.chain.hops > 0 || redirected && !nav, protocol: "serviceworker" } })

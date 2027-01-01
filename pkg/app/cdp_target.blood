@@ -68,7 +68,8 @@ priv fn start_target(mut f:Front, ctx:str, url:str, opener:str, addon:AddonStart
         made.url = web.INSPECTOR_URL
     }
     made.home = home
-    made.apart = home == 0 && services_apart(f, c)
+    made.apart = home == 0
+    if made.apart { kept_workers(mut f, c) }
     if f.free_targets.len() > 256 {
         t = (f.free_targets.remove(0) ?? t.to_u32()).to_u64()
         f.targets[t] = move made
@@ -110,6 +111,7 @@ priv fn start_target(mut f:Front, ctx:str, url:str, opener:str, addon:AddonStart
     if f.contexts[c].http.dir != "" { control(mut f, t, cache_frame(f.contexts[c].http.dir, false)) }
     if home != 0 {
         f.targets[t].fresh = false
+        if driver is .Some(d) { home_driven(mut f, d, t.to_u32()) }
         control(mut f, t, "{\"op\":\"run\"}")
         return .Some(t.to_u32())
     }
@@ -209,6 +211,7 @@ priv fn dispose_context(mut f: Front, id: str) needs { std.sys.Host, std.sys.Pro
     // Workers go after the pages, as in Chromium.
     f.homes.context_gone(id)
     for t in 0..f.targets.len() { if f.targets[t].live && f.targets[t].ctx == id { stop_home(mut f, t) } }
+    settle_workers(mut f)
     while f.spares.find_index({ s => s.ctx == id }) is .Some(i) { discard_spare(mut f, i) }
     if find_context(f, id) is .Some(c) { http_dropped(mut f, c) }
     f.contexts.retain { c => c.id != id }
@@ -355,6 +358,7 @@ priv fn client_message(mut f: Front, peer: u64, move body: Vec<u8>) needs { std.
     }
     if page && !front_method(method) {
         let t = f.sessions[s].target.to_u64()
+        if f.sessions[s].kind is .ServiceWorker && waits_for_worker(mut f, s, WorkerCommand { method: method.clone(), id, body: body.clone() }) { return }
         if f.targets[t].crashed {
             if method == "Page.close" { reply(mut f, peer, id, sid, .Ok("{}")); close_target(mut f, t.to_u32()) }
             else if method == "Inspector.enable" { tell(mut f, s, "Inspector.targetCrashed", "{}"); reply(mut f, peer, id, sid, .Ok("{}")) }
@@ -537,7 +541,10 @@ priv fn front_command(mut f: Front, s: u32, method: str, params: std.json.Value)
         }
         "Target.closeTarget" => {
             if j_str(params,"targetId")==f.browser_id { return "{\"success\":false}" }
-            if visible_worker(f, s, j_str(params, "targetId")) is .Some(w) { control(mut f, f.workers[w].target.to_u64(), "{\"op\":\"worker_close\",\"id\":\"${f.workers[w].id}\"}") }
+            if visible_worker(f, s, j_str(params, "targetId")) is .Some(w) {
+                let home = f.targets[f.workers[w].target].home
+                if home != 0 { f.homes.halt_home(home) } else { control(mut f, f.workers[w].target.to_u64(), "{\"op\":\"worker_close\",\"id\":\"${f.workers[w].id}\"}") }
+            }
             else { let _ = need_target(f, s, params)? }
             "{\"success\":true}"
         }
