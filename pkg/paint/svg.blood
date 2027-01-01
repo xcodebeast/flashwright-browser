@@ -251,6 +251,9 @@ priv struct Svg {
     caller: Option<view Svg> = .None
     /// Flashwright: the only element whose place is asked for.
     want: base.NodeId = base.NO_NODE
+    /// Flashwright: the element whose own transform doesn't count, and how many boxes are being measured inside each other.
+    still: base.NodeId = base.NO_NODE
+    nest: u32 = 0
 }
 
 @derive(Copy)
@@ -412,15 +415,17 @@ priv fn svg_dashes(text:str,size:base.Size,em:f32) -> Vec<f32> {
 /// SVG shapes without a CSS layout box use the tight, unstroked geometry
 /// for fill-box (and its content-box alias), in local user coordinates.
 /// Both percentage translations and the transform origin use that box.
-priv fn svg_transform_box(g: Svg, n: base.NodeId, size: base.Size, shape: Option<view raster.Path> = .None) -> base.Rect {
-    let viewport = rect(0.0,0.0,size.w,size.h)
+/// Flashwright: and groups that of what's in them. `old` is what the element inherits from.
+priv fn svg_transform_box(g: Svg, mut db: fonts.FontDb, n: base.NodeId, old: Pen, size: base.Size, shape: Option<view raster.Path> = .None) -> base.Rect {
     if svg_value(g,n,css.prop.TRANSFORM_BOX) is .Some(v) && v is .Kw(css.kw.FILL_BOX) | .Kw(css.kw.CONTENT_BOX) {
-        if shape is .Some(q) { return if q.pts.is_empty() { viewport } else { q.bounds() } }
-        // Matrix-only queries don't otherwise need to construct a path.
-        let q = svg_shape(g,n,size)
-        if !q.pts.is_empty() { return q.bounds() }
+        if shape is .Some(q) { if !q.pts.is_empty() { return q.bounds() } } else {
+            // Matrix-only queries don't otherwise need to construct a path.
+            let q = svg_shape(g,n,size)
+            if !q.pts.is_empty() { return q.bounds() }
+        }
+        return svg_group_box(g,mut db,n,old)
     }
-    viewport
+    rect(0.0,0.0,size.w,size.h)
 }
 
 priv fn svg_node(mut p: Painter, mut db: fonts.FontDb, g: Svg, n: base.NodeId, old: Pen, depth: u32, mut budget: u32) {
@@ -439,7 +444,7 @@ priv fn svg_node(mut p: Painter, mut db: fonts.FontDb, g: Svg, n: base.NodeId, o
         if n == g.root && !g.external { alpha = 1.0; m = base.IDENTITY }
         else {
             alpha = s.opacity
-            if g.css is .Some(st) && s.transform.len() > 0 { m = box_transform(st,s,svg_transform_box(g,n,a.size,.Some(q))) }
+            if g.css is .Some(st) && s.transform.len() > 0 { m = box_transform(st,s,svg_transform_box(g,mut db,n,old,a.size,.Some(q))) }
         }
     }
     if alpha <= 0.0 || invert(m).is_none() { return }
@@ -455,13 +460,17 @@ priv fn svg_node(mut p: Painter, mut db: fonts.FontDb, g: Svg, n: base.NodeId, o
         concat(mut p,aspect(src,dest,attr(d,n,"preserveAspectRatio")))
         a.size = base.Size { w: src.w,h: src.h }
     }
-    let bounds = if q.pts.is_empty() { rect(0.0,0.0,a.size.w,a.size.h) } else { path_bounds(q) }
     let id = url_fragment(svg_property(g,n,css.prop.CLIP_PATH,"clip-path"))
-    if !id.is_empty() { svg_clip(mut p,g,if_rendered(d,g.css,by_id(d,id,n)),bounds,a.size,base.IDENTITY) }
     let mask = if_rendered(d,g.css,by_id(d,url_fragment(svg_property(g,n,css.prop.MASK,"mask")),n))
     let filter = if_rendered(d,g.css,by_id(d,url_fragment(svg_property(g,n,css.prop.FILTER,"filter")),n))
     if mask.is_some() && d.atoms.text(d.at(mask).name) != "mask" { mask = base.NO_NODE }
     if filter.is_some() && d.atoms.text(d.at(filter).name) != "filter" { filter = base.NO_NODE }
+    // Flashwright: what's measured against the box gets the exact one. To see whether a shape shows its points will do.
+    let measured = !id.is_empty() || mask.is_some() || filter.is_some()
+    let bounds = if measured && n == g.root { rect(0.0,0.0,a.size.w,a.size.h) }
+        else if measured && q.pts.is_empty() { svg_group_box(g,mut db,n,old) }
+        else if measured || a.paint_fill.is_some() || a.paint_stroke.is_some() { q.bounds() } else { path_bounds(q) }
+    if !id.is_empty() { svg_clip(mut p,g,if_rendered(d,g.css,by_id(d,id,n)),bounds,a.size,base.IDENTITY) }
     let layer = alpha < 1.0 || mask.is_some() || filter.is_some()
     if layer { p.c.push_layer(alpha,.SrcOver,svg_filters(g,filter,scale_of(p.m),.Some(Place { r:bounds,size:a.size,m:p.m }))) }
     if tag == "svg" || tag == "g" || tag == "a" || tag == "symbol" {
