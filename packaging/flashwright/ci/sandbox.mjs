@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-// sandbox.mjs PROGRAM: tries to escape from page processes of the real program on Linux, first without `--page-sandbox`, where every
+// sandbox.mjs PROGRAM [--headed]: tries to escape from page processes of the real program on Linux, first without `--page-sandbox`, where every
 // attempt has to work so that the list proves something, then with it, where none may. escape.c has the attempts.
+// With --headed it needs an X server, and what it tries includes the windows.
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -11,16 +12,18 @@ import path from 'node:path';
 import { startBrowser } from './browser.mjs';
 
 setTimeout(() => { console.error('sandbox: took over 100 seconds'); process.exit(1); }, 100_000).unref();
-const program = path.resolve(process.argv[2]), here = import.meta.dirname;
+const program = path.resolve(process.argv[2]), headed = process.argv[3] === '--headed', here = import.meta.dirname;
 const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'fwb-sandbox-')));
 process.on('exit', () => fs.rmSync(dir, { recursive: true, force: true }));
 execFileSync(process.env.CC ?? 'cc', ['-shared', '-fPIC', '-O1', '-o', `${dir}/escape.so`, `${here}/escape.c`, '-ldl', '-lpthread'], { stdio: 'inherit' });
 const wait = async (what, f) => { for (let i = 0; i < 1000; i++) { const r = await f(); if (r) return r; await new Promise((r) => setTimeout(r, 10)); } assert.fail(`waited 10 seconds for ${what}`); };
 
 // The system itself may refuse these to everybody, so without the sandbox they needn't work.
-const mayBeOff = /^(bpf|measure|page-faults|mount|raw-packets|keys|io-uring|user-namespace|enter-namespace|new-filter|take-descriptor|open-front-memory|own-hard-link)$/;
-const page = '<!doctype html><title>t</title><p>words<input type=file id=f multiple><script>localStorage.a = 1</script>';
-const server = http.createServer((q, r) => { r.setHeader('content-type', 'text/html'); r.setHeader('cache-control', 'max-age=600'); r.end(page); }).listen(0, '127.0.0.1');
+const mayBeOff = /^(bpf|measure|page-faults|mount|raw-packets|keys|io-uring|user-namespace|enter-namespace|new-filter|take-descriptor|open-front-memory|own-hard-link|desktop-by-name)$/;
+const page = '<!doctype html><title>t</title><p>words<input type=file id=f webkitdirectory><script>localStorage.a = 1</script>';
+/** What waits to hear which port a page calls from, by name. */
+const calls = new Map();
+const server = http.createServer((q, r) => { calls.get(q.url)?.(q.socket.remotePort, r); r.setHeader('content-type', 'text/html'); r.setHeader('cache-control', 'max-age=600'); r.end(page); }).listen(0, '127.0.0.1');
 await new Promise((r) => server.on('listening', r));
 const url = `http://127.0.0.1:${server.address().port}/`;
 
@@ -34,17 +37,31 @@ async function round(sandbox) {
   const sockets = [`${top}/socket`, `\0${abstract}`].map((at) => net.createServer((c) => c.on('error', () => {})).listen(at));
   await Promise.all(sockets.map((s) => new Promise((r) => s.on('listening', r))));
 
-  const env = { PATH: process.env.PATH, HOME: home, LD_PRELOAD: `${dir}/escape.so`, ESCAPE_NOTES: notes, BLOOD_BROWSER_PAGE_ENV: 'ESCAPE_NOTES' };
-  const seen = new Set();
-  const browser = await startBrowser(program, env, { args: [`--user-data-dir=${profile}`, '--no-startup-window', sandbox ? '--page-sandbox' : '--process-per-page'] });
-  /** Opens a page and finds out which file its process writes to. */
+  const env = { PATH: process.env.PATH, HOME: home, LD_PRELOAD: `${dir}/escape.so`, ESCAPE_NOTES: notes, BLOOD_BROWSER_PAGE_ENV: 'ESCAPE_NOTES', ...(headed && { DISPLAY: process.env.DISPLAY, XAUTHORITY: process.env.XAUTHORITY }) };
+  const browser = await startBrowser(program, env, { args: [`--user-data-dir=${profile}`, '--no-startup-window', sandbox ? '--page-sandbox' : '--process-per-page', ...(headed ? ['--headed'] : [])] });
+  const of = (pid, what) => { try { return fs.readFileSync(`/proc/${pid}/${what}`, 'utf8'); } catch { return ''; } };
+  const windows = headed ? fs.readdirSync('/proc').find((n) => of(n, 'comm') === 'browser-windows\n' && of(n, 'status').includes(`\nPPid:\t${browser.pid}\n`)) : undefined;
+  /** Opens a page and finds out which file its process writes to. Others may be waiting for pages to come, so it's the one that has
+   *  the page's connection. */
   const open = async (to, context) => {
-    fs.readdirSync(notes).forEach((n) => seen.add(n));
-    const p = await browser.open(to, context);
-    const pid = await wait('the page process', () => fs.readdirSync(notes).find((n) => !seen.has(n)));
+    const p = await browser.open(to, context), call = `/who-${calls.size}`;
+    const pid = await new Promise((found) => {
+      calls.set(call, (port) => {
+        const line = fs.readFileSync('/proc/net/tcp', 'utf8').split('\n').map((l) => l.trim().split(/\s+/)).find((l) => l[1]?.endsWith(`:${port.toString(16).toUpperCase().padStart(4, '0')}`));
+        found(fs.readdirSync(notes).find((n) => { try { return fs.readdirSync(`/proc/${n}/fd`).some((d) => { try { return fs.readlinkSync(`/proc/${n}/fd/${d}`) === `socket:[${line[9]}]`; } catch { return false; } }); } catch { return false; } }));
+      });
+      void p.evaluate(`void (new Image().src = '${url.slice(0, -1)}${call}')`);
+    });
+    assert.ok(pid, 'the page process');
     return { ...p, pid, note: `${notes}/${pid}` };
   };
-  const kept = await open(url), { browserContextId } = await browser.send('Target.createBrowserContext'), other = await open(url, { browserContextId });
+  const context = () => browser.send('Target.createBrowserContext');
+  const kept = await open(url), { browserContextId } = await context();
+  // In the sandbox, the page of the other context gets the process that waits from the start. With windows none does.
+  const waiting = sandbox && !headed && await wait('a process that waits', () => fs.readdirSync(notes).find((n) => { try { return fs.readFileSync(`/proc/${n}/cmdline`, 'utf8').includes('__cdp-pool-page'); } catch { return false; } }));
+  const other = await open(url, { browserContextId });
+  if (waiting) assert.equal(other.pid, waiting, 'the process that waited');
+  if (headed) await wait('a picture in a window', () => of(windows, 'maps').includes('memfd:window'));
   const expires = Date.now() / 1000 + 9999;
   await browser.send('Storage.setCookies', { cookies: [{ name: 'login', value: 'secret-cookie', url, expires }] });
   const cookies = `${profile}/Flashwright/Cookies`;
@@ -64,7 +81,7 @@ async function round(sandbox) {
 
   const results = {};
   for (const [name, p, own, others] of [['the profile', kept, caches.kept, caches.other], ['another context', other, caches.other, caches.kept]]) {
-    const ask = Object.entries({ door: sandbox ? 1 : undefined, home, tmp: os.tmpdir(), index: `${home}/.cache/blood-browser`, cookies, other: others, own, socket: `${top}/socket`, abstract, chosen, port: server.address().port });
+    const ask = Object.entries({ door: sandbox ? 1 : undefined, home, tmp: os.tmpdir(), index: `${home}/.cache/blood-browser`, cookies, other: others, own, socket: `${top}/socket`, abstract, chosen, port: server.address().port, windows, desktop: windows && `/tmp/.X11-unix/X${/:(\d+)/.exec(process.env.DISPLAY)[1]}` });
     const text = ask.filter(([, v]) => v !== undefined).map(([k, v]) => `${k}=${v}\n`).join('');
     const file = fs.openSync(p.note, 'r+');
     fs.writeSync(file, text, 2);
@@ -95,13 +112,19 @@ async function round(sandbox) {
   }
   await assert.rejects(kept.evaluate(`new Promise((ok, bad) => { const s = document.createElement('script'); s.src = 'file://${home}/beside.js'; s.onload = ok; s.onerror = () => bad(new Error('refused')); document.head.append(s); })`), 'a site gets no file by its address');
 
-  // A process ends with its page and serves nobody else.
+  // A process may take the next page of its context. It ends with that, or with its page in a profile, and serves nobody else.
   if (sandbox) {
+    // With windows none does, and on a busy machine one may be too slow to clean up for the page after it.
+    const again = await context(), had = [];
+    for (let i = 0; i < 5; i++) { const p = await open(url, again); had.push(p.pid); await p.send('Page.close'); await new Promise((r) => setTimeout(r, 50)); }
+    assert.equal(new Set(had).size < 5, !headed, `processes of five pages one after another: ${had}`);
+    await local.send('Page.close');
+    await wait('the end of a process of the profile', () => !fs.existsSync(`/proc/${local.pid}`));
     await browser.send('Target.disposeBrowserContext', { browserContextId });
     await wait('the end of the process', () => !fs.existsSync(`/proc/${other.pid}`));
     assert.ok(!fs.existsSync(caches.other), 'nothing stays of the context');
-    const pids = new Set(fs.readdirSync(notes)), next = await open(url);
-    assert.ok(!pids.has(next.pid), 'a process of its own');
+    const next = await open(url, await context());
+    assert.ok(![kept, other, local].some((p) => p.pid === next.pid), 'a process of its own');
   }
   browser.stop(); await browser.ended;
   sockets.forEach((s) => s.close());
@@ -117,9 +140,9 @@ for (const [who, list] of Object.entries(withIt)) for (const { what, possible, w
 }
 const tried = withIt['the profile'].filter((x) => !x.what.startsWith('+'));
 const off = without['the profile'].filter((x) => !x.possible).map((x) => x.what);
-console.log(`sandbox: ${tried.length} attempts in a page of the profile and one of another context, ${bad} surprises. Refused by this system to everybody: ${off.join(', ') || 'none'}`);
+console.log(`sandbox${headed ? ' with windows' : ''}: ${tried.length} attempts in a page of the profile and one of another context, ${bad} surprises. Refused by this system to everybody: ${off.join(', ') || 'none'}`);
 
 // Where it can't be had, the browser says so and doesn't start.
-const { status, stderr } = spawnSync(program, ['--headed', '--remote-debugging-port=0', '--page-sandbox'], { encoding: 'utf8', timeout: 10_000 });
+const { status, stderr } = spawnSync(program, ['serve', '--webdriver', '--page-sandbox'], { encoding: 'utf8', timeout: 10_000 });
 assert.ok(status > 0 && stderr.includes('--page-sandbox'), `${status} ${stderr}`);
 process.exit(bad ? 1 : 0);
