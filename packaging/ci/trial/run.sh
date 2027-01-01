@@ -36,13 +36,19 @@ open("web-1", "w").write("\0".join(x for row in groups["web-1"] for x in ("-k", 
 P
   mapfile -d '' -t names <web-1; }
 one() { fresh; export BLOOD_JOBSERVER_SLOTS=$1; if test -z "$1"; then unset BLOOD_JOBSERVER_SLOTS; fi; step "slots: ${1:-by itself}" "${build[@]}"; sha256sum program; }
-at() { git restore --source "$1" --staged --worktree pkg apps; git log --oneline -1 "$1" | cat; rm -rf .blood; cp -R clean .blood 2>/dev/null; step "$1" "${build[@]}"; sha256sum program; du -sh "$HOME/.cache/blood/objs"; find "$HOME/.cache/blood/objs" -type f | wc -l; tar -C "$HOME/.cache/blood" -cf - objs | zstd -3 -T0 | wc -c; }
+at() { git rm -rqf --cached pkg; rm -rf pkg.old; mv pkg pkg.old; git restore --source "$1" --staged --worktree pkg; cp -R pkg.old/media/vendor pkg/media/ 2>/dev/null; git log --oneline -1 "$1" | cat; ls "$HOME/.cache/blood/objs" 2>/dev/null | sort >before.txt; rm -rf .blood; cp -R clean .blood 2>/dev/null; step "$1" "${build[@]}"; sha256sum program; ls "$HOME/.cache/blood/objs" | sort >after.txt; echo "OBJECTS $(wc -l <after.txt) new $(comm -13 before.txt after.txt | wc -l)"; comm -13 before.txt after.txt | sed "s|^|$HOME/.cache/blood/objs/|" | tar -cf - -T - | zstd -3 -T0 | wc -c; }
 case $1 in
+  keep-linux|keep-linux2)
+    for k in $(test $1 = keep-linux && echo 1 0 1 || echo 0 1 0); do fresh; BLOOD_QUERY_KEEP=$k WATCH=1 step "keep $k" "${build[@]}"; sha256sum program; done ;;
+  keep-web-1) tests
+    for k in 1 0 1 0; do fresh; BLOOD_QUERY_KEEP=$k WATCH=1 step "keep $k" blood test --all-reaching --exact "${names[@]}" --self-profile; done ;;
+  keep-windows)
+    for k in 1 0 1; do fresh; rm -rf ir; BLOOD_QUERY_KEEP=$k step "keep $k" env BLOOD_CPU=generic blood build app.main --emit-ir --target x86_64-pc-windows-msvc -o ir --all-errors --self-profile; find ir -type f | sort | xargs cat | sha256sum; done ;;
   slots-a) WATCH=1 one 4; one "" ;;
   slots-b) one ""; WATCH=1 one 4; WATCH=1 one 6 ;;
   slots-tests) tests
     for n in "" 4 "" 4; do fresh; export BLOOD_JOBSERVER_SLOTS=$n; test -n "$n" || unset BLOOD_JOBSERVER_SLOTS; WATCH=1 step "tests, slots: $n" blood test --all-reaching --exact "${names[@]}" --self-profile; done ;;
-  objects) export BLOOD_JOBSERVER_SLOTS=4; at 9424bacb; at fa03af82; at 4df50af8; at 4df50af8 ;;
+  objects) export BLOOD_JOBSERVER_SLOTS=4; at 9424bacb; at fa03af82; at 4df50af8 ;;
   compare) export BLOOD_JOBSERVER_SLOTS=4
     tar -C made --zstd -xf made/made.tar.zst
     case $2 in
