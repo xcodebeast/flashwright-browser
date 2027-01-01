@@ -18,9 +18,14 @@ priv fn svg_top(d: dom.Document, n: base.NodeId) -> base.NodeId {
 priv fn svg_shapes(mut h: Host, top: base.NodeId) -> (Vec<paint.SvgPlace>, base.Affine) {
     let b = fresh_box(mut h, top)
     if b == layout.NONE { return ([], base.IDENTITY) }
-    let x: view layout.LBox = h.view.tree.boxes[b]
-    let area = base.Rect { x: x.border.l + x.padding.l, y: x.border.t + x.padding.t, w: x.w - x.border.l - x.border.r - x.padding.l - x.padding.r, h: x.h - x.border.t - x.border.b - x.padding.t - x.padding.b }
+    let area = svg_area(h, b)
     (paint.svg_places(h.doc, h.view.styles, mut h.db, top, area), box_matrix(h, b, layout.NONE))
+}
+
+/// Where the `<svg>` of box `b` draws, from the corner of its border.
+priv fn svg_area(h: Host, b: u32) -> base.Rect {
+    let x: view layout.LBox = h.view.tree.boxes[b]
+    base.Rect { x: x.border.l + x.padding.l, y: x.border.t + x.padding.t, w: x.w - x.border.l - x.border.r - x.padding.l - x.padding.r, h: x.h - x.border.t - x.border.b - x.padding.t - x.padding.b }
 }
 
 /// Flashwright: an SVG element that takes part in the drawing but has nothing to draw is a point there.
@@ -35,8 +40,7 @@ priv fn svg_point(mut h: Host, top: base.NodeId, n: base.NodeId, m: base.Affine)
     }
     let b = fresh_box(mut h, top)
     if b == layout.NONE { return .None }
-    let x: view layout.LBox = h.view.tree.boxes[b]
-    let area = base.Rect { x: x.border.l + x.padding.l, y: x.border.t + x.padding.t, w: x.w - x.border.l - x.border.r - x.padding.l - x.padding.r, h: x.h - x.border.t - x.border.b - x.padding.t - x.padding.b }
+    let area = svg_area(h, b)
     let own = m.mul(paint.svg_matrix(h.doc, h.view.styles, top, n, area))
     .Some(map_bounds(own, base.Rect { x: std.num.parse_f32(ha(h.doc, n, "x")) ?? 0.0, y: std.num.parse_f32(ha(h.doc, n, "y")) ?? 0.0, w: 0.0, h: 0.0 }))
 }
@@ -115,16 +119,18 @@ priv fn svg_hit(mut h: Host, n: base.NodeId, x: f32, y: f32) -> base.NodeId {
     while i > 0 {
         i -= 1
         let s: view paint.SvgPlace = list[i]
-        let id = style_of(h, s.node)
-        if id != css.NO_STYLE {
-            let text = h.view.styles.pool[id].text
-            if text < h.view.styles.texts.len() && !h.view.styles.texts[text].pointer_events { continue }
-        }
+        // Flashwright: PointerEventsHitRules. By default only what is drawn takes the pointer.
+        let rule = css.computed_text(h.view.styles, s.node, .None, "pointer-events")
+        if rule == "none" || !s.shown && !(rule is "painted" | "fill" | "stroke" | "all" | "bounding-box") { continue }
+        let drawn = !(rule is "visible" | "visiblefill" | "visiblestroke" | "fill" | "stroke" | "all")
+        let inside = s.whole || (if drawn { s.filled } else { !(rule is "visiblestroke" | "stroke") })
+        let width = if drawn { s.stroke } else if rule is "visiblefill" | "fill" { 0.0 } else { s.width }
         let q = s.path.transformed(m)
         let b = q.bounds()
-        let near = s.stroke * 0.5
+        let near = width * std.f32.sqrt((m.a * m.d - m.b * m.c).abs()) * 0.5
         if x < b.x - near || y < b.y - near || x > b.right() + near || y > b.bottom() + near { continue }
-        if (s.filled && q.contains(x, y, s.rule)) || (near > 0.0 && on_outline(q, x, y, near)) { return s.node }
+        if rule == "bounding-box" { return s.node }
+        if inside && (s.whole || q.contains(x, y, s.rule)) || near > 0.0 && on_outline(q, x, y, near) { return s.node }
     }
     n
 }
