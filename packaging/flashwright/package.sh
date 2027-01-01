@@ -3,6 +3,7 @@
 set -euo pipefail
 program=$1 system=$2 target=$3
 root=$(cd "$(dirname "$0")/../.." && pwd)
+"$root/packaging/flashwright/codecs.sh" "$program"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 dir=$work/flashwright-browser

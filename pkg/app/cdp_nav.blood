@@ -74,16 +74,7 @@ priv fn navigate(mut c: Cdp, mut p: web.Page, frame: u32, url: str, referrer: st
         c.failed_start(0, target, loader)
         return .Some("{\"frameId\":\"$fid\",\"errorText\":\"net::ERR_ABORTED\"}")
     }
-    if c.nav is .Some(old) {
-        let id = old.req
-        let who = old.session
-        let old_cmd = old.cmd
-        let old_loader = old.loader.clone()
-        abort_control(mut c, mut p, id)
-        c.nav = .None
-        request_failed(mut c, id, "net::ERR_ABORTED", true)
-        if who != 0 { c.answer(who, old_cmd, .Ok("{\"frameId\":\"$fid\",\"loaderId\":\"$old_loader\",\"errorText\":\"net::ERR_ABORTED\"}")) }
-    }
+    drop_nav(mut c, mut p)
     if p.host.view.arrival is .Traverse && c.config.history_cache && !c.wanted(.Fetch) {
         let saved = p.host.cached_loader()
         if !saved.is_empty() && p.can_restore(saved) {
@@ -139,6 +130,16 @@ priv fn navigate(mut c: Cdp, mut p: web.Page, frame: u32, url: str, referrer: st
     .None
 }
 
+/// The navigation that waits for its response makes way for another.
+priv fn drop_nav(mut c: Cdp, mut p: web.Page) {
+    let .Some(old) = c.nav.clone() else { return }
+    abort_control(mut c, mut p, old.req)
+    c.nav = .None
+    request_failed(mut c, old.req, "net::ERR_ABORTED", true)
+    let fid = c.frames[0].id.clone()
+    if old.session != 0 { c.answer(old.session, old.cmd, .Ok("{\"frameId\":\"$fid\",\"loaderId\":\"${old.loader}\",\"errorText\":\"net::ERR_ABORTED\"}")) }
+}
+
 /// The old documents of the page go; `loader` names the new one.
 priv fn replace_document(mut c: Cdp, mut p: web.Page, url: str, loader: str) {
     let spare = c.config.history_cache && !(p.host.view.arrival is .Reload | .Replace) && c.frames[0].loader != loader && c.parkable && !c.wanted(.Fetch) && p.can_park()
@@ -187,6 +188,8 @@ priv fn replace_document(mut c: Cdp, mut p: web.Page, url: str, loader: str) {
 /// The response of the navigation is here: show it, follow it, or give up.
 priv fn nav_head(mut c: Cdp, mut p: web.Page, head: net.Head) {
     let .Some(nav) = c.nav.clone() else { return }
+    // Flashwright: a script asked for another page in the same turn. Showing this one would lose that.
+    if nav.cmd == 0 && c.frames[0].seen.commit && p.is_sent_on(p.top) { drop_nav(mut c, mut p); return }
     let fid = c.frames[0].id.clone()
     let place = web.header(head, "location")
     if redirect_status(head.status) && place != "" {
@@ -437,6 +440,7 @@ priv fn next_look(c: Cdp, p: web.Page) -> u64 {
     let now = std.perf.now_ns()
     let far = now + 3_600_000_000_000
     for f in c.frames { if f.live && f.go is .Some(g) { far = std.num.min(far, std.num.max(now, g.0)) } }
+    if c.parting is .Told { until, .. } { far = std.num.min(far, std.num.max(now, until)) }
     if c.tools.seq != 0 {
         let when = if c.tools.ready > now { c.tools.ready } else { now + 10_000_000 }
         far = std.num.min(far,std.num.min(c.tools.deadline,when))
@@ -604,6 +608,8 @@ priv fn cancel_frame_request(mut c: Cdp, mut p: web.Page, frame: u32) {
 priv fn finish_frame_request(mut c: Cdp, mut p: web.Page, id: net.ReqId, response: Option<net.Head>) {
     let ix = c.frames.find_index({ f => f.live && f.pending_request == id.raw }) ?? return
     let frame = ix.to_u32()
+    // Flashwright: as in `nav_head`.
+    if response.is_some() && c.frames[frame].seen.commit && p.is_sent_on(c.frames[frame].doc) { cancel_frame_request(mut c, mut p, frame); return }
     c.frames[frame].pending_request = 0
     let loader = std.mem.take(mut c.frames[frame].pending_loader)
     let start_ns = c.frames[frame].pending_start
