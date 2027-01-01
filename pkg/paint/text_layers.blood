@@ -27,6 +27,12 @@ priv struct PageLayer {
     grey: bool = false
     /// It's said to move soon, and text that moves is grey whatever is behind it.
     moves: bool = false
+    /// The box it's in or under whose `transform` is animated, and how far that is allowed to get. Chromium doesn't work out
+    /// where such a box goes (GeometryMapper::MightOverlapForCompositing).
+    roams: u32 = NONE
+    range: base.Rect = EMPTY
+    /// See `begin_effect`.
+    effect: u32 = 0
     surface: bool = false
 }
 
@@ -43,6 +49,9 @@ priv struct LayerPlan {
     moving: Map<u32,base.Rect>
     late: Vec<u32> = []
     last: Stretch = Stretch {}
+    effects: u32 = 0
+    /// The last effect that makes the text before it grey.
+    fringed: u32 = 0
 }
 
 /// Whether the page's background is in a layer that doesn't scroll, with the page see-through above it
@@ -92,6 +101,7 @@ priv fn plan_text_layers(mut db: fonts.FontDb, v: View, ratio: f32, dense: bool,
         let k = plan.of[b].to_u64()
         if !within(content_box(v,b),grow(plan.layers[k].solid,0.01)) { plan.layers[k].grey = true }
     }
+    for i in 0..plan.layers.len() { if plan.layers[i].effect < plan.fringed { plan.layers[i].grey = true } }
     let out = TextLayers {}
     for b in v.scene.order { if takes_surface(v,b) { plan.layers[plan.of[b]].surface = true } }
     for x in v.scene.items { out.surfaces.push(plan.layers[plan.of[x.box]].surface) }
@@ -117,20 +127,25 @@ priv fn writes_itself(v: View, b: u32) -> bool {
 priv fn plan_item(mut plan: LayerPlan, mut db: fonts.FontDb, v: View, ix: u32, under: u64, depth: u32) {
     if depth >= MAX_DEPTH { return }
     let b = v.scene.items[ix].box
+    let first = plan.layers.len()
+    let effect = begin_effect(mut plan,v,ix)
     let at = under
     if ix != 0 {
         let reach = drawn_part(plan,v,ix,true)
         if moves_alone(v,ix,plan.rolls) {
             at = plan.layers.len()
             let pinned = plan.layers[under].pinned || plan.rolls && style(v,b).position is .Fixed | .Sticky
-            plan.layers.push(PageLayer { area: reach, pinned, group: at, moves: hints_transform(v,b) || plan.layers[under].moves })
+            let roams = plan.layers[under].roams
+            let range = plan.layers[under].range
+            if layer_bits(v.tree,v.css,b) & css.LAYER_ROAMS != 0 { roams = b; range = shown_part(v,b,plan.layers[0].area) }
+            plan.layers.push(PageLayer { area: reach, pinned, group: at, moves: hints_transform(v,b) || plan.layers[under].moves, roams, range })
         } else {
             let own = part_alone(plan,mut db,v,ix,reach)
             at = layer_above(mut plan,v,under,own)
             // What needn't be painted together with the layer can stay out of it.
             if at == under && spoils_text(plan,plan.layers[under],own) && starts_chunk(plan,v,ix,reach) {
                 at = plan.layers.len()
-                plan.layers.push(PageLayer { area: reach, pinned: plan.layers[under].pinned, group: plan.layers[under].group, moves: plan.layers[under].moves })
+                plan.layers.push(atop(plan.layers[under],reach))
             }
         }
     }
@@ -160,7 +175,9 @@ priv fn plan_item(mut plan: LayerPlan, mut db: fonts.FontDb, v: View, ix: u32, u
         if port {
             ported = true
             into = plan.layers.len()
-            plan.layers.push(PageLayer { area, pinned: plan.layers[at].pinned, group: into, moves: plan.layers[at].moves })
+            let scrolled = atop(plan.layers[at],area)
+            scrolled.group = into
+            plan.layers.push(scrolled)
             plan.ports.push(k)
         }
         plan.of[k] = into.to_u32()
@@ -188,6 +205,7 @@ priv fn plan_item(mut plan: LayerPlan, mut db: fonts.FontDb, v: View, ix: u32, u
             plan.layers[l].grey = true
         }
     }
+    end_effect(mut plan,effect,first)
 }
 
 /// An item without those in it, as a layer of its own.
@@ -230,6 +248,9 @@ priv fn spoils_text(plan: LayerPlan, l: PageLayer, own: PageLayer) -> bool {
     if l.grey { own.text && !within(l.area,solid) } else { l.text && !within(own.area,solid) }
 }
 
+/// Another layer that moves with `l`.
+priv fn atop(l: PageLayer, area: base.Rect) -> PageLayer { PageLayer { area, pinned: l.pinned, group: l.group, moves: l.moves, roams: l.roams, range: l.range } }
+
 /// The layer for something that moves with layer `under` and is painted now: the topmost of those near it, or a new one above
 /// what it overlaps.
 priv fn layer_above(mut plan: LayerPlan, v: View, under: u64, own: PageLayer) -> u64 {
@@ -237,12 +258,15 @@ priv fn layer_above(mut plan: LayerPlan, v: View, under: u64, own: PageLayer) ->
     if reach.is_empty() { return under }
     let k = plan.layers.len()
     let pinned = plan.layers[under].pinned
+    let own_roams = plan.layers[under].roams
+    let own_range = plan.layers[under].range
     while k > under + 1 {
         k -= 1
         let l: view PageLayer = plan.layers[k]
         // Of two that scroll apart, the pinned one can come to lie on what's further down.
-        let there = if l.pinned && !pinned { over_scroll(v,l.area) } else { l.area }
-        let here = if pinned && !l.pinned { over_scroll(v,reach) } else { reach }
+        let apart = l.roams != own_roams
+        let there = if apart && l.roams != NONE && !l.area.is_empty() { l.range } else if l.pinned && !pinned { over_scroll(v,l.area) } else { l.area }
+        let here = if apart && own_roams != NONE { own_range } else if pinned && !l.pinned { over_scroll(v,reach) } else { reach }
         let group = plan.layers[under].group
         let both = l.area.union(reach)
         if !spoils_text(plan,l,own) && l.group == group && k != group && both.w * both.h - l.area.w * l.area.h - reach.w * reach.h <= SPARSE * plan.ratio * plan.ratio {
@@ -251,7 +275,7 @@ priv fn layer_above(mut plan: LayerPlan, v: View, under: u64, own: PageLayer) ->
         }
         if !overlaps(there,here) { continue }
         let new = plan.layers.len()
-        plan.layers.push(PageLayer { area: reach, pinned, group, moves: plan.layers[under].moves })
+        plan.layers.push(atop(plan.layers[under],reach))
         return new
     }
     plan.layers[under].area = join(plan.layers[under].area,reach)
@@ -389,9 +413,13 @@ priv fn in_port(v: View, b: u32) -> bool {
 /// Take a box's background into what's known to be opaque.
 priv fn note_solid(mut l: PageLayer, v: View, b: u32) {
     if v.tree.boxes[b].style == NONE || v.tree.boxes[b].kind is .Text | .Inline | .Break { return }
-    // What the theme draws isn't known to be opaque, and the page's own background is counted already.
-    if native_frame(v,b) || b == v.scene.canvas_bg { return }
+    // The page's own background is counted already.
+    if b == v.scene.canvas_bg { return }
     let s = style(v,b)
+    if native_frame(v,b) {
+        if s.box_shadows.is_empty() && visible(text_style(v,b)) { l.solid = most_covered(l.solid,native_solid(v,b)) }
+        return
+    }
     // Around a shadow Chromium cuts the box out first, and doesn't look past that.
     for sh in s.box_shadows { if !sh.inset && (sh.dx != 0.0 || sh.dy != 0.0 || sh.blur != 0.0 || sh.spread != 0.0) { return } }
     if s.background.a != 255 && !solid_gradient(s) || !(v.css.texts[s.text].visibility is .Visible) { return }
