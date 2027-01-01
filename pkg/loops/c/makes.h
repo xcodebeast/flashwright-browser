@@ -13,7 +13,7 @@ typedef struct { u32 from, to; u64 key; u32 flags; } Transition;
 typedef struct { u32 frame, pc; u64 env; u32 dst; uint8_t cleanup; } Handler;
 _Static_assert(sizeof(Prop) == 16 && sizeof(Transition) == 24 && sizeof(Handler) == 24, "layouts");
 enum { PF_WRITABLE = 1, PF_ENUMERABLE = 2, PF_ACCESSOR = 8, SF_DICT = 1, SF_NO_EXTEND = 2, SF_INDEXES = 4, C_NATIVE = 19, C_STATE = 41, K_LIST = 1, CHARS = 4, STATE_ARRAY_ITERATOR = 1, SMALL_LISTS = 33 };
-enum { C_HOST = 43, C_MAP = 31, C_SET, C_PROXY = 39, PLAIN = 7, NATIVE_CALL = 14, NATIVE_HAS_INSTANCE, NATIVE_MAP_GET = 19, NATIVE_MAP_SET, NATIVE_MAP_HAS, NATIVE_SET_HAS, NATIVE_SET_ADD, NATIVE_APPLY, NATIVE_MAP_DELETE, NATIVE_SET_DELETE, NATIVE_SLICE, NATIVE_SUBSTRING, NATIVE_INDEX_OF, NATIVE_INCLUDES, NATIVE_STARTS_WITH,
+enum { C_HOST = 43, C_MAP = 31, C_SET, C_PROXY = 39, PLAIN = 7, NATIVE_CALL = 14, NATIVE_HAS_INSTANCE, NATIVE_TYPED_LENGTH, NATIVE_MAP_GET = 19, NATIVE_MAP_SET, NATIVE_MAP_HAS, NATIVE_SET_HAS, NATIVE_SET_ADD, NATIVE_APPLY, NATIVE_MAP_DELETE, NATIVE_SET_DELETE, NATIVE_SLICE, NATIVE_SUBSTRING, NATIVE_INDEX_OF, NATIVE_INCLUDES, NATIVE_STARTS_WITH,
     NATIVE_ENDS_WITH, NATIVE_LOWER, NATIVE_UPPER, NATIVE_TRIM, NATIVE_POP, NATIVE_FIND, NATIVE_HAS, NATIVE_AT, NATIVE_CLZ32, NATIVE_NOT_A_NUMBER, NATIVE_FINITE, NATIVE_CODE_POINT_AT, NATIVE_LAST_INDEX_OF, NATIVE_IS, NATIVE_OWN, NATIVE_KEYS, NATIVE_VALUES, C_ARGUMENTS = 27, C_PLAIN_ARGUMENTS, HIDDEN = 5, I_ARRAY_VALUES = 66, I_ARRAY_ITERATOR = 20 };
 enum { I_GLOBAL, I_OBJECT, I_FUNCTION, I_ARRAY, I_STRING = 13, I_NUMBER };
 #define NAME_KEY (BITS(T_STRING) | 518)
@@ -153,12 +153,23 @@ ALSO u64 type_of(const u64 *q, u64 v) {
 }
 /* Whether an atom can't be the index of an element. */
 INLINE int named(const u64 *q, u64 key) { u64 h = HEAP[(u32)key]; return (u32)h && !(h & HF_WIDE) && (uint8_t)(LATIN[(u32)HEAP[(u32)key + 1]] - '0') > 9; }
+/* Whether an element that the object at `o` lacks may come from a prototype: `inherits_elements`. Some prototype of every page's window has indexes, so the flag alone says nothing. */
+ALSO int chain_has_indexes(const u64 *q, u32 o) {
+    const u64 *H = HEAP;
+    for (u32 at = SHAPES[(u32)H[o]].proto; at; at = SHAPES[(u32)H[at]].proto) {
+        u32 cls = CLASS(H[at]), list = (u32)H[at + 1]; if (cls < C_OBJECT || (cls > C_FUNCTION && cls != C_HOST) || SHAPES[(u32)H[at]].flags & SF_INDEXES) return 1;
+        for (u32 i = 0, n = list ? (u32)H[list] : 0; i < n; i++) if (H[list + 1 + i] != EMPTY) return 1;
+    }
+    return 0;
+}
+INLINE int inherits_elements(const u64 *q, u32 o) { return q[Q_INDEX_PROTOS] && chain_has_indexes(q, o); }
 /* Element `i` of array `o`, which isn't there yet: a hole, or the next one. */
-ALSO int append(u64 *q, u32 o, u32 i, u64 v) {
+/* With room for `n` from there on, which count already if `i` is the next one. */
+ALSO int append(u64 *q, u32 o, u32 i, u64 v, u32 n) {
     u64 *H = HEAP; u64 h = H[o], len = H[o + 2]; u32 list = (u32)H[o + 1], cap = (u32)H[list];
-    if (h & (HF_FROZEN | HF_SEALED | HF_NO_EXTEND | HF_FIXED_LENGTH | HF_PROTO) || q[Q_INDEX_PROTOS] || SHAPES[(u32)h].flags & (SF_INDEXES | SF_NO_EXTEND) || !IS_INT(len) || i > (u32)len || i >= 0x7FFFFFFF) return 0;
-    if (UNLIKELY(i >= cap)) { u32 more = i < 4 ? 4 : cap + cap / 2 + 1; if (!(list = longer(q, list, more > i ? more : i + 1))) return 0; H[o + 1] = (H[o + 1] & 0xFFFFFFFF00000000ull) | list; }
-    if (i == (u32)len) H[o + 2] = INTV(i + 1);
+    if (h & (HF_FROZEN | HF_SEALED | HF_NO_EXTEND | HF_FIXED_LENGTH | HF_PROTO) || SHAPES[(u32)h].flags & (SF_INDEXES | SF_NO_EXTEND) || !IS_INT(len) || i > (u32)len || i >= 0x7FFFFFFF - n || inherits_elements(q, o)) return 0;
+    if (UNLIKELY(i + n > cap)) { u32 more = i < 4 ? 4 : cap + cap / 2 + 1; if (!(list = longer(q, list, more >= i + n ? more : i + n))) return 0; H[o + 1] = (H[o + 1] & 0xFFFFFFFF00000000ull) | list; }
+    if (i == (u32)len) H[o + 2] = INTV(i + n);
     H[list + 1 + i] = v; return 1;
 }
 /* Whether `key`, which isn't an index, is a property like any other of an object of this kind. */
@@ -230,7 +241,9 @@ ALSO u64 index_more(u64 *q, u64 o, u64 key) {
         if (cls == C_ARGUMENTS) { u32 map = (u32)H[at + 3]; if (i < (u32)H[map] && H[map + 1 + i] != EMPTY) return EMPTY; }
         else if (cls != C_ARRAY && cls != C_OBJECT && cls != C_PLAIN_ARGUMENTS) return EMPTY;
         if (i < (u32)H[list] && H[list + 1 + i] != EMPTY) return H[list + 1 + i];
-        return cls == C_ARRAY && !q[Q_INDEX_PROTOS] && !(SHAPES[(u32)H[at]].flags & SF_INDEXES) ? UNDEFINED : EMPTY;
+        if (cls != C_ARRAY && cls != C_OBJECT) return EMPTY;
+        if (SHAPES[(u32)H[at]].flags & SF_INDEXES) { u32 shape = (u32)H[at], p = find_prop(q, shape, INTV(i)); if (p != NIL) { const Prop *x = props_of(q, shape) + p; return x->flags & PF_ACCESSOR ? EMPTY : H[slot_at(q, at, shape, x->slot)]; } }
+        return inherits_elements(q, at) ? EMPTY : UNDEFINED;
     }
     if (!IS_OBJ(o) || !IS_STR(key) || !(H[i] & HF_ATOM) || key == CALLER_KEY || key == ARGUMENTS_KEY) return EMPTY;
     for (int n = 0; n < 8; n++) {
@@ -244,7 +257,7 @@ ALSO u64 index_more(u64 *q, u64 o, u64 key) {
 /* The rest of `set_index_fast`. */
 ALSO int set_index_more(u64 *q, u64 o, u64 key, u64 v) {
     u64 *H = HEAP; u32 at = (u32)o; if (!IS_OBJ(o)) return 0;
-    if (IS_INT(key)) { if ((int32_t)key < 0) return 0; u32 cls = CLASS(H[at]); return cls == C_TYPED ? typed_set(q, H, at, (u32)key, v) : cls == C_ARRAY && append(q, at, (u32)key, v); }
+    if (IS_INT(key)) { if ((int32_t)key < 0) return 0; u32 cls = CLASS(H[at]); return cls == C_TYPED ? typed_set(q, H, at, (u32)key, v) : cls == C_ARRAY && append(q, at, (u32)key, v, 1); }
     if (!IS_STR(key) || !(H[(u32)key] & HF_ATOM) || !ordinary(q, CLASS(H[at]), H[at], key)) return 0;
     u32 shape = (u32)H[at], p = find_prop(q, shape, key);
     if (p == NIL) {
@@ -258,6 +271,21 @@ ALSO int set_index_more(u64 *q, u64 o, u64 key, u64 v) {
 }
 /* Which of quick.blood's functions the native `fn` is, or 0. */
 INLINE u32 native_kind(const u64 *q, u64 fn) { u64 raw = HEAP[(u32)fn + 2], m = raw & 4095, id = raw >> 12 & 65535; const uint8_t *known = (const uint8_t *)q[Q_NATIVES]; return !known || m >= 32 || id >= 128 ? 0 : known[m << 7 | id]; }
+/* The length of the typed array `v`, when that is what `s` asks for and the built-in getter would answer. EMPTY: not here, and also when `s` has nothing for
+ * now: `dispatch` remembers the getter there, and hot_loop.blood asks for that. */
+ALSO u64 typed_length(const u64 *q, const Site *s, u64 v) {
+    static const uint8_t shifts[12] = {0, 0, 0, 1, 1, 2, 2, 3, 3, 1, 2, 3}; const u64 *H = HEAP, key = q[Q_LENGTH]; u32 o = (u32)v, shape = (u32)H[o], kind, pair = 0, p, at; u64 fn;
+    if (s->key != key || !IS_OBJ(v) || CLASS(H[o]) != C_TYPED || s->slot != ACCESS_SLOT || s->epoch != (u32)q[Q_EPOCH]) return EMPTY;
+    if (s->inherited == shape) pair = (u32)H[s->holder];
+    else if (find_prop(q, shape, key) != NIL) return EMPTY;
+    for (at = SHAPES[shape].proto; !pair; at = SHAPES[shape].proto) {
+        if (!at || CLASS(H[at]) != C_OBJECT) return EMPTY;
+        shape = (u32)H[at]; if ((p = find_prop(q, shape, key)) == NIL) continue;
+        const Prop *x = props_of(q, shape) + p; if (!(x->flags & PF_ACCESSOR)) return EMPTY; pair = (u32)H[slot_at(q, at, shape, x->slot)];
+    }
+    fn = H[pair + 1]; if (!IS_OBJ(fn) || CLASS(H[(u32)fn]) != C_NATIVE || native_kind(q, fn) != NATIVE_TYPED_LENGTH || element(q, H, o, 0, &kind) == (uint8_t *)1) return EMPTY;
+    return INTV((u32)H[o + 4] >> shifts[H[o + 5] & 15]);
+}
 /* Maps and sets: lib_table.blood has how they lie. EMPTY: not here. */
 INLINE u32 mix(u32 x) { x = (x ^ x >> 16) * 0x7FEB352D; x = (x ^ x >> 15) * 0x846CA68B; return x ^ x >> 16; }
 ALSO u64 collection(u64 *q, u32 which, u64 on, u64 k, u64 v) {
@@ -437,7 +465,11 @@ ALSO u64 native(u64 *q, u64 fn, u64 on, const u64 *args, u32 argc) {
         case 6: return IS_INT(x) ? x : IS_NUM(x) ? numv(ceil(num(x))) : EMPTY;
         case 7: return IS_NUM(x) ? numv(fabs(num(x))) : EMPTY;
         case 8: case 9: if (argc != 2 || !IS_NUM(x) || !IS_NUM(y)) return EMPTY; d = num(x); e = num(y); return d < e ? which == 8 ? x : y : e < d ? which == 8 ? y : x : IS_INT(x) && IS_INT(y) ? x : EMPTY;
-        case 10: if (argc != 1 || !IS_OBJ(on) || CLASS(H[(u32)on]) != C_ARRAY || !IS_INT(H[(u32)on + 2])) return EMPTY; l = (u32)H[(u32)on + 2]; return append(q, (u32)on, l, x) ? INTV(l + 1) : EMPTY;
+        case 10:
+            if (!argc || argc > 64 || !IS_OBJ(on) || CLASS(H[(u32)on]) != C_ARRAY || !IS_INT(H[(u32)on + 2])) return EMPTY;
+            l = (u32)H[(u32)on + 2]; if (!append(q, (u32)on, l, x, argc)) return EMPTY;
+            for (r = 1; r < argc; r++) HEAP[(u32)HEAP[(u32)on + 1] + 1 + l + r] = args[r];
+            return INTV(l + argc);
         case 11: return !IS_OBJ(x) ? FALSEV : CLASS(H[(u32)x]) == C_ARRAY ? TRUEV : CLASS(H[(u32)x]) == C_OBJECT ? FALSEV : EMPTY;
         case 12: return !IS_OBJ(on) || !IS_STR(x) || !(H[(u32)x] & HF_ATOM) || CLASS(H[(u32)on]) != C_OBJECT || H[(u32)on] & HF_LAZY ? EMPTY : BOOLV(find_prop(q, (u32)H[(u32)on], x) != NIL);
         case NATIVE_OWN: return !IS_OBJ(x) || !IS_STR(y) || !(H[(u32)y] & HF_ATOM) || CLASS(H[(u32)x]) != C_OBJECT || H[(u32)x] & HF_LAZY ? EMPTY : BOOLV(find_prop(q, (u32)H[(u32)x], y) != NIL);
@@ -512,7 +544,7 @@ ALSO u64 makes(u64 *q, u64 *S, const Frame *f, u32 op, u32 a, u32 b, u32 c) {
         case O_OBJECT: { u32 s = root_shape(q, (u32)((const u64 *)q[Q_INTRINSICS])[I_OBJECT], C_OBJECT, 0, 4); return s && (o = new_cell(q, s)) ? OBJ(o) : EMPTY; }
         case O_RECORD: n = SHAPES[b].count; if (!(o = new_cell(q, b))) return EMPTY; for (u32 i = 0; i < n; i++) H[o + 2 + i] = S[c + i]; return OBJ(o);
         case O_ARRAY: { if (!(o = new_array(q, b))) return EMPTY; u32 list = (u32)H[o + 1]; for (u32 i = 0; i < b; i++) H[list + 1 + i] = S[c + i]; return OBJ(o); }
-        case O_APPEND: { u64 v = S[a], len; if (!IS_OBJ(v) || CLASS(H[(u32)v]) != C_ARRAY || !IS_INT(len = H[(u32)v + 2]) || !append(q, (u32)v, (u32)len, S[b])) return EMPTY; return v; }
+        case O_APPEND: { u64 v = S[a], len; if (!IS_OBJ(v) || CLASS(H[(u32)v]) != C_ARRAY || !IS_INT(len = H[(u32)v + 2]) || !append(q, (u32)v, (u32)len, S[b], 1)) return EMPTY; return v; }
         case O_CLOSURE: {
             const Func *g = (const Func *)(q[Q_FUNCS] + b * q[Q_FUNC_BYTES]); u32 s; if (!g->made || !(s = root_shape(q, (u32)((const u64 *)q[Q_INTRINSICS])[I_FUNCTION], C_FUNCTION, 6, 0)) || !(o = new_cell(q, s))) return EMPTY;
             H[o] |= HF_LAZY; H[o + 2] = b; H[o + 3] = S[1]; H[o + 6] = BITS(T_STRING) | g->made; return OBJ(o);
