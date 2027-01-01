@@ -48,10 +48,9 @@ priv fn moving_pictures(v: View) -> Map<u32,base.Rect> {
 }
 
 /// Gives what item `ix` paints after the caret or a moving picture, in layer `under`, the layers it gets because of it.
-priv fn plan_after_own(mut plan: LayerPlan, v: View, ix: u32, under: u64) {
-    let letters = letter_boxes(v,ix)
+priv fn plan_after_own(mut plan: LayerPlan, mut db: fonts.FontDb, v: View, ix: u32, under: u64) {
+    let letters = letter_boxes(mut plan,v,ix)
     let chunk: Vec<u32> = []
-    let fields: Vec<u32> = []
     let reach = EMPTY
     // The outline of a block comes last, that of a box in a line with it.
     let last = EMPTY
@@ -65,7 +64,7 @@ priv fn plan_after_own(mut plan: LayerPlan, v: View, ix: u32, under: u64) {
             // What a box clips or scrolls is painted apart from what's around it.
             let clip = clipped_by(v,ix,k)
             if clip != port || plan.of[k].to_u64() != below {
-                place_chunk(mut plan,v,below,mut reach,mut chunk)
+                place_chunk(mut plan,mut db,v,below,mut reach,mut chunk)
                 port = clip
                 below = plan.of[k].to_u64()
             }
@@ -74,18 +73,18 @@ priv fn plan_after_own(mut plan: LayerPlan, v: View, ix: u32, under: u64) {
                 if letters.lookup(k) is .Some(r) && visible(text_style(v,k)) { reach = join(reach,r); chunk.push(k) }
                 if !(v.tree.boxes[k].kind is .Text | .Inline | .Break) {
                     if how is .All && visible(text_style(v,k)) { reach = join(reach,own_ink(style(v,k),border_box(v,k))); chunk.push(k) }
-                    let writes = types_text(v,k)
-                    if writes { fields.push(k) }
+                    let writes = types_text(v,k) && shows_words(v,k)
                     // So are the controls of a video or a sound.
-                    if writes || shows_controls(v,k) { place_chunk(mut plan,v,below,mut reach,mut chunk) }
+                    if writes || shows_controls(v,k) { place_chunk(mut plan,mut db,v,below,mut reach,mut chunk) }
+                    if writes && visible(text_style(v,k)) { place_words(mut plan,mut db,v,below,k) }
                 }
             }
         }
         let own = plan.moving.lookup(k)
         let caret = plan.caret is .Some(c) && c.box == k
         if own.is_none() && !caret { continue }
-        place_chunk(mut plan,v,below,mut reach,mut chunk)
-        if own.is_some() { plan_over_video(mut plan,v,ix,i,letters) }
+        place_chunk(mut plan,mut db,v,below,mut reach,mut chunk)
+        if own.is_some() { plan_over_video(mut plan,mut db,v,ix,i,letters) }
         f = k
         below = plan.of[k].to_u64()
         port = clipped_by(v,ix,k)
@@ -105,11 +104,7 @@ priv fn plan_after_own(mut plan: LayerPlan, v: View, ix: u32, under: u64) {
     }
     if f == NONE { return }
     reach = join(reach,last)
-    place_chunk(mut plan,v,below,mut reach,mut chunk)
-    for k in fields {
-        let into = plan.of[k].to_u64()
-        if into > under && !within(content_box(v,k),grow(plan.layers[into].solid,0.01)) { plan.layers[into].grey = true }
-    }
+    place_chunk(mut plan,mut db,v,below,mut reach,mut chunk)
 }
 
 /// The nearest box around `k` in its item that clips it.
@@ -122,18 +117,38 @@ priv fn clipped_by(v: View, ix: u32, k: u32) -> u32 {
     NONE
 }
 
-priv fn place_chunk(mut plan: LayerPlan, v: View, under: u64, mut reach: base.Rect, mut chunk: Vec<u32>) {
-    let into = if reach.is_empty() { under } else { layer_above(mut plan,v,under,PageLayer { area: reach, group: 0 }) }
+/// Text knows of what its own chunk has painted under it. Where that's all of it, it stays out of a layer that it would be
+/// grey in, and as it is when the layer's ground changes later.
+priv fn place_chunk(mut plan: LayerPlan, mut db: fonts.FontDb, v: View, under: u64, mut reach: base.Rect, mut chunk: Vec<u32>) {
+    let own = PageLayer { area: reach, group: 0 }
+    for k in chunk {
+        if plan.of[k] != under.to_u32() { continue }
+        note_solid(mut own,v,k)
+        if plan.writes.lookup(k) is .Some(i) { for w in plan.pieces[i] { note_letters(mut own,mut db,v,w.0,w.1) } }
+    }
+    let into = if reach.is_empty() { under } else { layer_above(mut plan,v,under,own) }
     if into != under {
         for k in chunk {
             if plan.of[k] != under.to_u32() { continue }
             plan.of[k] = into.to_u32()
             plan.late.push(k)
-            note_solid(mut plan.layers[into],v,k)
+            plan.judged.insert(k,true)
         }
+        join_layer(mut plan.layers[into],own)
     }
     reach = EMPTY
     chunk.clear()
+}
+
+/// What is typed in field `k` is a chunk of its own, above the field.
+priv fn place_words(mut plan: LayerPlan, mut db: fonts.FontDb, v: View, under: u64, k: u32) {
+    let own = PageLayer { area: field_words(mut db,v,k), group: 0, text: true, grey: true }
+    let into = layer_above(mut plan,v,under,own)
+    if into == under { return }
+    plan.of[k] = into.to_u32()
+    plan.late.push(k)
+    plan.judged.insert(k,true)
+    join_layer(mut plan.layers[into],own)
 }
 
 /// What of `k`, which comes after `f` in the tree and shares its item, is painted after it: backgrounds of blocks come before
@@ -164,8 +179,8 @@ priv fn inside(v: View, b: u32, of: u32) -> bool {
     false
 }
 
-/// Where the letters of an item are, by their box.
-priv fn letter_boxes(v: View, ix: u32) -> Map<u32,base.Rect> {
+/// Where the letters of an item are, by their box. `LayerPlan.writes` gets the pieces.
+priv fn letter_boxes(mut plan: LayerPlan, v: View, ix: u32) -> Map<u32,base.Rect> {
     let out: Map<u32,base.Rect> = Map.new()
     for b in v.scene.order {
         if v.scene.layer[b] != ix { continue }
@@ -176,6 +191,9 @@ priv fn letter_boxes(v: View, ix: u32) -> Map<u32,base.Rect> {
                 if fr.run == NONE || v.scene.layer[fr.box] != ix { continue }
                 let r = rect(v.scene.at[b].x - box.scroll_x + fr.x,v.scene.at[b].y - box.scroll_y + fr.y,fr.w,fr.h)
                 out.insert(fr.box,join(out.lookup(fr.box) ?? EMPTY,r))
+                let i = plan.writes.lookup(fr.box) ?? plan.pieces.len().to_u32()
+                if i.to_u64() == plan.pieces.len() { plan.pieces.push([]); plan.writes.insert(fr.box,i) }
+                plan.pieces[i].push((b,f))
             }
         }
     }
