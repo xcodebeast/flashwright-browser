@@ -1,0 +1,121 @@
+// run.mjs NAME SHARD DIR PROGRAM OUT: a project's Playwright suite in Chromium's headless shell and in PROGRAM, and what differs.
+// Both run with the project's own Playwright: PROGRAM takes the place of the headless shell in a copy of its browsers.
+import { spawnSync } from 'node:child_process';
+import { createRequire } from 'node:module';
+import fs from 'node:fs';
+import path from 'node:path';
+
+const [name, shard, dirArgument, program, outArgument] = process.argv.slice(2);
+const project = JSON.parse(fs.readFileSync(new URL('projects.json', import.meta.url))).find(p => p.name === name);
+const dir = path.resolve(dirArgument), cwd = path.join(dir, project.cwd ?? ''), out = path.resolve(outArgument), temp = process.env.RUNNER_TEMP ?? '/tmp';
+const REPEATS = 5, MOST_REPEATED = 60, LONGEST_RUN_MS = (project.minutes ?? 50) * 60_000;
+const browsers = { chromium: path.join(temp, 'browsers-chromium'), ours: path.join(temp, 'browsers-ours') };
+const env = { ...process.env, CI: 'true', FORCE_COLOR: '0', ...project.env };
+fs.mkdirSync(out, { recursive: true });
+
+function shell(command, where = dir) {
+  console.log(`::group::${command}`);
+  const { status } = spawnSync('bash', ['-c', command], { cwd: where, env, stdio: 'inherit' });
+  console.log('::endgroup::');
+  if (status !== 0) throw new Error(`${command}: exit code ${status}`);
+}
+
+function playwrightCli() {
+  const require = createRequire(path.join(cwd, 'package.json'));
+  for (const packageName of ['@playwright/test', 'playwright']) {
+    try {
+      const file = require.resolve(`${packageName}/package.json`);
+      return { cli: path.join(path.dirname(file), 'cli.js'), version: JSON.parse(fs.readFileSync(file)).version };
+    } catch {}
+  }
+  throw new Error('No Playwright here');
+}
+
+function installBrowsers({ cli }) {
+  env.PLAYWRIGHT_BROWSERS_PATH = browsers.chromium;
+  shell(`node "${cli}" install --with-deps chromium`, cwd);
+  fs.cpSync(browsers.chromium, browsers.ours, { recursive: true });
+  const shells = fs.globSync('chromium_headless_shell-*/*/{headless_shell,chrome-headless-shell}', { cwd: browsers.ours });
+  if (shells.length !== 1) throw new Error(`Expected one headless shell, got ${shells}`);
+  fs.copyFileSync(program, path.join(browsers.ours, shells[0]));
+  fs.chmodSync(path.join(browsers.ours, shells[0]), 0o755);
+  // Without the full Chromium no test can run in it unnoticed.
+  for (const folder of fs.globSync('chromium-*', { cwd: browsers.ours })) fs.rmSync(path.join(browsers.ours, folder), { recursive: true });
+}
+
+/** Runs the suite. Gives each test's result by its name, and the time all of it took. */
+function runSuite({ cli }, browser, label, more = []) {
+  const report = path.join(temp, `${label}.json`);
+  const args = [cli, 'test', ...(project.args ?? []), '--reporter=json', '--retries=0', `--output=${path.join(temp, 'output-' + label)}`, ...more];
+  console.log(`${label}: playwright ${args.slice(1).join(' ')}`);
+  const start = Date.now();
+  const { status, stderr } = spawnSync('node', args, { cwd, timeout: LONGEST_RUN_MS, killSignal: 'SIGINT', maxBuffer: 1 << 30, stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...env, PLAYWRIGHT_BROWSERS_PATH: browsers[browser], PLAYWRIGHT_JSON_OUTPUT_NAME: report, PLAYWRIGHT_JSON_OUTPUT_FILE: report } });
+  const ms = Date.now() - start;
+  if (!fs.existsSync(report)) throw new Error(`${label}: no report, exit code ${status}\n${String(stderr).slice(-4000)}`);
+  const { suites, errors } = JSON.parse(fs.readFileSync(report));
+  fs.rmSync(report);
+  const tests = new Map();
+  const walk = (suite, titles) => {
+    for (const child of suite.suites ?? []) walk(child, [...titles, child.title]);
+    for (const spec of suite.specs ?? []) {
+      for (const test of spec.tests) {
+        const id = [`${spec.file}:${spec.line}`, ...titles, spec.title].join(' › ');
+        const result = test.results.at(-1);
+        const known = tests.get(id) ?? { at: `${spec.file}:${spec.line}`, passed: 0, failed: 0, skipped: 0, ms: 0, error: '' };
+        known[test.status === 'skipped' ? 'skipped' : test.status === 'expected' ? 'passed' : 'failed']++;
+        known.ms += result?.duration ?? 0;
+        if (test.status === 'unexpected') known.error ||= plain(result?.error?.message ?? result?.status ?? 'did not run') + '\n' + plain(result?.error?.snippet ?? '');
+        tests.set(id, known);
+      }
+    }
+  };
+  for (const suite of suites) walk(suite, []);
+  const count = key => [...tests.values()].reduce((sum, test) => sum + test[key], 0);
+  const run = { label, browser, ms, passed: count('passed'), failed: count('failed'), skipped: count('skipped'), errors: errors.map(e => plain(e.message ?? '')).slice(0, 5), tests: Object.fromEntries(tests) };
+  fs.writeFileSync(path.join(out, `${label}.json`), JSON.stringify(run, null, 1));
+  console.log(`${label}: ${run.passed} passed, ${run.failed} failed, ${run.skipped} skipped in ${(ms / 1000).toFixed(1)} s`, run.errors.join('\n'));
+  return run;
+}
+
+function plain(text) { return text.replace(/\x1b\[[\d;]*m/g, '').slice(0, 2500); }
+
+/** Tests that passed in every run of one browser and failed in a run of the other. */
+function failsOnlyIn(browser, runs) {
+  const mine = runs.filter(run => run.browser === browser), theirs = runs.filter(run => run.browser !== browser);
+  return [...new Set(mine.flatMap(run => Object.keys(run.tests)))].filter(id => mine.some(run => run.tests[id]?.failed) && theirs.every(run => run.tests[id]?.passed));
+}
+
+function repeat(playwright, ids, runs, label) {
+  const places = [...new Set(ids.map(id => runs.find(run => run.tests[id]).tests[id].at))].slice(0, MOST_REPEATED);
+  if (!places.length) return [];
+  const filters = places.map(place => place.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$');
+  return ['chromium', 'ours'].map(browser => runSuite(playwright, browser, `${label}-${browser}`, [...filters, `--repeat-each=${REPEATS}`]));
+}
+
+function report({ version }, runs, onlyOurs, onlyChromium, again) {
+  const lines = [`## ${name} ${shard}`, '', `Playwright ${version}, ${project.repo}@${project.commit.slice(0, 10)}`, '', '| Run | Passed | Failed | Skipped | Time |', '| --- | --- | --- | --- | --- |'];
+  for (const run of [...runs, ...again]) lines.push(`| ${run.label} | ${run.passed} | ${run.failed} | ${run.skipped} | ${(run.ms / 1000).toFixed(1)} s |`);
+  const score = (id, browser) => { const test = again.find(run => run.browser === browser)?.tests[id]; return test ? `${test.failed}/${test.failed + test.passed}` : '–'; };
+  for (const [title, ids, browser] of [['Fails only in this browser', onlyOurs, 'ours'], ['Fails only in Chromium', onlyChromium, 'chromium']]) {
+    lines.push('', `### ${title}: ${ids.length}`, '');
+    for (const id of ids) {
+      const error = runs.find(run => run.browser === browser && run.tests[id]?.failed).tests[id].error;
+      lines.push(`- ${id}: fails ${score(id, 'ours')} here, ${score(id, 'chromium')} in Chromium`, ...error.split('\n').filter(line => line.trim()).slice(0, 8).map(line => '      ' + line.slice(0, 220)));
+    }
+  }
+  const text = lines.join('\n') + '\n';
+  fs.writeFileSync(path.join(out, 'summary.md'), text);
+  if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, text.slice(0, 900_000));
+  console.log(text);
+}
+
+shell(project.install);
+const playwright = playwrightCli();
+installBrowsers(playwright);
+if (project.build) shell(project.build);
+const share = shard.endsWith('/1') ? [] : [`--shard=${shard}`];
+const runs = [];
+for (let round = 1; round <= (project.rounds ?? 1); round++) for (const browser of ['chromium', 'ours']) runs.push(runSuite(playwright, browser, `${browser}-${round}`, share));
+const onlyOurs = failsOnlyIn('ours', runs), onlyChromium = failsOnlyIn('chromium', runs);
+report(playwright, runs, onlyOurs, onlyChromium, repeat(playwright, [...onlyOurs, ...onlyChromium], runs, 'again'));
