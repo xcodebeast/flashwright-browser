@@ -23,9 +23,26 @@ use() { # use VARIANT: puts that compiler in place of ours
   test -d "$installed.ours" || cp -R "$installed" "$installed.ours"
   rm -rf "$installed/std-store"; local from=$installed.ours; test "$1" = ours || from=$PWD/made/$1
   cp -R "$from/std-store" "$installed/std-store"; cp "$from/blood" "$installed/blood.new"; mv "$installed/blood.new" "$installed/blood"; chmod +x "$installed/blood"; blood --version; }
-fresh() { rm -rf .blood; if test -d clean; then cp -R clean .blood; fi; }
+fresh() { rm -rf .blood "$HOME/.cache/blood/objs"; if test -d clean; then cp -R clean .blood; fi; }
 blood pkg fetch >/dev/null 2>&1; if test -d .blood; then cp -R .blood clean; fi
+tests() {
+  packaging/ci/unit_tests.py plan reports >/dev/null 2>&1
+  python3 - <<'P'
+import json, sys
+sys.path.insert(0, "packaging/ci")
+import unit_tests
+groups = unit_tests.plan(json.load(open("reports/tests.json")))
+open("web-1", "w").write("\0".join(x for row in groups["web-1"] for x in ("-k", row["name"])))
+P
+  mapfile -d '' -t names <web-1; }
+one() { fresh; export BLOOD_JOBSERVER_SLOTS=$1; if test -z "$1"; then unset BLOOD_JOBSERVER_SLOTS; fi; step "slots: ${1:-by itself}" "${build[@]}"; sha256sum program; }
+at() { git restore --source "$1" --staged --worktree pkg apps; git log --oneline -1 "$1" | cat; rm -rf .blood; cp -R clean .blood 2>/dev/null; step "$1" "${build[@]}"; sha256sum program; du -sh "$HOME/.cache/blood/objs"; find "$HOME/.cache/blood/objs" -type f | wc -l; tar -C "$HOME/.cache/blood" -cf - objs | zstd -3 -T0 | wc -c; }
 case $1 in
+  slots-a) WATCH=1 one 4; one "" ;;
+  slots-b) one ""; WATCH=1 one 4; WATCH=1 one 6 ;;
+  slots-tests) tests
+    for n in "" 4 "" 4; do fresh; export BLOOD_JOBSERVER_SLOTS=$n; test -n "$n" || unset BLOOD_JOBSERVER_SLOTS; WATCH=1 step "tests, slots: $n" blood test --all-reaching --exact "${names[@]}" --self-profile; done ;;
+  objects) export BLOOD_JOBSERVER_SLOTS=4; at 9424bacb; at fa03af82; at 4df50af8; at 4df50af8 ;;
   compare)
     tar -C made --zstd -xf made/made.tar.zst
     case $2 in
