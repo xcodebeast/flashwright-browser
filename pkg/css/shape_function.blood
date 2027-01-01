@@ -1,0 +1,130 @@
+namespace css
+
+/// `shape()` of clip-path and offset-path: an outline drawn by commands whose lengths may be percentages.
+priv fn shape_commands(s: Src, mut i: u32, stop: u32, d: u32) -> Option<Vec<Val>> {
+    let args: Vec<Val> = []
+    let fill = shape_word(s, i, stop)
+    if fill is kw.NONZERO | kw.EVENODD {
+        if fill == kw.EVENODD { args.push(.Kw(fill)) }
+        i += 1
+    }
+    if !eat_word(s, mut i, stop, "from", mut args) { return .None }
+    let _ = shape_position(s, mut i, stop, mut args, d)?
+    if !eat_comma(s, mut i, stop) { return .None }
+    loop {
+        args.push(.Comma)
+        let _ = shape_command(s, mut i, stop, mut args, d)?
+        skip_ws(s, mut i, stop)
+        if i >= stop { break }
+        if !eat_comma(s, mut i, stop) { return .None }
+        // A comma may end the list.
+        skip_ws(s, mut i, stop)
+        if i >= stop { break }
+    }
+    .Some(move args)
+}
+
+priv fn eat_word(s: Src, mut i: u32, stop: u32, word: str, mut out: Vec<Val>) -> bool {
+    skip_ws(s, mut i, stop)
+    if i >= stop || !(s.toks[i].kind is .Ident) || !tok_is(s, i, word) { return false }
+    i += 1
+    out.push(.Ident(base.own(word)))
+    true
+}
+
+priv fn shape_position(s: Src, mut i: u32, stop: u32, mut out: Vec<Val>, d: u32) -> Option<bool> {
+    let .Seq(axes) = parse_pos(s, mut i, stop, 4, false, d)? else { return .None }
+    let named = false
+    for axis in move axes {
+        if !(axis is .Dim { .. } || axis is .Calc(_)) { named = true }
+        match move axis { .Seq(pair) => out.append_move(move pair), item => out.push(move item) }
+    }
+    .Some(named)
+}
+
+priv fn shape_lengths(s: Src, mut i: u32, stop: u32, n: u32, mut out: Vec<Val>, d: u32) -> Option<bool> {
+    for _ in 0..n {
+        skip_ws(s, mut i, stop)
+        if i >= stop { return .None }
+        out.push(parse_type(s, ty.LP, mut i, stop, d)?)
+    }
+    .Some(true)
+}
+
+/// `to` a position or `by` a distance. Says whether it's the first.
+priv fn shape_end(s: Src, mut i: u32, stop: u32, mut out: Vec<Val>, d: u32) -> Option<bool> {
+    if eat_word(s, mut i, stop, "to", mut out) { let _ = shape_position(s, mut i, stop, mut out, d)?; return .Some(true) }
+    if !eat_word(s, mut i, stop, "by", mut out) { return .None }
+    let _ = shape_lengths(s, mut i, stop, 2, mut out, d)?
+    .Some(false)
+}
+
+priv fn shape_control(s: Src, mut i: u32, stop: u32, to: bool, mut out: Vec<Val>, d: u32) -> Option<bool> {
+    if to { if shape_position(s, mut i, stop, mut out, d)? { return .Some(true) } } else { let _ = shape_lengths(s, mut i, stop, 2, mut out, d)? }
+    let from: Vec<Val> = []
+    if !eat_word(s, mut i, stop, "from", mut from) { return .Some(true) }
+    for (k, word) in [(0u32, "start"), (1u32, "end"), (2u32, "origin")] {
+        if !eat_word(s, mut i, stop, word, mut from) { continue }
+        // What holds without it isn't repeated.
+        if k != (if to { 2u32 } else { 0u32 }) { out.append_move(move from) }
+        return .Some(true)
+    }
+    .None
+}
+
+priv fn shape_command(s: Src, mut i: u32, stop: u32, mut out: Vec<Val>, d: u32) -> Option<bool> {
+    if eat_word(s, mut i, stop, "close", mut out) { return .Some(true) }
+    if eat_word(s, mut i, stop, "move", mut out) || eat_word(s, mut i, stop, "line", mut out) { return shape_end(s, mut i, stop, mut out, d) }
+    for (across, word) in [(false, "vline"), (true, "hline")] {
+        if !eat_word(s, mut i, stop, word, mut out) { continue }
+        if eat_word(s, mut i, stop, "by", mut out) { return shape_lengths(s, mut i, stop, 1, mut out, d) }
+        if !eat_word(s, mut i, stop, "to", mut out) { return .None }
+        skip_ws(s, mut i, stop)
+        let k = shape_word(s, i, stop)
+        let side = if across { k is kw.LEFT | kw.RIGHT | kw.X_START | kw.X_END } else { k is kw.TOP | kw.BOTTOM | kw.Y_START | kw.Y_END }
+        if side || k == kw.CENTER { out.push(.Kw(k)); i += 1; return .Some(true) }
+        return shape_lengths(s, mut i, stop, 1, mut out, d)
+    }
+    if eat_word(s, mut i, stop, "curve", mut out) {
+        let to = shape_end(s, mut i, stop, mut out, d)?
+        if !eat_word(s, mut i, stop, "with", mut out) { return .None }
+        let _ = shape_control(s, mut i, stop, to, mut out, d)?
+        skip_ws(s, mut i, stop)
+        if i >= stop || !is_delim(s, i, '/') { return .Some(true) }
+        i += 1
+        out.push(.Slash)
+        return shape_control(s, mut i, stop, to, mut out, d)
+    }
+    if eat_word(s, mut i, stop, "smooth", mut out) {
+        let to = shape_end(s, mut i, stop, mut out, d)?
+        if !eat_word(s, mut i, stop, "with", mut out) { return .Some(true) }
+        return shape_control(s, mut i, stop, to, mut out, d)
+    }
+    if !eat_word(s, mut i, stop, "arc", mut out) { return .None }
+    let _ = shape_end(s, mut i, stop, mut out, d)?
+    let radius: Vec<Val> = []
+    let angle: Vec<Val> = []
+    let sweep: Vec<Val> = []
+    let size: Vec<Val> = []
+    loop {
+        skip_ws(s, mut i, stop)
+        if i >= stop || s.toks[i].kind is .Comma { break }
+        if radius.is_empty() && eat_word(s, mut i, stop, "of", mut radius) {
+            let _ = shape_lengths(s, mut i, stop, 1, mut radius, d)?
+            skip_ws(s, mut i, stop)
+            if i < stop && !(s.toks[i].kind is .Ident | .Comma) { let _ = shape_lengths(s, mut i, stop, 1, mut radius, d)? }
+        } else if sweep.is_empty() && (eat_word(s, mut i, stop, "cw", mut sweep) || eat_word(s, mut i, stop, "ccw", mut sweep)) {}
+        else if size.is_empty() && (eat_word(s, mut i, stop, "large", mut size) || eat_word(s, mut i, stop, "small", mut size)) {}
+        else if angle.is_empty() && eat_word(s, mut i, stop, "rotate", mut angle) {
+            skip_ws(s, mut i, stop)
+            if i >= stop { return .None }
+            angle.push(parse_type(s, ty.ANGLE, mut i, stop, d)?)
+        } else { return .None }
+    }
+    if radius.is_empty() { return .None }
+    out.append_move(move radius)
+    if !sweep.is_empty() && sweep[0] == Val.Ident("cw") { out.append_move(move sweep) }
+    if !size.is_empty() && size[0] == Val.Ident("large") { out.append_move(move size) }
+    if !angle.is_empty() && !(angle[1] is .Dim { v, .. } && v == 0.0) { out.append_move(move angle) }
+    .Some(true)
+}
