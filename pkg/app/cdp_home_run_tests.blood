@@ -401,3 +401,29 @@ test "a worker that comes back for a debugger does nothing before that lets it r
     for _ in 0..4 { let _ = next.pump(web.deadline_in(2)) }
     assert next.host.take_service_calls().any({ c => c[0] == web.SW_FALLBACK })
 }
+
+test "a worker fetches objects that pages made, and hears when nobody has one" {
+    let h = Homes {}
+    let a = apart_page()?
+    defer a.close()
+    let b = apart_page()?
+    defer b.close()
+    let home = home_page()?
+    defer home.close()
+    let _ = a.evaluate("navigator.serviceWorker.register('/sw.js'); void 0")?
+    carry(mut h, mut a, mut b, mut home, 2)
+    script_comes(mut home, """
+        onactivate = e => e.waitUntil(clients.claim());
+        onfetch = e => { const at = new URL(e.request.url).searchParams.get('at'); if (at) e.respondWith(fetch(at).then(async r => new Response(r.headers.get('content-type') + ' ' + await r.text()), x => new Response(x.name))); };
+        """)
+    carry(mut h, mut a, mut b, mut home)
+    let _ = b.evaluate("""
+        var texts = [], address = URL.createObjectURL(new Blob(['from b'], { type: 'text/x' }));
+        const ask = at => fetch('/get?at=' + encodeURIComponent(at)).then(r => r.text()).then(t => texts.push(t));
+        ask(address).then(() => ask(location.origin.replace('https', 'blob:https') + '/none')).then(() => { URL.revokeObjectURL(address); return ask(address); });
+        void 0;
+        """)?
+    carry(mut h, mut a, mut b, mut home, 30)
+    assert b.evaluate("texts")? == "[\"text/x from b\",\"TypeError\",\"TypeError\"]"
+    assert h.wanted.is_empty() && h.fetches.is_empty()
+}

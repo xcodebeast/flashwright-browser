@@ -1,0 +1,37 @@
+/// Flashwright: a service worker may fetch the address of an object that a page made (`URL.createObjectURL`). The object is in
+/// the page's process, so the home asks the front process, which asks the pages of the worker's origin.
+namespace web
+
+/// A request of the worker that waits for an object.
+priv struct WantedObject { id: net.ReqId, req: net.Request }
+
+priv fn want_object(mut h: Host, id: net.ReqId, req: net.Request, url: str) {
+    h.services.call += 1
+    h.services.wanted.insert(h.services.call, WantedObject { id, req: req.clone() })
+    h.services.out.push(service_call(SW_OBJECT, 0, h.services.call, std.bytes.of_str(url)))
+}
+
+/// In a page: give a copy of the object, if it has it. Who may ask was decided by the front process.
+priv fn give_object(mut h: Host, c: ServiceCall) {
+    let b = std.bytes.Bytes.new()
+    if h.network.objects.get_view(std.text.from_utf8_lossy(c.rest)) is .Some(object) {
+        b.reserve(object.data.len() + object.mime.len() + 4)
+        b.push_u32_le(object.mime.len().to_u32())
+        b.push_str(object.mime)
+        b.push_bytes(object.data)
+    }
+    h.services.out.push(service_call(SW_OBJECT, 0, c.call, b))
+}
+
+/// In a home: the object came, or nobody has it.
+priv fn object_came(mut h: Host, c: ServiceCall) {
+    let .Some(asked) = h.services.wanted.remove(c.call) else { return }
+    if !h.loads.contains(asked.id.raw) { return }
+    let split = if c.rest.len() < 4 { std.u64.MAX } else { 4 + std.bytes.load_u32_le(c.rest, 0).to_u64() }
+    if split > c.rest.len() {
+        blob_missing(mut h, asked.id, asked.req)
+        return
+    }
+    let object = Blob { mime: std.text.from_utf8_lossy(c.rest[4..split]), data: std.slice.to_vec(c.rest[split..]) }
+    blob_response(mut h, asked.id, asked.req, object, strip_fragment(asked.req.url))
+}
