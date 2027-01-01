@@ -266,11 +266,32 @@ priv fn mul8(v: simd<u16, 16>, k: simd<u16, 16>) -> simd<u16, 16> {
     a | b
 }
 
+/// `over_row` for as many as go 32 at a time, which are copied when they're opaque. Answers how many bytes that were.
+@inline(never)
+@overflow(wrap)
+priv fn over_long(mut d: [u8], s: [u8], n: u64) -> u64 {
+    let top = std.simd.u16x16.splat(255)
+    let at: u64 = 0
+    while at + 128 <= n {
+        let solid = solid_run(s, at)
+        for k in 0u64..4 {
+            let i = at + k * 32
+            if solid { std.simd.u8x32.store(std.simd.u8x32.load(s, i), mut d, i); continue }
+            let sv = std.simd.u16x16.load(s, i)
+            std.simd.u16x16.store(mul8(std.simd.u16x16.load(d, i), top - alphas(sv)) + sv, mut d, i)
+        }
+        at += 128
+    }
+    at
+}
+
 /// Blends a row of premultiplied pixels over another.
+@inline(always)
 @overflow(wrap)
 fn over_row(mut d: [u8], s: [u8]) {
     let n = d.len()
-    let at: u64 = 0
+    // Flashwright: small pictures are drawn by the thousand, and looking for opaque pixels only takes longer there.
+    let at: u64 = if n >= 512 { over_long(mut d, s, n) } else { 0 }
     let top = std.simd.u16x16.splat(255)
     while at + 32 <= n {
         let sv = std.simd.u16x16.load(s, at)
@@ -566,6 +587,22 @@ priv fn glyph_row(mut dst:[u8], cov:[u8], px:u32) {
     }
 }
 
+/// Eight pixels from byte `to` on in an opaque colour, with a byte of `v` as the coverage of each.
+@inline(always)
+@overflow(wrap)
+priv fn ink_eight(mut dst: [u8], to: u64, v: u64, ink_rb: simd<u16, 16>, ink_ga: simd<u16, 16>) {
+    let byte = std.simd.u16x16.splat(255)
+    let half = std.simd.u16x16.splat(128)
+    let d = std.simd.u16x16.load(dst, to)
+    let k = spread_u16((v & 0xffff_ffff).to_u32(), (v >> 32).to_u32())
+    let inv = byte - k
+    let a = (d & byte) * inv + ink_rb * k + half
+    let g = (d >> 8) * inv + ink_ga * k + half
+    let rb = (a + (a >> 8)) >> 8
+    let ga = (g + (g >> 8)) & std.simd.u16x16.splat(0xff00)
+    std.simd.u16x16.store(rb | ga, mut dst, to)
+}
+
 /// Flashwright: `glyph_row` for `rows` rows of a letter in an opaque colour, always eight pixels at once: those beside it are
 /// covered by nothing and come out as they were. `first` is the byte where it starts in the picture, whose rows take `pitch`.
 /// The coverage starts at `from`, `w` to a row, and `n` of them show. False when eight pixels don't fit at the end.
@@ -574,9 +611,20 @@ fn glyph_rows(mut dst: [u8], first: u64, pitch: u64, cov: [u8], from: u64, w: u6
     if px >> 24 != 255 || rows == 0 || first + (rows - 1) * pitch + (n + 7) / 8 * 32 > dst.len() { return false }
     let ink = u32_u16(std.simd.u32x8.splat(px))
     let byte = std.simd.u16x16.splat(255)
-    let half = std.simd.u16x16.splat(128)
     let (ink_rb, ink_ga) = (ink & byte, ink >> 8)
-    for y in 0..rows {
+    // Nearly all letters are up to eight pixels wide, and only their last row may be too near to the end of the coverage.
+    let quick: u64 = 0
+    if n <= 8 && w > 0 && from + 8 <= cov.len() {
+        quick = std.num.min(rows, (cov.len() - 8 - from) / w + 1)
+        let keep: u64 = if n == 8 { 0xffff_ffff_ffff_ffff } else { (1 << (n * 8)) - 1 }
+        let (at, to) = (from, first)
+        for _ in 0..quick {
+            ink_eight(mut dst, to, std.bytes.load_u64_le(cov, at) & keep, ink_rb, ink_ga)
+            at += w
+            to += pitch
+        }
+    }
+    for y in quick..rows {
         let (at, to) = (from + y * w, first + y * pitch)
         let i: u64 = 0
         while i < n {
@@ -584,18 +632,13 @@ fn glyph_rows(mut dst: [u8], first: u64, pitch: u64, cov: [u8], from: u64, w: u6
             let v: u64 = 0
             if at + i + 8 <= cov.len() {
                 v = std.bytes.load_u64_le(cov, at + i)
-                if some < 8 { v = v & ((1 << (some * 8)) - 1) }
+            } else if cov.len() >= 8 {
+                // The eight bytes that end the coverage, without those in front.
+                v = std.bytes.load_u64_le(cov, cov.len() - 8) >> ((at + i + 8 - cov.len()) * 8)
             } else { for j in 0..some { v = v | (cov[at + i + j].to_u64() << (j * 8)) } }
-            if v != 0 {
-                let d = std.simd.u16x16.load(dst, to + i * 4)
-                let k = spread_u16((v & 0xffff_ffff).to_u32(), (v >> 32).to_u32())
-                let inv = byte - k
-                let a = (d & byte) * inv + ink_rb * k + half
-                let g = (d >> 8) * inv + ink_ga * k + half
-                let rb = (a + (a >> 8)) >> 8
-                let ga = (g + (g >> 8)) & std.simd.u16x16.splat(0xff00)
-                std.simd.u16x16.store(rb | ga, mut dst, to + i * 4)
-            }
+            if some < 8 { v = v & ((1 << (some * 8)) - 1) }
+            // Whether a row of a small letter is empty is hard to guess, and guessing wrong takes longer than blending nothing.
+            if v != 0 || n <= 8 { ink_eight(mut dst, to + i * 4, v, ink_rb, ink_ga) }
             i += 8
         }
     }

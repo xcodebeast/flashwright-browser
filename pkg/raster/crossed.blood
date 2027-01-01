@@ -12,6 +12,102 @@ priv const QUARTER: i64 = 16384
 /// come first and last.
 struct Queue { fore: Vec<u32> = [], aft: Vec<u32> = [], head: u32 = 0, tail: u32 = 0, soon: i64 = 0 }
 
+/// What a row needs to know of a line. The rest of a curve is in `rims[of]`, which is four times as large, and a drawing has thousands of lines.
+@derive(Copy)
+struct Edge { x: i64, dx: i64, dy: i64, uy: i64, ly: i64, of: u32, up: bool, bent: bool }
+
+@inline
+priv fn edge_before(a: Edge, b: Edge) -> bool {
+    if a.uy != b.uy { a.uy < b.uy } else if a.x != b.x { a.x < b.x } else { a.dx < b.dx }
+}
+
+/// An edge that isn't a part of a curve.
+priv const NO_RIM: u32 = 0xffff_ffff
+
+/// Adds a line, or makes an upright one above or below it longer.
+fn Scan.edge_line(mut s: Scan, r: Rim) {
+    let n = s.edges.len()
+    if r.dx == 0 && n > 0 && s.edges[n - 1].of == NO_RIM && s.edges[n - 1].dx == 0 && s.edges[n - 1].x == r.x && s.edges[n - 1].up == r.up {
+        if r.ly == s.edges[n - 1].uy { s.edges[n - 1].uy = r.uy; return }
+        if i64_abs(r.uy - s.edges[n - 1].ly) < 256 { s.edges[n - 1].ly = r.ly; return }
+    }
+    s.edges.push(edge_of(r, NO_RIM))
+}
+
+/// Adds the first line of a curve. `rims` keeps how to get the others.
+fn Scan.edge_curve(mut s: Scan, r: Rim) {
+    s.edges.push(edge_of(r, s.rims.len().to_u32()))
+    if r.count != 0 { s.rims.push(r) }
+}
+
+/// Orders the edges by where they start: roughly by pixels across, then by quarters of a row from `top` to `stop`. That leaves little
+/// to move.
+priv fn Scan.order_edges(mut s: Scan, top: i64, stop: i64) {
+    let n = s.edges.len()
+    if n > 48 {
+        let at = std.mem.take(mut s.turns)
+        while s.mixed.len() < n { s.mixed.push(Edge { x: 0, dx: 0, dy: 0, uy: 0, ly: 0, of: 0, up: false, bent: false }) }
+        let last = s.w.to_i64()
+        no_counts(mut at, last)
+        for e in s.edges { at[(held(e.x >> 16, last) + 1).to_u64()] += 1 }
+        for i in 1..at.len() { at[i] += at[i - 1] }
+        for e in s.edges {
+            let q = held(e.x >> 16, last).to_u64()
+            s.mixed[at[q]] = e
+            at[q] += 1
+        }
+        last = (stop - top) * 4
+        no_counts(mut at, last)
+        for e in s.edges { at[(held((e.uy >> 14) - top * 4, last) + 1).to_u64()] += 1 }
+        for i in 1..at.len() { at[i] += at[i - 1] }
+        for e in s.mixed[0..n] {
+            let q = held((e.uy >> 14) - top * 4, last).to_u64()
+            s.edges[at[q]] = e
+            at[q] += 1
+        }
+        s.turns = move at
+    }
+    let left = n * 32
+    for i in 1..n {
+        if !edge_before(s.edges[i], s.edges[i - 1]) { continue }
+        let e = s.edges[i]
+        let j = i
+        while j > 0 && edge_before(e, s.edges[j - 1]) { s.edges[j] = s.edges[j - 1]; j -= 1 }
+        s.edges[j] = e
+        if i - j >= left {
+            s.edges.sort_by { a, b => if edge_before(a, b) { .Less } else if edge_before(b, a) { .Greater } else { .Equal } }
+            return
+        }
+        left -= i - j
+    }
+}
+
+@inline
+priv fn edge_of(r: Rim, of: u32) -> Edge { Edge { x: r.x, dx: r.dx, dy: r.dy, uy: r.uy, ly: r.ly, of, up: r.up, bent: r.count != 0 } }
+
+@inline
+priv fn held(v: i64, last: i64) -> i64 { i64_min(i64_max(v, 0), last) }
+
+/// Room to count `last` + 1 kinds, and one in front.
+priv fn no_counts(mut at: Vec<u32>, last: i64) {
+    at.clear()
+    for _ in 0..last + 2 { at.push(0) }
+}
+
+/// Goes on to the line of a curve that reaches below `y`, if it has one.
+priv fn Scan.next_line(mut s: Scan, i: u32, y: i64) {
+    let e = s.edges[i]
+    let k = e.of
+    loop {
+        if s.rims[k].count < 0 { s.rims[k].at.x = e.x; s.rims[k].sy = y }
+        else if s.rims[k].count > 0 { s.rims[k].sx = e.x; s.rims[k].sy = y }
+        if !s.rims[k].turn() { break }
+        e = edge_of(s.rims[k], k)
+        if e.ly > y { break }
+    }
+    s.edges[i] = e
+}
+
 priv fn Queue.unlink(mut q: Queue, i: u32) {
     let (a, b) = (q.fore[i], q.aft[i])
     q.aft[a] = b
@@ -27,7 +123,7 @@ priv fn Queue.put_after(mut q: Queue, i: u32, a: u32) {
 }
 
 /// The last one at or before `x`, going back from `i`.
-priv fn Queue.back_to(q: Queue, rims: [Rim], i: u32, x: i64) -> u32 {
+priv fn Queue.back_to(q: Queue, rims: [Edge], i: u32, x: i64) -> u32 {
     let at = i
     while at != q.head && rims[at].x > x { at = q.fore[at] }
     at
@@ -37,18 +133,18 @@ priv fn Queue.back_to(q: Queue, rims: [Rim], i: u32, x: i64) -> u32 {
 @inline
 priv fn Queue.expect(mut q: Queue, at: i64, y: i64) { if at > y && at < q.soon { q.soon = at } }
 
-priv fn Queue.meets_last(mut q: Queue, rims: [Rim], i: u32, y: i64) {
+priv fn Queue.meets_last(mut q: Queue, rims: [Edge], i: u32, y: i64) {
     let a = q.fore[i]
     if a != q.head && rims[a].x + rims[a].dx > rims[i].x + rims[i].dx { q.soon = y + QUARTER }
 }
 
-priv fn Queue.meets_next(mut q: Queue, rims: [Rim], i: u32, y: i64) {
+priv fn Queue.meets_next(mut q: Queue, rims: [Edge], i: u32, y: i64) {
     let b = q.aft[i]
     if b != q.tail && rims[i].x + rims[i].dx > rims[b].x + rims[b].dx { q.soon = y + QUARTER }
 }
 
 /// Puts the edges that start at `y` in their places, from `i` on.
-priv fn Queue.let_in(mut q: Queue, rims: [Rim], i: u32, y: i64) {
+priv fn Queue.let_in(mut q: Queue, rims: [Edge], i: u32, y: i64) {
     let new = i
     if rims[new].uy > y { q.expect(rims[new].uy, y); return }
     let a = q.fore[new]
@@ -61,7 +157,10 @@ priv fn Queue.let_in(mut q: Queue, rims: [Rim], i: u32, y: i64) {
         q.expect(rims[new].uy, y)
         return
     }
-    let from = q.back_to(rims, a, rims[new].x)
+    // From the end that's likely nearer: the new ones are in order too, so the first of them is often far to the left.
+    let from = q.head
+    if rims[new].x > rims[q.aft[from]].x + rims[a].x >> 1 { from = q.back_to(rims, a, rims[new].x) }
+    else { while rims[q.aft[from]].x <= rims[new].x { from = q.aft[from] } }
     loop {
         let next = q.aft[new]
         while q.aft[from] != new && rims[q.aft[from]].x < rims[new].x { from = q.aft[from] }
@@ -80,9 +179,9 @@ priv fn Queue.let_in(mut q: Queue, rims: [Rim], i: u32, y: i64) {
 /// it has.
 fn Scan.walk_crossed(mut s: Scan, x0: i64, y0: i64, x1: i64, y1: i64, rule: FillRule, points: u64) -> bool {
     let (top, stop) = (i64_max(y0, 0), i64_min(y1, s.h.to_i64()))
-    if s.rims.len() < 1 || top >= stop { return true }
-    if s.rims.len() * (stop - top).to_u64() > LABOUR || s.rims.len() > 65535 { return false }
-    s.sort_rims()
+    if s.edges.len() < 1 || top >= stop { return true }
+    if s.edges.len() * (stop - top).to_u64() > LABOUR || s.edges.len() > 65535 { return false }
+    s.order_edges(top, stop)
     let (l0, r0) = (i64_max(x0, 0), i64_min(x1, s.w.to_i64()))
     if l0 >= r0 { return true }
     let (lo, hi) = (l0 << 16, r0 << 16)
@@ -91,20 +190,30 @@ fn Scan.walk_crossed(mut s: Scan, x0: i64, y0: i64, x1: i64, y1: i64, rule: Fill
     pen.row = s.trail_row(r0 - l0 + 2)
     defer { s.trail = std.mem.take(mut pen.row) }
     pen.lo = r0 - l0 + 2
-    let n = s.rims.len().to_u32()
-    let q = Queue { head: n, tail: n + 1, soon: NEVER }
-    s.rims.push(Rim { x: lo, ux: lo, uy: 0 - NEVER, ly: 0 - NEVER })
-    s.rims.push(Rim { x: hi, ux: hi, uy: NEVER, ly: NEVER })
+    let n = s.edges.len().to_u32()
+    let q = std.mem.replace(mut s.queue, Queue {})
+    q.fore.clear()
+    q.aft.clear()
+    q.head = n
+    q.tail = n + 1
+    q.soon = NEVER
+    s.edges.push(Edge { x: lo, dx: 0, dy: 0, uy: 0 - NEVER, ly: 0 - NEVER, of: 0, up: false, bent: false })
+    s.edges.push(Edge { x: hi, dx: 0, dy: 0, uy: NEVER, ly: NEVER, of: 0, up: false, bent: false })
     for i in 0..n { q.fore.push(if i == 0 { n } else { i - 1 }); q.aft.push(i + 1) }
     q.aft[n - 1] = n + 1
     q.fore.push(n); q.aft.push(0)
     q.fore.push(n - 1); q.aft.push(n + 1)
-    let y = i64_max(s.rims[0].uy, top << 16)
+    let y = i64_max(s.edges[0].uy, top << 16)
     // Edges that end above the window were left out, and curves are at the line that reaches it.
     let i = q.aft[n]
-    while s.rims[i].uy <= y { s.rims[i].go(y); q.expect(s.rims[i].ly, y); i = q.aft[i] }
-    q.expect(s.rims[i].uy, y)
-    if y > s.rims[0].uy { s.settle(mut q, y) }
+    while s.edges[i].uy <= y {
+        let e = s.edges[i]
+        if y != e.uy { s.edges[i].x += fixed_mul(e.dx, y - e.uy) }
+        q.expect(s.edges[i].ly, y)
+        i = q.aft[i]
+    }
+    q.expect(s.edges[i].uy, y)
+    if y > s.edges[0].uy { s.settle(mut q, y) }
     let mask: i64 = if rule is .EvenOdd { 1 } else { -1 }
     loop {
         let w: i64 = 0
@@ -120,57 +229,53 @@ fn Scan.walk_crossed(mut s: Scan, x0: i64, y0: i64, x1: i64, y1: i64, rule: Fill
         if to - y & QUARTER != 0 { half = 2; to = y + QUARTER } else if to - y & 2 * QUARTER != 0 { half = 1 }
         let full = some_of(255, to - y)
         i = q.aft[q.head]
-        while s.rims[i].uy <= y {
-            w += if s.rims[i].up { -1 } else { 1 }
+        while s.edges[i].uy <= y {
+            w += if s.edges[i].up { -1 } else { 1 }
             let was = inside
             inside = w & mask != 0
-            let x = s.rims[i].x
-            if inside && !was { left = i64_max(x, lo); ldy = s.rims[i].dy; from = i }
-            s.rims[i].x += s.rims[i].dx >> half
-            s.rims[i].y = to
+            let x = s.edges[i].x
+            if inside && !was { left = i64_max(x, lo); ldy = s.edges[i].dy; from = i }
+            s.edges[i].x += s.edges[i].dx >> half
             if was && !inside {
-                let ll = i64_max(lo, s.rims[from].x)
-                let next = s.rims[q.aft[i]]
-                let close = last > left >> 16 || last > s.rims[from].x >> 16 ||
-                    next.uy < to && s.rims[i].x + ONE >= next.x - i64_abs(next.dx)
-                s.between(mut pen, y >> 16, left, i64_min(hi, x), ll, i64_min(hi, s.rims[i].x), ldy, s.rims[i].dy, full, full == 255 && !close && !s.aside)
-                last = ceil_px(i64_max(i64_min(hi, x), s.rims[i].x))
+                let ll = i64_max(lo, s.edges[from].x)
+                let next: view Edge = s.edges[q.aft[i]]
+                let close = last > left >> 16 || last > s.edges[from].x >> 16 ||
+                    next.uy < to && s.edges[i].x + ONE >= next.x - i64_abs(next.dx)
+                s.between(mut pen, y >> 16, left, i64_min(hi, x), ll, i64_min(hi, s.edges[i].x), ldy, s.edges[i].dy, full, full == 255 && !close && !s.aside)
+                last = ceil_px(i64_max(i64_min(hi, x), s.edges[i].x))
             }
             let next = q.aft[i]
-            while s.rims[i].ly <= to {
-                if s.rims[i].count < 0 { s.rims[i].at.x = s.rims[i].x; s.rims[i].sy = to }
-                else if s.rims[i].count > 0 { s.rims[i].sx = s.rims[i].x; s.rims[i].sy = to }
-                if !s.rims[i].turn() { break }
-            }
-            if s.rims[i].ly <= to { q.unlink(i) } else {
-                q.expect(s.rims[i].ly, to)
-                if s.rims[i].x < before {
-                    let a = q.back_to(s.rims, q.fore[i], s.rims[i].x)
+            if s.edges[i].ly <= to && s.edges[i].bent { s.next_line(i, to) }
+            if s.edges[i].ly <= to { q.unlink(i) } else {
+                q.expect(s.edges[i].ly, to)
+                if s.edges[i].x < before {
+                    let a = q.back_to(s.edges, q.fore[i], s.edges[i].x)
                     if q.aft[a] != i { q.unlink(i); q.put_after(i, a) }
-                } else { before = s.rims[i].x }
-                if points <= ((stop - top) * 2).to_u64() { q.meets_last(s.rims, i, to) }
+                } else { before = s.edges[i].x }
+                if points <= ((stop - top) * 2).to_u64() { q.meets_last(s.edges, i, to) }
             }
             i = next
         }
         if inside {
             let a = q.fore[from]
-            let close = s.rims[from].uy < to && s.rims[a].x + ONE >= s.rims[from].x - i64_abs(s.rims[from].dx)
-            s.between(mut pen, y >> 16, left, hi, i64_max(lo, s.rims[from].x), hi, ldy, 0, full, full == 255 && !close && !s.aside)
+            let close = s.edges[from].uy < to && s.edges[a].x + ONE >= s.edges[from].x - i64_abs(s.edges[from].dx)
+            s.between(mut pen, y >> 16, left, hi, i64_max(lo, s.edges[from].x), hi, ldy, 0, full, full == 255 && !close && !s.aside)
         }
         y = to
         if y >= stop << 16 { break }
-        q.let_in(s.rims, i, y)
+        q.let_in(s.edges, i, y)
     }
     s.finish_row(mut pen)
+    s.queue = move q
     true
 }
 
 /// Orders the edges that are already there when the window starts further down.
 priv fn Scan.settle(mut s: Scan, mut q: Queue, y: i64) {
     let i = q.aft[q.aft[q.head]]
-    while s.rims[i].uy <= y {
+    while s.edges[i].uy <= y {
         let next = q.aft[i]
-        let a = q.back_to(s.rims, q.fore[i], s.rims[i].x)
+        let a = q.back_to(s.edges, q.fore[i], s.edges[i].x)
         if q.aft[a] != i { q.unlink(i); q.put_after(i, a) }
         i = next
     }

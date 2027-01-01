@@ -119,6 +119,8 @@ pub struct HtmlMedia {
     priv file: MediaFile = MediaFile {}
     priv from_children: bool = false
     priv candidate: base.NodeId = base.NO_NODE
+    /// What the sources so far would have needed: codec_sign.blood.
+    priv missing: Option<mse.Missing> = .None
     /// `preload=none`: the load goes on once somebody plays.
     priv deferred: bool = false
     priv delays_load: bool = false
@@ -363,7 +365,7 @@ priv fn media_load(mut h: Host, i: u32) {
     edit_media(mut h, i) { mut m =>
         m.network = EMPTY; m.ready = HAVE_NOTHING; m.seeking = false; m.done = false; m.time = 0.0; m.start_at = 0.0; m.begins = 0.0; m.late = 0.0; m.ran = 0; m.duration = std.f64.NAN; m.touched = false
         m.width = 0; m.height = 0; m.played = []; m.rate = m.default_rate; m.autoplaying = true; m.heard_data = false
-        m.dry = NEVER; m.probe = 0; m.stills = []; m.asked = 0; m.last_shown = 0.0 - 1.0; m.gone = 0.0; m.deferred = false; m.sound = false; m.fps = 0.0; m.fed = MediaFeed {}; m.seen = 0
+        m.dry = NEVER; m.probe = 0; m.stills = []; m.asked = 0; m.last_shown = 0.0 - 1.0; m.gone = 0.0; m.deferred = false; m.sound = false; m.fps = 0.0; m.fed = MediaFeed {}; m.seen = 0; m.missing = .None
     }
     if h.html_api.texts.on { media_task(mut h, i, .Timeline) }
     media_resized(mut h, i)
@@ -422,7 +424,10 @@ priv fn next_candidate(mut h: Host, i: u32, from: base.NodeId) {
         h.html_api.media[i].candidate = at
         let src = base.own(attr_or_empty(h.doc, at, base.atom.SRC).trim())
         let kind = attr_or_empty(h.doc, at, base.atom.TYPE)
-        let fits = media_ok(h, attr_or_empty(h.doc, at, base.atom.MEDIA)) && (kind.is_empty() || !HTMLMediaElement_can_play_type(kind).is_empty())
+        let meant = media_ok(h, attr_or_empty(h.doc, at, base.atom.MEDIA))
+        let fits = meant && (kind.is_empty() || !media_answer(kind).is_empty())
+        let missing: Option<mse.Missing> = if meant && !fits { mse.missing(kind, .Play) } else { .None }
+        note_missing(mut h, i, missing)
         if !src.is_empty() && fits && h.resolve(src) is .Some(url) {
             h.html_api.media[i].url = url
             h.html_api.media[i].network = LOADING
@@ -432,8 +437,14 @@ priv fn next_candidate(mut h: Host, i: u32, from: base.NodeId) {
         media_task(mut h, i, .SourceError(at))
         at = source_from(h, h.doc.at(at).next)
     }
+    codec_used(mut h, h.html_api.media[i].missing)
     h.html_api.media[i].network = NO_SOURCE
     delay_load(mut h, i, false)
+}
+
+/// Flashwright: another `<source>` may still play, so it's told once none has.
+priv fn note_missing(mut h: Host, i: u32, codec: Option<mse.Missing>) {
+    if h.html_api.media[i].missing is .None { h.html_api.media[i].missing = codec }
 }
 
 /// The resource can't be used: the next `<source>`, or the end.
@@ -447,6 +458,7 @@ priv fn media_failed(mut h: Host, i: u32, message: str) {
         next_candidate(mut h, i, next)
         return
     }
+    codec_used(mut h, h.html_api.media[i].missing)
     forget_error(mut h, i)
     h.html_api.media[i].error = 4
     h.html_api.media[i].message = base.own(message)
@@ -718,9 +730,18 @@ priv fn learn_end(mut h: Host, i: u32, end: f64) {
     media_event(mut h, i, "durationchange")
 }
 
+/// The bits are those of `lacking` in codec.c.
+priv fn missing_from(bits: u8) -> Option<mse.Missing> {
+    if bits & 1 != 0 { .Some(.H264) } else if bits & 2 != 0 { .Some(.Aac) } else if bits & 4 != 0 { .Some(.Hls) } else { .None }
+}
+
 priv fn media_opened(mut h: Host, i: u32, mut w: WireIn) {
-    if w.u8() == 0 {
-        media_failed(mut h, i, "PipelineStatus::DEMUXER_ERROR_COULD_NOT_OPEN: FFmpegDemuxer: open context failed")
+    let found = w.u8()
+    let missing = w.u8()
+    if found != 1 {
+        note_missing(mut h, i, missing_from(missing))
+        // 0: it can't be read. 2: it has no track that plays.
+        media_failed(mut h, i, if found == 0 { "PipelineStatus::DEMUXER_ERROR_COULD_NOT_OPEN: FFmpegDemuxer: open context failed" } else { "PipelineStatus::DEMUXER_ERROR_NO_SUPPORTED_STREAMS: FFmpegDemuxer: no supported streams" })
         return
     }
     let duration = w.f64()
@@ -740,6 +761,9 @@ priv fn media_opened(mut h: Host, i: u32, mut w: WireIn) {
     media_event(mut h, i, "durationchange")
     if video && width > 0 { media_resized(mut h, i); media_event(mut h, i, "resize") }
     media_event(mut h, i, "loadedmetadata")
+    // A sound element has no use for pictures.
+    codec_used(mut h, missing_from(if video { missing } else { missing & 2 }))
+    weigh_question(mut h)
     capture_later(mut h, i, true)
     let start = h.html_api.media[i].start_at
     if start > 0.0 { media_seek(mut h, i, start) } else { media_probe(mut h, i) }
@@ -1026,7 +1050,9 @@ priv fn media_src_changed(mut h: Host, n: base.NodeId) {
 }
 /// The parser or a script has put it where it is.
 priv fn media_seen(mut h: Host, n: base.NodeId) {
-    if !h.tools.on || !h.doc.has_attr(n, base.atom.SRC) && first_source(h, n).is_none() { return }
+    if !h.tools.on { return }
+    weigh_question(mut h)
+    if !h.doc.has_attr(n, base.atom.SRC) && first_source(h, n).is_none() { return }
     let i = media_ix(mut h, n)
     if h.html_api.media[i].network == EMPTY && !h.html_api.media[i].delays_load { media_begin(mut h, i) }
 }

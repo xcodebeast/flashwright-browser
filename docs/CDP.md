@@ -160,6 +160,7 @@ All in `pkg/app` unless a path is given.
 | `cdp_target` | Targets, contexts, `Browser`, `Target` |
 | `cdp_storage`, `cdp_cookies` | What a context's pages share |
 | `cdp_pool`, `cdp_cycle` | Worker handoff, lifetime and teardown |
+| `cdp_close` | Closing a page: answers and `pagehide` first |
 | `cdp_page` | The page process: its loop and `settle` |
 | `cdp_nav` | Navigation, history, load states |
 | `cdp_frames` | Frames and worlds |
@@ -200,6 +201,7 @@ Rules that keep it whole: a command's function answers `Some(json)`, or `None` w
   records the requested filters in `metadata["trace-config"]`, including
   patterns that matched no supported category.
 - **Coverage** of scripts is by function. After setup, send `Profiler.enable` and `Profiler.startPreciseCoverage`. Call `Profiler.takePreciseCoverage` after each test on the same page. Each take starts a fresh interval for that session. A call to a previously compiled function counts again. Filter for ranges with `count: 1` and use the script URL and UTF-16 offsets to identify the source. Counts are boolean, even for repeated calls. Take the final result before `Profiler.stopPreciseCoverage`. Only scripts of live documents visible to the session are reported. `Profiler.getBestEffortCoverage` uses compilation over the script's lifetime and leaves intervals intact. Coverage of styles is by rule, with the conditions around used ones.
+- **A closed page** answers the commands that came before and its documents hear `pagehide` and `unload`, for at most 500 ms, as in Chrome. A page that owes nothing and has nobody listening goes at once. Closing a context doesn't wait.
 - **A page that crashes** stays a target until somebody closes it. Its commands fail with `Target crashed`. It can't be navigated back to life.
 - **Files, frames and policies**: every `file:` address is an origin of its own for style sheets. Natives given a node of another frame run in that frame, but a node can't be moved from one frame's document to another's: that throws. The Content Security Policy is enforced ([how](../pkg/engine/web/csp.blood)) unless `Page.setBypassCSP` is on; reports aren't sent, and Trusted Types and `upgrade-insecure-requests` do nothing.
 - **Virtual time** for a loaded page with mocked I/O: send `Emulation.setVirtualTimePolicy`
@@ -243,6 +245,16 @@ These switches of Chrome do here what they do there:
 | `--autoplay-policy`, `--use-fake-device-for-media-stream`, `--use-fake-ui-for-media-stream` | As in Chrome |
 
 Other switches are accepted and do nothing.
+
+## Codecs only Chromium has
+
+`Flashwright.codecMissing { sign, codec, used }` goes to the page's sessions with `Page` enabled when a page needed `H.264`, `AAC` or `HLS`, each once per document, so that a test can run in Chromium instead. Pages without such media send nothing.
+
+- **`used: true`:** a file has such a track and no other of its kind, no `<source>` was left after one was passed over for its type, or the codec was given to `addSourceBuffer`, `changeType`, `decodeAudioData`, `MediaRecorder` or `configure`.
+- **`used: false`:** the page only asked. `canPlayType`, `isTypeSupported` and `decodingInfo` count once the same document has a connected `<video>` or `<audio>`, as libraries ask on pages without any film. `isConfigSupported` counts by itself.
+- **`Flashwright.codecFound { sign }`** takes such a question back: one of the document's players has loaded something else.
+
+What Chromium doesn't play either never counts. `pkg/engine/web/codec_sign.blood` has the rule.
 
 ## Restrict network origins
 

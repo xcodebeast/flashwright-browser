@@ -1,0 +1,163 @@
+/// Flashwright: textures in the block formats of desktop graphics cards, S3TC and RGTC, which WebGL calls compressed. Their blocks of
+/// 4 by 4 texels are read when they arrive, so that drawing finds ordinary texels. The numbers in between are rounded down, as in SwiftShader.
+namespace webgl
+
+/// How the texels of such a format are kept, and the bytes of a block.
+priv fn squeezed(internal: u32) -> Option<(Format,u32)> {
+    match internal {
+        0x83f0 => .Some((Format { channels:3 },8))
+        0x83f1 => .Some((Format {},8))
+        0x83f2 | 0x83f3 => .Some((Format {},16))
+        0x8c4c => .Some((Format { channels:3,srgb:true },8))
+        0x8c4d => .Some((Format { srgb:true },8))
+        0x8c4e | 0x8c4f => .Some((Format { srgb:true },16))
+        0x8dbb => .Some((Format { channels:1 },8))
+        0x8dbd => .Some((Format { channels:2 },16))
+        // The signed ones don't fit into bytes.
+        0x8dbc => .Some((Format { store:2,channels:1 },8))
+        0x8dbe => .Some((Format { store:2,channels:2 },16))
+        _ => .None
+    }
+}
+/// The formats that the extensions which are on bring.
+pub fn Context.squeezed(g: Context) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for (bit,first) in [(EXT_S3TC,0x83f0u32),(EXT_S3TC_SRGB,0x8c4c),(EXT_RGTC,0x8dbb)] {
+        if g.on(bit) { for i in 0u32..4 { out.push(first+i) } }
+    }
+    out
+}
+priv fn known_squeezed(g: Context, internal: u32) -> Option<(Format,u32)> {
+    if g.squeezed().contains(internal) { squeezed(internal) } else { .None }
+}
+
+/// `compressedTexImage2D` and its like. The bytes are those of the call, or a place (`u` after the size) in a buffer when `storage` is set.
+priv fn squeezed_call(mut g: Context, name: str, a: Args) -> Reply {
+    let u = a.u
+    let three = name.ends_with("3D")
+    let sub = name.starts_with("compressedTexSub")
+    let slot = tex_slot(u[0])
+    if slot == 4 || u[0] == 34067 || three != (slot > 1) || slot > 1 && !g.settings.two { return error(mut g,1280) }
+    let at: u32 = if !sub { 3 } else if three { 5 } else { 4 }
+    let (w,h) = (u[at],u[at+1])
+    let d: u32 = if three { u[at+2] } else { 1 }
+    let after = at+2+on(three)
+    let kind = if sub { u[after] } else { u[2] }
+    let .Some((format,size)) = known_squeezed(g,kind) else { return error(mut g,1280) }
+    let level = u[1]
+    let most: u32 = if slot == 2 { MOST_DEEP } else { MOST_WIDE }
+    if level > (if slot == 2 { 11u32 } else { 13u32 }) || w.to_i32() < 0 || h.to_i32() < 0 || d.to_i32() < 0 { return error(mut g,1281) }
+    let limit = std.num.max(1u32,most>>level)
+    if w > limit || h > limit || d > MOST_LAYERS || !sub && u[after] != 0 { return error(mut g,1281) }
+    if slot == 2 { return error(mut g,1282) }
+    if !sub && slot == 1 && w != h { return error(mut g,1281) }
+    if !sub && !g.settings.two && level > 0 && ((w & w.wrapping_sub(1)) != 0 || (h & h.wrapping_sub(1)) != 0) { return error(mut g,1281) }
+    let i = g.tex.units[g.tex.active][slot]
+    if i == 0 { return error(mut g,1282) }
+    let key = level_key(u[0],level)
+    if sub && (key >= g.tex.textures[i].levels.len() || g.tex.textures[i].levels[key].internal != kind) { return error(mut g,1282) }
+    let need = ((w+3)/4).to_u64()*((h+3)/4).to_u64()*d.to_u64()*size.to_u64()
+    let from = g.other[3]
+    let start: u64 = if a.storage { u[after+2].to_u64() } else { 0 }
+    if a.storage != (from != 0) || torn(g,from) { return error(mut g,1282) }
+    if a.storage {
+        if u[after+2].to_i32() < 0 || u[after+1].to_u64() != need { return error(mut g,1281) }
+        if start+need > g.buffers[from].data.len() { return error(mut g,1282) }
+    } else if a.bytes.len() != need { return error(mut g,1281) }
+    let (x,y,z) = if sub { (u[2],u[3],if three { u[4] } else { 0u32 }) } else { (0u32,0u32,0u32) }
+    if sub {
+        if x.to_i32() < 0 || y.to_i32() < 0 || z.to_i32() < 0 { return error(mut g,1281) }
+        let l: view Level = g.tex.textures[i].levels[key]
+        if x+w > l.w || y+h > l.h || z+d > l.d { return error(mut g,1281) }
+        // Whole blocks, but for the last ones of a small level.
+        if x%4 != 0 || y%4 != 0 || w%4 != 0 && x+w != l.w || h%4 != 0 && y+h != l.h { return error(mut g,1282) }
+    } else {
+        // The first level that this one belongs to has whole blocks.
+        if g.tex.textures[i].immutable || (w<<level)%4 != 0 || (h<<level)%4 != 0 { return error(mut g,1282) }
+        while key >= g.tex.textures[i].levels.len() { g.tex.textures[i].levels.push(Level {}) }
+        if !allocate(mut g.tex.textures[i].levels[key],w,h,d,format,mut g.bytes) { return error(mut g,1285) }
+        g.tex.textures[i].levels[key].internal = kind
+    }
+    if need != 0 {
+        let bytes = if a.storage { g.buffers[from].data.slice(start,start+need) } else { a.bytes }
+        unpack_blocks(mut g.tex.textures[i].levels[key],bytes,(x,y,z),(w,h,d),kind,size)
+    }
+    measure(mut g.tex.textures[i])
+    .Void
+}
+priv fn unpack_blocks(mut l: Level, bytes: [u8], at: (u32,u32,u32), extent: (u32,u32,u32), kind: u32, size: u32) {
+    let (w,h,d) = extent
+    let from: u64 = 0
+    for z in 0u32..d {
+        for by in 0u32..(h+3)/4 {
+            for bx in 0u32..(w+3)/4 {
+                let block = read_block(bytes[from..from+size.to_u64()],kind)
+                from += size.to_u64()
+                for j in 0u32..std.num.min(4u32,h-by*4) {
+                    for i in 0u32..std.num.min(4u32,w-bx*4) {
+                        let to = (((at.2+z)*l.h+at.1+by*4+j)*l.w+at.0+bx*4+i)*4
+                        let p = (j*4+i)*4
+                        for q in 0u32..4 {
+                            if l.format.store == 0 { l.rgba[to+q] = block[p+q].to_u8() }
+                            else { l.fp[to+q] = if q > 1 { on(q == 3).to_f32() } else { half(std.f32.max(-1.0,block[p+q].to_f32()/127.0)) } }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+/// The 16 texels of a block, as bytes. The signed formats have numbers from -128 to 127 in red and green.
+priv fn read_block(b: [u8], kind: u32) -> [i32;64] {
+    let out: [i32;64] = [0;64]
+    for i in 0..16 { out[i*4+3] = 255 }
+    if kind >= 0x8dbb {
+        let signed = kind is 0x8dbc | 0x8dbe
+        ramp(mut out,b,0,0,signed)
+        if kind >= 0x8dbd { ramp(mut out,b,8,1,signed) }
+        return out
+    }
+    let way = kind&3
+    let one = way < 2
+    colors(mut out,b,if one { 0 } else { 8 },!one,way == 1)
+    if way == 2 {
+        for i in 0u64..16 { out[i*4+3] = ((b[i/2].to_u64()>>((i%2)*4))&15).to_i32()*17 }
+    } else if way == 3 { ramp(mut out,b,0,3,false) }
+    out
+}
+/// Two colours of 5, 6 and 5 bits, and for each texel which of them or of those in between.
+priv fn colors(mut out: [i32;64], b: [u8], at: u64, four: bool, clear: bool) {
+    let c: [[i32;4];4] = [[0,0,0,255];4]
+    let ends: [i32;2] = [0;2]
+    for e in 0u64..2 {
+        let v = b[at+e*2].to_i32() | (b[at+e*2+1].to_i32()<<8)
+        ends[e] = v
+        let (r,g,l) = (v>>11,(v>>5)&63,v&31)
+        c[e] = [(r<<3)|(r>>2),(g<<2)|(g>>4),(l<<3)|(l>>2),255]
+    }
+    for q in 0..3 {
+        if four || ends[0] > ends[1] {
+            c[2][q] = (c[0][q]*2+c[1][q])/3
+            c[3][q] = (c[1][q]*2+c[0][q])/3
+        } else { c[2][q] = (c[0][q]+c[1][q])>>1 }
+    }
+    if clear && !four && ends[0] <= ends[1] { c[3][3] = 0 }
+    for i in 0u64..16 {
+        let k = (b[at+4+i/4].to_u64()>>((i%4)*2))&3
+        for q in 0..4 { out[i*4+q] = c[k][q] }
+    }
+}
+/// One channel: two values, and three bits for each texel that choose between them, those in between and the ends of the range.
+priv fn ramp(mut out: [i32;64], b: [u8], at: u64, channel: u64, signed: bool) {
+    let v: [i32;8] = [0;8]
+    for e in 0u64..2 { v[e] = if signed { b[at+e].to_i8().to_i32() } else { b[at+e].to_i32() } }
+    if v[0] > v[1] { for i in 2i32..8 { v[i.to_u64()] = ((8-i)*v[0]+(i-1)*v[1])/7 } }
+    else {
+        for i in 2i32..6 { v[i.to_u64()] = ((6-i)*v[0]+(i-1)*v[1])/5 }
+        v[6] = if signed { -128 } else { 0 }
+        v[7] = if signed { 127 } else { 255 }
+    }
+    let bits: u64 = 0
+    for i in 0u64..6 { bits |= b[at+2+i].to_u64()<<(i*8) }
+    for i in 0u64..16 { out[i*4+channel] = v[(bits>>(i*3))&7] }
+}

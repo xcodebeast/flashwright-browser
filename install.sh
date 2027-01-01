@@ -243,7 +243,8 @@ if test "$os" = Linux && test -r /proc/meminfo && test -z "${BUILD_ANYWAY:-}"; t
         exit 1
     fi
 fi
-bounded 1800 blood build app.main -o "$work/blood-browser"
+# Flashwright: a runner of GitHub that swaps took more than 30 minutes, and packaging/ci/limited.sh stops it after 45 anyway.
+bounded 2700 blood build app.main -o "$work/blood-browser"
 rm -f "$receipt"
 place "$work/blood-browser"
 on_path

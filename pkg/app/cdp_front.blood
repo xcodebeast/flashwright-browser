@@ -81,6 +81,8 @@ priv struct Target {
     live: bool = true
     /// Its process ended by itself. It stays until somebody closes it, as in Chrome.
     crashed: bool = false
+    /// Flashwright: something may listen for its end, so it isn't closed without asking: cdp_close.blood.
+    hears: bool = false
     id: str
     tab: str
     ctx: str
@@ -186,6 +188,8 @@ priv struct Front {
     starting: bool = false
     spares: Vec<Spare> = []
     queue: Vec<AwaitPage> = []
+    /// Flashwright: pages that a client closed and that have yet to finish.
+    leaving: Vec<Leaving> = []
     launcher: PageLauncher = PageLauncher {}
 
     /// Flashwright: page_sandbox.blood.
@@ -519,7 +523,7 @@ priv fn http_peer(mut f: Front, i: u64) needs { std.sys.Host, std.os.Libc, std.s
             if path.starts_with("/json/close/") {
                 let .Some(t) = find_target(f, path[12..]) else { http_answer(mut f, i, 404, "text/plain", "No such target id"); return }
                 http_answer(mut f, i, 200, "text/plain", "Target is closing")
-                close_target(mut f, t)
+                leave_target(mut f, t)
             } else if path.starts_with("/json/activate/") {
                 let ok = find_target(f, path[15..]).is_some()
                 http_answer(mut f, i, if ok { 200 } else { 404 }, "text/plain", if ok { "Target activated" } else { "No such target id" })
@@ -843,6 +847,7 @@ priv fn front_wait(f: Front) -> Option<u64> {
     for s in f.spares { end = std.num.min(end, s.until) }
     for w in f.queue { end = std.num.min(end, w.until) }
     if f.warm_at != 0 { end = std.num.min(end, f.warm_at) }
+    for l in f.leaving { end = std.num.min(end, l.until) }
     let wait = std.u64.MAX
     if end != std.u64.MAX {
         let now = std.perf.now_ns()
@@ -858,6 +863,7 @@ priv fn front_loop(mut f: Front, listeners: Vec<std.os.Fd>, signals: std.sys.Sig
     let events: Vec<std.sys.PollEvent> = []
     while !f.quit {
         if !f.calls.is_empty() { driver_expire(mut f) }
+        if !f.leaving.is_empty() { expire_leaving(mut f) }
         expire_spares(mut f)
         assign_waiters(mut f)
         reap(mut f)
@@ -887,6 +893,7 @@ priv fn front_loop(mut f: Front, listeners: Vec<std.os.Fd>, signals: std.sys.Sig
             }
             let low = tag & 0xFF_FFFF
             if tag & TAG_DOOR != 0 {
+                if low == WINDOWS_TELL { hear_windows(mut f); continue }
                 if low < f.targets.len() && f.targets[low].door >= 0 && f.targets[low].tag == ((tag & ~TAG_DOOR) | TAG_TARGET) { door_event(mut f, low) }
                 continue
             }
@@ -950,7 +957,7 @@ priv fn serve_kept(move cfg: CdpConfig, kept: str) -> u8 needs { std.sys.Host, s
     // Session 0 is nobody, so 0 can mean "none".
     f.sessions.push(Sess { live: false, sid: "", kind: .Browser, peer: std.u64.MAX })
     f.contexts.push(Context { id: hex_id(), storage: Map.new(), names: Map.new() })
-    if f.cfg.sandbox { f.font_reads = font_reads(net.host_paths(net.Config {})) }
+    if f.cfg.sandbox { f.font_reads = font_reads(net.host_paths(net.Config {})); if f.cfg.page.window.on { listen_to_windows(mut f) } }
     if kept != "" && !keep_context(mut f.contexts[0], kept) {
         std.sys.Stdio.eprintln("Failed to create a ProcessSingleton for your profile directory. The profile is not writable: $kept")
         return 1

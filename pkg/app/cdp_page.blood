@@ -91,6 +91,8 @@ pub struct Cdp {
     opening: bool = false
     /// Where the last navigation didn't get to, until another one arrives.
     unreached: str = ""
+    /// Why it wasn't, for the person in front of a window with an address.
+    person_hears: Option<str> = .None
     /// The front process heard of this window from inside a script. What clients said to it since waits in line
     /// and comes before anything the window has to tell, also when it has closed again.
     early: bool = false
@@ -103,6 +105,10 @@ pub struct Cdp {
     touched: bool = false
     /// `Page.close` was answered; the page goes after its handlers.
     closing: bool = false
+    /// Flashwright: cdp_close.blood.
+    parting: Parting = .No
+    /// The front process knows that somebody may listen for the end.
+    heard: bool = false
     first_url: str = ""
     told_url: str = ""
     told_title: str = ""
@@ -231,6 +237,7 @@ pub fn Cdp.tell_front(mut c: Cdp, body: str) { push_frame(mut c.tx, FRAME_CTL, c
 
 /// Tell the front process the address and title when they change: they show in `Target` events.
 priv fn sync_info(mut c: Cdp, mut p: web.Page) {
+    if !c.heard && p.hears_end() { c.heard = true; c.tell_front("{\"op\":\"hears\"}") }
     if !c.frames[0].seen.commit { return }
     let title = if c.frames[0].seen.dom || p.host.view.phase is .Loading { p.title() } else { "" }
     if c.told_url == c.frames[0].url && c.told_title == title { return }
@@ -469,12 +476,13 @@ priv fn cdp_page(move io: net.Handle, move pool: webgl.Pool, open: std.json.Valu
             if tabs[k].tools.seq != 0 { tool_turn(mut tabs[k],mut page) }
             if tabs[k].closing {
                 tabs[k].closing = false
-                if tabs[k].leaving(mut page, page.top) { tabs[k].tell_front("{\"op\":\"close\"}") }
+                if tabs[k].leaving(mut page, page.top) { tabs[k].parting = .Asked }
             }
+            if !(tabs[k].parting is .No) { part(mut tabs[k], mut page) }
             let gone = page.host.window_doc(tabs[k].window) == web.NO_SLOT && !tabs[k].early
             if gone { tabs[k].tell_front("{\"op\":\"close\"}") }
             send_reply(mut tabs[k], page.host.tools)
-            if gone { damaged = damaged || tabs[k].damaged; forget_window(mut tabs,k); close_shown(mut tabs[k], page); let _ = try tabs.remove(k); continue }
+            if gone { damaged = damaged || tabs[k].damaged; forget_window(mut tabs,k); close_shown(mut tabs[k], mut page); let _ = try tabs.remove(k); continue }
             look = std.num.min(look, next_look(tabs[k], page))
             look = std.num.min(look, cast_tick(mut tabs[k], mut page))
             look = std.num.min(look, window_tick(mut tabs[k], mut page))
@@ -784,6 +792,7 @@ priv fn front_says(mut c: Cdp, mut p: web.Page, session: u32, v: std.json.Value)
             p.host.tools.sessions.retain { s => s.ix != session }
             net_modes(mut c, mut p)
         }
+        "unload" => if c.parting is .No { c.parting = .Asked }
         "close_window" => { c.early = false; p.close_window(c.window) }
         "worker_run" => if c.frame_of(j_str(v, "id")) is .Some(f) { let _ = p.host.resume_worker(c.frames[f].worker) }
         "worker_close" => if c.frame_of(j_str(v, "id")) is .Some(f) { let _ = p.host.stop_worker(c.frames[f].worker) }

@@ -18,6 +18,11 @@ priv const PAGE_READS: [str; 41] = [
 priv const TAG_DOOR: u64 = 1u64 << 60
 /// How long after a page the next process starts ahead of its own, so that the page needn't share the processor with it while it loads.
 priv const WARM_NS: u64 = 25_000_000
+/// With TAG_DOOR: what the process with the windows says. No page has that place in `targets`.
+priv const WINDOWS_TELL: u64 = 0xFF_FFFF
+/// The descriptor for it, and among the places of `enter_sandbox` the word that the page may have windows.
+priv const WINDOWS: i32 = 200
+priv const MAY_HAVE_WINDOWS: str = "W"
 
 /// Why page processes can't have a sandbox here, or nothing.
 priv fn sandbox_problem() -> str needs { Sys } {
@@ -29,7 +34,7 @@ priv fn sandbox_problem() -> str needs { Sys } {
     }
 }
 
-/// In the page process. `places`: what it may open besides PAGE_READS.
+/// In the page process. `places`: what it may open besides PAGE_READS, and MAY_HAVE_WINDOWS.
 priv fn enter_sandbox(places: [str]) -> bool needs { Sys } {
     if !(std.os.target() is .Linux) { return false }
     let all = std.bytes.Bytes.new()
@@ -88,6 +93,7 @@ priv fn start_sandboxed(mut f: Front, mode: str, places: [str]) -> (i32, i32, i3
     let argv: Vec<str> = ["blood-browser", base.own(mode), "r/dev/null"]
     for p in f.font_reads { argv.push(p.clone()) }
     for p in places { argv.push(base.own(p)) }
+    if f.cfg.page.window.on { argv.push(base.own(MAY_HAVE_WINDOWS)) }
     let pair: [i32; 2] = [-1; 2]
     let bad = Sys.door(mut pair)
     if bad < 0 { fail std.os.Errno { code: 0 - bad } }
@@ -215,6 +221,7 @@ priv fn shut_door(mut f: Front, t: u64) needs { std.sys.Poll, Sys } {
 /// A page process asks for a file. It gets those a client has chosen, wherever links lead.
 priv fn door_event(mut f: Front, t: u64) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
     if !(std.os.target() is .Linux) { return }
+    hear_windows(mut f)
     let door = f.targets[t].door
     let n = Sys.door_next(door, mut f.scratch.slice_mut(0, 4097))
     if n == -11 || n == -4 { return }
@@ -255,14 +262,38 @@ priv fn grant_files(mut f: Front, at: u64, method: str, params: std.json.Value) 
         "DOM.setFileInputFiles" | "input.setFiles" => {
             let list = j_at(params, "files")
             for i in 0..list.len() {
-                let path = if list.at_view(i) is .Some(x) { base.own(x.as_str() ?? "") } else { "" }
-                let file = if std.os.target() is .Linux { Sys.door_open(octets(path)) } else { -1 }
-                if file < 0 { continue }
-                if door_place(mut f, file) is .Some(place) && !f.targets[t].files.contains(place) { f.targets[t].files.push(place) }
-                let _ = Sys.close(file)
+                if list.at_view(i) is .Some(x) { let path = base.own(x.as_str() ?? ""); grant_file(mut f, t, path) }
             }
         }
         _ => {}
+    }
+}
+
+priv fn grant_file(mut f: Front, t: u64, path: str) needs { Sys } {
+    let file = if std.os.target() is .Linux { Sys.door_open(octets(path)) } else { -1 }
+    if file < 0 { return }
+    if door_place(mut f, file) is .Some(place) && !f.targets[t].files.contains(place) { f.targets[t].files.push(place) }
+    let _ = Sys.close(file)
+}
+
+/// From now on the front process hears what the one with the windows says.
+priv fn listen_to_windows(mut f: Front) needs { std.sys.Poll } {
+    if !(std.os.target() is .Linux) { return }
+    std.sys.Poll.register(mut f.poller, WINDOWS, std.sys.Token { raw: TAG_DOOR | WINDOWS_TELL }, std.sys.Interest.of(.Readable)) ?? ()
+}
+
+/// The files that a person chose in a window are for its page, like those that a client chooses.
+priv fn hear_windows(mut f: Front) needs { std.sys.Poll, Sys } {
+    if !(std.os.target() is .Linux) || !f.cfg.page.window.on { return }
+    loop {
+        let n = Sys.windows_told(mut f.scratch.slice_mut(0, 262_144))
+        if n == 0 { std.sys.Poll.deregister(mut f.poller, WINDOWS) ?? () }
+        if n <= 4 { return }
+        let said = std.slice.to_vec(f.scratch.view_range(0, n.to_u64()))
+        let pid = std.bytes.load_i32_le(said, 0)
+        let t = f.targets.find_index({ x => x.door >= 0 && x.pid == pid }) ?? continue
+        let paths = (try std.bytes.to_str(std.slice.to_vec(said[4..]))).ok() ?? continue
+        for path in paths.split("\n") { if path != "" { grant_file(mut f, t, base.own(path)) } }
     }
 }
 

@@ -6,10 +6,10 @@
 #include <opus/opus.h>
 
 enum { DECODE_VIDEO, DECODE_AUDIO, ENCODE_VIDEO, ENCODE_OPUS };
-enum { LOW_DELAY = 1, SPEECH = 2, VARIABLE = 4, FEC = 8, DTX = 16, QUANTIZER = 32, ANNEXB = 64, SCREEN = 128 };
+enum { LOW_DELAY = 1, SPEECH = 2, VARIABLE = 4, FEC = 8, DTX = 16, QUANTIZER = 32 };
 // The order of `CodecId` in webcodecs.blood.
 static const enum AVCodecID CODECS[] = {
-    AV_CODEC_ID_H264, AV_CODEC_ID_VP8, AV_CODEC_ID_VP9, AV_CODEC_ID_AV1, AV_CODEC_ID_AAC, AV_CODEC_ID_MP3, AV_CODEC_ID_OPUS, AV_CODEC_ID_VORBIS, AV_CODEC_ID_FLAC,
+    AV_CODEC_ID_VP8, AV_CODEC_ID_VP9, AV_CODEC_ID_AV1, AV_CODEC_ID_MP3, AV_CODEC_ID_OPUS, AV_CODEC_ID_VORBIS, AV_CODEC_ID_FLAC,
     AV_CODEC_ID_PCM_U8, AV_CODEC_ID_PCM_S16LE, AV_CODEC_ID_PCM_S24LE, AV_CODEC_ID_PCM_S32LE, AV_CODEC_ID_PCM_F32LE, AV_CODEC_ID_PCM_MULAW, AV_CODEC_ID_PCM_ALAW,
 };
 
@@ -32,9 +32,6 @@ typedef struct Coder {
     uint64_t samples;
     bool placed;
     Encoder *encoder;
-    H264 *h264;
-    uint8_t *planes, *sets, color[4]; // for it: room for a picture, what the script has as `head`, and what the picture's numbers mean
-    size_t sets_len;
     OpusEncoder *opus;
     SwrContext *swr;
     float *queue; // sound that doesn't fill a packet yet
@@ -153,26 +150,11 @@ static void open_decoder(Coder *c, bool low_delay, const uint8_t *extra, uint32_
     c->skip = CODECS[c->codec] == AV_CODEC_ID_OPUS && extra_len >= 12 ? extra[10] | extra[11] << 8 : 0;
     if (avcodec_open2(v, codec, NULL) < 0) { avcodec_free_context(&c->av); unsupported(c); }
 }
-// H.264 as MP4 keeps it: every part has its length in front.
-static bool whole_parts(const AVCodecContext *v, const uint8_t *p, size_t n) {
-    if (v->codec_id != AV_CODEC_ID_H264 || v->extradata_size < 7 || v->extradata[0] != 1) return true;
-    size_t each = (v->extradata[4] & 3) + 1;
-    while (n) {
-        if (n < each) return false;
-        size_t len = 0;
-        for (size_t i = 0; i < each; i++) len = len << 8 | p[i];
-        p += each; n -= each;
-        if (!len || len > n) return false;
-        p += len; n -= len;
-    }
-    return true;
-}
 static void decode(Coder *c, In in) {
     int64_t ts = (int64_t)in_u64(&in);
     uint64_t lasts = in_u64(&in);
     bool key = in_u8(&in);
     size_t n = in.end - in.p;
-    if (!whole_parts(c->av, in.p, n)) { failed(c, "EncodingError", "Decoder error. (Unable to determine size of bitstream buffer.)"); return; }
     if (!n) return; // FFmpeg would take it for the end
     if (av_new_packet(c->packet, n) < 0) abort();
     memcpy(c->packet->data, in.p, n);
@@ -205,35 +187,14 @@ static void send_chunk(Coder *c, int64_t ts, uint64_t lasts, bool key, int layer
     out_send(c->owner->port, &o);
 }
 static void encoded(void *to, const uint8_t *data, size_t n, bool key, int layer) { Coder *c = to; send_chunk(c, c->at, c->lasts, key, layer, NULL, 0, data, n); }
-static void encoded_h264(void *to, const uint8_t *data, size_t n, bool key, int layer, const uint8_t *sets, size_t len) {
-    Coder *c = to;
-    if (len + 4 != c->sets_len || memcmp(sets, c->sets + 4, len)) { // others than before, which the script has to hear
-        c->sets = realloc(c->sets, len + 4);
-        if (!c->sets) abort();
-        memcpy(c->sets, c->color, 4);
-        memcpy(c->sets + 4, sets, len);
-        c->sets_len = len + 4; c->head_sent = false;
-    }
-    send_chunk(c, c->at, c->lasts, key, layer, c->sets, c->sets_len, data, n);
-}
 static void encode_picture(Coder *c, In in) {
     c->at = (int64_t)in_u64(&in); c->lasts = in_u64(&in);
     EncoderPicture p = {.at = c->at, .lasts = (int64_t)c->lasts - 1};
     p.key = in_u8(&in); p.planes = in_u8(&in); p.quantizer = in_u8(&in);
-    H264Picture q = {.key = p.key, .ms = c->at / 1000};
-    in_get(&in, q.color, 4);
-    memcpy(c->color, q.color, 4);
     p.data = in.p;
     size_t w = c->a, h = c->b, half = ((w + 1) / 2) * ((h + 1) / 2);
     bool good = (size_t)(in.end - in.p) >= (p.planes ? w * h + 2 * half : w * h * 4);
-    if (good && c->h264) {
-        int strides[3] = {w, w / 2, w / 2};
-        if (!p.planes && !c->planes && !(c->planes = malloc(w * h * 3 / 2))) abort();
-        uint8_t *y = p.planes ? (uint8_t *)p.data : c->planes, *planes[3] = {y, y + w * h, y + w * h + half};
-        if (!p.planes) h264_planes(p.data, w, h, planes, strides);
-        for (int i = 0; i < 3; i++) { q.planes[i] = planes[i]; q.strides[i] = strides[i]; }
-        good = h264_encode(c->h264, &q, encoded_h264, c);
-    } else if (good) good = encoder_encode(c->encoder, &p, encoded, c);
+    if (good) good = encoder_encode(c->encoder, &p, encoded, c);
     if (!good) failed(c, "EncodingError", "Encoding error.");
 }
 static void opus_packets(Coder *c, bool end) {
@@ -277,13 +238,6 @@ static void encode_sound(Coder *c, In in) {
 }
 static void open_encoder(Coder *c, uint32_t bits, uint32_t size, uint8_t flags, uint8_t effort, uint8_t loss) {
     c->head_sent = false;
-    if (c->kind == ENCODE_VIDEO && CODECS[c->codec] == AV_CODEC_ID_H264) { // `size` is the rate as a float, and `loss` the profile
-        H264Setup s = {.profile = loss, .layers = effort, .annexb = flags & ANNEXB, .screen = flags & SCREEN, .w = c->a, .h = c->b, .bits = bits, .color = {1, 1, 1, 0}};
-        memcpy(&s.rate, &size, 4);
-        c->h264 = h264_new(s);
-        if (!c->h264) unsupported(c);
-        return;
-    }
     if (c->kind == ENCODE_VIDEO) {
         c->encoder = encoder_new((EncoderSetup){.nine = CODECS[c->codec] == AV_CODEC_ID_VP9, .layers = effort, .w = c->a, .h = c->b, .bits = bits, .pace = size,
             .mode = flags & QUANTIZER ? ENCODER_QUANTIZER : flags & VARIABLE ? ENCODER_VARIABLE : ENCODER_CONSTANT});
@@ -315,9 +269,6 @@ static void open_encoder(Coder *c, uint32_t bits, uint32_t size, uint8_t flags, 
 static void shut(Coder *c) {
     avcodec_free_context(&c->av);
     encoder_free(c->encoder); c->encoder = NULL;
-    h264_free(c->h264); c->h264 = NULL;
-    free(c->planes); c->planes = NULL;
-    free(c->sets); c->sets = NULL; c->sets_len = 0;
     if (c->opus) opus_encoder_destroy(c->opus);
     c->opus = NULL;
     swr_free(&c->swr);
@@ -343,7 +294,7 @@ static void work(Coder *c, Job *j) {
         if (c->kind <= DECODE_AUDIO) open_decoder(c, flags & LOW_DELAY, in.p, extra);
         else open_encoder(c, bits, size, flags, effort, loss);
     } else if (j->op == IN_CODER_DATA) {
-        if (!c->av && !c->encoder && !c->h264 && !c->opus) return; // its configuration was refused, which the script hears in a moment
+        if (!c->av && !c->encoder && !c->opus) return; // its configuration was refused, which the script hears in a moment
         if (c->kind <= DECODE_AUDIO) decode(c, in); else if (c->kind == ENCODE_VIDEO) encode_picture(c, in); else encode_sound(c, in);
     } else if (j->op == IN_CODER_FLUSH) {
         drain(c);

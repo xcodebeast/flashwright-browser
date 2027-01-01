@@ -38,6 +38,8 @@ pub struct Canvas {
     /// Flashwright: the bottom layer is as large as the canvas, so pixels on it may be edited in place too.
     priv grounded: bool = false
     priv up: Upright = Upright {}
+    /// Flashwright: in place of drawing: notes.blood.
+    priv notes: Notes = Notes {}
 }
 
 @derive(Copy)
@@ -126,6 +128,7 @@ pub fn Canvas.swap_pixels(mut c: Canvas, mut bm: Bitmap) { std.mem.swap(mut c.bm
 /// Direct pixel writes (Canvas 2D putImageData) bypass the transform and clip.
 pub fn Canvas.edit_pixels(mut c: Canvas, f: (mut [u8]) -> ()) {
     c.touch(c.ox, c.oy, c.ox + c.bm.w.to_i32(), c.oy + c.bm.h.to_i32())
+    if c.notes.on { c.note_lost(); return }
     f(mut c.bm.px)
 }
 
@@ -231,6 +234,7 @@ pub fn Canvas.clip_path(mut c: Canvas, p: Path, rule: FillRule) {
     }
     c.clip = Clip { x0: mask.x, y0: mask.y, x1: mask.x + w.to_i32(), y1: mask.y + h.to_i32(), mask: c.masks.len().to_u32() }
     c.masks.push(ClipMask { m: move mask, solid: move solid })
+    if c.notes.on { c.note_clip_mask() }
 }
 
 /// Readies the scan for `p`: its edges, in a window no larger than the clip or the path. False
@@ -244,8 +248,7 @@ fn Canvas.window(mut c: Canvas, p: Path, m: base.Affine, rule: FillRule) -> bool
     let y1 = imin(c.clip.y1, to_px(b.y1.ceil()))
     if x1 <= x0 || y1 <= y0 { return false }
     c.scan.begin(x0, y0, (x1 - x0).to_u32(), (y1 - y0).to_u32())
-    // Flashwright: outlines of strokes are many short lines already.
-    c.scan.snapped(p, m, rule)
+    c.scan.snapped(p, m, rule, b)
 }
 
 /// The box around a path's points after `m`. `None` when empty or not finite.
@@ -290,6 +293,7 @@ pub fn Canvas.fill_rect(mut c: Canvas, r: base.Rect, color: base.Color) {
     if color.a == 0 { return }
     let px = premul(color)
     if upright(c.m, r) is .Some(b) {
+        if c.notes.on { c.note_rect(b, color); return }
         if c.half.is_empty() && c.clip.mask == NO_MASK && !c.clip.soft && is_whole(b.x0) && is_whole(b.y0) && is_whole(b.x1) && is_whole(b.y1) {
             let x0 = imax(c.clip.x0, to_px((b.x0 + 0.5).floor()))
             let y0 = imax(c.clip.y0, to_px((b.y0 + 0.5).floor()))
@@ -331,6 +335,7 @@ fn Canvas.afford(mut c: Canvas, w: u32, h: u32, each: u64) -> bool {
 }
 
 pub fn Canvas.fill(mut c: Canvas, p: Path, rule: FillRule, s: Source, blend: Blend) {
+    if c.notes.on { c.note_fill(p, rule, s, blend); return }
     let ink = Ink { sh: shader(s, c.m), tex: Texture {}, alpha: 255, blend }
     c.fill_ink(p, c.m, rule, ink, no_image())
 }
@@ -351,6 +356,7 @@ fn Canvas.fill_ink(mut c: Canvas, p: Path, m: base.Affine, rule: FillRule, ink: 
         c.box_ink(if p.free { c.path_edges(b) } else { b }, ink, img)
         return
     }
+    if c.paint_dot(p, m, ink) { return }
     if !c.window(p, m, rule) || !c.afford(c.scan.w, c.scan.h, if ink.sh.kind is .Image { 100 } else { 1 }) { return }
     c.touch(c.scan.x, c.scan.y, c.scan.x + c.scan.w.to_i32(), c.scan.y + c.scan.h.to_i32())
     if c.paint_convex(ink) { return }
@@ -461,7 +467,7 @@ pub fn Canvas.image(mut c: Canvas, img: Bitmap, src: base.Rect, dst: base.Rect, 
 /// Flashwright: `image`, for a picture that is drawn more than once. `mips` holds its smaller copies, from half the size on, and gets those
 /// that this needs; it starts out empty.
 pub fn Canvas.image_again(mut c: Canvas, img: Bitmap, mut mips: Vec<Bitmap>, src: base.Rect, dst: base.Rect, q: Sampling, alpha: f32, blend: Blend) {
-    if !(src.w > 0.0 && src.h > 0.0) || !img.is_sane() { return }
+    if !(src.w > 0.0 && src.h > 0.0) || !img.is_sane() && c.notes.known.is_none() { return }
     let bounds = base.Rect { x: 0.0, y: 0.0, w: img.w.to_f32(), h: img.h.to_f32() }
     let cut = src.intersect(bounds)
     if cut.is_empty() || !finite2(src.x, src.y) || !finite2(src.w, src.h) { return }
@@ -502,6 +508,7 @@ pub fn Canvas.fill_pattern(mut c: Canvas, p: Path, rule: FillRule, img: Bitmap, 
 fn Canvas.fill_texture(mut c: Canvas, p: Path, rule: FillRule, img: Bitmap, mut mips: Vec<Bitmap>, m: base.Affine, src: base.Rect, step_x: f32, step_y: f32, clamp: bool, q: Sampling, alpha: f32, blend: Blend) {
     let a = alpha_byte(alpha)
     if (a == 0 && blend is .SrcOver) || c.clip.is_empty() { return }
+    if c.notes.on { c.note_texture(p, rule, img, m, src, step_x, step_y, clamp, q, alpha, blend); return }
     let whole = c.m.mul(m)
     let whole_level = q is .Level
     let copy = (0u32, 0u32)
@@ -581,13 +588,16 @@ fn Canvas.fill_mip(mut c: Canvas, p: Path, rule: FillRule, img: Bitmap, smaller:
 
 /// Draws coverage in one colour at device pixel (`x`, `y`) plus the mask's own offset.
 fn Canvas.cover(mut c: Canvas, m: Mask, x: i32, y: i32, px: u32, table: u64) {
-    if c.clip.is_empty() || m.a.len() < m.w.to_u64() * m.h.to_u64() { return }
-    let l = x.wrapping_add(m.x)
-    let t = y.wrapping_add(m.y)
+    if c.notes.on { if !c.clip.is_empty() && m.a.len() >= m.w.to_u64() * m.h.to_u64() { c.note_mask(m, x, y, px, table) }; return }
+    c.cover_box(m.a, x.wrapping_add(m.x), y.wrapping_add(m.y), m.w, m.h, px, table)
+}
+/// Flashwright: the same for coverage that lies among other. `l`, `t` is its corner.
+fn Canvas.cover_box(mut c: Canvas, a: [u8], l: i32, t: i32, w: u32, h: u32, px: u32, table: u64) {
+    if c.clip.is_empty() || a.len() < w.to_u64() * h.to_u64() { return }
     let x0 = imax(c.clip.x0, l)
     let y0 = imax(c.clip.y0, t)
-    let x1 = imin(c.clip.x1, l.saturating_add(m.w.to_i32()))
-    let y1 = imin(c.clip.y1, t.saturating_add(m.h.to_i32()))
+    let x1 = imin(c.clip.x1, l.saturating_add(w.to_i32()))
+    let y1 = imin(c.clip.y1, t.saturating_add(h.to_i32()))
     if x1 <= x0 || y1 <= y0 { return }
     c.touch(x0, y0, x1, y1)
     let from = (x0 - l).to_u64()
@@ -596,15 +606,15 @@ fn Canvas.cover(mut c: Canvas, m: Mask, x: i32, y: i32, px: u32, table: u64) {
     if c.half.is_empty() && c.clip.mask == NO_MASK && !c.clip.soft {
         let pitch = c.bm.w.to_u64() * 4
         let first = (y0 - c.oy).to_u64() * pitch + (x0 - c.ox).to_u64() * 4
-        if table >= 264 && glyph_rows(mut c.bm.px, first, pitch, m.a, (y0 - t).to_u64() * m.w.to_u64() + from, m.w.to_u64(), n, (y1 - y0).to_u64(), px) { return }
+        if table >= 264 && glyph_rows(mut c.bm.px, first, pitch, a, (y0 - t).to_u64() * w.to_u64() + from, w.to_u64(), n, (y1 - y0).to_u64(), px) { return }
         for y in 0..(y1 - y0).to_u32() {
             let dy = y0 + y.to_i32()
-            let at = (dy - t).to_u64() * m.w.to_u64() + from
+            let at = (dy - t).to_u64() * w.to_u64() + from
             if table < 264 {
-                text_row(mut c.scan.cov, m.a[at..at + n], table)
+                text_row(mut c.scan.cov, a[at..at + n], table)
                 glyph_row(mut row_of(mut c.bm, c.ox, c.oy, x0, x1, dy), c.scan.cov[0..n], px)
             } else {
-                glyph_row(mut row_of(mut c.bm, c.ox, c.oy, x0, x1, dy), m.a[at..at + n], px)
+                glyph_row(mut row_of(mut c.bm, c.ox, c.oy, x0, x1, dy), a[at..at + n], px)
             }
         }
         return
@@ -616,11 +626,11 @@ fn Canvas.cover(mut c: Canvas, m: Mask, x: i32, y: i32, px: u32, table: u64) {
     c.scan.need_row()
     for row in 0..c.scan.h {
         let dy = y0 + row.to_i32()
-        let at = (dy - t).to_u64() * m.w.to_u64() + from
+        let at = (dy - t).to_u64() * w.to_u64() + from
         c.scan.runs.clear()
         c.scan.runs.push(Run { x0: 0, x1: c.scan.w, v: FROM_COV })
-        if table < 264 { text_row(mut c.scan.cov, m.a[at..at + n], table) }
-        else { let _ = std.slice.copy_from(mut c.scan.cov[0..n], m.a[at..at + n]) }
+        if table < 264 { text_row(mut c.scan.cov, a[at..at + n], table) }
+        else { let _ = std.slice.copy_from(mut c.scan.cov[0..n], a[at..at + n]) }
         clip_runs(mut c.scan, c.clip, c.masks, dy)
         paint_runs(mut c.bm, mut c.half, c.ox, c.oy, c.scan, dy, ink, none, mut c.line)
     }
@@ -630,6 +640,7 @@ fn Canvas.cover(mut c: Canvas, m: Mask, x: i32, y: i32, px: u32, table: u64) {
 /// The current transform and clip still apply inside, and `save`/`restore` must balance there.
 /// A discarded layer still scopes state but has no pixels to draw on or composite.
 pub fn Canvas.push_layer(mut c: Canvas, alpha: f32, blend: Blend, move filters: Vec<Filter>, discard: bool = false) {
+    if c.notes.on { c.note_push(alpha_byte(alpha), blend, filters) }
     c.save()
     let r = c.clip
     if discard { r.x1 = r.x0 }
@@ -651,6 +662,7 @@ pub fn Canvas.push_layer(mut c: Canvas, alpha: f32, blend: Blend, move filters: 
     let top = if pixels > 33_554_432 - c.layer_pixels
         || (passes > 0 && pixels > (8_388_608 - c.filter_pixels) / passes) {
         no_image()
+    } else if c.notes.on { if fits(w, h) { Bitmap { w, h, px: [] } } else { no_image() }
     } else if c.spare.len() >= pixels * 4 && fits(w, h) {
         Bitmap { w, h, px: std.mem.take(mut c.spare) }
     } else { Bitmap.new(w, h) }
@@ -705,6 +717,7 @@ pub fn Canvas.pop_tinted_layer(mut c: Canvas, tint: Option<[f32;4]>) {
     let ty = c.oy
     c.ox = ox
     c.oy = oy
+    if c.notes.on { c.note_pop(blend, filters); return }
     if top.w == 0 || top.h == 0 { return }
     if !filters.is_empty() && !c.afford(top.w, top.h, 20 * filters.len()) { return }
     let plain = filters.is_empty()
