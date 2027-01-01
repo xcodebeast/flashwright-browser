@@ -38,6 +38,39 @@ priv fn stops_of(g: Svg,n: base.NodeId,alpha: f32,current: base.Color) -> Vec<ra
     out
 }
 
+/// Flashwright: an attribute of a gradient or pattern, or that of the one it refers to. `own`: only one of the same kind has it.
+priv fn server_attr(d: dom.Document,n: base.NodeId,name: str,own: bool = false) -> view str from { d } {
+    let at = n
+    for _ in 0..12 {
+        if !own || d.at(at).name == d.at(n).name {
+            let said = attr(d,at,name)
+            if !said.is_empty() { return said }
+        }
+        let href = attr(d,at,"href")
+        if !href.starts_with("#") { break }
+        at = by_id(d,href[1..],at)
+        if at.is_none() { break }
+    }
+    ""
+}
+
+/// Flashwright: whose children a pattern shows: its own, or those of the first it refers to that has any.
+priv fn pattern_node(d: dom.Document,n: base.NodeId) -> base.NodeId {
+    let at = n
+    for _ in 0..12 {
+        let c = d.at(at).first
+        while c.is_some() {
+            if d.at(c).kind is .Element { return at }
+            c = d.at(c).next
+        }
+        let href = attr(d,at,"href")
+        if !href.starts_with("#") { break }
+        at = by_id(d,href[1..],at)
+        if at.is_none() { break }
+    }
+    n
+}
+
 priv fn svg_source(g: Svg,n: base.NodeId,a: Pen,r: base.Rect,c: base.Color,opacity: f32) -> raster.Source {
     let d = g.d
     if n.is_none() { return .Solid(with_alpha(c,opacity)) }
@@ -46,17 +79,19 @@ priv fn svg_source(g: Svg,n: base.NodeId,a: Pen,r: base.Rect,c: base.Color,opaci
     if stops.is_empty() { return .Solid(base.TRANSPARENT) }
     let last = stops[stops.len()-1].color
     if stops.len() == 1 { return .Solid(last) }
-    let spread: raster.Spread = match attr(d,n,"spreadMethod") { "repeat" => .Repeat, "reflect" => .Reflect, _ => .Pad }
-    let units = attr(d,n,"gradientUnits") == "userSpaceOnUse"
+    let spread: raster.Spread = match server_attr(d,n,"spreadMethod") { "repeat" => .Repeat, "reflect" => .Reflect, _ => .Pad }
+    let units = server_attr(d,n,"gradientUnits") == "userSpaceOnUse"
+    // Flashwright: a line along an axis has no box that its gradient could fill.
+    if !units && r.is_empty() { return .Solid(base.TRANSPARENT) }
     let map = if units { base.IDENTITY } else { translate(r.x,r.y).mul(scaling(r.w,r.h)) }
-    map = map.mul(read_transforms(attr(d,n,"gradientTransform")) ?? base.IDENTITY)
+    map = map.mul(read_transforms(server_attr(d,n,"gradientTransform")) ?? base.IDENTITY)
     let w: f32 = if units { a.size.w } else { 1.0 }
     let h: f32 = if units { a.size.h } else { 1.0 }
     if kind == "linearGradient" {
-        let x = length(attr(d,n,"x1"),w,0.0)
-        let y = length(attr(d,n,"y1"),h,0.0)
-        let dx = length(attr(d,n,"x2"),w,w)-x
-        let dy = length(attr(d,n,"y2"),h,0.0)-y
+        let x = length(server_attr(d,n,"x1",true),w,0.0)
+        let y = length(server_attr(d,n,"y1",true),h,0.0)
+        let dx = length(server_attr(d,n,"x2",true),w,w)-x
+        let dy = length(server_attr(d,n,"y2",true),h,0.0)-y
         let .Some(inv) = invert(map) else { return .Solid(last) }
         let nx = dx*inv.a+dy*inv.b
         let ny = dx*inv.c+dy*inv.d
@@ -67,12 +102,12 @@ priv fn svg_source(g: Svg,n: base.NodeId,a: Pen,r: base.Rect,c: base.Color,opaci
         let to = base.Point { x: from.x+k*nx,y: from.y+k*ny }
         return .Linear { from,to,stops: move stops,spread,straight: true }
     }
-    let x = length(attr(d,n,"cx"),w,w/2.0)
-    let y = length(attr(d,n,"cy"),h,h/2.0)
+    let x = length(server_attr(d,n,"cx",true),w,w/2.0)
+    let y = length(server_attr(d,n,"cy",true),h,h/2.0)
     let diag = std.f32.sqrt((w*w+h*h)/2.0)
-    let c0 = base.Point { x: length(attr(d,n,"fx"),w,x),y: length(attr(d,n,"fy"),h,y) }
-    let r0 = length(attr(d,n,"fr"),diag,0.0)
-    let r1 = length(attr(d,n,"r"),diag,diag/2.0)
+    let c0 = base.Point { x: length(server_attr(d,n,"fx",true),w,x),y: length(server_attr(d,n,"fy",true),h,y) }
+    let r0 = length(server_attr(d,n,"fr",true),diag,0.0)
+    let r1 = length(server_attr(d,n,"r",true),diag,diag/2.0)
     if r1 <= 0.0 { return .Solid(last) }
     .Radial { c0,r0,c1: base.Point { x,y },r1,stops: move stops,spread,map,straight: true }
 }
@@ -81,35 +116,38 @@ priv fn svg_source(g: Svg,n: base.NodeId,a: Pen,r: base.Rect,c: base.Color,opaci
 priv fn svg_pattern(mut p: Painter,mut db: fonts.FontDb,g: Svg,n: base.NodeId,a: Pen,r: base.Rect,q: raster.Path,depth: u32,mut budget: u32) {
     if depth > 12 || budget == 0 { return }
     let d = g.d
-    let local = attr(d,n,"patternUnits") != "userSpaceOnUse"
+    let local = server_attr(d,n,"patternUnits") != "userSpaceOnUse"
     let box = if local { r } else { rect(0.0,0.0,a.size.w,a.size.h) }
     let sx: f32 = if local { box.w } else { 1.0 }
     let sy: f32 = if local { box.h } else { 1.0 }
-    let x = box.x+length(attr(d,n,"x"),box.w/sx,0.0)*sx
-    let y = box.y+length(attr(d,n,"y"),box.h/sy,0.0)*sy
-    let w = length(attr(d,n,"width"),box.w/sx,0.0)*sx
-    let h = length(attr(d,n,"height"),box.h/sy,0.0)*sy
+    let x = box.x+length(server_attr(d,n,"x"),box.w/sx,0.0)*sx
+    let y = box.y+length(server_attr(d,n,"y"),box.h/sy,0.0)*sy
+    let w = length(server_attr(d,n,"width"),box.w/sx,0.0)*sx
+    let h = length(server_attr(d,n,"height"),box.h/sy,0.0)*sy
     if !(w > 0.0 && h > 0.0) { return }
     let dw = clamp3(std.f32.ceil(w*scale_of(p.m)),1.0,2048.0)
     let dh = clamp3(std.f32.ceil(h*scale_of(p.m)),1.0,2048.0)
     let tile = Painter { c: Device { canvas: raster.Canvas.new(dw.to_u32(),dh.to_u32()) },cache: Cache.new(),m: base.IDENTITY,
         cull: rect(0.0,0.0,dw,dh),states: [],depth: p.depth,text_mask: false }
     let viewport = a.size
-    if view_box(d,n) is .Some(src) && !src.is_empty() {
-        let m = aspect(src,tile.cull,attr(d,n,"preserveAspectRatio"))
+    let box_of = read_numbers(server_attr(d,n,"viewBox"))
+    if box_of.len() == 4 && box_of[2] > 0.0 && box_of[3] > 0.0 {
+        let src = rect(box_of[0],box_of[1],box_of[2],box_of[3])
+        let m = aspect(src,tile.cull,server_attr(d,n,"preserveAspectRatio"))
         concat(mut tile,m)
         viewport = base.Size { w: src.w,h: src.h }
     } else {
         concat(mut tile,scaling(dw/w,dh/h))
-        if attr(d,n,"patternContentUnits") == "objectBoundingBox" {
+        if server_attr(d,n,"patternContentUnits") == "objectBoundingBox" {
             concat(mut tile,scaling(r.w,r.h))
             viewport = base.Size { w: 1.0,h: 1.0 }
         }
     }
-    let pen = inherit(g,n,Pen { size: viewport })
-    svg_children(mut tile,mut db,g,n,pen,depth,mut budget)
+    let shown = pattern_node(d,n)
+    let pen = inherit(g,shown,Pen { size: viewport })
+    svg_children(mut tile,mut db,g,shown,pen,depth,mut budget)
     let bm = tile.c.canvas.finish()
-    let transform = read_transforms(attr(d,n,"patternTransform")) ?? base.IDENTITY
+    let transform = read_transforms(server_attr(d,n,"patternTransform")) ?? base.IDENTITY
     if p.c.record { p.c.ops.push(.Pattern(q.clone(),a.rule,move bm,transform.mul(translate(x,y)).mul(scaling(w/dw,h/dh)),a.fill_alpha)); return }
     p.c.canvas.fill_pattern(q,a.rule,bm,transform.mul(translate(x,y)).mul(scaling(w/dw,h/dh)),true,true,.Smooth,a.fill_alpha,.SrcOver)
 }
