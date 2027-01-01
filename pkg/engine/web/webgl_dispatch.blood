@@ -1,14 +1,21 @@
 namespace web
 
-priv const GL_EXTS: [str;20] = [
+priv const GL_EXTS: [str;23] = [
     "WEBGL_debug_renderer_info","WEBGL_lose_context","OES_element_index_uint","OES_standard_derivatives",
     "OES_vertex_array_object","ANGLE_instanced_arrays","OES_texture_float",
     "OES_texture_half_float","OES_texture_half_float_linear","WEBGL_color_buffer_float","WEBGL_depth_texture","EXT_blend_minmax","EXT_frag_depth"
     "OES_texture_float_linear","EXT_color_buffer_half_float","EXT_float_blend","EXT_color_buffer_float"
     "EXT_shader_texture_lod","EXT_sRGB","WEBGL_draw_buffers"
+    "WEBGL_compressed_texture_s3tc","WEBGL_compressed_texture_s3tc_srgb","EXT_texture_compression_rgtc"
 ]
 /// Whether a context of this version has the extension.
-priv fn gl_has(j: u64, two: bool) -> bool { j < 2 || (j >= 13 && j < 16) || (if two { j == 16 } else { j < 13 || j >= 17 }) }
+priv fn gl_has(j: u64, two: bool) -> bool { j < 2 || (j >= 13 && j < 16) || j >= 20 || (if two { j == 16 } else { j < 13 || j >= 17 }) }
+/// The formats that the last three bring, each four in a row.
+priv const GL_BLOCK_FORMATS: [(str,i32);12] = [
+    ("COMPRESSED_RGB_S3TC_DXT1_EXT",0x83f0),("COMPRESSED_RGBA_S3TC_DXT1_EXT",0x83f1),("COMPRESSED_RGBA_S3TC_DXT3_EXT",0x83f2),("COMPRESSED_RGBA_S3TC_DXT5_EXT",0x83f3)
+    ("COMPRESSED_SRGB_S3TC_DXT1_EXT",0x8c4c),("COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT",0x8c4d),("COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT",0x8c4e),("COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT",0x8c4f)
+    ("COMPRESSED_RED_RGTC1_EXT",0x8dbb),("COMPRESSED_SIGNED_RED_RGTC1_EXT",0x8dbc),("COMPRESSED_RED_GREEN_RGTC2_EXT",0x8dbd),("COMPRESSED_SIGNED_RED_GREEN_RGTC2_EXT",0x8dbe)
+]
 priv fn gl_extension(mut rt: js.Runtime, r: Ref, ctx: js.Value, name: str) -> js.Value {
     for j in 0..GL_EXTS.len() {
         if !std.text.eq_ignore_ascii_case(GL_EXTS[j],name) { continue }
@@ -35,6 +42,9 @@ priv fn gl_extension(mut rt: js.Runtime, r: Ref, ctx: js.Value, name: str) -> js
             }
         } else if j == 18 {
             for (name,x) in [("SRGB_EXT",35904i32),("SRGB_ALPHA_EXT",35906),("SRGB8_ALPHA8_EXT",35907),("FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING_EXT",33296)] { gl_set(mut rt,v,name,js.Value.int(x)) }
+        }
+        else if j >= 20 {
+            for (name,x) in GL_BLOCK_FORMATS[(j-20)*4..(j-19)*4] { gl_set(mut rt,v,name,js.Value.int(x)) }
         }
         else if j == 19 {
             for i in 0i32..16 {
@@ -245,6 +255,8 @@ priv fn gl_native(mut rt: js.Runtime, id: u32, a: js.Args) -> js.Value fails { j
     let image = name == "texImage2D" || name == "texSubImage2D" || name == "texImage3D" || name == "texSubImage3D"
     let clears = name.starts_with("clearBuffer") && name.ends_with("v")
     if image { gl_image_arguments(mut rt,name,a,settings.two)? }
+    let blocks = name.starts_with("compressedTex")
+    let block_data: u32 = match name { "compressedTexImage2D" => 6, "compressedTexSubImage3D" => 9, _ => 7 }
     let list = (name.starts_with("uniform") && name != "uniformBlockBinding") || (name.starts_with("vertexAttrib") && name.ends_with("v")) || clears
     let scalar = list || (name.starts_with("vertexAttrib") && (name.ends_with("f") || name.ends_with("4i") || name.ends_with("4ui")))
     let data: u32 = if name.starts_with("uniformMatrix") || clears { 2 } else if name == "drawBuffers" { 0 } else { 1 }
@@ -311,12 +323,28 @@ priv fn gl_native(mut rt: js.Runtime, id: u32, a: js.Args) -> js.Value fails { j
             args.missing = true
         } else if name == "bufferSubData" && i == 2 && !js.gl_span(rt,v).is_some() {
             fail rt.type_error("The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.")
-        } else if name.starts_with("compressedTex") && v.is_nullish() && i == (match name { "compressedTexImage2D" => 6u32, "compressedTexSubImage3D" => 9, _ => 7 }) {
-            fail rt.type_error("The provided value is not of type 'ArrayBufferView'.")
+        } else if blocks && i == block_data {
+            // Flashwright: WebGL 2 can take a part of a view, or a size and a place in a buffer.
+            if settings.two && !v.is_object() && !v.is_nullish() { args.storage = true; args.u[i] = rt.to_uint32(v)?; continue }
+            if !js.gl_view(rt,v) { fail rt.type_error("The provided value is not of type 'ArrayBufferView'.") }
+            let .Some(s) = js.gl_span(rt,v) else { invalid = true; continue }
+            let from: u64 = if a.argc > i+1 && settings.two { rt.to_uint32(rt.arg(a,i+1))?.to_u64()*js.gl_width(rt,v) } else { 0 }
+            let some: u64 = if a.argc > i+2 && settings.two { rt.to_uint32(rt.arg(a,i+2))?.to_u64()*js.gl_width(rt,v) } else { 0 }
+            if from > s.2 || from+some > s.2 { gone = true; break }
+            let end = if some == 0 { s.2 } else { from+some }
+            if end-from > 134217728 { gone = true; break }
+            args.bytes = rt.buffers[s.0].view_of()[s.1+from..s.1+end].to_vec()
+            break
         } else if image && v.is_object() && !unwrap(rt,v).is_none() {
             let vector = gl_vector(rt,unwrap(rt,v))
             let source = if unwrap(rt,v).cls == CLS_HTML_IMAGE_ELEMENT { gl_picture(mut rt,unwrap(rt,v),!gl_of(rt,r).state.converts())? } else { cv_source(mut rt,v,true)? }
             if source.tainted { fail cv_error(mut rt,"SecurityError") }
+            // Chromium refuses an SVG image without a size, and leaves the texture without one.
+            if source.bm.w == 0 && vector && !gl_of(rt,r).state.unpacks() && (name is "texImage2D" | "texSubImage2D") {
+                let _ = gl_run(mut rt,r,"texImage2D",webgl.Args { u:[args.u[0],args.u[1],0x1908,0,0,0,0x1908,0x1401,0,0,0,0],storage:true })
+                let _ = gl_run(mut rt,r,"invalidValue",webgl.Args {})
+                return js.UNDEFINED
+            }
             // An image that hasn't loaded.
             if source.bm.w == 0 && !vector { let _ = gl_run(mut rt,r,if gl_of(rt,r).state.unpacks() { "invalidOperation" } else { "invalidValue" },webgl.Args {}); return js.UNDEFINED }
             let sub = name == "texSubImage2D"
@@ -416,7 +444,7 @@ priv fn gl_image_arguments(mut rt: js.Runtime, name: str, a: js.Args, numbers: b
     let at = if a.argc < full { short-1 } else { full-1 }
     let v = rt.arg(a,at)
     let r = unwrap(rt,v)
-    let picture = !r.is_none() && (r.cls is CLS_IMAGE_DATA | CLS_HTML_IMAGE_ELEMENT | CLS_HTML_CANVAS_ELEMENT | CLS_HTML_VIDEO_ELEMENT | CLS_OFFSCREEN_CANVAS | CLS_IMAGE_BITMAP)
+    let picture = !r.is_none() && (r.cls is CLS_IMAGE_DATA | CLS_HTML_IMAGE_ELEMENT | CLS_HTML_CANVAS_ELEMENT | CLS_HTML_VIDEO_ELEMENT | CLS_OFFSCREEN_CANVAS | CLS_IMAGE_BITMAP | CLS_VIDEO_FRAME)
     if picture || at+1 != short && (v.is_nullish() || numbers && !v.is_object() || js.gl_view(rt,v)) { return }
     fail rt.type_error("Failed to execute '$name' on 'WebGLRenderingContext': Overload resolution failed.")
 }

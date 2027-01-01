@@ -1,0 +1,154 @@
+namespace web
+
+priv const MANY_THINGS: str = """
+<!doctype html><style>
+body{margin:0;font:14px sans-serif;height:900px} #top{position:fixed;top:0;left:0;width:400px;height:24px;background:#245;color:#fff}
+#list{position:absolute;left:10px;top:40px;width:150px;height:120px;overflow:auto;border-radius:8px;border:1px solid #888;background:#fff}
+#list div{height:20px;border-bottom:1px solid #ddd} #list div:nth-child(3n){background:#eef} #list b{opacity:.5}
+#card{position:absolute;left:180px;top:40px;width:90px;height:50px;border-radius:12px;background:linear-gradient(#fda,#adf);box-shadow:0 3px 9px #0008}
+#group{position:absolute;left:180px;top:110px;opacity:.6;background:#cfc;width:90px} #dim{position:absolute;left:290px;top:40px;filter:blur(2px);width:80px;height:40px;background:#d33}
+#glass{position:absolute;left:300px;top:60px;width:60px;height:50px;backdrop-filter:blur(3px);border:1px solid #000}
+#turned{position:absolute;left:300px;top:130px;transform:rotate(20deg);background:#ff8;width:60px} canvas{position:absolute;left:290px;top:190px}
+iframe{position:absolute;left:10px;top:180px;width:150px;height:90px;border:1px solid #000} #field{position:absolute;left:180px;top:150px;width:90px;caret-color:transparent}
+#far{position:absolute;top:310px;left:10px} svg{position:absolute;left:180px;top:190px}
+</style><div id=list></div><div id=card>card</div><div id=group>a group <i>of two</i></div><div id=dim>blurred</div><div id=glass></div>
+<div id=turned>turned</div><canvas id=c width=80 height=60></canvas><iframe id=f srcdoc='<body style="margin:4px;font:13px sans-serif;height:400px"><p id=w>words</p><p>and more of them</p><ul><li>one<li>two<li>three<li>four</ul>'></iframe>
+<input id=field value=text><svg width=90 height=70><path id=line d='M5 5L60 40L20 60' stroke=#080 stroke-width=4 fill=none /></svg><p id=far>down here</p><div id=top>fixed head</div>
+<script>for(let i=0;i<30;i++){let d=document.createElement('div');d.innerHTML='row '+i*i+' <b>'+i*7+'</b>';list.append(d)}
+var g=c.getContext('2d');g.fillStyle='#39c';g.fillRect(5,5,30,30)</script>
+"""
+
+/// What happens, how many pixels may be painted for it at most, and whether something moves. Here nothing does: so small a part is
+/// painted again sooner than it's searched.
+priv const MANY_DOINGS: [(str, i64, bool); 21] = [
+    ("card.textContent='other'", 6000, false)
+    ("card.style.background='#fed'", 14000, false)
+    ("list.scrollTop=21", 18500, false)
+    ("list.scrollTop=60", 18500, false)
+    ("list.scrollTop=0", 18500, false)
+    ("list.children[2].style.color='red'", 4000, false)
+    ("group.style.opacity=.3", 4000, false)
+    ("group.firstElementChild.textContent='of three'", 4000, false)
+    ("dim.textContent='x'", 12000, false)
+    ("dim.style.left='280px'", 14000, false)
+    ("turned.textContent='round'", 9000, false)
+    ("g.fillRect(40,20,20,20)", 7000, false)
+    ("f.contentDocument.getElementById('w').textContent='others'", 5000, false)
+    ("f.contentWindow.scrollTo(0,30)", 18000, false)
+    ("field.focus()", 6000, false)
+    ("field.value='text of a person'", 6000, false)
+    ("line.setAttribute('stroke','#c0c')", 9000, false)
+    ("document.scrollingElement.scrollTop=40", 110000, false)
+    ("card.remove()", 25000, false)
+    ("document.scrollingElement.scrollTop=0", 110000, false)
+    ("document.body.style.background='#eee'", 120000, false)
+]
+
+priv const MUCH_TEXT: str = """
+<!doctype html><style>body{margin:0;font:14px sans-serif} .r{height:22px;border-bottom:1px solid #ddd}
+#list{position:absolute;left:500px;top:20px;width:400px;height:600px;overflow:auto;background:#fff}</style><div id=page></div><div id=list></div>
+<script>for(const to of [page,list])for(let i=0;i<120;i++){let d=document.createElement('div');d.className='r';d.innerHTML='row '+i*i+' <b>'+i*7+'</b> of it';to.append(d)}</script>
+"""
+
+priv const MUCH_DOINGS: [(str, i64, bool); 4] = [
+    ("list.scrollTop=46", 60000, true)
+    ("list.scrollTop=0", 60000, true)
+    ("document.scrollingElement.scrollTop=69", 160000, true)
+    ("document.scrollingElement.scrollTop=23", 160000, true)
+]
+
+priv fn page_of(html: str, size: base.Size, own: f32) -> Page fails { std.sys.IoError } {
+    let p = Page.open(net.Handle.offline()?, PageOptions { visuals: true, scripts: true, width: size.w, height: size.h, scale: own, lcd_text: true })
+    p.set_content(html, "https://a.test/")
+    let _ = try p.wait(.Load, 20_000)
+    p
+}
+
+priv fn in_view(p: Page) -> base.Rect { base.Rect { x: p.host.view.scroll.x, y: p.host.view.scroll.y, w: p.host.view.size.w, h: p.host.view.size.h } }
+
+/// A picture at `scale` begins, or ends with the page's `own`.
+priv fn draw_at(mut p: Page, scale: f32, own: f32) {
+    p.host.enter(p.top)
+    p.host.ensure_layout()
+    p.collect_drawings()
+    p.host.o.scale = scale
+    p.host.o.ratio = own
+}
+
+/// Brings `map` up to date as a window does. Returns what was painted for it, in pixels, and whether something moved.
+priv fn update(mut p: Page, mut last: Option<Look>, mut map: raster.Bitmap, scale: f32) -> (i64, bool) {
+    let own = p.host.o.scale
+    draw_at(mut p, scale, own)
+    p.host.tools.window.watching = true
+    let clip = in_view(p)
+    let look = look_at(mut p.host, clip, base.WHITE)
+    let c = what_changed(std.mem.replace(mut last, .None), look)
+    last = .Some(move look)
+    if !c.moved.is_empty() { map.shift(c.moved, c.dx, c.dy) }
+    let sum: i64 = 0
+    for a in c.parts {
+        sum += a.pixels()
+        let o = p.host.paint_options(part_of(clip, scale, a), scale, base.WHITE)
+        map.put(paint.render_with(mut p.host.paint_cache, p.host.view.tree, p.host.doc, p.host.view.styles, mut p.host.db, p.host.pictures, o), a.x0, a.y0)
+    }
+    p.host.tools.window.watching = false
+    draw_at(mut p, own, 0.0)
+    (sum, !c.moved.is_empty())
+}
+
+/// The pixel where two pictures differ the most, and by how much.
+priv fn difference(a: raster.Bitmap, b: raster.Bitmap) -> (u64, u64, u32) {
+    let worst = (0u64, 0u64, 0u32)
+    for i in 0..a.px.len() {
+        let d = if a.px[i] > b.px[i] { a.px[i] - b.px[i] } else { b.px[i] - a.px[i] }
+        if d.to_u32() > worst.2 { worst = (i / 4 % a.w.to_u64(), i / 4 / a.w.to_u64(), d.to_u32()) }
+    }
+    worst
+}
+
+/// What a script threw, or "".
+priv fn act(mut p: Page, doing: str) -> str {
+    try { let _ = p.evaluate(doing)?; "" } catch { ScriptError { message } => "$doing: $message" }
+}
+
+/// Shows a page whose `devicePixelRatio` is `own` with `ratio` pixels for each of its own.
+priv fn same_as_whole(html: str, size: base.Size, doings: [(str, i64, bool)], own: f32, ratio: f32) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let p = page_of(html, size, own)?
+    defer p.close()
+    // The same page, always painted whole.
+    let q = page_of(html, size, own)?
+    defer q.close()
+    let last: Option<Look> = .None
+    let map = raster.Bitmap.new((size.w * ratio).to_u32(), (size.h * ratio).to_u32())
+    let _ = update(mut p, mut last, mut map, ratio)
+    assert update(mut p, mut last, mut map, ratio) == (0, false)
+    let wrong = ""
+    for d in doings {
+        assert act(mut p, d.0) == ""
+        assert act(mut q, d.0) == ""
+        let (painted, moved) = update(mut p, mut last, mut map, ratio)
+        draw_at(mut q, ratio, own)
+        let whole = q.host.paint(in_view(q), base.WHITE)
+        draw_at(mut q, own, 0.0)
+        let (x, y, most) = difference(map, whole)
+        // Edges are rounded another way where something was moved or stands at an angle, which nobody can see.
+        if most > 16 { wrong.push("${d.0}: $x, $y differs by $most\n") }
+        if painted == 0 || painted.to_f32() > d.1.to_f32() * ratio * ratio || moved != d.2 { wrong.push("${d.0}: painted $painted, moved $moved\n") }
+    }
+    if wrong != "" { std.sys.Stdio.eprintln(wrong) }
+    assert wrong == ""
+}
+
+priv fn many_as_whole(own: f32, ratio: f32) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    same_as_whole(MANY_THINGS, base.Size { w: 400.0, h: 300.0 }, MANY_DOINGS, own, ratio)?
+}
+
+test "a picture painted in parts is the same as one painted whole" { provide { std.sys.Host } { many_as_whole(1.0, 1.0)? } }
+
+test "and so it is on a screen with more pixels" { provide { std.sys.Host } { many_as_whole(1.5, 1.5)? } }
+
+test "and when only the window has more pixels" { provide { std.sys.Host } { many_as_whole(1.0, 2.0)? } }
+
+test "what scrolls is moved and only what comes into view is painted" {
+    provide { std.sys.Host } { same_as_whole(MUCH_TEXT, base.Size { w: 1000.0, h: 700.0 }, MUCH_DOINGS, 1.0, 1.0)? }
+}

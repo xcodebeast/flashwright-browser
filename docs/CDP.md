@@ -190,7 +190,7 @@ Rules that keep it whole: a command's function answers `Some(json)`, or `None` w
   `isDownload:true`. Use `Browser.setDownloadBehavior` to accept, choose a
   directory and enable progress events. Only the front process creates
   files, exclusively, on completion; a canceled transfer leaves no new file.
-- **Popups** with an opener are targets of their own in their opener's process, up to 20 to a process; others get a process each ([why](ARCHITECTURE.md#pages-popups-and-processes)). A popup can block on a synchronous dialog while its opener is still executing. The page then announces the target immediately, answers its initial frame-tree query and queues session settings. An auto-attached client that enables Page before releasing the target can answer the dialog. Heap commands wait until the dialog closes.
+- **Popups** with an opener are targets of their own in their opener's process, up to 20 to a process; others get a process each ([why](ARCHITECTURE.md#pages-popups-and-processes)). A popup can block on a synchronous dialog while its opener is still executing. The page then announces the target immediately, answers its initial frame-tree query and queues session settings. An auto-attached client that enables Page before releasing the target can answer the dialog. Heap commands wait until the dialog closes. Clients hear `Page.windowOpen` with the features the script asked for before they hear of the target, as in Chrome: Playwright gives the popup its viewport from that. Each window has a size and a screen of its own (`pkg/engine/web/win_measures.blood`).
 - **Workers** are targets: dedicated ones attach under the page's session or the worker's that made them, shared ones under the browser's. They accept `Runtime`, `Network`, `Fetch` and `Log`.
 - `HeapProfiler.collectGarbage` collects the live frame heaps. `takeHeapSnapshot` writes objects and the properties between them, without closures' variables, strings or retained sizes. Any unknown method answers `-32601`, as in Chrome.
 - **The accessibility tree** has Chrome's nodes, properties and ignored parts (`node tests/cdp/axtree.mjs PATH`). It leaves out the insides of media elements and of date and colour inputs.
@@ -244,6 +244,16 @@ These switches of Chrome do here what they do there:
 | `--autoplay-policy`, `--use-fake-device-for-media-stream`, `--use-fake-ui-for-media-stream` | As in Chrome |
 
 Other switches are accepted and do nothing.
+
+## Codecs only Chromium has
+
+`Flashwright.codecMissing { sign, codec, used }` goes to the page's sessions with `Page` enabled when a page needed `H.264`, `AAC` or `HLS`, each once per document, so that a test can run in Chromium instead. Pages without such media send nothing.
+
+- **`used: true`:** a file has such a track and no other of its kind, no `<source>` was left after one was passed over for its type, or the codec was given to `addSourceBuffer`, `changeType`, `decodeAudioData`, `MediaRecorder` or `configure`.
+- **`used: false`:** the page only asked. `canPlayType`, `isTypeSupported` and `decodingInfo` count once the same document has a connected `<video>` or `<audio>`, as libraries ask on pages without any film. `isConfigSupported` counts by itself.
+- **`Flashwright.codecFound { sign }`** takes such a question back: one of the document's players has loaded something else.
+
+What Chromium doesn't play either never counts. `pkg/engine/web/codec_sign.blood` has the rule.
 
 ## Restrict network origins
 

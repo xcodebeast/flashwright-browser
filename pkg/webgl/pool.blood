@@ -15,12 +15,15 @@ pub linear struct Pool {
     asked: std.sync.Channel<bool>
     /// Flashwright: a second thread for loops of scripts, beside the one that draws.
     pub loops: loops.Pool
+    /// Flashwright: a third one, for canvases without WebGL.
+    pub apart: raster.Pool
 }
 /// Flashwright: the other end of a `Pool`, for `serve_beside`.
 pub linear struct Server {
     jobs: std.sync.Channel<Job>
     back: std.sync.Sink<Context>
     loops: loops.Server
+    apart: raster.Server
 }
 /// Flashwright: nobody serves it yet. The page asks for a thread when it first draws (`Pool.asks`).
 pub fn native_pool() -> (Pool,Server) {
@@ -28,11 +31,13 @@ pub fn native_pool() -> (Pool,Server) {
     let replies: std.sync.Channel<Context> = std.sync.Channel.new(1)
     let back = replies.sink()
     let (more,server) = loops.pool()
-    (Pool { send:jobs.sink(),replies:move replies,native:true,asked:std.sync.Channel.new(1),loops:move more },Server { jobs:move jobs,back:move back,loops:move server })
+    let (apart,painter) = raster.pool()
+    (Pool { send:jobs.sink(),replies:move replies,native:true,asked:std.sync.Channel.new(1),loops:move more,apart:move apart },Server { jobs:move jobs,back:move back,loops:move server,apart:move painter })
 }
 pub fn Server.close(move s: Server) {
-    let Server { jobs,back,loops } = move s
+    let Server { jobs,back,loops,apart } = move s
     loops.close()
+    apart.close()
     jobs.close()
     jobs.release()
     back.release()
@@ -41,8 +46,9 @@ pub fn Server.close(move s: Server) {
 pub fn Pool.asks(p: Pool) -> bool { p.native && p.asked.try_send(true) is .Ok(_) }
 
 pub fn Pool.close(move pool: Pool) {
-    let Pool { send,replies,asked,loops,.. } = move pool
+    let Pool { send,replies,asked,loops,apart,.. } = move pool
     loops.close()
+    apart.close()
     asked.release()
     send.release()
     replies.release()
@@ -54,10 +60,12 @@ pub fn with_pool<R>(body: (move Pool) -> R) -> R needs { std.tasks.Tasks } {
     let back = replies.sink()
     let result = scope {
         let worker = fork { serve(jobs,back) }
-        // Nobody serves these loops.
+        // Nobody serves these.
         let (more,server) = loops.pool()
         server.close()
-        let r = body(Pool { send:jobs.sink(),replies:move replies,asked:std.sync.Channel.new(1),loops:move more })
+        let (apart,painter) = raster.pool()
+        painter.close()
+        let r = body(Pool { send:jobs.sink(),replies:move replies,asked:std.sync.Channel.new(1),loops:move more,apart:move apart })
         jobs.close()
         std.tasks.Task.join_ok(move worker)
         r

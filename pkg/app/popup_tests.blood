@@ -1,0 +1,80 @@
+namespace app
+
+priv fn measures_cdp(window: u32, doc: u32) -> Cdp {
+    let c = runtime_test_cdp()
+    c.window = window
+    c.frames[0].doc = doc
+    c
+}
+
+priv fn order_size(mut c: Cdp, mut p: web.Page, w: u32, h: u32, sw: u32, sh: u32) -> str {
+    use_tab(mut c, mut p)
+    let order = std.json.Value.parse("{\"width\":$w,\"height\":$h,\"screenWidth\":$sw,\"screenHeight\":$sh,\"deviceScaleFactor\":1}") ?? std.json.Value.Null
+    let _ = try emulation_command(mut c, mut p, 0, "Emulation.setDeviceMetricsOverride", order)
+    measured_text(mut c, mut p)
+}
+
+priv fn measured_text(mut c: Cdp, mut p: web.Page) -> str {
+    use_tab(mut c, mut p)
+    p.evaluate("[innerWidth + 'x' + innerHeight, outerWidth + 'x' + outerHeight, screen.width + 'x' + screen.height, matchMedia('(device-width:' + screen.width + 'px)').matches].join(' ')") ?? "failed"
+}
+
+priv fn heard(said: std.sync.Channel<Vec<u8>>) -> str {
+    let all = ""
+    while move said.try_recv() is .Ok(b) { all = "$all${std.text.from_utf8(b[9..].to_vec()) ?? "?"}\n" }
+    all
+}
+
+test "clients hear of a popup's size before it opens, and each window keeps its own size and screen" {
+    let said: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    defer said.release()
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false, width: 700.0, height: 700.0 })
+    defer p.close()
+    p.host.tools.connect(said.sink(), .None)
+    p.host.tools.sessions.push(web.ToolSession { ix: 1, sid: "", page: true })
+    let _ = p.set_content("<p>x", "https://popup.test/")
+    let opener = measures_cdp(0, 0)
+    let wide = "\"700x700 700x700 800x900 true\""
+    assert order_size(mut opener, mut p, 700, 700, 800, 900) == wide
+
+    let _ = heard(said)
+    assert p.evaluate("var w = open('', 'T', 'left=5.5,width=600,height=300'); w.innerWidth + ' ' + w.outerWidth + ' ' + outerWidth")? == "\"600 600 700\""
+    assert heard(said).contains("{\"method\":\"Page.windowOpen\",\"params\":{\"url\":\"about:blank\",\"windowName\":\"T\",\"windowFeatures\":[\"left=5\",\"width=600\",\"height=300\",\"resizable\"],\"userGesture\":false}}")
+    let _ = p.evaluate("open('about:blank', '_blank', 'noopener'); 1")?
+    assert heard(said).contains("\"windowName\":\"_blank\",\"windowFeatures\":[\"menubar\",\"toolbar\",\"status\",\"scrollbars\",\"resizable\",\"noopener\"]")
+
+    let context = p.host.tops[1].context
+    let popup = measures_cdp(context, p.host.window_doc(context))
+    let small = "\"600x300 600x300 600x300 true\""
+    assert order_size(mut popup, mut p, 600, 300, 600, 300) == small
+    assert measured_text(mut opener, mut p) == wide
+    assert p.evaluate("w.innerWidth + ' ' + w.screen.width + ' ' + screen.width")? == "\"600 600 800\""
+
+    // A script's own size gives way to the client's, also when that is the same as before.
+    use_tab(mut popup, mut p)
+    assert p.evaluate("resizeTo(320, 240); innerWidth + 'x' + innerHeight")? == "\"320x240\""
+    assert order_size(mut popup, mut p, 600, 300, 600, 300) == small
+
+    // Alone in the process, a window starts from scratch for its next page.
+    p.close_window(context)
+    use_tab(mut opener, mut p)
+    p.fresh_document("https://popup.test/next")
+    assert p.host.view.size == base.Size { w: 700.0, h: 700.0 } && p.host.o.screen == base.Size { w: 800.0, h: 900.0 }
+}
+
+test "a popup that outlives its opener keeps its size on its next page" {
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false, width: 700.0, height: 700.0 })
+    defer p.close()
+    let _ = p.set_content("<p>x", "https://popup.test/")
+    let opener = measures_cdp(0, 0)
+    let _ = order_size(mut opener, mut p, 700, 700, 800, 900)
+    let _ = p.evaluate("open('', 'T', 'width=600,height=300'); 1")?
+    let context = p.host.tops[1].context
+    let popup = measures_cdp(context, p.host.window_doc(context))
+    let _ = order_size(mut popup, mut p, 600, 300, 600, 300)
+    use_tab(mut opener, mut p)
+    p.close_window(0)
+    use_tab(mut popup, mut p)
+    p.fresh_document("https://popup.test/next")
+    assert p.host.view.size == base.Size { w: 600.0, h: 300.0 } && p.host.o.screen == base.Size { w: 600.0, h: 300.0 }
+}

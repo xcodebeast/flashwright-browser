@@ -21,6 +21,10 @@ pub enum ToolEvent {
     Log { doc: u32, source: str, level: str, text: str, url: str, failed: u64 }
     /// A policy of `doc` was broken.
     Issue { doc: u32, directive: str, blocked: str, report: bool }
+    /// Flashwright: `doc` needed a codec that only Chromium has, or only asked for it: codec_sign.blood.
+    CodecMissing { doc: u32, sign: u32, codec: str, used: bool }
+    /// What was only asked for isn't missed: a player has found something else.
+    CodecFound { doc: u32, sign: u32 }
 }
 
 /// A script for every new document, in the page's world or another by its key.
@@ -799,9 +803,33 @@ pub fn ask_dialog(mut h: Host, kind: str, message: str, fallback: str) -> Dialog
     }
     let answered = false
     let preloads: u64 = 0
+    // Flashwright: a page with a window asks the person too, once no client has answered at once.
+    let seat = h.tools.window.seats.lookup(window)
+    let asked = now()
+    let sheet: Option<Sheet> = .None
     while !answered {
-        let ev = match move h.io.next_until(now() + 3_600_000_000_000) { .Some(e) => move e, .None => break }
+        let until = if seat.is_some() && sheet.is_none() { asked + CLIENT_NS } else { now() + 3_600_000_000_000 }
+        let ev = match move h.io.next_until(until) {
+            .Some(e) => move e
+            .None => {
+                if sheet.is_some() || now() < until { break }
+                let .Some(s) = seat else { break }
+                let drawn = dialog_sheet(h, s, d)
+                sheet = .Some(open_sheet(mut h, window, move drawn))
+                continue
+            }
+        }
         match move ev {
+            .Window { bytes } if sheet.is_some() => {
+                let .Some(s) = move std.mem.replace(mut sheet, .None) else { continue }
+                let choice = sheet_event(mut h, mut s, move bytes)
+                if choice != .Open {
+                    d.accepted = choice == .Yes
+                    d.text = if d.accepted && s.line is .Some(e) { e.text.clone() } else { "" }
+                    answered = true
+                }
+                sheet = .Some(move s)
+            }
             .WsMessage { id, text, bytes } => {
                 if id != net.WIRE { h.backlog.push(.WsMessage { id, text, bytes: move bytes }); continue }
                 if bytes.is_empty() || closes_window(h, window, bytes) { h.tools.wire.push(move bytes); break }
