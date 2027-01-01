@@ -1,0 +1,200 @@
+namespace app
+
+priv const SCOPE: str = "https://a.test/a/"
+
+priv fn said(text: str) -> Vec<u8> { std.bytes.of_str(text) }
+priv fn registers(mut h: Homes, page: u32, ctx: str, call: u64, scope: str = SCOPE) -> bool {
+    h.page_says(page, ctx, web.service_call(web.SW_REGISTER, 0, call, said("{\"scope\":${q(scope)},\"url\":\"https://a.test/a/sw.js\"}")))
+}
+/// Do what was decided, without processes: a started home runs in process 100, 101 and so on. Gives what each was told.
+priv fn done(mut h: Homes) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in std.mem.take(mut h.acts) {
+        match a {
+            .Start { home } => {
+                let i = h.at(home) ?? { out.push("start nothing"); continue }
+                h.list[i].t = (100 + (home - (1u64 << 41))).to_u32()
+                out.push("start")
+            }
+            .Stop { .. } => out.push("stop")
+            .ToHome { home, body } => out.push("home ${if h.at(home).is_some() { shown(body) } else { "nobody" }}")
+            .ToPage { t, body } => out.push("page $t ${shown(body)}")
+            .ToAll { body, .. } => out.push("all ${shown(body)}")
+            .Keep { image, .. } => out.push(if image.is_empty() { "forget" } else { "keep" })
+        }
+    }
+    out
+}
+priv fn shown(body: [u8]) -> str {
+    let c = web.read_service_call(body) ?? return "?"
+    let op = match c.op {
+        web.SW_REGISTER => "register", web.SW_UNREGISTER => "unregister", web.SW_FETCH => "fetch", web.SW_CANCEL => "cancel", web.SW_CREDIT => "credit", web.SW_MESSAGE => "message"
+        web.SW_CLIENTS => "clients", web.SW_STATE => "state", web.SW_ANSWERED => "answered", web.SW_HEAD => "head", web.SW_DATA => "data", web.SW_END => "end", web.SW_FAILED => "failed"
+        web.SW_FALLBACK => "fallback", web.SW_POST => "post", web.SW_GONE => "gone", _ => "other"
+    }
+    if c.call >= 1u64 << 41 || c.op is web.SW_CLIENTS | web.SW_STATE | web.SW_GONE { op } else { "$op ${c.call}" }
+}
+priv fn text_of(all: Vec<str>) -> str { std.text.join(all, ", ") }
+/// A home for `SCOPE` in context "one", active, asked for by page 1. Gives its number and its process.
+priv fn active_home(mut h: Homes) -> (u64, u32) {
+    let _ = registers(mut h, 1, "one", 1)
+    let _ = done(mut h)
+    let home = h.list[h.list.len() - 1].number
+    let t = h.list[h.list.len() - 1].t
+    let _ = h.home_says(t, web.service_call(web.SW_STATE, 0, 0, said("{}")))
+    let _ = h.home_says(t, web.service_call(web.SW_IMAGE, 0, 0, said("image")))
+    let ask = h.asks.keys()[0]
+    let _ = h.home_says(t, web.service_call(web.SW_ANSWERED, 0, ask, said("{}")))
+    let _ = done(mut h)
+    (home, t)
+}
+priv fn asked_for(mut h: Homes, page: u32, home: u64, call: u64) -> bool {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(1)
+    b.push_u32_le(2)
+    b.push_str("{}body")
+    h.page_says(page, "one", web.service_call(web.SW_FETCH, home, call, b))
+}
+priv fn documents_say(mut h: Homes, page: u32, home: u64) -> bool {
+    h.page_says(page, "one", web.service_call(web.SW_CLIENTS, 0, 0, said("[{\"n\":1,\"url\":\"https://a.test/a/p\",\"origin\":\"https://a.test\",\"home\":\"$home\"}]")))
+}
+
+test "two pages that register a scope at once share a home, and another context has its own" {
+    let h = Homes {}
+    assert registers(mut h, 1, "one", 1) && registers(mut h, 2, "one", 1) && registers(mut h, 3, "two", 1) && registers(mut h, 2, "one", 2, "https://a.test/b/")
+    assert h.list.len() == 3
+    assert text_of(done(mut h)) == "start, home clients, home register, home register, start, home clients, home register, start, home clients, home register"
+    let t = h.list[0].t
+    assert h.home_says(t, web.service_call(web.SW_STATE, 0, 0, said("{}")))
+    for k in h.asks.keys() { assert h.home_says(t, web.service_call(web.SW_ANSWERED, 0, k, said("{}"))) }
+    // What it says of questions that were another's is not heard.
+    assert text_of(done(mut h)) == "all state, page 1 answered 1, page 2 answered 1" && h.asks.len() == 2
+    assert h.greet("one").len() == 1 && h.greet("two").is_empty()
+}
+
+test "a scope registered while its old home still runs for a page gets a new one" {
+    let h = Homes {}
+    let (home, _) = active_home(mut h)
+    assert documents_say(mut h, 2, home)
+    assert h.page_says(1, "one", web.service_call(web.SW_UNREGISTER, home, 2, []))
+    assert text_of(done(mut h)) == "home clients, forget, all gone, home unregister, page 1 answered 2"
+    assert registers(mut h, 1, "one", 3)
+    assert h.list.len() == 2 && h.list[1].number != home && text_of(done(mut h)) == "start, home clients, home register"
+    // What the old one still says about its registration isn't for the new one.
+    assert h.home_says(h.list[0].t, web.service_call(web.SW_STATE, 0, 0, said("{}"))) && done(mut h).is_empty()
+    // It answers for its page until that goes, and ends then.
+    assert asked_for(mut h, 2, home, 1) && text_of(done(mut h)) == "home fetch"
+    h.page_gone(2, "one")
+    assert text_of(done(mut h)) == "all gone, stop" && h.list.len() == 1 && h.fetches.is_empty() && h.of_page.is_empty()
+}
+
+test "a fetch goes on to a new process once, and fails when that one ends too" {
+    let h = Homes {}
+    let (home, t) = active_home(mut h)
+    assert asked_for(mut h, 1, home, 7) && asked_for(mut h, 1, home, 8)
+    let _ = done(mut h)
+    let first = h.fetches.keys()[0]
+    assert h.home_says(t, web.service_call(web.SW_HEAD, 0, first, said("{}")))
+    let _ = done(mut h)
+    h.home_gone(t)
+    assert text_of(done(mut h)) == "page 1 failed 7, start, home clients, home fetch"
+    h.home_gone(h.list[0].t)
+    assert text_of(done(mut h)) == "page 1 failed 8" && h.fetches.is_empty() && h.of_page.is_empty()
+    assert asked_for(mut h, 1, home, 9) && text_of(done(mut h)) == "start, home clients, home fetch"
+}
+
+test "a home that ends before its worker was ready takes the registration along" {
+    let h = Homes {}
+    assert registers(mut h, 1, "one", 1)
+    let _ = done(mut h)
+    h.home_gone(h.list[0].t)
+    assert text_of(done(mut h)) == "page 1 answered 1, all gone" && h.list.is_empty()
+}
+
+test "clearing an origin or a context leaves nothing, whatever its worker does" {
+    for whole in [false, true] {
+        let h = Homes {}
+        let (home, t) = active_home(mut h)
+        assert documents_say(mut h, 1, home) && asked_for(mut h, 1, home, 4) && registers(mut h, 2, "one", 9) && registers(mut h, 2, "one", 10, "https://b.test/")
+        let _ = done(mut h)
+        let late = h.fetches.keys()[0]
+        if whole { h.context_gone("one") } else { assert h.page_says(1, "one", web.service_call(web.SW_CLEAR, 0, 0, said("https://a.test"))) }
+        let told = text_of(done(mut h))
+        assert told.contains("page 1 failed 4") && told.contains("page 2 answered 9") && told.contains("stop") && told.contains("forget") != whole
+        assert h.list.len() == (if whole { 0 } else { 1 }) && h.fetches.is_empty() && h.of_page.is_empty() && !h.clients.any({ c => c.home == home })
+        // The old process may still say something before it's gone.
+        assert h.home_says(t, web.service_call(web.SW_HEAD, 0, late, said("{}"))) && h.home_says(t, web.service_call(web.SW_IMAGE, 0, 0, said("x"))) && done(mut h).is_empty()
+    }
+}
+
+test "a home that was asked for and not started yet goes without a process" {
+    let h = Homes {}
+    assert registers(mut h, 1, "one", 1)
+    h.context_gone("one")
+    assert text_of(done(mut h)) == "page 1 answered 1" && h.list.is_empty() && h.asks.is_empty()
+}
+
+test "a body may be so far ahead and no further, each by itself, and what was read comes back" {
+    let h = Homes {}
+    let (home, t) = active_home(mut h)
+    assert asked_for(mut h, 1, home, 1) && asked_for(mut h, 1, home, 2) && done(mut h).len() == 2
+    let a = h.fetches.keys()[0]
+    let b = h.fetches.keys()[1]
+    let part: Vec<u8> = Vec.filled(8_388_608, 0)
+    for x in [a, b] {
+        assert h.home_says(t, web.service_call(web.SW_HEAD, 0, x, said("{}"))) && done(mut h).len() == 1
+        for _ in 0..8 { assert h.home_says(t, web.service_call(web.SW_DATA, 0, x, part)) && done(mut h).len() == 1 }
+    }
+    let room = std.bytes.Bytes.new()
+    room.push_u64_le(8_388_608)
+    assert h.page_says(1, "one", web.service_call(web.SW_CREDIT, home, 1, room))
+    assert h.home_says(t, web.service_call(web.SW_DATA, 0, a, part)) && text_of(done(mut h)) == "home credit, page 1 data 1"
+    // More than was sent can't have been read.
+    let much = std.bytes.Bytes.new()
+    much.push_u64_le(std.u64.MAX)
+    assert !h.page_says(1, "one", web.service_call(web.SW_CREDIT, home, 1, much))
+    assert h.page_says(1, "one", web.service_call(web.SW_CANCEL, home, 1, [])) && text_of(done(mut h)) == "home cancel"
+    assert h.fetches.len() == 1 && h.home_says(t, web.service_call(web.SW_DATA, 0, a, part)) && done(mut h).is_empty()
+    assert !h.home_says(t, web.service_call(web.SW_DATA, 0, b, part))
+}
+
+test "a page reaches nothing of another context, and nonsense is known for what it is" {
+    let h = Homes {}
+    let (home, t) = active_home(mut h)
+    assert documents_say(mut h, 1, home)
+    let _ = done(mut h)
+    // Page 5 is in context "two" and knows the number of a home in "one".
+    let head: Vec<u8> = Vec.filled(12, 0)
+    assert h.page_says(5, "two", web.service_call(web.SW_FETCH, home, 1, head)) && text_of(done(mut h)) == "page 5 fallback 1"
+    assert h.page_says(5, "two", web.service_call(web.SW_MESSAGE, home, 1, [])) && done(mut h).is_empty()
+    assert h.page_says(5, "two", web.service_call(web.SW_UNREGISTER, home, 2, [])) && text_of(done(mut h)) == "page 5 answered 2" && !h.list[0].gone
+    assert h.page_says(5, "two", web.service_call(web.SW_CLEAR, 0, 0, said("https://a.test"))) && done(mut h).is_empty()
+    assert h.page_says(5, "two", web.service_call(web.SW_CLIENTS, 0, 0, said("[{\"n\":1,\"origin\":\"https://a.test\",\"home\":\"$home\"}]")))
+    assert !h.clients.any({ c => c.page == 5 && c.home != 0 })
+    // A page that isn't a home can't answer for one.
+    assert asked_for(mut h, 1, home, 3)
+    let number = h.fetches.keys()[0]
+    let _ = done(mut h)
+    assert h.home_says(5, web.service_call(web.SW_HEAD, 0, number, [])) && done(mut h).is_empty()
+    // Nor can another home.
+    assert registers(mut h, 5, "two", 3)
+    let _ = done(mut h)
+    assert h.home_says(h.list[1].t, web.service_call(web.SW_HEAD, 0, number, [])) && h.home_says(h.list[1].t, web.service_call(web.SW_POST, 0, h.clients[0].number, [])) && done(mut h).is_empty()
+    for bad in [web.service_call(99, 0, 0, []), web.service_call(web.SW_FETCH, home, 1, [1]), web.service_call(web.SW_FETCH, home, std.u64.MAX, head), web.service_call(web.SW_FETCH, home, 3, head)
+        web.service_call(web.SW_REGISTER, 0, 1, said("{")), web.service_call(web.SW_REGISTER, 0, 1, said("{\"scope\":\"file:///etc\"}")), web.service_call(web.SW_REGISTER, 0, std.u64.MAX, said("{\"scope\":\"https://a.test/\"}"))
+        web.service_call(web.SW_CREDIT, home, 3, [1]), web.service_call(web.SW_MESSAGE, home, std.u64.MAX, []), web.service_call(web.SW_CLIENTS, 0, 0, said("[{\"n\":-1}]")), web.service_call(web.SW_CLIENTS, 0, 0, said("[{\"n\":1e300}]")), [5]] {
+        assert !h.page_says(1, "one", bad)
+    }
+    assert !h.home_says(t, web.service_call(web.SW_DATA, 0, number, [1])) && !h.home_says(t, web.service_call(99, 0, 0, [])) && !h.home_says(t, [])
+}
+
+test "the worker hears of the documents of its origin when they change, with numbers of their own" {
+    let h = Homes {}
+    let (home, _) = active_home(mut h)
+    assert documents_say(mut h, 1, home) && documents_say(mut h, 2, 0)
+    assert h.clients[0].number != h.clients[1].number
+    assert text_of(done(mut h)) == "home clients, home clients"
+    assert documents_say(mut h, 2, 0) && done(mut h).is_empty()
+    h.page_gone(2, "one")
+    assert text_of(done(mut h)) == "home clients" && h.clients.len() == 1
+}
