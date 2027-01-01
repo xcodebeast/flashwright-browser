@@ -144,6 +144,7 @@ static int instruction(Draft *d, const u64 *q, const u32 *code, const u64 *K, u3
         case O_LEAVE: piece(d, P_out); return 1;
         case O_CLEAR: if (b > 16) return 0; for (u32 i = 0; i < b; i++) { V(a, (a + i) * 8); piece(d, c == 0 ? P_clear : P_clear_empty); } return 1;
         case O_COERCIBLE: piece(d, P_coercible); return 1;
+        case O_CHECK: piece(d, P_check); return 1;
         case O_RARE: switch (ins >> 8 & 255) {
             case O_SWITCH: V(n, pc); piece(d, P_switch); return 1;
             case O_LOOP_GT: if ((c < 128 ? c : c >= 0x80000000u ? c & 0x7FFFFFFF : NIL) == a) return 0; r = right(d, K, c); if (r > 1) return 0; piece(d, P_loop_gt_r + r); return 1;

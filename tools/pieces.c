@@ -88,6 +88,7 @@ PIECE(clear) { R(a) = UNDEFINED; STEP; }
 PIECE(clear_empty) { R(a) = EMPTY; STEP; }
 /* Out of scopes that closures keep, unless something has to be cleaned up first. */
 PIECE(exit) { if ((u32)q[Q_HANDLERS] > f->handler + NUM(m)) END; S[1] = R(a); GO; }
+PIECE(check) { if (R(a) == EMPTY) END; STEP; }
 PIECE(coercible) { if (NULLISH(R(a))) END; STEP; }
 
 /* Jumps, and the same backwards, where a loop pays for its turns. */

@@ -68,6 +68,9 @@ L(SETINDEX): {
     STEP;
 }
 L(MAKE): if ((v = makes(q, S, f, ins & 127, A, B, C)) == EMPTY) END; S[A] = v == NOTHING ? EMPTY : v; STEP;
+L(INSTANCEOF): { /* With a class's own test, whose frame says that its value becomes true or false. */
+    u32 c = C; if (c >= 128) END; v = S[B]; on = S[c]; u64 r = relation(q, O_INSTANCEOF, v, on, &fn); if (r == EMPTY) END; if (r != NOTHING) { S[A] = r; STEP; } to = A; place = SIZE; goto test;
+}
 L(ENUM): /* As MAKE, and out of the loop after the last key. */
     v = S[C]; if (!IS_OBJ(v) && !(v >> 48) && IS_OBJ(S[C + 1]) && (u32)H[(u32)S[C + 1]] == (u32)v && (u32)(v >> 32) >= ((const Shape *)q[Q_SHAPES])[(u32)v].count) GO(B);
     goto L(MAKE);
@@ -98,6 +101,7 @@ L(TO_KEY): v = S[B]; if (!is_key(H, v)) END; S[A] = v; STEP;
 L(LEAVE): S[A] = H[(u32)S[A] + 2]; STEP;
 L(CLEAR): { u64 *r = S + A; v = C == 0 ? UNDEFINED : EMPTY; for (u32 i = B; i; i--) *r++ = v; STEP; }
 L(COERCIBLE): if (NULLISH(S[A])) END; STEP;
+L(CHECK): if (S[A] == EMPTY) END; STEP;
 #undef STEP
 #undef RIGHT
 #undef REG_OF

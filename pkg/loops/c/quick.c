@@ -27,10 +27,10 @@ uint64_t fwlp_quick(uint64_t *q, uint64_t words) {
     X(O_MOV, MOV) X(O_LOAD, LOAD) X(2, ADD) X(3, SUB) X(4, MUL) X(5, DIV) X(6, MOD) X(8, SHL) X(9, SAR) X(10, SHR) X(11, AND) X(12, OR) X(13, XOR) X(14, EQ) X(15, NE) X(16, SEQ) X(17, SNE) \
     X(18, LT) X(19, LE) X(20, GT) X(21, GE) X(O_UN, UN) X(O_JMP, JMP) X(O_JF, JF) X(O_JT, JT) X(O_JNULL, JNULL) X(O_JDEF, JDEF) X(O_JEMPTY, JEMPTY) X(O_GET, GET) X(O_PUT, PUT) \
     X(O_INDEX, INDEX) X(O_SETINDEX, SETINDEX) X(O_CALL, CALL) X(O_BARE_CALL, BARE_CALL) X(O_INVOKE, INVOKE) X(O_RET, RET) X(O_ARG, ARG) X(O_LEAVE, LEAVE) X(O_TO_KEY, TO_KEY) \
-    X(O_AS_NUM, AS_NUM) X(O_UPDATE, UPDATE) X(O_CLEAR, CLEAR) X(O_TOP, TOP) X(O_SET_TOP, SET_TOP) X(O_SCOPED, SCOPED) X(O_SET_SCOPED, SET_SCOPED) X(O_COERCIBLE, COERCIBLE) \
+    X(O_AS_NUM, AS_NUM) X(O_UPDATE, UPDATE) X(O_CLEAR, CLEAR) X(O_TOP, TOP) X(O_SET_TOP, SET_TOP) X(O_SCOPED, SCOPED) X(O_SET_SCOPED, SET_SCOPED) X(O_COERCIBLE, COERCIBLE) X(O_CHECK, CHECK) \
     X(O_LOOP_LT, LOOP_LT) X(O_STEP_LOCAL, STEP_LOCAL) X(O_JFCMP, JFCMP) X(O_NEW, NEW) X(O_ENV, MAKE) X(O_OBJECT, MAKE) X(O_RECORD, MAKE) X(O_ARRAY, MAKE) X(O_APPEND, MAKE) X(O_CLOSURE, MAKE) \
     X(O_NEXT, MAKE) X(O_ITER, MAKE) X(O_CLOSE_ITER, MAKE) X(O_RESUME, RESUME) X(O_REENV, MAKE) X(O_FOR_KEYS, MAKE) X(O_TRY, MAKE) X(O_FINALLY, MAKE) X(O_END_TRY, MAKE) X(O_TO_TEXT, MAKE) \
-    X(O_ENUM_NEXT, ENUM) X(O_INSTANCEOF, MAKE) X(O_IN, MAKE) X(O_DEFINE, MAKE) X(O_COPY, MAKE) X(O_INIT_INSTANCE, MAKE) X(O_REST, MAKE) X(O_SPREAD, MAKE) X(O_CALL_LIST, CALL_LIST) \
+    X(O_ENUM_NEXT, ENUM) X(O_INSTANCEOF, INSTANCEOF) X(O_IN, MAKE) X(O_DEFINE, MAKE) X(O_COPY, MAKE) X(O_INIT_INSTANCE, MAKE) X(O_REST, MAKE) X(O_SPREAD, MAKE) X(O_CALL_LIST, CALL_LIST) \
     X(O_TO_ARGS, MAKE) X(O_EXIT, EXIT)
 #define BOTH(op, name) [op] = &&n_##name, [op | 128] = &&w_##name,
 #define ONCE(op, name) [op] = &&mn_##name, [op | 128] = &&mw_##name,
@@ -48,14 +48,14 @@ uint64_t fwlp_quick(uint64_t *q, uint64_t words) {
 #define FUNC(n) ((const Func *)(q[Q_FUNCS] + (n) * q[Q_FUNC_BYTES]))
 /* `v` goes to the caller. */
 #define RETURN do { \
-    if (f->flags) { if (f->flags != FRAME_CONSTRUCT) END; if (!IS_OBJ(v)) { if (v != UNDEFINED || (v = S[2]) == EMPTY) END; } } \
+    if (f->flags == FRAME_TEST) v = holds(H, v) ? TRUEV : FALSEV; else if (f->flags) { if (f->flags != FRAME_CONSTRUCT) END; if (!IS_OBJ(v)) { if (v != UNDEFINED || (v = S[2]) == EMPTY) END; } } \
     if (q[Q_FRAMES_N] - 1 <= q[Q_ENTRY] || f[-1].realm != q[Q_REALM]) END; \
     if (!in_unit(q, FUNC(f[-1].func)->unit)) END; \
     stack[f->dst] = v; q[Q_TOP] = f->window == NIL ? f->base : f->window; f--; q[Q_FRAMES_N]--; \
     S = stack + f->base; sites = (const Site *)q[Q_SITES] + f->first_site; ip = code + f->pc; KNOWN(f->func); if (pos) goto machine; FETCH; \
 } while (0)
     /* What a call needs; then `call`. */
-    u32 args, argc, to, param, under = NIL; u64 fn, on;
+    u32 args, argc, to, param, under = NIL, how = 0; u64 fn, on;
     q[Q_LOOP] = machine_heat ? 0 : 2;
     if (UNLIKELY(q[Q_FRESH])) { if (q[Q_FRESH] <= q[Q_ENTRIES_N]) machine_drop(q, (u32)q[Q_FRESH] - 1); q[Q_FRESH] = 0; }
     KNOWN(f->func); if (pos) goto machine;
@@ -167,7 +167,7 @@ call: { /* `fn` on `on`, with its window at register `args` and `argc` arguments
     for (u32 i = 0; i < copied; i++) S[5 + i] = W[2 + i];
     q[Q_TOP] = top + g->regs;
     if (under != NIL) { window = under; under = NIL; }
-    *f = (Frame){window, (u32)(W - stack) + 2, (u32)q[Q_HANDLERS], g->start + copied, top, n, dst, argc, 0, (u32)q[Q_REALM], UNDEFINED, 0, g->first_site};
+    *f = (Frame){window, (u32)(W - stack) + 2, (u32)q[Q_HANDLERS], g->start + copied, top, n, dst, argc, how, (u32)q[Q_REALM], UNDEFINED, 0, g->first_site}; how = 0;
     sites = (const Site *)q[Q_SITES] + g->first_site; ip = code + g->start + copied;
     mine = machine_entry(q, n); pos = NULL; if (UNLIKELY(!mine)) NEXT;
     if (mine->code) { pos = mine->pos; goto machine; }
@@ -194,6 +194,11 @@ access: { /* `fn` is the getter of `on`, for register `to`, or the setter, which
     }
     /* quick_loop.blood calls it, like the one at `outside`. */
     fuel--; ip += place; f->pc = (u32)(ip - code); q[Q_OUTSIDE] = fn; q[Q_ARGS] = on; q[Q_ARGC] = v; q[Q_TO] = n ? NIL : (u64)(S - stack) + to; q[Q_TARGET] = EMPTY; END;
+}
+test: { /* `fn` on `on` with `v`, as at `access`, for whether register `to` gets true. */
+    u32 top = (u32)q[Q_TOP], is; const Func *g = FUNC((u32)H[(u32)fn + 2]); is = g->quick;
+    if (!(is & F_READY) || !in_unit(q, g->unit) || fuel <= 1 || q[Q_FRAMES_N] >= q[Q_FRAMES_MAX] || top + 3 + g->regs > q[Q_ROOM]) END;
+    under = top; stack[top + 2] = v; args = top - (u32)(S - stack); argc = 1; param = 0; q[Q_TOP] = top + 3; how = FRAME_TEST; goto call;
 }
 listed: { /* `fn` on `on` with the arguments that `v` lists. They go to the top of the stack, and then nothing in `call` may end this any more. */
     const u64 *from = NULL; u32 n, top = (u32)q[Q_TOP], is; u64 *W = stack + top; const Func *g;

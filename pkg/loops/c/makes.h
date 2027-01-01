@@ -12,7 +12,7 @@ typedef struct { u64 key; u32 slot, flags; } Prop;
 typedef struct { u32 from, to; u64 key; u32 flags; } Transition;
 typedef struct { u32 frame, pc; u64 env; u32 dst; uint8_t cleanup; } Handler;
 _Static_assert(sizeof(Prop) == 16 && sizeof(Transition) == 24 && sizeof(Handler) == 24, "layouts");
-enum { PF_WRITABLE = 1, PF_ENUMERABLE = 2, PF_ACCESSOR = 8, SF_DICT = 1, SF_NO_EXTEND = 2, SF_INDEXES = 4, C_NATIVE = 19, C_STATE = 41, K_LIST = 1, CHARS = 4, STATE_ARRAY_ITERATOR = 1 };
+enum { PF_WRITABLE = 1, PF_ENUMERABLE = 2, PF_ACCESSOR = 8, SF_DICT = 1, SF_NO_EXTEND = 2, SF_INDEXES = 4, C_NATIVE = 19, C_STATE = 41, K_LIST = 1, CHARS = 4, STATE_ARRAY_ITERATOR = 1, SMALL_LISTS = 33 };
 enum { C_HOST = 43, C_MAP = 31, C_SET, C_PROXY = 39, PLAIN = 7, NATIVE_CALL = 14, NATIVE_HAS_INSTANCE, NATIVE_MAP_GET = 19, NATIVE_MAP_SET, NATIVE_MAP_HAS, NATIVE_SET_HAS, NATIVE_SET_ADD, NATIVE_APPLY, NATIVE_MAP_DELETE, NATIVE_SET_DELETE, NATIVE_SLICE, NATIVE_SUBSTRING, NATIVE_INDEX_OF, NATIVE_INCLUDES, NATIVE_STARTS_WITH,
     NATIVE_ENDS_WITH, NATIVE_LOWER, NATIVE_UPPER, NATIVE_TRIM, NATIVE_POP, NATIVE_FIND, NATIVE_HAS, NATIVE_AT, NATIVE_CLZ32, NATIVE_NOT_A_NUMBER, NATIVE_FINITE, NATIVE_CODE_POINT_AT, NATIVE_LAST_INDEX_OF, NATIVE_IS, NATIVE_OWN, NATIVE_KEYS, NATIVE_VALUES, C_ARGUMENTS = 27, C_PLAIN_ARGUMENTS, HIDDEN = 5, I_ARRAY_VALUES = 66, I_ARRAY_ITERATOR = 20 };
 enum { I_GLOBAL, I_OBJECT, I_FUNCTION, I_ARRAY, I_STRING = 13, I_NUMBER };
@@ -50,7 +50,21 @@ INLINE u32 root_shape(const u64 *q, u32 proto, u32 cls, u32 hidden, u32 slots) {
     for (u64 i = TRANSITION(from, 0ull, id) >> 29 & mask;; i = (i + 1) & mask) { if (!t[i].to) return 0; if (t[i].from == from && !t[i].key && t[i].flags == id) return t[i].to; }
 }
 /* `n` words, or 0. */
-INLINE u32 room(u64 *q, u32 n) { u64 at = q[Q_BUMP]; if (UNLIKELY(q[Q_BUMP_END] - at < n)) return 0; q[Q_BUMP] = at + n; return (u32)at; }
+/* As `alloc_slow` without the rare cases: what was given back with just this size, or else the newest run that is free, when it's enough. 0: not here. */
+SLOW u32 more_room(u64 *q, u32 n) {
+    u64 *H = HEAP, *young = (u64 *)q[Q_YOUNG], i = q[Q_RUNS_N], from = q[Q_BUMP], left = q[Q_BUMP_END] - from, run; u32 *lists = (u32 *)q[Q_FREE], at, len;
+    if (n >= 1024 || (young && q[Q_YOUNG_N] >= q[Q_YOUNG_MAX])) return 0;
+    if (n / 2 < SMALL_LISTS && (at = lists[n / 2])) { lists[n / 2] = (u32)H[at + 1]; q[Q_HANDED] += len = n; }
+    else {
+        if (!i || left / 2 >= SMALL_LISTS || (len = (u32)((run = ((const u64 *)q[Q_RUNS])[i - 1]) >> 32)) < n) return 0;
+        if (left) { H[from] = left; H[from + 1] = lists[left / 2]; lists[left / 2] = (u32)from; }
+        at = (u32)run; q[Q_RUNS_N] = i - 1; q[Q_HANDED] += from - q[Q_FROM]; q[Q_FROM] = at; q[Q_BUMP] = at + n; q[Q_BUMP_END] = at + len;
+    }
+    if (young) young[q[Q_YOUNG_N]++] = (u64)at << 32 | (at + len);
+    return at;
+}
+/* What is made and then not used is garbage like any other: the room may be from somewhere else than before, so it can't be given back. */
+INLINE u32 room(u64 *q, u32 n) { u64 at = q[Q_BUMP]; if (UNLIKELY(q[Q_BUMP_END] - at < n)) return more_room(q, n); q[Q_BUMP] = at + n; return (u32)at; }
 INLINE u32 new_cell(u64 *q, u32 shape) {
     const Shape *s = SHAPES + shape; u32 n = s->words, o = room(q, n); u64 *c = HEAP + o; if (UNLIKELY(!o)) return 0;
     c[0] = HEAD(s->cls, shape, n); c[1] = 0; for (u32 i = 2; i < n; i += 2) c[i] = c[i + 1] = UNDEFINED; return o;
@@ -60,8 +74,8 @@ INLINE u32 new_list(u64 *q, u32 cap) { u32 n = cap | 1, at = room(q, n + 1); u64
 INLINE u32 longer(u64 *q, u32 list, u32 cap) { u32 at = cap > 4096 ? 0 : new_list(q, cap), n = (u32)HEAP[list]; if (at && list) memcpy(HEAP + at + 1, HEAP + list + 1, n * 8ull); return at; }
 /* An array of length `n` with room for that, or 0. */
 INLINE u32 new_array(u64 *q, u32 n) {
-    u64 before = q[Q_BUMP]; u32 shape = root_shape(q, (u32)((const u64 *)q[Q_INTRINSICS])[I_ARRAY], C_ARRAY, 1, 0), o, list; if (!shape || n > 0x1000 || !(o = new_cell(q, shape))) return 0;
-    HEAP[o + 2] = INTV(n); if (n) { if (!(list = new_list(q, n))) { q[Q_BUMP] = before; return 0; } HEAP[o + 1] = list; } return o;
+    u32 shape = root_shape(q, (u32)((const u64 *)q[Q_INTRINSICS])[I_ARRAY], C_ARRAY, 1, 0), o, list; if (!shape || n > 0x1000 || !(o = new_cell(q, shape))) return 0;
+    HEAP[o + 2] = INTV(n); if (n) { if (!(list = new_list(q, n))) return 0; HEAP[o + 1] = list; } return o;
 }
 /* Where a property goes that `o` doesn't have yet and that has no room in its own cell, when `s` knows the shape it gives. 0: not here. */
 ALSO u32 write_new(u64 *q, const Site *s, u64 v) {
@@ -281,19 +295,22 @@ INLINE u32 divert(u64 *q, u64 *S, u64 v, u64 mode, u32 b, u32 c, u64 to) {
     return NIL;
 }
 /* `x instanceof f` and `x in f`, when no script has a say in it. EMPTY: not here. */
-ALSO u64 relation(const u64 *q, u32 op, u64 x, u64 f) {
+/* NOTHING: `own` is the function that says it. */
+ALSO u64 relation(const u64 *q, u32 op, u64 x, u64 f, u64 *own) {
     const u64 *H = HEAP; if (!IS_OBJ(f)) return EMPTY;
     if (op == O_IN) {
         if (!IS_STR(x) || !(H[(u32)x] & HF_ATOM) || !named(q, x)) return EMPTY;
         for (u32 o = (u32)f, n = 0; o; o = SHAPES[(u32)H[o]].proto) { if (++n > 8 || CLASS(H[o]) != C_OBJECT || H[o] & HF_LAZY) return EMPTY; if (find_prop(q, (u32)H[o], x) != NIL) return TRUEV; }
         return FALSEV;
     }
-    if (CLASS(H[(u32)f]) != C_FUNCTION) return EMPTY;
+    if (CLASS(H[(u32)f]) != C_FUNCTION && CLASS(H[(u32)f]) != C_NATIVE) return EMPTY;
     u32 p = NIL, shape, o, n = 0;
     for (o = (u32)f; o; o = SHAPES[shape].proto) { u32 c = CLASS(H[o]); if (++n > 8 || (c != C_FUNCTION && c != C_NATIVE && c != C_OBJECT)) return EMPTY; if ((p = find_prop(q, shape = (u32)H[o], BITS(T_SYMBOL) | 752)) != NIL) break; }
     if (!o) return EMPTY;
     const Prop *s = props_of(q, shape) + p; if (s->flags & PF_ACCESSOR) return EMPTY;
-    u64 test = H[slot_at(q, o, shape, s->slot)]; if (!IS_OBJ(test) || CLASS(H[(u32)test]) != C_NATIVE || native_kind(q, test) != NATIVE_HAS_INSTANCE) return EMPTY;
+    u64 test = H[slot_at(q, o, shape, s->slot)]; if (!IS_OBJ(test)) return EMPTY;
+    if (CLASS(H[(u32)test]) == C_FUNCTION) { *own = test; return NOTHING; }
+    if (CLASS(H[(u32)test]) != C_NATIVE || native_kind(q, test) != NATIVE_HAS_INSTANCE) return EMPTY;
     if (!IS_OBJ(x)) return FALSEV;
     shape = (u32)H[(u32)f]; if (H[(u32)f] & HF_LAZY || (p = find_prop(q, shape, q[Q_PROTOTYPE])) == NIL) return EMPTY;
     s = props_of(q, shape) + p; if (s->flags & PF_ACCESSOR) return EMPTY;
@@ -382,11 +399,11 @@ ALSO u64 same_value(const u64 *q, u64 x, u64 y) {
 }
 /* `Object.keys` and `Object.values` of an object like most. EMPTY: not here. */
 ALSO u64 listing(u64 *q, u64 v, int values) {
-    u64 *H = HEAP, before = q[Q_BUMP]; u32 from = (u32)v, shape, n = 0, o, list; if (!IS_OBJ(v) || CLASS(H[from]) != C_OBJECT || H[from] & HF_LAZY || (u32)H[from + 1] || SHAPES[shape = (u32)H[from]].flags & SF_INDEXES) return EMPTY;
+    u64 *H = HEAP; u32 from = (u32)v, shape, n = 0, o, list; if (!IS_OBJ(v) || CLASS(H[from]) != C_OBJECT || H[from] & HF_LAZY || (u32)H[from + 1] || SHAPES[shape = (u32)H[from]].flags & SF_INDEXES) return EMPTY;
     u32 count = SHAPES[shape].count; const Prop *p = count ? props_of(q, shape) : NULL;
 #define LISTED(i) (TAG(p[i].key) == T_STRING && p[i].flags & PF_ENUMERABLE)
     for (u32 i = 0; i < count; i++) if (LISTED(i)) { if (values && p[i].flags & PF_ACCESSOR) return EMPTY; n++; }
-    if (!(o = new_array(q, n))) { q[Q_BUMP] = before; return EMPTY; }
+    if (!(o = new_array(q, n))) return EMPTY;
     list = (u32)H[o + 1] + 1; for (u32 i = 0; i < count; i++) if (LISTED(i)) H[list++] = values ? H[slot_at(q, from, shape, p[i].slot)] : p[i].key;
 #undef LISTED
     return OBJ(o);
@@ -434,10 +451,10 @@ ALSO u64 native(u64 *q, u64 fn, u64 on, const u64 *args, u32 argc) {
 }
 /* `arguments`, or EMPTY. */
 ALSO u64 arguments(u64 *q, const u64 *S, const Frame *f) {
-    const u64 *intrinsics = (const u64 *)q[Q_INTRINSICS], *given = (const u64 *)q[Q_STACK] + f->args; u64 *H = HEAP, before = q[Q_BUMP]; u32 shape, o, list = 0, map, n = f->argc;
+    const u64 *intrinsics = (const u64 *)q[Q_INTRINSICS], *given = (const u64 *)q[Q_STACK] + f->args; u64 *H = HEAP; u32 shape, o, list = 0, map, n = f->argc;
     if (!(((const Func *)(q[Q_FUNCS] + f->func * q[Q_FUNC_BYTES]))->quick & F_ARGUMENTS) || !(shape = root_shape(q, (u32)intrinsics[I_OBJECT], C_ARGUMENTS, 2, 4)) ||
         !(shape = step(q, shape, q[Q_LENGTH], HIDDEN)) || !(shape = step(q, shape, BITS(T_SYMBOL) | 748, HIDDEN)) || !(shape = step(q, shape, BITS(T_STRING) | 574, HIDDEN))) return EMPTY;
-    if (!(o = new_cell(q, shape)) || (n && !(list = new_list(q, n))) || !(map = new_list(q, 0))) { q[Q_BUMP] = before; return EMPTY; }
+    if (!(o = new_cell(q, shape)) || (n && !(list = new_list(q, n))) || !(map = new_list(q, 0))) return EMPTY;
     H[o + 1] = list; for (u32 i = 0; i < n; i++) H[list + 1 + i] = given[i];
     H[o + 2] = S[1]; H[o + 3] = 0xFFFF000000000000ull | map; H[o + 4] = INTV(n); H[o + 5] = intrinsics[I_ARRAY_VALUES]; H[o + 6] = S[3]; return OBJ(o);
 }
@@ -493,7 +510,7 @@ ALSO u64 makes(u64 *q, u64 *S, const Frame *f, u32 op, u32 a, u32 b, u32 c) {
             const Func *g = (const Func *)(q[Q_FUNCS] + b * q[Q_FUNC_BYTES]); u32 s; if (!g->made || !(s = root_shape(q, (u32)((const u64 *)q[Q_INTRINSICS])[I_FUNCTION], C_FUNCTION, 6, 0)) || !(o = new_cell(q, s))) return EMPTY;
             H[o] |= HF_LAZY; H[o + 2] = b; H[o + 3] = S[1]; H[o + 6] = BITS(T_STRING) | g->made; return OBJ(o);
         }
-        case O_INSTANCEOF: case O_IN: return c < 128 ? relation(q, op, S[b], S[c]) : EMPTY;
+        case O_INSTANCEOF: case O_IN: { u64 own, r = c < 128 ? relation(q, op, S[b], S[c], &own) : EMPTY; return r == NOTHING ? EMPTY : r; }
         case O_DEFINE: { u64 k = S[b]; return CLASS(H[(u32)S[a]]) == C_OBJECT && IS_STR(k) && H[(u32)k] & HF_ATOM && named(q, k) && define(q, (u32)S[a], k, S[c]) ? S[a] : EMPTY; }
         case O_TO_ARGS: return arguments(q, S, f);
         case O_INIT_INSTANCE: { u64 fn = S[b]; return IS_OBJ(fn) && CLASS(H[(u32)fn]) == C_FUNCTION && !IS_OBJ(H[(u32)fn + 5]) ? S[a] : EMPTY; }
@@ -510,9 +527,9 @@ ALSO u64 makes(u64 *q, u64 *S, const Frame *f, u32 op, u32 a, u32 b, u32 c) {
         case O_TRY: case O_FINALLY: { u64 i = q[Q_HANDLERS]; if (i >= q[Q_HANDLERS_MAX]) return EMPTY; ((Handler *)q[Q_HANDLERS_AT])[i] = (Handler){(u32)(f - (const Frame *)q[Q_FRAMES]), b, S[1], (u32)(S - (u64 *)q[Q_STACK]) + a, op == O_FINALLY}; q[Q_HANDLERS] = i + 1; return S[a] == EMPTY ? UNDEFINED : S[a]; }
         case O_END_TRY: if (q[Q_HANDLERS] > f->handler) q[Q_HANDLERS]--; return S[a] == EMPTY ? UNDEFINED : S[a];
         case O_ITER: { /* `iterate` for an array, and what NEXT needs to go on with it. */
-            u64 before = q[Q_BUMP], from = S[b]; u32 own, state, it; if (!usual_array(q, from)) return EMPTY;
+            u64 from = S[b]; u32 own, state, it; if (!usual_array(q, from)) return EMPTY;
             if (!(own = root_shape(q, (u32)((const u64 *)q[Q_INTRINSICS])[I_ARRAY_ITERATOR], C_STATE, 4, 0)) || !(state = root_shape(q, 0, C_STATE, 4, 0))) return EMPTY;
-            if (!(it = new_cell(q, own)) || !(o = new_cell(q, state))) { q[Q_BUMP] = before; return EMPTY; }
+            if (!(it = new_cell(q, own)) || !(o = new_cell(q, state))) return EMPTY;
             H[it + 2] = STATE_ARRAY_ITERATOR; H[it + 3] = from; H[it + 4] = INTV(0); H[it + 5] = 3; H[o + 2] = 0; H[o + 3] = OBJ(it); H[o + 4] = q[Q_ARRAY_NEXT]; H[o + 5] = FALSEV; return OBJ(o);
         }
         case O_CLOSE_ITER: { /* Nothing to do for an iterator that is at its end, or that has no `return`. */

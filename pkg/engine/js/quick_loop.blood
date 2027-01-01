@@ -67,7 +67,17 @@ priv const Q_TARGET: u64 = 53
 /// `Runtime.tops`, and the bytes of each.
 priv const Q_TOPS: u64 = 54
 priv const Q_TOP_BYTES: u64 = 55
-// The rest of `HotLoops.quick`'s 80 words is the code's own.
+/// What is free, as `alloc_slow` finds it, and the new ranges of `Runtime.young`, or 0 when nobody asks for them. `handed` is for the words
+/// that are used up, without those between FROM and BUMP.
+priv const Q_FREE: u64 = 56
+priv const Q_RUNS: u64 = 57
+priv const Q_RUNS_N: u64 = 58
+priv const Q_YOUNG: u64 = 59
+priv const Q_YOUNG_N: u64 = 60
+priv const Q_YOUNG_MAX: u64 = 61
+priv const Q_HANDED: u64 = 62
+priv const Q_FROM: u64 = 63
+// The rest of `HotLoops.quick`'s 84 words is the code's own.
 
 // Bits of `Func.quick` above its `prefix`, as in quick.h.
 priv const QUICK_READY: u32 = 256
@@ -177,8 +187,23 @@ priv fn quick_part(mut rt: Runtime, at: u64, pc: u32, entry: u64) -> u32 {
     rt.loops.quick[Q_CODE_N] = rt.code.len()
     rt.loops.quick[Q_BUFFERS] = std.mem.place_of(rt.buffers)
     rt.loops.quick[Q_AT] = at
-    let bump = rt.bump
-    rt.loops.quick[Q_BUMP] = bump.to_u64()
+    rt.loops.quick[Q_BUMP] = rt.bump.to_u64()
+    rt.loops.quick[Q_FROM] = rt.bump.to_u64()
+    rt.loops.quick[Q_HANDED] = 0
+    rt.loops.quick[Q_FREE] = std.mem.place_of(rt.free_lists)
+    rt.loops.quick[Q_RUNS] = std.mem.place_of(rt.runs)
+    rt.loops.quick[Q_RUNS_N] = rt.runs.len()
+    let ranges = rt.young.len()
+    rt.loops.quick[Q_YOUNG] = 0
+    if rt.entry.level != 0 {
+        if rt.young.cap() - ranges < 32 { rt.young.reserve(64) }
+        // As with the handlers below.
+        if ranges == 0 { rt.young.push(0) }
+        rt.loops.quick[Q_YOUNG] = std.mem.place_of(rt.young)
+        if ranges == 0 { rt.young.truncate(0) }
+        rt.loops.quick[Q_YOUNG_N] = ranges
+        rt.loops.quick[Q_YOUNG_MAX] = rt.young.cap()
+    }
     rt.loops.quick[Q_BUMP_END] = rt.bump_end.to_u64()
     rt.loops.quick[Q_TABLES] = std.mem.place_of(rt.tables)
     rt.loops.quick[Q_TRANSITIONS] = std.mem.place_of(rt.transitions)
@@ -208,8 +233,13 @@ priv fn quick_part(mut rt: Runtime, at: u64, pc: u32, entry: u64) -> u32 {
     rt.top = rt.loops.quick[Q_TOP].to_u32()
     rt.fuel = rt.loops.quick[Q_FUEL].to_i64().to_i32()
     rt.bump = rt.loops.quick[Q_BUMP].to_u32()
-    // As `alloc` counts them.
-    if rt.entry.level != 0 { rt.handed += (rt.bump - bump).to_u64() }
+    rt.bump_end = rt.loops.quick[Q_BUMP_END].to_u32()
+    if rt.loops.quick[Q_RUNS_N] != rt.runs.len() { rt.runs.truncate(rt.loops.quick[Q_RUNS_N]) }
+    if rt.entry.level != 0 {
+        // As `alloc` counts them.
+        rt.handed += rt.loops.quick[Q_HANDED] + rt.loops.quick[Q_BUMP] - rt.loops.quick[Q_FROM]
+        for i in ranges..rt.loops.quick[Q_YOUNG_N] { rt.young.push(std.mem.word_at(rt.loops.quick[Q_YOUNG] + i * 8)) }
+    }
     if rt.loops.quick[Q_LATIN_N] != text {
         std.mem.adopt_bytes(mut rt.latin, rt.loops.quick[Q_LATIN_N])
         rt.charge(rt.loops.quick[Q_LATIN_N] - text)
@@ -235,7 +265,7 @@ fn close_quick(mut rt: Runtime) {
     if rt.loops.quick[Q_MACHINE] == 0 { return }
     let kept: Vec<u64> = [rt.loops.quick[Q_MACHINE]]
     let _ = std.mem.enter_code(rt.loops.quick[Q_AT], mut kept)
-    rt.loops.quick = [0; 80]
+    rt.loops.quick = [0; 84]
 }
 
 @overflow(wrap)
@@ -280,7 +310,7 @@ test "what the quick loop reads is where C has it" {
     let funcs = [Func { unit: 1, index: 2, start: 3, regs: 4, end: 5, first_site: 6, scalar: 7, quick: 8, made: 9, ctor: false, strict: false, kind: .Normal, generator: false, async_fn: false }, Func { unit: 9, index: 0, start: 0, regs: 0, end: 0, ctor: false, strict: false, kind: .Normal, generator: false, async_fn: false }]
     let f = halves_at(std.mem.place_of(funcs), std.mem.size_of<Func>() * 2)
     assert f[..9] == [1, 2, 3, 4, 5, 6, 7, 8, 9] && f[std.mem.size_of<Func>() / 4] == 9
-    assert std.mem.size_of<Prop>() == 16 && std.mem.size_of<Transition>() == 24 && P_OBJECT == 1 && P_FUNCTION == 2 && P_ARRAY == 3 && FRAME_CONSTRUCT == 2 && STATE_ARRAY_ITERATOR == 1
+    assert std.mem.size_of<Prop>() == 16 && std.mem.size_of<Transition>() == 24 && P_OBJECT == 1 && P_FUNCTION == 2 && P_ARRAY == 3 && FRAME_CONSTRUCT == 2 && FRAME_TEST == 8 && STATE_ARRAY_ITERATOR == 1
     let props = [Prop { key: 0x2_0000_0001, slot: 3, flags: 4 }]
     assert halves_at(std.mem.place_of(props), 16) == [1, 2, 3, 4]
     let steps = [Transition { from: 1, to: 2, key: 0x4_0000_0003, flags: 5 }]
