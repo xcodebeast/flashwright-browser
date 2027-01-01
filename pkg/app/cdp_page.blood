@@ -271,6 +271,7 @@ priv fn settle_until(mut c: Cdp, mut p: web.Page, leave: bool) {
         publish_storage(mut c, mut p)
         p.host.finish_services()
         publish_shared(mut c, mut p)
+        send_services(mut c, mut p)
         if c.waits.is_empty() || !p.host.database_commit_pending() { check_waits(mut c, mut p) }
         if leave {
             if c.frames.any({ f => f.live && f.worker != 0 }) { sync_workers(mut c, mut p, true) }
@@ -348,7 +349,7 @@ priv const CALM_NS: u64 = 300_000
 
 /// Flashwright: whether the client has nothing to hear of yet. `since` is `web.Page.history_mark` of when it last heard.
 priv fn calm(p: web.Page, since: u64) -> bool {
-    since != 0 && p.host.tools.wire.is_empty() && p.host.tools.events.is_empty() && p.host.io.tap.notes.is_empty() && p.history_mark() == since
+    since != 0 && p.host.services.out.is_empty() && p.host.tools.wire.is_empty() && p.host.tools.events.is_empty() && p.host.io.tap.notes.is_empty() && p.history_mark() == since
 }
 
 /// Give the page one turn, waiting until `by` for something to do. This thread waits for the client's
@@ -371,7 +372,7 @@ priv fn take_turn(mut line: Line, rest: std.sync.Channel<Vec<u8>>, mut page: web
         // One of them may have been what the client waits for.
         if ran { return }
         // What came can have ended in a note for the client, and no task for the page.
-        if !page.host.io.tap.notes.is_empty() || !page.host.tools.events.is_empty() || !page.host.tools.from_window.is_empty() { return }
+        if !page.host.io.tap.notes.is_empty() || !page.host.tools.events.is_empty() || !page.host.tools.from_window.is_empty() || !page.host.services.out.is_empty() { return }
         Replies.wait(mut line, rest, page.host.io, std.num.min(wake, page.host.io.due()), mut page.host.tools.wire)
         if !page.host.tools.wire.is_empty() || std.perf.now_ns() >= by { return }
     }
@@ -443,7 +444,14 @@ priv fn cdp_page(move io: net.Handle, move pool: webgl.Pool, open: std.json.Valu
             c.extension_worker = true
             page.addon_worker(addon,url,j_str(open,"source"),j_bool(open,"module",false))
         } else { let _ = page.set_content(j_str(open,"source"),url) }
+    } else if open.get_view("home") is .Some(home) {
+        // Flashwright: only a service worker runs here. What asks for its script is of its origin.
+        let scope = j_str(home, "scope")
+        let _ = page.set_content("", scope)
+        c.frames[0].url = scope
+        page.host.begin_home(scope, j_str(home, "image"))
     } else { let _ = page.set_content("", "about:blank") }
+    if j_bool(open, "apart", false) { page.host.services_apart() }
     if open.get_view("blankSince") is .Some(stamp) && stamp.as_u64() is .Some(at) {
         // The target has been visible as about:blank since startup.
         // Neither restart its clock nor report a fictitious URL change.
@@ -524,6 +532,11 @@ priv fn cdp_page(move io: net.Handle, move pool: webgl.Pool, open: std.json.Valu
                 if frames[i].len() == 13 && i + 1 == frames.len() { ticket = std.bytes.load_u64_le(frames[i], 5) }
                 quit = true
                 break
+            }
+            if frames[i][0] == web.FRAME_SERVICE {
+                page.host.enter(page.top)
+                if frames[i].len() > 5 { page.host.service_frame(frames[i][5..]) }
+                continue
             }
             let t = tab_for(tabs, frames[i])
             if t >= tabs.len() { continue }

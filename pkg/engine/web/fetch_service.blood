@@ -37,6 +37,12 @@ priv struct Registration {
     /// Only asks whether there is something newer than this one. `compared`: how many scripts were the same so far.
     newer_than: u32 = NO_SLOT
     compared: u64 = 0
+    /// The number of the home it runs in, where this is the mirror of one: service_apart.blood. And whether the page heard of it.
+    remote: u64 = 0
+    found: bool = false
+    /// In a home: the questions that wait for it, and the page that registered it.
+    asks: Vec<u64> = []
+    page: str = ""
 }
 pub struct ServiceState {
     priv caches: Vec<ObjectCache> = []
@@ -46,6 +52,24 @@ pub struct ServiceState {
     priv work: Map<u32,ServiceJob> = Map.new()
     priv fetches: Map<u64,ServiceFetch> = Map.new()
     priv serial: u32 = 0
+
+    /// Flashwright: workers have homes of their own (service_apart.blood), or this process is one (service_home.blood).
+    priv apart: bool = false
+    priv home: bool = false
+    /// This page takes bad certificates.
+    pub insecure: bool = false
+    /// Messages for the front process, and what it was told last: documents by a page, the registration by a home.
+    pub out: Vec<Vec<u8>> = []
+    priv told: str = ""
+    /// The last number of a question or request, and of a document.
+    priv call: u64 = 0
+    priv seat: u64 = 0
+    priv questions: Map<u64,HomeQuestion> = Map.new()
+    /// Requests by the number their home has for them, and the numbers of documents that are on their way.
+    priv calls: Map<u64,u64> = Map.new()
+    priv coming: Map<u64,u64> = Map.new()
+    /// The documents of all pages that a home's worker may see.
+    priv visitors: Vec<HomeVisitor> = []
 }
 priv struct ServiceJob {
     reg: u32
@@ -53,6 +77,7 @@ priv struct ServiceJob {
     request: u64 = 0
     client: u32 = 0
     graph: WireGraph = WireGraph {}
+    text: str = ""
 }
 priv struct ServiceFetch {
     req:net.Request
@@ -60,16 +85,33 @@ priv struct ServiceFetch {
     external:bool = false
     canceled:bool = false
     stream:Option<js.Root> = .None
+    /// Flashwright: in a page, the number and home it was given to, what there is of a body that goes in one piece, how much
+    /// was handed on, and how much of that the worker heard was read.
+    call:u64 = 0
+    home:u64 = 0
+    bytes:Vec<u8> = []
+    got:u64 = 0
+    given:u64 = 0
+    /// In a home, where `call` is the document it comes from: what the page has no room for and how far into the first piece
+    /// of that, how far ahead of the page the body is, how it ended, and whether the worker waits.
+    remote:bool = false
+    held:Vec<Vec<u8>> = []
+    sent:u64 = 0
+    ahead:u64 = 0
+    over:u8 = 0
+    waits:bool = false
 }
-pub struct ServiceWorker { pub reg:u32 = NO_SLOT }
+/// `phase`: what the document was told last, where the worker lives elsewhere.
+pub struct ServiceWorker { pub reg:u32 = NO_SLOT, pub phase:str = "" }
 pub struct ServiceWorkerRegistration { pub reg:u32 = NO_SLOT }
-pub struct Client { pub doc:u32 = NO_SLOT, pub reg:u32 = NO_SLOT, pub number:u64 = 0 }
+pub struct Client { pub doc:u32 = NO_SLOT, pub reg:u32 = NO_SLOT, pub number:u64 = 0, pub url:str = "" }
 
 priv fn service_reset(mut state: ServiceState) {
     state.caches.retain { c => c.live }
     state.control.clear()
     state.handles.clear()
     state.work.clear()
+    if state.apart { leave_apart(mut state); return }
     state.fetches.clear()
     forget_questions(mut state)
     for r in mut state.registrations {
@@ -121,7 +163,8 @@ priv fn service_wrapper(mut rt: js.Runtime, id:u32, worker:bool) -> js.Value {
     let key = (rt.host.at.to_u64()<<32) | (reg.to_u64()<<1) | (if worker { 1 } else { 0 })
     if rt.host.services.handles.lookup(key) is .Some(root) { return rt.rooted(root) }
     let v = if worker {
-        let w = add_service_worker(mut rt,ServiceWorker {reg})
+        let phase = if rt.host.services.registrations[reg].remote != 0 { rt.host.services.registrations[reg].phase.clone() } else { "" }
+        let w = add_service_worker(mut rt,ServiceWorker {reg,phase:move phase})
         wrap_service_worker(mut rt,w)
     } else {
         let r = add_service_worker_registration(mut rt,ServiceWorkerRegistration {reg})
@@ -179,7 +222,6 @@ priv fn service_registration(mut rt: js.Runtime, raw:str, opts:js.Value, update:
     if !service_allowed(url) || !service_allowed(scope) || origin != fetch_origin(url) || origin != fetch_origin(scope) {
         fail dom_error(mut rt,"SecurityError","Worker and scope must be trustworthy and same-origin")
     }
-    let promise = rt.new_promise()
     let owner = rt.host.at
     let i = rt.host.services.registrations.len()
     while update == NO_SLOT && i > 0 {
@@ -189,14 +231,16 @@ priv fn service_registration(mut rt: js.Runtime, raw:str, opts:js.Value, update:
         if r.url != url || r.module != module { break }
         if r.phase == "checking" {
             if r.owner != owner { fail dom_error(mut rt,"InvalidStateError","Another registration is pending") }
+            let promise = rt.new_promise()
             let root = rt.root(promise)
             rt.host.services.registrations[i].promises.push(root)
             return promise
         }
         let v = service_wrapper(mut rt,i.to_u32(),false)
-        rt.resolve(promise,v)
-        return promise
+        return fetch_ok(mut rt,v)
     }
+    if rt.host.services.apart { return register_apart(mut rt,url,scope,module)? }
+    let promise = rt.new_promise()
     let reg = rt.host.services.registrations.len().to_u32()
     if reg >= 128 { fail dom_error(mut rt,"QuotaExceededError","Too many registrations") }
     let root = rt.root(promise)
@@ -213,7 +257,7 @@ priv fn service_ask(mut h: Host, reg:u32) {
     let back = h.at
     h.enter(owner)
     let req = net.Request {url:h.services.registrations[reg].url.clone(),dest:.Worker,mode:.SameOrigin,credentials:.SameOrigin,redirect:.Error,
-        cache:.NoCache,referrer:h.doc.url.clone(),headers:[net.Header {name:"service-worker",value:"script"}]}
+        cache:.NoCache,referrer:if h.services.registrations[reg].page.is_empty() { h.doc.url.clone() } else { h.services.registrations[reg].page.clone() },headers:[net.Header {name:"service-worker",value:"script"}]}
     let _ = h.fetch(move req,API_SERVICE,reg)
     h.enter(back)
 }
@@ -291,7 +335,9 @@ priv fn service_error(mut rt: js.Runtime, reg:u32, why:str, security:bool) {
     rt.host.services.registrations[reg].source = ""
     let ix = rt.host.services.registrations[reg].worker
     retire_worker(mut rt.host,ix)
-    let err = if security { dom_error(mut rt,"SecurityError",why) } else { rt.type_error("Failed to register a ServiceWorker: $why") }
+    let text = "Failed to register a ServiceWorker: $why"
+    home_settled(mut rt.host,reg,if security { why } else { text },security)
+    let err = if security { dom_error(mut rt,"SecurityError",why) } else { rt.type_error(text) }
     for root in roots {
         let p = rt.rooted(root)
         rt.reject(p,err.v)
@@ -384,7 +430,8 @@ pub fn ServiceWorker_script_url(rt: js.Runtime, this:Handle) -> str {
     rt.host.services.registrations[rt.host.slots.service_worker.at[this.ix].reg].url.clone()
 }
 pub fn ServiceWorker_state(rt: js.Runtime, this:Handle) -> str {
-    rt.host.services.registrations[rt.host.slots.service_worker.at[this.ix].reg].phase.clone()
+    let w: view ServiceWorker = rt.host.slots.service_worker.at[this.ix]
+    if w.phase.is_empty() { rt.host.services.registrations[w.reg].phase.clone() } else { w.phase.clone() }
 }
 priv fn reg_home(rt: js.Runtime, h:Handle) -> u32 { rt.host.slots.service_worker_registration.at[h.ix].reg }
 priv fn reg_handle(rt: js.Runtime, h:Handle) -> u32 { version_of(rt.host,reg_home(rt,h)) }
@@ -408,10 +455,13 @@ pub fn ServiceWorkerRegistration_unregister(mut rt:js.Runtime, this:Handle) -> j
     let reg = reg_handle(rt,this)
     if rt.host.services.registrations[reg].removed || rt.host.services.registrations[reg].phase == "redundant" { return js.FALSE }
     let home = reg_home(rt,this)
+    if rt.host.services.apart { let number = rt.host.services.registrations[reg].remote; unregister_apart(mut rt.host,number); return js.TRUE }
     for i in 0..rt.host.services.registrations.len() {
         let r: view Registration = rt.host.services.registrations[i]
         if r.home == home && !r.removed && r.phase != "redundant" { service_remove(mut rt.host,i.to_u32()) }
     }
+    // The front process says when its worker has no page any more.
+    if rt.host.services.home { rt.host.services.out.push(service_call(SW_UNREGISTER,0,0,[])) }
     js.TRUE
 }
 priv fn service_remove(mut h: Host, reg:u32) {
@@ -423,6 +473,7 @@ priv fn service_remove(mut h: Host, reg:u32) {
         h.services.registrations[reg].phase = "redundant"
         h.services.registrations[reg].source = ""
     }
+    if h.services.home { return }
     for controlled in h.services.control.values_view() {
         if controlled == reg { return }
     }
@@ -432,6 +483,7 @@ priv fn service_remove(mut h: Host, reg:u32) {
 pub fn ServiceWorkerRegistration_update(mut rt:js.Runtime, this:Handle) -> js.Value fails { js.Throw } {
     let reg = reg_handle(rt,this)
     if rt.host.services.registrations[reg].removed { fail rt.type_error("Failed to update a ServiceWorker: the registration was removed") }
+    if rt.host.services.apart { let number = rt.host.services.registrations[reg].remote; return ask_home(mut rt,SW_UPDATE,number,"") }
     let url = rt.host.services.registrations[reg].url.clone()
     let scope = ServiceWorkerRegistration_scope(rt,this)
     let opts = rt.new_object()
@@ -463,11 +515,14 @@ pub fn Clients_claim(mut rt:js.Runtime) -> js.Value fails { js.Throw } {
         fail dom_error(mut rt,"InvalidStateError","Worker is not active")
     }
     rt.host.services.registrations[reg].claimed = true
+    home_news(mut rt.host)
     if rt.host.services.registrations[reg].phase == "activated" { service_clients(mut rt.host,reg); share_worker(mut rt.host,reg) }
     js.UNDEFINED
 }
 
 priv fn service_clients(mut h:Host, reg:u32) {
+    // The pages are elsewhere, and do that when they hear of it.
+    if h.services.home { home_news(mut h); return }
     let back = h.at
     for doc in 0u32..h.documents() {
         if doc == h.services.registrations[reg].doc { continue }
@@ -493,6 +548,7 @@ priv fn service_notice(mut rt:js.Runtime, reg:u32, op:u32) {
             rt.resolve(p,registration)
             rt.unroot(root)
         }
+        home_settled(mut rt.host,reg)
         // Who asked can listen before it happens.
         let owner = rt.host.at
         service_post(mut rt.host,owner,ServiceJob {reg,op:15})
@@ -510,6 +566,7 @@ priv fn service_notice(mut rt:js.Runtime, reg:u32, op:u32) {
     let _ = fire_event(mut rt,target,"statechange",false,false,false)
     if op == 3 && rt.host.services.registrations[reg].phase == "installed" {
         rt.host.services.registrations[reg].phase = "activating"
+        home_news(mut rt.host)
         let owner = rt.host.at
         service_post(mut rt.host,owner,ServiceJob {reg,op:11})
     } else if op == 11 {
@@ -558,10 +615,12 @@ priv fn lifetime_end(mut rt:js.Runtime, h:Handle, failed:bool) {
     if name == "install" {
         if field_or(mut rt,h,"failed",js.FALSE) == js.TRUE {
             rt.host.services.registrations[reg].phase = "redundant"
+            home_news(mut rt.host)
             service_post(mut rt.host,owner,ServiceJob {reg,op:9})
             return
         }
         rt.host.services.registrations[reg].phase = "installed"
+        home_news(mut rt.host)
         service_post(mut rt.host,owner,ServiceJob {reg,op:3})
     } else if name == "activate" {
         let scope = rt.host.services.registrations[reg].scope.clone()
@@ -574,17 +633,18 @@ priv fn lifetime_end(mut rt:js.Runtime, h:Handle, failed:bool) {
                 }
                 rt.host.services.registrations[i].phase = "redundant"
                 rt.host.services.registrations[i].source = ""
+                if rt.host.services.home { let ix = rt.host.services.registrations[i].worker; retire_worker(mut rt.host,ix) }
             }
         }
         rt.host.services.registrations[reg].phase = "activated"
-        rt.host.services.registrations[reg].stamp = "${std.perf.now_ns()}"
         rt.host.services.registrations[reg].installed_ms = rt.host.io.now_ms()
-        service_clients(mut rt.host,reg)
         share_worker(mut rt.host,reg)
+        service_clients(mut rt.host,reg)
     }
 }
 priv fn service_run(mut rt:js.Runtime, id:u32) fails { js.Throw } {
     let .Some(task) = rt.host.services.work.remove(id) else { return }
+    if task.op >= JOB_ANSWERED { mirror_run(mut rt,task); return }
     let reg = task.reg
     if reg >= rt.host.services.registrations.len() { return }
     let owner = rt.host.services.registrations[reg].owner

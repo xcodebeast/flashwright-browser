@@ -1,0 +1,457 @@
+/// Flashwright: a page whose service workers live elsewhere. Each registration has a home, a process of its own, that the
+/// front process knows by a number (service_calls.blood). Here is what the page has of it: a mirror that answers who controls
+/// what without asking anybody, its questions, and its requests that a worker answers. What a page says waits in
+/// `ServiceState.out` until the app takes it. Pages without the front process run their workers themselves.
+namespace web
+
+/// What a home says of its registration, all of it each time.
+@derive(std.Json)
+priv struct HomeState {
+    scope: str
+    preload: bool = false
+    value: str = "true"
+    versions: Vec<HomeVersion> = []
+}
+
+@derive(std.Json)
+priv struct HomeVersion { stamp: str, url: str, module: bool = false, phase: str, claimed: bool = false }
+
+/// The answer to a question. `found`: what there is for the scope, for who registered it.
+@derive(std.Json)
+priv struct HomeAnswer { error: str = "", security: bool = false, found: Option<HomeState> = .None }
+
+/// A page wants a worker for `scope`. `insecure`: it takes bad certificates, so the worker's script may have one too.
+@derive(std.Json)
+priv struct HomeWish { scope: str, url: str, module: bool = false, page: str = "", insecure: bool = false }
+
+@derive(std.Json)
+priv struct HandedRequest { url: str, method: str, headers: Vec<net.Header>, referrer: str, mode: str, credentials: str, redirect: str, dest: net.Dest }
+
+@derive(std.Json)
+priv struct HandedHead { status: u16, text: str, fields: Vec<net.Header>, redirected: bool = false }
+
+priv struct HomeQuestion { doc: u32, root: js.Root }
+
+/// Read bytes are given back in pieces of at least this size. A body that nobody waits for needs none of them.
+priv const CREDIT_STEP: u64 = 1_048_576
+
+priv const JOB_ANSWERED: u32 = 30
+priv const JOB_PHASE: u32 = 31
+priv const JOB_FOUND: u32 = 32
+priv const JOB_CONTROL: u32 = 33
+priv const JOB_LOST: u32 = 34
+
+/// From now on workers are asked through the front process.
+pub fn Host.services_apart(mut h: Host) { h.services.apart = true }
+
+/// What goes to the front process.
+pub fn Host.take_service_calls(mut h: Host) -> Vec<Vec<u8>> { std.mem.take(mut h.services.out) }
+
+/// A message of the front process.
+pub fn Host.service_frame(mut h: Host, body: [u8]) {
+    let .Some(c) = read_service_call(body) else { return }
+    if h.services.home { home_frame(mut h, c); return }
+    match c.op {
+        SW_STATE => if (try std.json.decode<HomeState>(std.text.from_utf8_lossy(c.rest))) is .Ok(s) { mirror_state(mut h, c.home, s, true) }
+        SW_GONE => mirror_gone(mut h, c.home, c.rest.len() == 1 && c.rest[0] == 0)
+        SW_ANSWERED => {
+            let .Some(asked) = h.services.questions.get_view(c.call) else { return }
+            let doc = asked.doc
+            let text = std.text.from_utf8_lossy(c.rest)
+            if (try std.json.decode<HomeAnswer>(text)) is .Ok(a) && a.found is .Some(s) { mirror_state(mut h, c.home, s, false) }
+            service_post(mut h, doc, ServiceJob { reg: mirror_of(h, c.home), op: JOB_ANSWERED, request: c.call, text })
+        }
+        SW_POST => page_mail(mut h, c)
+        _ => handed_answer(mut h, c)
+    }
+}
+
+/// The first version that is known of a home.
+priv fn mirror_of(h: Host, home: u64) -> u32 {
+    for i in 0..h.services.registrations.len() { if h.services.registrations[i].remote == home { return i.to_u32() } }
+    NO_SLOT
+}
+priv fn mirror_version(h: Host, home: u64, stamp: str) -> u32 {
+    for i in 0..h.services.registrations.len() { if h.services.registrations[i].remote == home && h.services.registrations[i].stamp == stamp { return i.to_u32() } }
+    NO_SLOT
+}
+
+/// Take over what a home says. With `tell` off it's the answer to a registration: who asked has the promise before the events.
+priv fn mirror_state(mut h: Host, home: u64, s: HomeState, tell: bool) {
+    if home == 0 { return }
+    for i in 0..h.services.registrations.len() {
+        let r: view Registration = h.services.registrations[i]
+        if r.remote == home && r.phase != "redundant" && !s.versions.any({ v => v.stamp == r.stamp }) { mirror_phase(mut h, i.to_u32(), "redundant") }
+    }
+    for v in s.versions {
+        let i = mirror_version(h, home, v.stamp)
+        if i == NO_SLOT {
+            if h.services.registrations.len() >= 128 { return }
+            i = h.services.registrations.len().to_u32()
+            let first = mirror_of(h, home)
+            h.services.registrations.push(Registration { remote: home, stamp: v.stamp.clone(), url: v.url.clone(), scope: s.scope.clone(), origin: fetch_origin(s.scope), owner: NO_SLOT, module: v.module
+                phase: v.phase.clone(), home: if first == NO_SLOT { i } else { first } })
+        } else if h.services.registrations[i].phase != v.phase { mirror_phase(mut h, i, v.phase) }
+        h.services.registrations[i].claimed = v.claimed
+        h.services.registrations[i].preload = s.preload
+        h.services.registrations[i].preload_value = s.value.clone()
+        if tell && !h.services.registrations[i].found {
+            h.services.registrations[i].found = true
+            if v.phase != "activated" { post_to_origin(mut h, i, JOB_FOUND, "") }
+        }
+    }
+    let active = mirror_active(h, home)
+    if active != NO_SLOT { post_to_origin(mut h, active, JOB_CONTROL, "") }
+}
+
+priv fn mirror_active(h: Host, home: u64) -> u32 {
+    for i in 0..h.services.registrations.len() {
+        let r: view Registration = h.services.registrations[i]
+        if r.remote == home && r.phase == "activated" && !r.removed { return i.to_u32() }
+    }
+    NO_SLOT
+}
+
+priv fn mirror_phase(mut h: Host, reg: u32, phase: str) {
+    h.services.registrations[reg].phase = base.own(phase)
+    post_to_origin(mut h, reg, JOB_PHASE, phase)
+}
+
+/// To every document that may have objects of this registration. Whether it does shows when its turn comes.
+priv fn post_to_origin(mut h: Host, reg: u32, op: u32, text: str) {
+    let origin = h.services.registrations[reg].origin.clone()
+    let back = h.at
+    for doc in 0u32..h.documents() {
+        h.enter(doc)
+        if h.view.retired || h.view.opaque_origin || h.platform.realm.worker_cls != 0 || fetch_origin(h.doc.url) != origin { continue }
+        service_post(mut h, doc, ServiceJob { reg, op, text: base.own(text) })
+    }
+    h.enter(back)
+}
+
+/// The registration was removed. Its worker stays for the pages it controls, until it has `ended`.
+priv fn mirror_gone(mut h: Host, home: u64, stays: bool) {
+    for i in 0..h.services.registrations.len() {
+        if h.services.registrations[i].remote != home { continue }
+        h.services.registrations[i].removed = true
+        let phase = h.services.registrations[i].phase.clone()
+        if phase != "redundant" && !(stays && phase == "activated") { mirror_phase(mut h, i.to_u32(), "redundant") }
+        if stays { continue }
+        for doc in h.services.control.keys() {
+            if h.services.control.lookup(doc) != Option.Some(i.to_u32()) { continue }
+            let _ = h.services.control.remove(doc)
+            service_post(mut h, doc, ServiceJob { reg: i.to_u32(), op: JOB_LOST })
+        }
+    }
+}
+
+priv fn phase_rank(phase: str) -> u32 { match phase { "installing" => 1, "installed" => 2, "activating" => 3, "activated" => 4, "redundant" => 5, _ => 0 } }
+
+/// Whether the document has this registration's object, or its worker's.
+priv fn has_wrapper(rt: js.Runtime, id: u32, worker: bool) -> bool { rt.host.services.handles.contains((rt.host.at.to_u64() << 32) | (id.to_u64() << 1) | (if worker { 1 } else { 0 })) }
+
+/// A turn of a document for what came from a home.
+priv fn mirror_run(mut rt: js.Runtime, task: ServiceJob) {
+    let reg = task.reg
+    if task.op == JOB_ANSWERED { question_answered(mut rt, task); return }
+    if reg >= rt.host.services.registrations.len() { return }
+    match task.op {
+        JOB_PHASE => {
+            if !has_wrapper(rt, reg, true) { return }
+            let v = service_wrapper(mut rt, reg, true)
+            let at = unwrap(rt, v)
+            // An object that was made since has that behind it.
+            if phase_rank(task.text) <= phase_rank(rt.host.slots.service_worker.at[at.ix].phase) { return }
+            rt.host.slots.service_worker.at[at.ix].phase = task.text.clone()
+            let _ = fire_event(mut rt, at, "statechange", false, false, false)
+        }
+        JOB_FOUND => {
+            let home = rt.host.services.registrations[reg].home
+            if !has_wrapper(rt, home, false) { return }
+            let v = service_wrapper(mut rt, home, false)
+            let at = unwrap(rt, v)
+            let _ = fire_event(mut rt, at, "updatefound", false, false, false)
+        }
+        JOB_CONTROL => take_control(mut rt)
+        JOB_LOST => control_changed(mut rt)
+        _ => {}
+    }
+}
+
+priv fn control_changed(mut rt: js.Runtime) {
+    let container = Navigator_service_worker(mut rt)
+    let at = unwrap(rt, container)
+    let _ = fire_event(mut rt, at, "controllerchange", false, false, false)
+}
+
+/// There is an active worker. `ready` is, and the document gets it if it was claimed, or had an older one of the same home.
+priv fn take_control(mut rt: js.Runtime) {
+    let url = rt.host.doc.url.clone()
+    let reg = scope_match(rt.host, url, true)
+    let doc = rt.host.at
+    let was = rt.host.services.control.lookup(doc) ?? NO_SLOT
+    if reg != NO_SLOT && rt.host.platform.realm.service_ready.is_object() {
+        let p = rt.host.platform.realm.service_ready
+        let v = service_wrapper(mut rt, reg, false)
+        rt.resolve(p, v)
+    }
+    let next = NO_SLOT
+    if reg != NO_SLOT && reg != was && rt.host.services.registrations[reg].claimed { next = reg }
+    if next == NO_SLOT && was != NO_SLOT && rt.host.services.registrations[was].phase == "redundant" { next = mirror_active(rt.host, rt.host.services.registrations[was].remote) }
+    if next == NO_SLOT { return }
+    rt.host.services.control.insert(doc, next)
+    control_changed(mut rt)
+}
+
+/// Ask the home with this number, or the front process, and wait for the answer.
+priv fn ask_home(mut rt: js.Runtime, op: u8, home: u64, rest: str) -> js.Value {
+    let promise = rt.new_promise()
+    let root = rt.root(promise)
+    let doc = rt.host.at
+    rt.host.services.call += 1
+    let call = rt.host.services.call
+    rt.host.services.questions.insert(call, HomeQuestion { doc, root })
+    rt.host.services.out.push(service_call(op, home, call, std.bytes.of_str(rest)))
+    promise
+}
+
+priv fn question_answered(mut rt: js.Runtime, task: ServiceJob) {
+    let .Some(asked) = rt.host.services.questions.remove(task.request) else { return }
+    let p = rt.rooted(asked.root)
+    rt.unroot(asked.root)
+    let answer = std.json.decode<HomeAnswer>(task.text) ?? HomeAnswer { error: "The worker said nothing" }
+    if answer.error != "" {
+        let e = if answer.security { dom_error(mut rt, "SecurityError", answer.error) } else { rt.type_error(answer.error) }
+        rt.reject(p, e.v)
+        rt.host.note(answer.error)
+        return
+    }
+    if task.reg == NO_SLOT || task.reg >= rt.host.services.registrations.len() { rt.resolve(p, js.UNDEFINED); return }
+    let v = service_wrapper(mut rt, task.reg, false)
+    rt.resolve(p, v)
+}
+
+/// A page registers a worker that isn't there yet, or with another script.
+priv fn register_apart(mut rt: js.Runtime, url: str, scope: str, module: bool) -> js.Value fails { js.Throw } {
+    let req = net.Request { url: base.own(url), dest: .Worker }
+    if !csp_request(mut rt.host, req, .Bound { api: API_SERVICE, token: 0 }) { fail rt.type_error("Failed to register a ServiceWorker: refused by the Content Security Policy") }
+    tell_clients(mut rt.host, fetch_origin(scope))
+    let wish = HomeWish { scope: base.own(scope), url: base.own(url), module, page: rt.host.doc.url.clone(), insecure: rt.host.services.insecure }
+    ask_home(mut rt, SW_REGISTER, 0, std.json.encode<HomeWish>(wish))
+}
+
+priv fn unregister_apart(mut h: Host, home: u64) {
+    h.services.call += 1
+    let call = h.services.call
+    h.services.out.push(service_call(SW_UNREGISTER, home, call, []))
+    mirror_gone(mut h, home, true)
+}
+
+/// Navigation preload was turned on or off, or got another value.
+priv fn preload_apart(mut h: Host, reg: u32) {
+    h.services.call += 1
+    let call = h.services.call
+    let r: view Registration = h.services.registrations[reg]
+    let body = service_call(SW_PRELOAD, r.remote, call, std.bytes.of_str("{\"on\":${r.preload},\"value\":${quoted(r.preload_value)}}"))
+    h.services.out.push(move body)
+}
+
+/// Say which documents a worker may see, if that changed: those of origins with a registration, and of one that is about to
+/// have one.
+pub fn Host.tell_service_clients(mut h: Host) { if h.services.apart && !h.services.home { tell_clients(mut h, "") } }
+
+priv fn tell_clients(mut h: Host, soon: str) {
+    if h.services.registrations.is_empty() && soon.is_empty() && h.services.told.is_empty() { return }
+    // The list stays until the registration is known here, or refused.
+    if soon.is_empty() && h.services.registrations.is_empty() && !h.services.questions.is_empty() { return }
+    let all: Vec<str> = []
+    let back = h.at
+    for doc in 0u32..h.documents() {
+        h.enter(doc)
+        if h.view.retired || h.view.opaque_origin || h.view.phase is .Empty || h.platform.realm.worker_cls != 0 { continue }
+        let origin = fetch_origin(h.doc.url)
+        if !(h.doc.url.starts_with("http")) || origin != soon && !h.services.registrations.any({ r => r.origin == origin && r.phase != "redundant" }) { continue }
+        let n = client_number(mut h, doc)
+        let by = h.services.control.lookup(doc) ?? NO_SLOT
+        let home: u64 = if by == NO_SLOT { 0 } else { h.services.registrations[by].remote }
+        all.push("{\"n\":$n,\"url\":${quoted(h.doc.url)},\"origin\":${quoted(origin)},\"home\":\"$home\",\"top\":${h.view.parent == NO_SLOT}}")
+    }
+    h.enter(back)
+    let text = if all.is_empty() { "" } else { "[${std.text.join(all, ",")}]" }
+    if text == h.services.told { return }
+    // A worker hears of a document before it gets its requests.
+    let _ = try h.services.out.insert(0, service_call(SW_CLIENTS, 0, 0, std.bytes.of_str(if text.is_empty() { "[]" } else { text })))
+    h.services.told = move text
+}
+
+priv fn mode_named(s: str) -> net.Mode { match s { "Navigate" => .Navigate, "SameOrigin" => .SameOrigin, "Cors" => .Cors, _ => .NoCors } }
+priv fn credentials_named(s: str) -> net.Credentials { match s { "Omit" => .Omit, "Include" => .Include, _ => .SameOrigin } }
+priv fn redirect_named(s: str) -> net.Redirect { match s { "Error" => .Error, "Manual" => .Manual, _ => .Follow } }
+
+/// Give the request `raw` of document `doc` to the worker of `reg`.
+priv fn hand_over(mut h: Host, reg: u32, move req: net.Request, external: bool, raw: u64, doc: u32) {
+    let nav = req.dest is .Document | .Frame
+    h.services.call += 1
+    let call = h.services.call
+    let client = if nav { h.services.seat += 1; h.services.seat } else { client_number(mut h, doc) }
+    if nav { h.services.coming.insert(raw, client) }
+    let about = HandedRequest { url: req.url.clone(), method: req.method.clone(), headers: req.headers.clone(), referrer: req.referrer.clone()
+        mode: "${req.mode}", credentials: "${req.credentials}", redirect: "${req.redirect}", dest: req.dest }
+    let text = std.json.encode<HandedRequest>(about)
+    let b = std.bytes.Bytes.with_capacity(text.len() + req.body.len() + 12)
+    b.push_u64_le(client)
+    b.push_u32_le(text.len().to_u32())
+    b.push_str(text)
+    b.push_bytes(req.body)
+    let home = h.services.registrations[reg].remote
+    h.services.out.push(service_call(SW_FETCH, home, call, b))
+    h.services.calls.insert(call, raw)
+    h.services.fetches.insert(raw, ServiceFetch { req: move req, reg, external, call, home })
+}
+
+/// The number a document that was asked for under `raw` has as a client.
+priv fn coming_client(mut h: Host, raw: u64) -> u64 { if h.services.apart { h.services.coming.remove(raw) ?? 0 } else { raw } }
+
+/// Nobody waits for this request any more.
+priv fn drop_handed(mut h: Host, raw: u64) -> Option<ServiceFetch> {
+    let f = h.services.fetches.remove(raw)?
+    let _ = h.services.calls.remove(f.call)
+    h.services.out.push(service_call(SW_CANCEL, f.home, f.call, []))
+    .Some(move f)
+}
+
+/// The documents go. So do their requests and questions, except for the document that comes.
+priv fn leave_apart(mut state: ServiceState) {
+    let gone: Vec<u64> = []
+    state.fetches.for_each { raw, f => if !f.external { gone.push(raw) } }
+    for raw in gone {
+        let .Some(f) = state.fetches.remove(raw) else { continue }
+        let _ = state.calls.remove(f.call)
+        state.out.push(service_call(SW_CANCEL, f.home, f.call, []))
+    }
+    state.questions.clear()
+    // No object is left that could name one that has ended.
+    state.registrations.retain { r => !r.removed && r.phase != "redundant" }
+    for i in 0..state.registrations.len() {
+        let home = state.registrations[i].remote
+        state.registrations[i].home = (state.registrations.find_index({ r => r.remote == home }) ?? i).to_u32()
+    }
+}
+
+/// What a worker says to a request.
+priv fn handed_answer(mut h: Host, c: ServiceCall) {
+    let .Some(raw) = h.services.calls.lookup(c.call) else { return }
+    let .Some(f) = h.services.fetches.get_view(raw) else { return }
+    let id = net.ReqId { raw }
+    let external = f.external
+    if !external && !h.loads.contains(raw) { let _ = drop_handed(mut h, raw); return }
+    match c.op {
+        SW_FALLBACK => {
+            let _ = h.services.calls.remove(c.call)
+            let .Some(f) = h.services.fetches.remove(raw) else { return }
+            h.io.resume_request(id, f.req.clone())
+        }
+        SW_HEAD => handed_head(mut h, raw, c.rest)
+        SW_DATA => {
+            let stream = f.req.stream
+            if stream { h.service_emit(.Data { id, bytes: c.rest.clone() }) }
+            else if h.services.fetches.index_of_opt(raw) is .Some(i) { h.services.fetches.with_value_mut(i, { mut f => f.bytes.append_move(c.rest.clone()) }) }
+            // A script reads when it wants to: fetch_event counts that. Everything else takes what comes.
+            if stream && h.loads.get_view(raw) is .Some(p) && p.what is .Bound { api, .. } && api == API_FETCH { return }
+            service_got(mut h, raw, c.rest.len())
+            service_read(mut h, raw, 0)
+        }
+        SW_END | SW_FAILED => {
+            let _ = h.services.calls.remove(c.call)
+            let .Some(f) = h.services.fetches.remove(raw) else { return }
+            if c.op == SW_END { let ServiceFetch { bytes, .. } = move f; h.service_emit(.Done { id, bytes: move bytes }); return }
+            let begun = c.rest.len() == 1 && c.rest[0] == 1
+            if !begun { note_start(mut h, id, f.req) }
+            h.service_emit(.Failed { id, kind: .Protocol, message: if begun { "Service worker body failed" } else { "Service worker failed to respond" } })
+        }
+        _ => {}
+    }
+}
+
+priv fn note_start(mut h: Host, id: net.ReqId, req: net.Request) {
+    if h.io.tap.mode is .Off { return }
+    let at = h.io.now_ms()
+    h.io.tap.notes.push(.Start { id, req: req.clone(), held: false, at })
+}
+
+priv fn handed_head(mut h: Host, raw: u64, rest: [u8]) {
+    let id = net.ReqId { raw }
+    let head = std.json.decode<HandedHead>(std.text.from_utf8_lossy(rest)) ?? {
+        let _ = drop_handed(mut h, raw)
+        h.service_emit(.Failed { id, kind: .Protocol, message: "Service worker failed to respond" })
+        return
+    }
+    let saved = SavedResponse { status: head.status, text: head.text.clone(), url: "", redirected: head.redirected, kind: .Default, fields: head.fields.clone(), present: false }
+    let .Some(f) = h.services.fetches.get_view(raw) else { return }
+    let call = f.call
+    if service_moved(mut h, raw, saved) { let _ = h.services.calls.remove(call); return }
+    let .Some(f) = h.services.fetches.get_view(raw) else { return }
+    let req = f.req.clone()
+    note_start(mut h, id, req)
+    let nav = req.dest is .Document | .Frame
+    let HandedHead { status, text, fields, redirected } = move head
+    h.service_emit(.Head { id, head: net.Head { status, status_text: move text, url: strip_fragment(req.url), headers: move fields, redirected: req.chain.hops > 0 || redirected && !nav, protocol: "serviceworker" } })
+}
+
+/// So many bytes of a body were handed to who asked for it.
+priv fn service_got(mut h: Host, raw: u64, n: u64) {
+    if !h.services.apart { return }
+    if h.services.fetches.index_of_opt(raw) is .Some(i) { h.services.fetches.with_value_mut(i, { mut f => f.got += n }) }
+}
+
+/// `unread` bytes of them still wait. The worker may send as many more as were read.
+priv fn service_read(mut h: Host, raw: u64, unread: u64) {
+    if !h.services.apart { return }
+    let i = h.services.fetches.index_of_opt(raw) ?? return
+    let due: u64 = 0
+    let call: u64 = 0
+    let home: u64 = 0
+    h.services.fetches.with_value_mut(i, { mut f =>
+        due = f.got.saturating_sub(f.given).saturating_sub(unread)
+        if due >= CREDIT_STEP { f.given += due } else { due = 0 }
+        call = f.call
+        home = f.home
+    })
+    if due == 0 { return }
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(due)
+    h.services.out.push(service_call(SW_CREDIT, home, call, b))
+}
+
+/// The bytes of a message to another process, after which version of a worker it's for, or from.
+priv fn mail_bytes(mut rt: js.Runtime, stamp: str, value: js.Value, transfer: js.Value) -> Vec<u8> fails { js.Throw } {
+    let items = if !transfer.is_object() || rt.class_of(transfer) == js.CLASS_ARRAY { transfer } else { rt.get_str(transfer, "transfer")? }
+    let list = if items.is_object() { rt.iterate_to_vec(items)? } else { Vec.new<js.Value>() }
+    let graph = prepare_graph(mut rt, value, list)?
+    if stays_here(graph) is .Some(name) { fail dom_error(mut rt, "DataCloneError", "$name can't be sent to another process") }
+    if !graph.ports.is_empty() || !graph.transfers.is_empty() { fail dom_error(mut rt, "DataCloneError", "Ports can't be sent to another process yet") }
+    commit_graph(mut rt, NO_SLOT, list, mut graph)?
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(std.num.parse_u64(stamp) ?? 0)
+    b.push_bytes(message_bytes(graph))
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// The message in what came, and the stamp of its worker.
+priv fn opened_mail(rest: [u8]) -> Option<(str, WireGraph)> {
+    if rest.len() <= 8 { return .None }
+    let graph = message_graph(std.slice.to_vec(rest[8..]), 0) ?? return .None
+    .Some(("${std.bytes.load_u64_le(rest, 0)}", move graph))
+}
+
+/// A worker writes to one of the documents here.
+priv fn page_mail(mut h: Host, c: ServiceCall) {
+    let .Some(mail) = opened_mail(c.rest) else { return }
+    let reg = mirror_version(h, c.home, mail.0)
+    if reg == NO_SLOT { return }
+    for doc in 0u32..h.documents() {
+        if (if doc == h.at { h.view.client } else { h.parked[doc].view.client }) != c.call { continue }
+        service_post(mut h, doc, ServiceJob { reg, op: 10, graph: mail.1.clone() })
+        return
+    }
+}

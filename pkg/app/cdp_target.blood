@@ -37,13 +37,13 @@ priv fn open_target(mut f: Front, ctx: str, url: str, opener: str) -> Option<u32
     t
 }
 
-priv fn start_target(mut f:Front, ctx:str, url:str, opener:str, addon:AddonStart, inspected:str = "", standalone:bool = false, object:str = "") -> Option<u32> needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+priv fn start_target(mut f:Front, ctx:str, url:str, opener:str, addon:AddonStart, inspected:str = "", standalone:bool = false, object:str = "", home:u64 = 0) -> Option<u32> needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
     let c = find_context(f, ctx) ?? return .None
     if f.cfg.tool_policy.enabled {
         let tabs:u64 = 0
         let live:u64 = 0
         for x in f.targets {
-            if !x.live { continue }
+            if !x.live || x.home != 0 { continue }
             live += 1
             if x.ctx == ctx { tabs += 1 }
         }
@@ -67,6 +67,7 @@ priv fn start_target(mut f:Front, ctx:str, url:str, opener:str, addon:AddonStart
         made.inspected = base.own(inspected)
         made.url = web.INSPECTOR_URL
     }
+    made.home = home
     if f.free_targets.len() > 256 {
         t = (f.free_targets.remove(0) ?? t.to_u32()).to_u64()
         f.targets[t] = move made
@@ -90,12 +91,13 @@ priv fn start_target(mut f:Front, ctx:str, url:str, opener:str, addon:AddonStart
         extra = ",\"inspected\":${q(inspected)}"
     }
     if object != "" { extra = "$extra,\"object\":$object" }
+    if services_apart(f, c) { extra.push(if home == 0 { ",\"apart\":true" } else { home_seed(f, home) }) }
     let stores: Vec<str> = []
     let kept = f.contexts[c].keep.dir.clone()
     if kept != "" { extra.push(",\"profile\":${q("$kept/Sites")}") }
-    else { f.contexts[c].storage.for_each { origin, items => stores.push("[${q(origin)},${storage_items_json(items)}]") } }
+    else if home == 0 { f.contexts[c].storage.for_each { origin, items => stores.push("[${q(origin)},${storage_items_json(items)}]") } }
     control(mut f, t, "{\"op\":\"open\"$extra,\"id\":\"$id\",\"context\":\"${f.contexts[c].id}\",\"url\":${q(url)},\"config\":${std.json.encode<CdpPageConfig>(page)},\"cookies\":${f.contexts[c].cookies},\"storage\":[${std.text.join(stores, ",")}],\"downloads\":${f.contexts[c].downloads},\"grants\":${f.contexts[c].grants}}")
-    if inspected == "" && !addon.background && !sole {
+    if inspected == "" && !addon.background && !sole && home == 0 {
         f.tab_serial = f.tab_serial.wrapping_add(1)
         f.targets[t].desktop_window = ClientWindow { t:f.tab_serial,width:page.width,height:page.height }
         f.targets[t].tab_order = f.tab_serial
@@ -103,8 +105,14 @@ priv fn start_target(mut f:Front, ctx:str, url:str, opener:str, addon:AddonStart
     }
     if !f.addons.is_empty() { addon_config(mut f,t) }
     send_shared(mut f, c, t)
-    if url.starts_with("http") { http_goes(mut f, c, t) }
+    if url.starts_with("http") || home != 0 { http_goes(mut f, c, t) }
     if f.contexts[c].http.dir != "" { control(mut f, t, cache_frame(f.contexts[c].http.dir, false)) }
+    if home != 0 {
+        f.targets[t].fresh = false
+        control(mut f, t, "{\"op\":\"run\"}")
+        return .Some(t.to_u32())
+    }
+    if !f.targets[t].dormant { greet_page(mut f, t) }
     announce(mut f, t)
     if f.cfg.auto_inspect && inspected == "" && addon.id == "" && !sole {
         let _ = open_inspector(mut f,t.to_u32())
@@ -196,7 +204,10 @@ priv fn page_crashed(mut f: Front, t: u64) needs { std.sys.Host, std.sys.ProcSys
 }
 
 priv fn dispose_context(mut f: Front, id: str) needs { std.sys.Host, std.sys.ProcSys, Sys } {
-    for t in 0..f.targets.len() { if f.targets[t].live && f.targets[t].ctx == id { close_target(mut f, t.to_u32()) } }
+    for t in 0..f.targets.len() { if f.targets[t].live && f.targets[t].home == 0 && f.targets[t].ctx == id { close_target(mut f, t.to_u32()) } }
+    // Workers go after the pages, as in Chromium.
+    f.homes.context_gone(id)
+    for t in 0..f.targets.len() { if f.targets[t].live && f.targets[t].ctx == id { stop_home(mut f, t) } }
     if find_context(f, id) is .Some(c) { http_dropped(mut f, c) }
     f.contexts.retain { c => c.id != id }
     if shared_driver(f) is .Some(d) { f.drivers[d].contexts.retain { c => c != id } }

@@ -72,6 +72,8 @@ priv struct Target {
     inspected: str = ""
     addon: str = ""
     background: bool = false
+    /// Flashwright: the number of the registration whose home it is, which no client sees: cdp_homes.blood.
+    home: u64 = 0
     prompt: Option<PromptState> = .None
     navigation: str = ""
     /// The identity a client was given for a move within the document, until its event.
@@ -232,6 +234,7 @@ priv struct Front {
     by_sid: Map<str, u32>
     contexts: Vec<Context> = []
     workers: Vec<WorkerRec> = []
+    homes: Homes = Homes {}
     targets: Vec<Target> = []
     /// Places of ended sessions and targets, reused oldest first and only once there are many: a page's
     /// last words to an old session must not reach a new one.
@@ -503,7 +506,7 @@ priv fn http_peer(mut f: Front, i: u64) needs { std.sys.Host, std.os.Libc, std.s
         }
         "/json" | "/json/list" => {
             let all: Vec<str> = []
-            for t in f.targets { if t.live && t.ctx == f.contexts[0].id { all.push(target_json(t, place)) } }
+            for t in f.targets { if t.live && t.home == 0 && t.ctx == f.contexts[0].id { all.push(target_json(t, place)) } }
             http_answer(mut f, i, 200, "application/json; charset=UTF-8", "[${std.text.join(all, ",")}]")
         }
         "/json/new" => {
@@ -629,6 +632,7 @@ priv fn host_of(f: Front, t: u64) -> u64 { f.targets[t].host ?? t }
 priv fn to_page(mut f: Front, at: u64, kind: u8, session: u32, body: [u8]) needs { std.sys.Poll, Sys } {
     let t = host_of(f, at)
     if f.targets[t].fd < 0 && !f.targets[t].waiting { return }
+    if f.targets[t].dormant && kind != FRAME_CTL { greet_page(mut f, t) }
     push_frame(mut f.targets[t].tx, kind, session, body)
     if !f.targets[t].waiting { owe_page(mut f, t) }
     else if f.targets[t].dormant && (kind != FRAME_CTL || f.targets[t].tx.len() > 65536) {
@@ -733,6 +737,13 @@ priv fn page_event(mut f: Front, t: u64, ev: std.sys.PollEvent) needs { std.sys.
             else if f.targets[t].live { page_control(mut f, t, body) }
             continue
         }
+        if kind == web.FRAME_SERVICE {
+            let body = std.slice.to_vec(f.targets[t].rx.view_range(from, end))
+            f.targets[t].rx.consume(end)
+            at = 0
+            service_says(mut f, t, body)
+            continue
+        }
         let s = session.to_u64()
         if s < f.sessions.len() && f.sessions[s].live && host_of(f, f.sessions[s].target.to_u64()) == t {
             let peer = f.sessions[s].peer
@@ -753,6 +764,7 @@ priv fn page_event(mut f: Front, t: u64, ev: std.sys.PollEvent) needs { std.sys.
     if gone {
         f.targets[t].discard = true
         if f.targets[t].install.is_some() { install_finish(mut f,t,[]); return }
+        if f.targets[t].home != 0 { home_crashed(mut f, t); return }
         for i in 0..f.targets.len() { if i != t && f.targets[i].live && host_of(f, i) == t { page_crashed(mut f, i) } }
         if f.targets[t].live { page_crashed(mut f, t) }
         if f.targets[t].fd >= 0 { stop_page(mut f, t) }
@@ -766,6 +778,7 @@ priv fn stop_page(mut f: Front, t: u64) needs { std.sys.Poll, std.sys.ProcSys, S
         f.targets[t].waiting = false
     }
     shut_door(mut f, t)
+    f.homes.page_gone(t.to_u32(), f.targets[t].ctx)
     let fd = f.targets[t].fd
     if fd >= 0 {
         if !f.targets[t].tx.is_empty() { flush_page(mut f, t) }
@@ -852,6 +865,7 @@ priv fn front_loop(mut f: Front, listeners: Vec<std.os.Fd>, signals: std.sys.Sig
     while !f.quit {
         if !f.calls.is_empty() { driver_expire(mut f) }
         if !f.leaving.is_empty() { expire_leaving(mut f) }
+        if !f.homes.acts.is_empty() { run_homes(mut f) }
         expire_spares(mut f)
         assign_waiters(mut f)
         reap(mut f)

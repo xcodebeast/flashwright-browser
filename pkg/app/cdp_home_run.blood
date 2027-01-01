@@ -1,0 +1,96 @@
+/// Flashwright: what `Homes` (cdp_homes.blood) decides, done: processes start and end, and messages go on. A home is a page
+/// process like the others, with the same rules, that no client sees. Its worker is a target.
+namespace app
+
+/// Whether the service workers of a context have homes. Where the context is kept in a folder, or WebDriver, BiDi or MCP run
+/// it, each page still has its own.
+priv fn services_apart(f: Front, ctx: u64) -> bool {
+    f.contexts[ctx].keep.dir == "" && !f.cfg.tool_policy.enabled && !f.drivers.any({ d => d.contexts.contains(f.contexts[ctx].id) })
+}
+
+/// A process says something of service workers. One that can't be meant ends it, as if it had crashed.
+priv fn service_says(mut f: Front, t: u64, body: [u8]) needs { Sys } {
+    let c = find_context(f, f.targets[t].ctx) ?? return
+    if !services_apart(f, c) { return }
+    let fine = if f.targets[t].home != 0 { f.homes.home_says(t.to_u32(), body) } else { f.homes.page_says(t.to_u32(), f.targets[t].ctx, body) }
+    if fine || f.targets[t].fd < 0 { return }
+    std.sys.Stdio.eprintln("blood-browser: a page process sent a message about service workers that can't be meant")
+    let _ = Sys.shutdown(f.targets[t].fd, 2) ?? ()
+}
+
+/// Nothing here waits for a process. What it causes is done in the same turn.
+priv fn run_homes(mut f: Front) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+    while !f.homes.acts.is_empty() {
+        for act in std.mem.take(mut f.homes.acts) {
+            match act {
+                .Start { home } => start_home(mut f, home)
+                .Stop { t } => stop_home(mut f, t.to_u64())
+                .ToHome { home, body } => {
+                    let .Some(i) = f.homes.at(home) else { continue }
+                    let t = f.homes.list[i].t
+                    if t != NONE_IX { to_page(mut f, t.to_u64(), web.FRAME_SERVICE, 0, body) }
+                }
+                .ToPage { t, body } => to_page(mut f, t.to_u64(), web.FRAME_SERVICE, 0, body)
+                .ToAll { ctx, body } => {
+                    // Also to one that only shows windows its first page opened. One that has yet to begin hears all when it does.
+                    for t in 0..f.targets.len() {
+                        let hears = f.targets[t].ctx == ctx && f.targets[t].home == 0 && !f.targets[t].dormant && (f.targets[t].fd >= 0 || f.targets[t].waiting)
+                        if hears { to_page(mut f, t, web.FRAME_SERVICE, 0, body) }
+                    }
+                }
+                .Keep { .. } => {}
+            }
+        }
+    }
+}
+
+priv fn start_home(mut f: Front, number: u64) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+    let i = f.homes.at(number) ?? return
+    let ctx = f.homes.list[i].ctx.clone()
+    let scope = f.homes.list[i].scope.clone()
+    let t = start_target(mut f, ctx, "", "", AddonStart {}, "", false, "", number) ?? { f.homes.unstarted(number); return }
+    f.targets[t].url = scope
+    if f.homes.at(number) is .Some(now) { f.homes.list[now].t = t }
+}
+
+/// What a home's process is told when it starts.
+priv fn home_seed(f: Front, number: u64) -> str {
+    let i = f.homes.at(number) ?? return ""
+    ",\"home\":{\"scope\":${q(f.homes.list[i].scope)},\"image\":${q(f.homes.list[i].image)}}"
+}
+
+/// What a page's process hears of the registrations there are.
+priv fn greet_page(mut f: Front, t: u64) {
+    if f.homes.list.is_empty() { return }
+    for body in f.homes.greet(f.targets[t].ctx) { push_frame(mut f.targets[t].tx, web.FRAME_SERVICE, 0, body) }
+}
+
+/// Nobody needs this home any more. What its worker is doing doesn't matter: a clean process can serve again, any other is
+/// ended from outside.
+priv fn stop_home(mut f: Front, t: u64) needs { std.sys.Host, std.sys.ProcSys, Sys } {
+    if f.targets[t].home == 0 || !f.targets[t].live { return }
+    home_left(mut f, t)
+    if !park_page(mut f, t) { stop_page(mut f, t) }
+    f.free_targets.push(t.to_u32())
+}
+
+priv fn home_crashed(mut f: Front, t: u64) needs { std.sys.Host, std.sys.ProcSys, Sys } {
+    if f.targets[t].live {
+        std.sys.Stdio.eprintln("blood-browser: the process of a service worker ended unexpectedly: ${origin_for_log(f.targets[t].url)}")
+        f.homes.home_gone(t.to_u32())
+        home_left(mut f, t)
+        f.free_targets.push(t.to_u32())
+    }
+    if f.targets[t].fd >= 0 { stop_page(mut f, t) }
+}
+
+priv fn home_left(mut f: Front, t: u64) needs { std.sys.Host, std.sys.ProcSys, Sys } {
+    for w in 0..f.workers.len() { if f.workers[w].live && f.workers[w].target == t.to_u32() { worker_went(mut f, w.to_u32()) } }
+    f.targets[t].live = false
+}
+
+/// What the engine has for the front process. In a page: also which documents workers may see.
+priv fn send_services(mut c: Cdp, mut p: web.Page) {
+    p.host.tell_service_clients()
+    for body in p.host.take_service_calls() { push_frame(mut c.tx, web.FRAME_SERVICE, 0, body) }
+}

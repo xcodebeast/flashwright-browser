@@ -1,0 +1,260 @@
+/// Flashwright: the home of a registration, in a process that has nothing else. Its worker runs beside a blank document, by
+/// the same code as in a page without a front process. What the worker does goes out as messages, and the requests, questions
+/// and messages of all pages come in through the front process, which has numbered them (service_calls.blood).
+namespace web
+
+/// A document that a worker may see.
+@derive(std.Json)
+priv struct HomeVisitor { n: u64, url: str, mine: bool = false, top: bool = true, hidden: bool = false, focus: bool = false }
+
+/// A body goes in pieces of this size.
+priv const HOME_PIECE: u64 = 262_144
+
+/// This process is the home of `scope`. `image` is what an earlier one left of it.
+pub fn Host.begin_home(mut h: Host, scope: str, image: str) {
+    h.services.home = true
+    if !image.is_empty() { receive_registration(mut h, scope, image) }
+}
+
+priv fn home_frame(mut h: Host, c: ServiceCall) {
+    match c.op {
+        SW_REGISTER => home_register(mut h, c)
+        SW_UPDATE => home_update(mut h, c.call)
+        SW_UNREGISTER => home_forget(mut h)
+        SW_PRELOAD => {
+            let v = std.json.decode_value_bytes(c.rest, 4) ?? std.json.Value.Null
+            let reg = home_active(h)
+            if reg == NO_SLOT { home_answer(mut h, [c.call], HomeAnswer { error: "There is no active worker" }); return }
+            if v.get_view("on") is .Some(x) { h.services.registrations[reg].preload = x.as_bool() ?? false }
+            if v.get_view("value") is .Some(x) { h.services.registrations[reg].preload_value = base.own(x.as_str() ?? "true") }
+            share_worker(mut h, reg)
+            home_news(mut h)
+            home_answer(mut h, [c.call], HomeAnswer {})
+        }
+        SW_CLIENTS => h.services.visitors = std.json.decode<Vec<HomeVisitor>>(std.text.from_utf8_lossy(c.rest)) ?? []
+        SW_FETCH => home_fetch(mut h, c)
+        SW_CANCEL => home_cancel(mut h, c.call)
+        SW_CREDIT => if c.rest.len() == 8 { home_credit(mut h, c.call, std.bytes.load_u64_le(c.rest, 0)) }
+        SW_MESSAGE => {
+            let .Some(mail) = opened_mail(c.rest) else { return }
+            for i in 0..h.services.registrations.len() {
+                if h.services.registrations[i].stamp != mail.0 || h.services.registrations[i].phase == "redundant" || !service_boot(mut h, i.to_u32()) { continue }
+                let doc = h.services.registrations[i].doc
+                service_post(mut h, doc, ServiceJob { reg: i.to_u32(), op: 7, request: c.call, graph: mail.1.clone() })
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn home_active(h: Host) -> u32 {
+    for i in 0..h.services.registrations.len() { if h.services.registrations[i].phase == "activated" { return i.to_u32() } }
+    NO_SLOT
+}
+
+/// A page registers the scope. Who asks for the script that's there, or on its way, gets the same.
+priv fn home_register(mut h: Host, c: ServiceCall) {
+    let HomeWish { scope, url, module, page, insecure } = std.json.decode<HomeWish>(std.text.from_utf8_lossy(c.rest)) ?? return
+    if insecure { h.io.send(.IgnoreCertificateErrors(true)) }
+    let i = h.services.registrations.len()
+    while i > 0 {
+        i -= 1
+        let r: view Registration = h.services.registrations[i]
+        if r.removed || r.phase == "redundant" { continue }
+        if r.url != url || r.module != module { break }
+        if r.phase == "checking" { h.services.registrations[i].asks.push(c.call); return }
+        home_found(mut h, [c.call])
+        return
+    }
+    home_version(mut h, Registration { origin: fetch_origin(scope), url: move url, scope: move scope, page: move page, owner: h.at, module, asks: [c.call] })
+}
+
+/// `update()` of a page.
+priv fn home_update(mut h: Host, ask: u64) {
+    let found = NO_SLOT
+    for i in 0..h.services.registrations.len() {
+        let r: view Registration = h.services.registrations[i]
+        if r.removed || r.phase == "redundant" { continue }
+        if r.phase == "checking" { h.services.registrations[i].asks.push(ask); return }
+        found = i.to_u32()
+    }
+    if found == NO_SLOT { home_answer(mut h, [ask], HomeAnswer { error: "Failed to update a ServiceWorker: the registration was removed" }); return }
+    let was: view Registration = h.services.registrations[found]
+    let active = was.phase == "activated"
+    home_version(mut h, Registration { url: was.url.clone(), scope: was.scope.clone(), origin: was.origin.clone(), page: was.page.clone(), owner: h.at, module: was.module, asks: [ask]
+        newer_than: if active { found } else { NO_SLOT } })
+}
+
+priv fn home_version(mut h: Host, move r: Registration) {
+    if h.services.registrations.len() >= 4096 { home_answer(mut h, r.asks.clone(), HomeAnswer { error: "Failed to register a ServiceWorker: too many versions" }); return }
+    let compares = r.newer_than != NO_SLOT
+    let reg = add_version(mut h, move r)
+    // Under a debugger the worker is there first, held, and its script is the first thing it asks for.
+    if !(h.platform.pause_workers && !compares && service_boot(mut h, reg)) { service_ask(mut h, reg) }
+}
+
+/// Every page hears from the front process that the registration is gone. What runs for them goes on.
+priv fn home_forget(mut h: Host) {
+    for r in mut h.services.registrations { r.removed = true }
+}
+
+priv fn home_answer(mut h: Host, asks: Vec<u64>, answer: HomeAnswer) {
+    let text = std.json.encode<HomeAnswer>(answer)
+    for ask in asks { h.services.out.push(service_call(SW_ANSWERED, 0, ask, std.bytes.of_str(text))) }
+}
+priv fn home_found(mut h: Host, asks: Vec<u64>) {
+    if asks.is_empty() { return }
+    let found = home_state(h)
+    home_answer(mut h, asks, HomeAnswer { found: .Some(move found) })
+}
+/// Answer who waits for this version: it's there, or why not.
+priv fn home_settled(mut h: Host, reg: u32, error: str = "", security: bool = false) {
+    if !h.services.home { return }
+    let asks = std.mem.take(mut h.services.registrations[reg].asks)
+    if error.is_empty() { home_found(mut h, asks) } else { home_answer(mut h, asks, HomeAnswer { error: base.own(error), security }) }
+    home_news(mut h)
+}
+
+priv fn home_state(h: Host) -> HomeState {
+    let s = HomeState { scope: "" }
+    for r in h.services.registrations {
+        if r.phase is "checking" | "redundant" { continue }
+        s.scope = r.scope.clone()
+        if r.phase == "activated" { s.preload = r.preload; s.value = r.preload_value.clone() }
+        s.versions.push(HomeVersion { stamp: r.stamp.clone(), url: r.url.clone(), module: r.module, phase: r.phase.clone(), claimed: r.claimed })
+    }
+    move s
+}
+
+/// Tell the pages if anything of the registration changed, and the front process when nothing is left of it.
+priv fn home_news(mut h: Host) {
+    if !h.services.home || h.services.registrations.is_empty() { return }
+    let s = home_state(h)
+    if s.versions.is_empty() {
+        if !h.services.registrations.any({ r => r.phase == "checking" && !r.removed }) { h.services.out.push(service_call(SW_OVER, 0, 0, [])) }
+        return
+    }
+    let text = std.json.encode<HomeState>(s)
+    if text == h.services.told { return }
+    h.services.out.push(service_call(SW_STATE, 0, 0, std.bytes.of_str(text)))
+    h.services.told = move text
+}
+
+priv fn home_declines(mut h: Host, number: u64) { h.services.out.push(service_call(SW_FALLBACK, 0, number, [])) }
+
+/// The active worker gets a request of a page.
+priv fn home_fetch(mut h: Host, c: ServiceCall) {
+    if c.rest.len() < 12 { home_declines(mut h, c.call); return }
+    let client = std.bytes.load_u64_le(c.rest, 0)
+    let end = 12 + std.bytes.load_u32_le(c.rest, 8).to_u64()
+    let reg = home_active(h)
+    if end > c.rest.len() || reg == NO_SLOT { home_declines(mut h, c.call); return }
+    let about = std.json.decode<HandedRequest>(std.text.from_utf8_lossy(c.rest[12..end])) ?? { home_declines(mut h, c.call); return }
+    let HandedRequest { url, method, headers, referrer, mode, credentials, redirect, dest } = move about
+    let req = net.Request { url: move url, method: move method, headers: move headers, referrer: move referrer, mode: mode_named(mode), credentials: credentials_named(credentials)
+        redirect: redirect_named(redirect), dest, stream: true, body: std.slice.to_vec(c.rest[end..]) }
+    if h.services.work.len() >= 4096 || !service_boot(mut h, reg) { h.services.out.push(service_call(SW_FAILED, 0, c.call, [0])); return }
+    h.services.fetches.insert(c.call, ServiceFetch { req: move req, reg, remote: true, call: client })
+    let doc = h.services.registrations[reg].doc
+    service_post(mut h, doc, ServiceJob { reg, op: 6, request: c.call })
+}
+
+priv fn home_cancel(mut h: Host, number: u64) {
+    let i = h.services.fetches.index_of_opt(number) ?? return
+    let reg = NO_SLOT
+    let reading = false
+    h.services.fetches.with_value_mut(i, { mut f =>
+        f.canceled = true
+        f.held = []
+        reg = f.reg
+        reading = f.stream.is_some()
+    })
+    if !reading { let _ = h.services.fetches.remove(number); return }
+    let doc = h.services.registrations[reg].doc
+    if doc == NO_SLOT { let _ = h.services.fetches.remove(number); return }
+    service_post(mut h, doc, ServiceJob { reg, op: 14, request: number })
+}
+
+/// Where a request ended for a worker's answer without a body, or none.
+priv fn home_ends(mut h: Host, number: u64, op: u8) {
+    if h.services.fetches.remove(number).is_none() { return }
+    h.services.out.push(service_call(op, 0, number, if op == SW_FAILED { [0] } else { [] }))
+}
+
+priv fn home_head(mut h: Host, number: u64, r: SavedResponse) {
+    let head = HandedHead { status: r.status, text: r.text.clone(), fields: r.fields.clone(), redirected: r.redirected }
+    h.services.out.push(service_call(SW_HEAD, 0, number, std.bytes.of_str(std.json.encode<HandedHead>(head))))
+}
+
+/// Send `bytes` of a body as far as the page lets it. Whether the worker may go on.
+priv fn home_give(mut h: Host, number: u64, move bytes: Vec<u8>) -> bool {
+    let i = h.services.fetches.index_of_opt(number) ?? return false
+    if !bytes.is_empty() { h.services.fetches.with_value_mut(i, { mut f => f.held.push(move bytes) }) }
+    home_flow(mut h, number)
+}
+
+priv fn home_flow(mut h: Host, number: u64) -> bool {
+    let i = h.services.fetches.index_of_opt(number) ?? return false
+    let parts: Vec<Vec<u8>> = []
+    let open = false
+    let over: u8 = 0
+    h.services.fetches.with_value_mut(i, { mut f =>
+        let first: u64 = 0
+        while first < f.held.len() && f.ahead < SW_WINDOW {
+            let from = f.sent
+            let all = f.held[first].len()
+            let n = std.num.min(std.num.min(all - from, HOME_PIECE), SW_WINDOW - f.ahead)
+            parts.push(service_call(SW_DATA, 0, number, f.held[first][from..from + n]))
+            f.ahead += n
+            f.sent = from + n
+            if f.sent == all { first += 1; f.sent = 0 }
+        }
+        if first == f.held.len() { f.held = [] } else if first > 0 { f.held = std.slice.to_vec(f.held[first..]) }
+        open = f.held.is_empty()
+        if open { over = f.over }
+    })
+    for part in parts { h.services.out.push(part) }
+    if over != 0 {
+        let _ = h.services.fetches.remove(number)
+        h.services.out.push(service_call(over, 0, number, if over == SW_FAILED { [1] } else { [] }))
+        return false
+    }
+    open
+}
+
+/// The page read so much. A worker that waited for that goes on.
+priv fn home_credit(mut h: Host, number: u64, n: u64) {
+    let i = h.services.fetches.index_of_opt(number) ?? return
+    let waits = false
+    let reg = NO_SLOT
+    h.services.fetches.with_value_mut(i, { mut f =>
+        f.ahead = f.ahead.saturating_sub(n)
+        waits = f.waits
+        reg = f.reg
+    })
+    if !home_flow(mut h, number) || !waits { return }
+    h.services.fetches.with_value_mut(i, { mut f => f.waits = false })
+    let doc = h.services.registrations[reg].doc
+    service_post(mut h, doc, ServiceJob { reg, op: 13, request: number })
+}
+
+/// The worker's stream gave a piece. The next one is asked for when the page has room.
+priv fn home_chunk(mut h: Host, number: u64, move bytes: Vec<u8>) {
+    if home_give(mut h, number, move bytes) {
+        let reg = service_current(h)
+        let doc = h.at
+        service_post(mut h, doc, ServiceJob { reg, op: 13, request: number })
+    } else if h.services.fetches.index_of_opt(number) is .Some(i) { h.services.fetches.with_value_mut(i, { mut f => f.waits = true }) }
+}
+
+/// The body ends, for which the page may still have to make room.
+priv fn home_body_over(mut h: Host, number: u64, failed: bool) {
+    let i = h.services.fetches.index_of_opt(number) ?? return
+    let canceled = false
+    h.services.fetches.with_value_mut(i, { mut f =>
+        canceled = f.canceled
+        f.over = if failed { SW_FAILED } else { SW_END }
+    })
+    if canceled { let _ = h.services.fetches.remove(number); return }
+    let _ = home_flow(mut h, number)
+}

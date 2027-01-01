@@ -18,7 +18,7 @@ priv fn service_route(mut h:Host, req:net.Request) -> u32 {
     let origin = fetch_origin(req.url)
     // It answers for its own pages, and for whatever those ask for, wherever that is.
     if origin == "null" || h.services.registrations[reg].origin != (if nav { origin } else { fetch_origin(h.doc.url) }) { return NO_SLOT }
-    if !service_boot(mut h,reg) { return NO_SLOT }
+    if !h.services.apart && !service_boot(mut h,reg) { return NO_SLOT }
     reg
 }
 priv fn service_request(mut h:Host, reg:u32, move req:net.Request) -> net.ReqId {
@@ -26,7 +26,7 @@ priv fn service_request(mut h:Host, reg:u32, move req:net.Request) -> net.ReqId 
     let id = service_begin(mut h,reg,move req,false)
     if nav {
         h.services.control.insert(h.at,reg)
-        h.view.client = id.raw
+        h.view.client = coming_client(mut h,id.raw)
     }
     id
 }
@@ -43,11 +43,12 @@ pub fn Host.start_control_navigation(mut h:Host,move req:net.Request) -> net.Req
 }
 
 pub fn Host.cancel_control_navigation(mut h:Host,id:u64) {
+    if h.services.apart { let _ = h.services.coming.remove(id); let _ = drop_handed(mut h,id); return }
     let _ = h.services.fetches.remove(id)
 }
 
 pub fn Host.commit_control_navigation(mut h:Host,id:u64) {
-    h.view.client = id
+    h.view.client = coming_client(mut h,id)
     if h.o.scripts { h.open_site(fetch_origin(h.doc.url), "worker") }
     let reg = scope_match(h,h.doc.url,true)
     if reg != NO_SLOT && !h.view.opaque_origin && h.o.scripts {
@@ -71,6 +72,7 @@ pub fn Host.service_home(h:Host,id:u64) -> Option<u32> {
 priv fn service_begin(mut h:Host,reg:u32,move req:net.Request,external:bool) -> net.ReqId {
     let id = h.io.fresh_id()
     let client = h.at
+    if h.services.apart { hand_over(mut h,reg,move req,external,id.raw,client); return id }
     let doc = h.services.registrations[reg].doc
     h.services.fetches.insert(id.raw,ServiceFetch {req:move req,reg,external})
     service_post(mut h,doc,ServiceJob {reg,op:6,request:id.raw,client})
@@ -87,6 +89,7 @@ priv fn service_headers(mut rt:js.Runtime, fields:Vec<net.Header>) -> js.Value {
 }
 
 priv fn service_fallback(mut rt:js.Runtime, id:u64) {
+    if rt.host.services.home { home_ends(mut rt.host,id,SW_FALLBACK); return }
     let .Some(f) = rt.host.services.fetches.remove(id) else { return }
     if !f.external && !rt.host.loads.contains(id) { return }
     rt.host.io.resume_request(net.ReqId {raw:id},f.req.clone())
@@ -94,9 +97,10 @@ priv fn service_fallback(mut rt:js.Runtime, id:u64) {
 
 priv fn service_fetch_event(mut rt:js.Runtime, reg:u32, id:u64) fails { js.Throw } {
     let .Some(job) = rt.host.services.fetches.get_view(id) else { return }
-    if rt.host.services.registrations[reg].phase != "activated" || !job.external && !rt.host.loads.contains(id) { service_fallback(mut rt,id); return }
+    if rt.host.services.registrations[reg].phase != "activated" || !job.external && !job.remote && !rt.host.loads.contains(id) { service_fallback(mut rt,id); return }
     let req = job.req.clone()
     let client = if rt.host.loads.get_view(id) is .Some(load) { load.doc } else { NO_SLOT }
+    let number = if job.remote { job.call } else { 0 }
     let mode:RequestMode = match req.mode { .NoCors=>.NoCors, .Cors=>.Cors, .Navigate=>.Navigate, .SameOrigin=>.SameOrigin }
     let credentials:RequestCredentials = match req.credentials { .Include=>.Include, .SameOrigin=>.SameOrigin, .Omit=>.Omit }
     let destination:RequestDestination = match req.dest {
@@ -119,7 +123,7 @@ priv fn service_fetch_event(mut rt:js.Runtime, reg:u32, id:u64) fails { js.Throw
     event_field(mut rt,h,"networkId",js.Value.uint(id))
     // A navigation has no client yet, only the one it will become.
     let nav = req.dest is .Document | .Frame
-    let name = if nav { client_name(id) } else if client == NO_SLOT { "" } else { client_name(client_number(mut rt.host,client)) }
+    let name = if number != 0 { client_name(number) } else if nav { client_name(id) } else if client == NO_SLOT { "" } else { client_name(client_number(mut rt.host,client)) }
     let source = rt.str(name)
     event_field(mut rt,h,if nav { "resultingClientId" } else { "clientId" },source)
     if nav && rt.host.services.registrations[reg].preload && req.method == "GET" {
@@ -178,6 +182,13 @@ priv fn service_result(mut rt:js.Runtime, id:u64, op:u32, v:js.Value, handled:js
             if body_unusable(rt,body) { fail rt.type_error("Response body already used") }
             // Flashwright: fetch_redirect.blood
             let saved = saved_response(rt,h)
+            if rt.host.services.home {
+                home_head(mut rt.host,id,saved)
+                let asked = if rt.host.services.fetches.get_view(id) is .Some(f) { f.req.method != "HEAD" && (f.req.redirect == .Manual || !(saved.status is 301 | 302 | 303 | 307 | 308)) } else { false }
+                rt.resolve(handled,js.UNDEFINED)
+                if body.is_object() && asked { service_stream_start(mut rt,id,ref)? } else { home_ends(mut rt.host,id,SW_END) }
+                return
+            }
             if service_moved(mut rt.host,id,saved) { rt.resolve(handled,js.UNDEFINED); return }
             let .Some(rec) = rt.host.services.fetches.get_view(id) else { return }
             if body.is_object() && rec.req.stream && !rec.external && rec.req.method != "HEAD" && rec.req.dest is .Fetch | .Xhr {
@@ -202,6 +213,7 @@ priv fn service_body(mut rt:js.Runtime, id:u64, obj:js.Value, v:js.Value) {
     service_answer(mut rt,id,.Some(move saved))
 }
 priv fn service_answer(mut rt:js.Runtime, raw:u64, move answer:Option<SavedResponse>) {
+    if rt.host.services.home { home_ends(mut rt.host,raw,SW_FAILED); return }
     let .Some(f) = rt.host.services.fetches.remove(raw) else { return }
     if !f.external && !rt.host.loads.contains(raw) { return }
     let id = net.ReqId {raw}
@@ -240,6 +252,15 @@ priv fn service_stream_start(mut rt:js.Runtime,raw:u64,ref:Ref) fails { js.Throw
     let reg = service_current(rt.host)
     let .Some(f) = rt.host.services.fetches.remove(raw) else { return }
     let id = net.ReqId {raw}
+    if f.remote {
+        let whole = service_body_whole(rt,stream)
+        if !whole { f.stream = .Some(rt.root(v)) }
+        rt.host.services.fetches.insert(raw,move f)
+        if whole { service_body_give(mut rt,id,stream)?; return }
+        let doc = rt.host.at
+        service_post(mut rt.host,doc,ServiceJob {reg,op:13,request:raw})
+        return
+    }
     let saved = saved_response(rt,Handle {ix:ref.ix})
     let head = net.Head {status:saved.status,status_text:saved.text.clone(),url:strip_fragment(f.req.url),
         headers:saved.fields.clone(),redirected:saved.redirected || f.req.chain.hops > 0,protocol:"serviceworker"}
@@ -278,8 +299,10 @@ priv fn service_body_give(mut rt:js.Runtime,id:net.ReqId,h:Handle) fails { js.Th
         let chunk = rt.host.slots.readable_stream.at[h.ix].queue[first]
         let bytes = source_bytes(mut rt,chunk)?
         read_drop(mut rt.host.slots.readable_stream.at[h.ix])
-        if !bytes.is_empty() { rt.host.service_emit(.Data {id,bytes:move bytes}) }
+        if bytes.is_empty() { continue }
+        if rt.host.services.home { let _ = home_give(mut rt.host,id.raw,move bytes) } else { rt.host.service_emit(.Data {id,bytes:move bytes}) }
     }
+    if rt.host.services.home { home_body_over(mut rt.host,id.raw,false); return }
     rt.host.service_emit(.Done {id,bytes:[]})
 }
 
@@ -287,7 +310,7 @@ priv fn service_stream_pull(mut rt:js.Runtime,raw:u64) {
     let .Some(rec) = rt.host.services.fetches.get_view(raw) else { return }
     let .Some(root) = rec.stream else { return }
     let body = rt.rooted(root)
-    if !rt.host.loads.contains(raw) || rec.canceled {
+    if !rec.remote && !rt.host.loads.contains(raw) || rec.canceled {
         service_stream_end(mut rt,raw,true)
         return
     }
@@ -309,6 +332,7 @@ priv fn service_stream_chunk(mut rt:js.Runtime,raw:u64,item:js.Value) {
         let bytes = source_bytes(mut rt,v)?
         let .Some(f) = rt.host.services.fetches.get_view(raw) else { return }
         if f.canceled || rt.host.services.work.len() >= 4000 { service_stream_end(mut rt,raw,true); return }
+        if rt.host.services.home { home_chunk(mut rt.host,raw,move bytes); return }
         if !bytes.is_empty() { rt.host.service_emit(.Data {id:net.ReqId {raw},bytes:move bytes}) }
         let reg = service_current(rt.host)
         let doc = rt.host.at
@@ -328,6 +352,12 @@ priv fn service_stream_end(mut rt:js.Runtime,raw:u64,failed:bool) {
         }
         rt.unroot(root)
     }
+    if f.remote {
+        f.stream = .None
+        rt.host.services.fetches.insert(raw,move f)
+        home_body_over(mut rt.host,raw,failed)
+        return
+    }
     if !rt.host.loads.contains(raw) { return }
     let id = net.ReqId {raw}
     if failed { rt.host.service_emit(.Failed {id,kind:if f.canceled { .Aborted } else { .Protocol },message:"Service worker body failed"}) }
@@ -335,6 +365,11 @@ priv fn service_stream_end(mut rt:js.Runtime,raw:u64,failed:bool) {
 }
 
 priv fn cancel_binding(mut h:Host,id:net.ReqId) {
+    if h.services.apart && h.services.fetches.contains(id.raw) {
+        let _ = drop_handed(mut h,id.raw)
+        h.service_emit(.Failed {id,kind:.Aborted,message:"Canceled"})
+        return
+    }
     let .Some(f) = h.services.fetches.remove(id.raw) else { h.io.cancel(id); return }
     if f.stream.is_none() {
         h.service_emit(.Failed {id,kind:.Aborted,message:"Canceled"})
