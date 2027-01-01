@@ -1,0 +1,141 @@
+namespace web
+
+priv fn wire_command(session: u8, method: str, params: str = "{}") -> Vec<u8> {
+    let f = std.bytes.Bytes.from_vec([WIRE_COMMAND, session, 0, 0, 0])
+    f.push_str("{\"id\":1,\"method\":\"$method\",\"params\":$params}")
+    std.bytes.Bytes.into_vec(move f)
+}
+
+/// A client's page without a limit for its tasks.
+priv fn driven_page(out: std.sync.Channel<Vec<u8>>) -> Page fails { std.sys.IoError } {
+    let p = Page.open(net.Handle.offline()?, PageOptions { visuals: false, scripts: true, settle_ms: std.u64.MAX })
+    p.host.tools.connect(out.sink(), .None)
+    p.host.tools.look.on = true
+    let _ = p.set_content("<script>L=[];onerror=m=>{L.push(m)};onunhandledrejection=()=>L.push('rejected');spend=ms=>{let end=performance.now()+ms;while(performance.now()<end);}</script>", "https://long.test/")
+    p
+}
+
+priv fn turns(mut p: Page, ms: u64) -> u64 {
+    let start = now()
+    while now() - start < ms * 1_000_000 { let _ = p.pump(now() + 5_000_000) }
+    (now() - start) / 1_000_000
+}
+
+test "a client's page may take as long as it likes, and commands that wait don't end its script" {
+    let out = std.sync.Channel.unbounded<Vec<u8>>()
+    defer out.release()
+    let p = driven_page(out)?
+    defer p.close()
+    p.host.tools.wire.push(wire_command(7, "Runtime.evaluate"))
+    // Longer than until the first look, in a task and in the jobs after one.
+    let _ = p.evaluate("setTimeout(()=>{spend(700);L.push('timer');Promise.resolve().then(()=>{spend(300);L.push('job')})},1);0")?
+    let _ = turns(mut p, 30)
+    assert p.evaluate("L.join()")? == "\"timer,job\""
+    assert p.host.tools.wire.len() == 1
+}
+
+test "a script that never ends does for a command that can't wait, without an error, and the page goes on" {
+    for script in ["setTimeout(()=>{while(true);},1);0", "setTimeout(()=>{const f=()=>Promise.resolve().then(f);f()},1);0", "setTimeout(()=>{for(;;)try{while(true);}catch{}},1);0"] {
+        let out = std.sync.Channel.unbounded<Vec<u8>>()
+        defer out.release()
+        let p = driven_page(out)?
+        defer p.close()
+        p.host.tools.wire.push(wire_command(7, "Page.close"))
+        let _ = p.evaluate(script)?
+        let took = turns(mut p, 30)
+        // Half a second until the first look, and what the command gives.
+        assert took >= 990 && took < 3000
+        assert p.host.tools.look.going
+        p.host.tools.wire.clear()
+        let _ = p.evaluate("setTimeout(()=>L.push('later'),1);0")?
+        let _ = turns(mut p, 30)
+        assert p.evaluate("L.join()")? == "\"later\""
+        assert p.host.tools.events.is_empty()
+    }
+}
+
+test "what the client itself ran ends without an error as well, and its jobs with it" {
+    let out = std.sync.Channel.unbounded<Vec<u8>>()
+    defer out.release()
+    let p = driven_page(out)?
+    defer p.close()
+    p.host.tools.wire.push(wire_command(7, "Runtime.terminateExecution"))
+    let .Some(h) = p.open_heap(0) else { assert false; return }
+    let got = try p.runtimes[h.ix].eval_script("Promise.resolve().then(()=>L.push('job'));while(true);", "")
+    assert got.is_err() && p.runtimes[h.ix].terminated
+    p.close_heap(h)
+    p.host.tools.wire.clear()
+    assert p.host.tools.events.is_empty()
+    assert p.evaluate("L.join()")? == "\"\""
+}
+
+test "while the client is on its way elsewhere, the page's other scripts end soon as well" {
+    let out = std.sync.Channel.unbounded<Vec<u8>>()
+    defer out.release()
+    let p = driven_page(out)?
+    defer p.close()
+    p.host.tools.look.going = true
+    let _ = p.evaluate("setTimeout(()=>{while(true);},1);0")?
+    assert turns(mut p, 30) < 2000
+}
+
+test "a frame of another origin lets go for any command, but not at once" {
+    let out = std.sync.Channel.unbounded<Vec<u8>>()
+    defer out.release()
+    let p = driven_page(out)?
+    defer p.close()
+    let any = wire_command(7, "Runtime.evaluate")
+    let end = wire_command(7, "Runtime.terminateExecution")
+    assert wait_for(p.host, any) == NO_HURRY && wait_for(p.host, end) == 0 && wait_for(p.host, []) == 0
+    let _ = p.evaluate("document.body.innerHTML='<iframe sandbox=allow-scripts srcdoc=x></iframe>';0")?
+    let _ = turns(mut p, 30)
+    for d in 1..p.host.documents() {
+        p.host.enter(d)
+        assert wait_for(p.host, any) == GUEST_WAIT_NS && wait_for(p.host, end) == 0
+    }
+    assert p.host.documents() > 1
+    p.host.enter(p.top)
+    // What the client hears of a script that was ended, or wasn't.
+    assert why_cut(p.host) == ""
+    p.host.tools.look.cut = true
+    assert why_cut(p.host) == "Inspected target navigated or closed"
+    p.host.tools.wire.push(end.clone())
+    assert why_cut(p.host) == "Execution was terminated"
+}
+
+test "commands wait for a busy page as in Chromium, but none of them forever that leaves it" {
+    let out = std.sync.Channel.unbounded<Vec<u8>>()
+    defer out.release()
+    let p = driven_page(out)?
+    defer p.close()
+    p.host.tools.sessions.push(ToolSession { window: 0, ix: 7, sid: "page", page: true })
+    p.host.tools.names.insert(0, "MAIN")
+    assert wait_for(p.host, wire_command(7, "Runtime.evaluate", "{\"expression\":\"'Page.reload'\"}")) == NO_HURRY
+    assert wait_for(p.host, wire_command(7, "Page.captureScreenshot")) == NO_HURRY
+    assert wait_for(p.host, wire_command(7, "Page.close")) == CLOSE_NS
+    for m in ["Page.reload", "Page.getNavigationHistory", "Page.navigateToHistoryEntry"] { assert wait_for(p.host, wire_command(7, m)) == LEAVE_NS }
+    let there = "{\"url\":\"https://other.test/\",\"frameId\":\"MAIN\"}"
+    assert wait_for(p.host, wire_command(7, "Page.navigate", there)) == 0
+    for v in ["{\"url\":\"https://long.test/two\",\"frameId\":\"MAIN\"}", "{\"url\":\"https://other.test/\",\"frameId\":\"CHILD\"}", "{\"url\":\"about:blank\"}"] {
+        assert wait_for(p.host, wire_command(7, "Page.navigate", v)) == LEAVE_NS
+    }
+    // Of a window that this process doesn't have.
+    assert wait_for(p.host, wire_command(9, "Page.navigate", there)) == LEAVE_NS
+}
+
+test "a page that goes takes nothing off the wire, and its handlers end" {
+    let out = std.sync.Channel.unbounded<Vec<u8>>()
+    defer out.release()
+    let p = driven_page(out)?
+    defer p.close()
+    let _ = p.evaluate("addEventListener('pagehide',()=>{while(true);});0")?
+    p.host.tools.look.abroad = is_foreign(p.host, "https://other.test/")
+    assert p.host.tools.look.abroad && !is_foreign(p.host, "https://long.test/two")
+    let id = p.host.io.local_id()
+    p.host.io.send(.ReadFile { id, path: "/nowhere" })
+    let from = now()
+    p.depart()
+    let took = (now() - from) / 1_000_000
+    assert took >= 490 && took < 3000
+    assert p.host.backlog.is_empty()
+}
