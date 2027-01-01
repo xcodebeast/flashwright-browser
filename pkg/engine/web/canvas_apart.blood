@@ -22,6 +22,8 @@ pub struct CvApart {
     /// When the pixels went, how long the script waited since, and whether the shapes until then were big ones.
     priv since: u64 = 0
     priv waited: u64 = 0
+    /// How long both worked at once before the page cut that short.
+    priv both: u64 = 0
     /// When the task first drew, or last got its pixels back.
     priv began: u64 = 0
     priv big: bool = false
@@ -64,6 +66,7 @@ priv fn cv_parts(mut rt: js.Runtime, r: Ref, area: f32) -> bool {
     if rt.host.canvases.apart.turn != turn {
         rt.host.canvases.apart.turn = turn
         rt.host.canvases.apart.began = std.perf.now_ns()
+        rt.host.canvases.apart.both = 0
         rt.host.canvases.apart.drawn = 0
         rt.host.canvases.apart.area = 0
         let from = rt.host.canvases.apart.from
@@ -117,7 +120,8 @@ priv fn cv_pass_on(mut h: Host) {
     h.canvases.apart.waited += std.perf.now_ns().saturating_sub(from)
 }
 
-/// The pixels are back, with everything drawn on them. For `Runtime.at_home`. If that was only `cut` short, it says nothing about the script.
+/// The pixels are back, with everything drawn on them. For `Runtime.at_home`. If the page `cut` it short, the script goes on, and
+/// what it was worth shows at the end.
 pub fn canvas_home(mut h: Host, cut: bool) {
     let r = h.canvases.apart.of
     let bm = raster.Bitmap { w: 0, h: 0, px: [] }
@@ -129,12 +133,16 @@ pub fn canvas_home(mut h: Host, cut: bool) {
     // It was worthwhile if script and thread worked at once for a good part of the task. Otherwise it even takes longer: processors lower
     // their clock when threads wait for each other, and then all the rest is slower. So much more has to be drawn first the next time.
     let back = std.perf.now_ns()
-    let both = asked.saturating_sub(h.canvases.apart.since + h.canvases.apart.waited)
+    let both = h.canvases.apart.both + asked.saturating_sub(h.canvases.apart.since + h.canvases.apart.waited)
     let good = both >= back.saturating_sub(h.canvases.apart.began) / 4
-    if cut { h.canvases.apart.waited = 0 }
-    else if h.canvases.apart.big { h.canvases.apart.from_area = if good { APART_FROM } else { std.num.min(h.canvases.apart.from_area * 64, 1 << 20) } }
-    else { h.canvases.apart.from = if good { if h.canvases.apart.drawn >= APART_FROM { APART_FROM / 4 } else { h.canvases.apart.from } } else { std.num.min(h.canvases.apart.from * 64, 1 << 20) } }
-    h.canvases.apart.began = back
+    if cut { h.canvases.apart.both = both } else {
+        h.canvases.apart.both = 0
+        h.canvases.apart.began = back
+        let more = { n: u32 => std.num.min(n * 64, 1 << 20) }
+        if h.canvases.apart.big { h.canvases.apart.from_area = if good { APART_FROM } else { more(h.canvases.apart.from_area) } }
+        else if !good { h.canvases.apart.from = more(h.canvases.apart.from) }
+        else if h.canvases.apart.drawn >= APART_FROM { h.canvases.apart.from = APART_FROM / 4 }
+    }
     h.canvases.apart.drawn = 0
     h.canvases.apart.area = 0
     h.canvases.apart.of = NO_REF
