@@ -168,7 +168,7 @@ PIECE(new) { CALL(do_new, HOLE(b)); }
     } \
     if (UNLIKELY((n = (u32)H[(u32)fn + 2]) >= q[Q_ENTRIES_N])) WITH(leave, Y >> 32, 0, 0); \
     e = ENTRY(n); u32 is = e->flags; \
-    if (UNLIKELY(!e->code || e->unit != (u32)q[Q_UNIT] || fuel <= 1)) WITH(leave, Y >> 32, 0, 0); \
+    if (UNLIKELY(!e->code || !(is & F_READY) || e->unit != (u32)q[Q_UNIT] || fuel <= 1)) WITH(leave, Y >> 32, 0, 0); \
     if (is & F_ARROW) on = is & F_MODULE ? UNDEFINED : BITS(T_OBJECT) | q[Q_GLOBAL]; \
     else if (!(is & F_STRICT) && !IS_OBJ(on)) { if (!NULLISH(on)) WITH(leave, Y >> 32, 0, 0); on = BITS(T_OBJECT) | q[Q_GLOBAL]; } \
     u64 *stack = (u64 *)q[Q_STACK]; u32 copied = is & 255; if (copied > argc) copied = argc;
