@@ -47,6 +47,16 @@ function installBrowsers({ cli }) {
   for (const folder of files.filter(file => /^chromium-[^/]*$/.test(file))) fs.rmSync(path.join(browsers.ours, folder), { recursive: true });
 }
 
+/** Playwright takes a browser whose user agent doesn't say "Headless" for one with a window, where page.pause() waits for a person.
+ * Ours doesn't say it, and Flashwright knows that. Here a project's own Playwright is told, for both browsers alike. */
+function knowBothAreHeadless({ cli }) {
+  const core = path.dirname(createRequire(cli).resolve('playwright-core/package.json')), asks = /!\w+\.userAgent\.includes\((['"])Headless\1\)/g;
+  const files = fs.readdirSync(path.join(core, 'lib'), { recursive: true }).filter(file => file.endsWith('.js')).map(file => path.join(core, 'lib', file));
+  const asking = files.filter(file => fs.readFileSync(file, 'utf8').match(asks));
+  if (!asking.length) throw new Error('Playwright no longer asks the user agent whether the browser has a window');
+  for (const file of asking) fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(asks, 'false'));
+}
+
 /** The site under test, for projects whose Playwright config doesn't start it. */
 async function startServer({ command, url }) {
   console.log(`server: ${command}`);
@@ -148,6 +158,7 @@ function report({ version }, runs, onlyOurs, onlyChromium, again) {
 shell(project.install);
 const playwright = playwrightCli();
 installBrowsers(playwright);
+knowBothAreHeadless(playwright);
 if (project.build) shell(project.build);
 if (project.server) await startServer(project.server);
 if (process.env.TRACE) {
