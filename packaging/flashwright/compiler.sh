@@ -20,7 +20,7 @@
 # - compiler.cycles.patch: types that hold each other have one answer to most questions, but each was asked by itself, and
 #   walked through all of the others for it. The state of a page is such a cycle.
 # - compiler.sooner.patch: it kept all it knew from checking while it wrote a program for another system, and for every type that a
-#   function reaches it kept how it had found it, which nothing reads any more. That was 9 GB of 27.
+#   function reaches it kept how it had found it, which nothing reads any more. That was about a third of its memory.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 version=$(sed -n 's/.*toolchain: "\([0-9.]*\)".*/\1/p' "$root/workspace.blood")
