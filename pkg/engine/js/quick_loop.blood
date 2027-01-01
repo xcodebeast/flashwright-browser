@@ -1,484 +1,129 @@
-/// Flashwright: the usual instructions when what they work on is as usual: numbers, variables, properties at known places, elements of
-/// arrays, calls of plain functions. `dispatch` does all the rest, and whatever isn't usual here: this loop changes nothing for an
-/// instruction that it doesn't finish, and ends before it.
-///
-/// It is fast because nothing in it can move memory: it never makes an object, compiles or calls out. So where things are stays in
-/// registers, while `dispatch` has to look again after every instruction.
+/// Flashwright: the usual instructions of scripts, by code that is faster than `dispatch`: pkg/loops/c/quick.c says how and what. `dispatch` can do
+/// everything that it does and checks every access, so it alone runs where `web.PageOptions.quick_at` is 0 (the unit tests of this
+/// package), and while coverage is recorded, which this code doesn't.
 namespace js
 
-/// What goes in and comes out.
-priv struct Turn { pc: u32, top: u32, fuel: i32, moved: bool = false }
+// The words of its state, as in quick.h.
+priv const Q_STACK: u64 = 0
+priv const Q_HEAP: u64 = 1
+priv const Q_CODE: u64 = 2
+priv const Q_CONSTS: u64 = 3
+priv const Q_SITES: u64 = 4
+priv const Q_FUNCS: u64 = 5
+priv const Q_FUNC_BYTES: u64 = 6
+priv const Q_FRAMES: u64 = 7
+priv const Q_FRAMES_N: u64 = 8
+priv const Q_FRAMES_MAX: u64 = 9
+priv const Q_SHAPES: u64 = 10
+priv const Q_NAMES: u64 = 11
+priv const Q_UNIT: u64 = 12
+priv const Q_REALM: u64 = 13
+priv const Q_EPOCH: u64 = 14
+priv const Q_LEXICAL: u64 = 15
+priv const Q_GLOBAL: u64 = 16
+priv const Q_HANDLERS: u64 = 17
+priv const Q_ENTRY: u64 = 18
+priv const Q_ROOM: u64 = 19
+priv const Q_LENGTH: u64 = 20
+priv const Q_PC: u64 = 21
+priv const Q_TOP: u64 = 22
+priv const Q_FUEL: u64 = 23
+priv const Q_WORDS: u64 = 24
 
-/// What doesn't change meanwhile.
-@derive(Copy)
-priv struct Around { entry: u64, realm: u32, epoch: u32, handlers: u32, lexical: u32, global: u32, room: u64, calls: bool }
+// Bits of `Func.quick` above its `prefix`, as in quick.h.
+priv const QUICK_READY: u32 = 256
+priv const QUICK_STRICT: u32 = 512
+priv const QUICK_ARROW: u32 = 1024
+priv const QUICK_MODULE: u32 = 2048
 
-/// Whether every access to registers and cells looks at the length first, as everywhere else. The unit tests turn it on, the program goes without:
-/// packaging/flashwright/README.md.
-priv const CHECKED: bool = false
+/// New frames find room for this many at least.
+priv const QUICK_FRAMES: u64 = 32
 
-@inline(always)
-priv fn reg(stack: [Value], i: u32) -> Value { if CHECKED { stack[i] } else { Value { bits: std.mem.word_of(stack, i.to_u64()) } } }
-@inline(always)
-priv fn set_reg(mut stack: [Value], i: u32, v: Value) { if CHECKED { stack[i] = v } else { std.mem.set_word_of(mut stack, i.to_u64(), v.bits) } }
-@inline(always)
-priv fn word(heap: [u64], i: u32) -> u64 { if CHECKED { heap[i] } else { std.mem.word_of(heap, i.to_u64()) } }
-@inline(always)
-priv fn set_word(mut heap: [u64], i: u32, x: u64) { if CHECKED { heap[i] = x } else { std.mem.set_word_of(mut heap, i.to_u64(), x) } }
-
-/// Where `site` finds its property in `v`, or 0.
-@inline(always)
-@overflow(wrap)
-priv fn quick_read(heap: [u64], s: view Site, v: Value, epoch: u32) -> u32 {
-    if !v.is_object() { return if v.is_string() && s.inherited == OF_STRING && s.epoch == epoch { s.holder } else { 0 } }
-    let o = v.ix()
-    let h = word(heap, o)
-    let shape = h.to_u32()
-    if s.shapes[0] == shape && s.inline_offset != 0 { return o + s.inline_offset }
-    if s.key == js.sym.LENGTH && (h >> 32).to_u8() == CLASS_ARRAY { return o + 2 }
-    if s.inherited == shape && s.epoch == epoch && s.holder != 0 { return if s.slot >= ACCESS_SLOT { 0 } else { s.holder } }
-    for i in 0u32..4 {
-        if s.shapes[i] == shape {
-            let off = s.slots[i]
-            if s.watched & (1u8 << i.to_u8()) != 0 { return if s.epoch == epoch { off } else { 0 } }
-            return if off & OVERFLOW_OFFSET == 0 { o + off } else { (word(heap, o + 1) >> 32).to_u32() + (off & ~OVERFLOW_OFFSET) }
-        }
-    }
-    0
+/// What `Func.quick` of a compiled function is.
+priv fn quick_facts(f: Func, in_module: bool) -> u32 {
+    let n = f.prefix.to_u32()
+    if f.strict { n |= QUICK_STRICT }
+    if f.kind is .Arrow { n |= QUICK_ARROW }
+    if in_module { n |= QUICK_MODULE }
+    if f.index != 0 && !f.async_fn && !f.generator && (f.kind is .Normal | .Method | .Arrow) { n |= QUICK_READY }
+    n
 }
 
-/// Where to write it, or 0.
-@inline(always)
-@overflow(wrap)
-priv fn quick_write(heap: [u64], s: view Site, v: Value) -> u32 {
-    if !v.is_object() { return 0 }
-    let o = v.ix()
-    let shape = word(heap, o).to_u32()
-    if s.shapes[0] == shape && s.inline_offset != 0 && s.watched & 16 == 0 { return o + s.inline_offset }
-    for i in 0u32..4 {
-        if s.shapes[i] == shape {
-            if s.watched & (17u8 << i.to_u8()) != 0 { return 0 }
-            let off = s.slots[i]
-            return if off & OVERFLOW_OFFSET == 0 { o + off } else { (word(heap, o + 1) >> 32).to_u32() + (off & ~OVERFLOW_OFFSET) }
-        }
-    }
-    0
-}
+/// Where that code is for this heap now, or 0.
+@inline
+priv fn quick_code(rt: Runtime) -> u64 { if rt.host.tools.recording_coverage { 0 } else { rt.host.o.quick_at } }
 
-/// The right operand, as `operand` has it.
-@inline(always)
-@overflow(wrap)
-priv fn right_of(stack: [Value], consts: [Value], base: u32, c: u32) -> Value {
-    if c < 128 { return reg(stack, base + c) }
-    if c < RHS_CONST { return Value.int((c - 128).to_i32()) }
-    if c < 0x8000_0000 { return consts[c & ~RHS_CONST] }
-    reg(stack, base + (c & 0x7FFF_FFFF))
-}
-
-/// The register it is in, or NIL.
-@inline(always)
-priv fn register_of(c: u32) -> u32 { if c < 128 { c } else if c >= 0x8000_0000 { c & 0x7FFF_FFFF } else { NIL } }
-
-/// ToBoolean.
-@inline(always)
-priv fn holds(heap: [u64], v: Value) -> bool {
-    if v.bits == TRUE.bits { return true }
-    if v.is_int() { return v.as_int() != 0 }
-    if v.bits < SPECIAL_BITS { return v.as_num() != 0.0 && v.bits != NAN.bits }
-    if v.bits < OBJECT_BITS { return false }
-    if v.is_object() { return (word(heap, v.ix()) >> 32).to_u8() != CLASS_HOST_ALL }
-    if v.is_string() || v.is_bigint() { return word(heap, v.ix()).to_u32() != 0 }
-    true
-}
-
-/// As in `dispatch`, or EMPTY.
-@inline(always)
-@overflow(wrap)
-priv fn quick_binary(heap: [u64], k: u32, x: Value, y: Value) -> Value {
-    if x.is_int() && y.is_int() {
-        let left = x.as_int()
-        let right = y.as_int()
-        return match k {
-            0 | 1 | 2 => {
-                let l = left.to_i64()
-                let r = right.to_i64()
-                let n = if k == 0 { l + r } else if k == 1 { l - r } else { l * r }
-                if k == 2 && n == 0 && (left | right) < 0 { Value.double(-0.0) }
-                else if n.to_i32().to_i64() == n { Value.int(n.to_i32()) }
-                else { Value.double(n.to_f64()) }
-            }
-            3 => Value.num(left.to_f64() / right.to_f64())
-            4 => {
-                if right == 0 { NAN }
-                else {
-                    let r = left.to_i64() % right.to_i64()
-                    if left < 0 && r == 0 { Value.double(-0.0) } else { Value.int(r.to_i32()) }
-                }
-            }
-            6 => Value.int((left.to_u32() << (right.to_u32() & 31)).to_i32())
-            7 => Value.int(left >> (right & 31))
-            8 => Value.uint((left.to_u32() >> (right.to_u32() & 31)).to_u64())
-            9 => Value.int(left & right)
-            10 => Value.int(left | right)
-            11 => Value.int(left ^ right)
-            12 | 14 => Value.bool(left == right)
-            13 | 15 => Value.bool(left != right)
-            16 => Value.bool(left < right)
-            17 => Value.bool(left <= right)
-            18 => Value.bool(left > right)
-            19 => Value.bool(left >= right)
-            _ => EMPTY
-        }
-    }
-    if x.is_number() && y.is_number() {
-        let left = x.as_num()
-        let right = y.as_num()
-        return match k {
-            0 => Value.num(left + right)
-            1 => Value.num(left - right)
-            2 => Value.num(left * right)
-            3 => Value.num(left / right)
-            12 | 14 => Value.bool(left == right)
-            13 | 15 => Value.bool(left != right)
-            16 => Value.bool(left < right)
-            17 => Value.bool(left <= right)
-            18 => Value.bool(left > right)
-            19 => Value.bool(left >= right)
-            _ => EMPTY
-        }
-    }
-    if k < 12 || k >= 16 { return EMPTY }
-    // `quick_equal`.
-    let same = k & 1 == 0
-    if x.bits == y.bits { return if x.is_number() { EMPTY } else { Value.bool(same) } }
-    if x.is_string() && y.is_string() {
-        let a = word(heap, x.ix())
-        let b = word(heap, y.ix())
-        return if a.to_u32() != b.to_u32() || a & b & HF_ATOM != 0 { Value.bool(!same) } else { EMPTY }
-    }
-    if x.is_bigint() || y.is_bigint() { return EMPTY }
-    if k >= 14 { return Value.bool(!same) }
-    if x.is_nullish() && y.is_nullish() { return Value.bool(same) }
-    if x.is_object() && y.is_object() { return Value.bool(!same) }
-    EMPTY
-}
-
-/// `typed_get_quick`.
+/// Runs the top frame on from `pc`, and those it calls and returns to, as far as the code at `at` can. The place of the next instruction, in
+/// what is the top frame then.
 @inline(never)
 @overflow(wrap)
-priv fn quick_element(heap: [u64], buffers: [Vec<u8>], o: u32, index: u32) -> Value {
-    let place = Value { bits: word(heap, (Value { bits: word(heap, o + 2) }).ix() + 2) }
-    let off = Value { bits: word(heap, o + 3) }
-    let size = Value { bits: word(heap, o + 4) }
-    if !off.is_int() || !size.is_int() || !place.is_int() || place.as_int() < 0 { return EMPTY }
-    let b: [u8] = buffers[place.ix()]
-    let from = off.ix().to_u64()
-    let bytes = size.ix().to_u64()
-    if from + bytes > b.len() { return EMPTY }
-    let kind = word(heap, o + 5).to_u32()
-    let at = index.to_u64() << TYPED_SHIFTS[kind]
-    if at >= bytes { return UNDEFINED }
-    at += from
-    match kind {
-        1 | 2 => Value.int(b[at].to_i32())
-        0 => Value.int(b[at].to_i8().to_i32())
-        3 => Value.int(std.bytes.load_u16_le(b, at).to_i16().to_i32())
-        4 => Value.int(std.bytes.load_u16_le(b, at).to_i32())
-        5 => Value.int(std.bytes.load_u32_le(b, at).to_i32())
-        6 => Value.uint(std.bytes.load_u32_le(b, at).to_u64())
-        10 => Value.num(std.f32.from_bits(std.bytes.load_u32_le(b, at)).to_f64())
-        11 => Value.num(std.f64.from_bits(std.bytes.load_u64_le(b, at)))
-        _ => EMPTY
-    }
+priv fn run_quick(mut rt: Runtime, at: u64, pc: u32, entry: u64) -> u32 {
+    let before = rt.frames.len()
+    if rt.frames.cap() - before < QUICK_FRAMES { rt.frames.reserve(QUICK_FRAMES * 2) }
+    let unit = rt.funcs[rt.frames[before - 1].func].unit
+    let q: [u64; Q_WORDS] = [0; Q_WORDS]
+    q[Q_STACK] = std.mem.place_of(rt.stack)
+    q[Q_HEAP] = std.mem.place_of(rt.heap)
+    q[Q_CODE] = std.mem.place_of(rt.code)
+    q[Q_CONSTS] = std.mem.place_of(rt.consts)
+    q[Q_SITES] = std.mem.place_of(rt.sites)
+    q[Q_FUNCS] = std.mem.place_of(rt.funcs)
+    q[Q_FUNC_BYTES] = std.mem.size_of<Func>()
+    q[Q_FRAMES] = std.mem.place_of(rt.frames)
+    q[Q_FRAMES_N] = before
+    q[Q_FRAMES_MAX] = std.num.min(rt.frames.cap(), 15999)
+    q[Q_SHAPES] = std.mem.place_of(rt.shapes)
+    q[Q_NAMES] = if rt.units[unit].bindings.is_empty() { 0 } else { std.mem.place_of(rt.units[unit].bindings) }
+    q[Q_UNIT] = unit.to_u64()
+    q[Q_REALM] = rt.realm.to_u64()
+    q[Q_EPOCH] = rt.epoch.to_u64()
+    q[Q_LEXICAL] = rt.realms[rt.realm].lexical.ix().to_u64()
+    q[Q_GLOBAL] = rt.global().ix().to_u64()
+    q[Q_HANDLERS] = rt.handlers.len()
+    q[Q_ENTRY] = entry
+    q[Q_ROOM] = std.num.min(rt.stack.len(), rt.max_stack.to_u64())
+    q[Q_LENGTH] = js.sym.LENGTH.bits
+    q[Q_PC] = pc.to_u64()
+    q[Q_TOP] = rt.top.to_u64()
+    q[Q_FUEL] = rt.fuel.to_i64().to_u64()
+    let _ = std.mem.enter_code(at, mut q)
+    rt.top = q[Q_TOP].to_u32()
+    rt.fuel = q[Q_FUEL].to_i64().to_i32()
+    let after = q[Q_FRAMES_N]
+    if after < before { rt.frames.truncate(after) }
+    // The new ones are in the room after the last, where the list doesn't see them yet.
+    for i in before..after { rt.frames.push(frame_at(q[Q_FRAMES] + i * std.mem.size_of<Frame>())) }
+    q[Q_PC].to_u32()
 }
 
-/// Runs the top frame, and those it calls and returns to, up to the first instruction that isn't for here.
-@inline(never)
 @overflow(wrap)
-priv fn quick_turns(mut t: Turn, mut stack: [Value], mut heap: [u64], code: [u32], consts: [Value], sites: [Site], funcs: [Func], units: [Unit], shapes: [Shape], buffers: [Vec<u8>], mut frames: Vec<Frame>, r: Around) {
-    let fi = frames.len() - 1
-    let base = frames[fi].base
-    let first_site = frames[fi].first_site
-    let func = frames[fi].func
-    let pc = t.pc
-    let at = pc
-    loop {
-        at = pc
-        let ins = code[pc]
-        pc += 1
-        let op = ins & 127
-        let a = (ins >> 8) & 255
-        let b = (ins >> 16) & 255
-        let c = ins >> 24
-        if ins & 128 != 0 {
-            a = code[pc]
-            b = code[pc + 1]
-            c = code[pc + 2]
-            pc += 3
-        }
-        let dst = base + a
-        if (op >= BIN && op < UN) || op == JFCMP {
-            let branch = op == JFCMP
-            let k = if branch { ins >> 24 } else { op - BIN }
-            let x = reg(stack, if branch { dst } else { base + b })
-            if branch && c == NIL {
-                let equal = if k >= 14 { x.is_null() }
-                    else { x.is_nullish() || (x.is_object() && (word(heap, x.ix()) >> 32).to_u8() == CLASS_HOST_ALL) }
-                if equal == (k & 1 != 0) { pc = b }
-                continue
-            }
-            let y = right_of(stack, consts, base, c)
-            let v = quick_binary(heap, k, x, y)
-            if v.is_empty() { break }
-            if !branch { set_reg(mut stack, dst, v) }
-            else if v == FALSE { pc = b }
-            continue
-        }
-        match op {
-            MOV => { set_reg(mut stack, dst, reg(stack, base + b)) }
-            LOAD => { set_reg(mut stack, dst, consts[b | (c << 8)]) }
-            ARG => { set_reg(mut stack, dst, if b < frames[fi].argc { reg(stack, frames[fi].args + b) } else { UNDEFINED }) }
-            JMP | JF | JT | JNULL | JDEF | JEMPTY => {
-                let take = true
-                if op != JMP {
-                    let v = reg(stack, dst)
-                    take = match op {
-                        JF => v == FALSE || !holds(heap, v)
-                        JT => holds(heap, v)
-                        JNULL => v.is_nullish()
-                        JEMPTY => v.is_empty()
-                        _ => !v.is_undefined()
-                    }
-                }
-                if take {
-                    if b < pc {
-                        if t.fuel <= 1 { break }
-                        t.fuel -= 1
-                    }
-                    pc = b
-                }
-            }
-            GET => {
-                let s: view Site = sites[first_site + c]
-                let o = reg(stack, base + b)
-                let place = quick_read(heap, s, o, r.epoch)
-                if place != 0 { set_reg(mut stack, dst, Value { bits: word(heap, place) }) }
-                else if o.is_string() && s.key == js.sym.LENGTH { set_reg(mut stack, dst, Value.uint(word(heap, o.ix()).to_u32().to_u64())) }
-                else { break }
-            }
-            PUT => {
-                let place = quick_write(heap, sites[first_site + c], reg(stack, base + b))
-                if place == 0 { break }
-                set_word(mut heap, place, reg(stack, dst).bits)
-            }
-            INDEX | SETINDEX => {
-                let key = reg(stack, base + c)
-                let obj = reg(stack, base + b)
-                if !key.is_int() || !obj.is_object() { break }
-                let o = obj.ix()
-                let class = (word(heap, o) >> 32).to_u8()
-                if class == CLASS_ARRAY {
-                    let list = word(heap, o + 1).to_u32()
-                    let i = key.ix()
-                    if i >= word(heap, list).to_u32() { break }
-                    let v = Value { bits: word(heap, list + 1 + i) }
-                    if v.is_empty() { break }
-                    if op == INDEX { set_reg(mut stack, dst, v) }
-                    else {
-                        if word(heap, o) & HF_FROZEN_ELEMS != 0 { break }
-                        set_word(mut heap, list + 1 + i, reg(stack, dst).bits)
-                    }
-                } else if op == INDEX && class == CLASS_TYPED_ARRAY && key.as_int() >= 0 {
-                    let v = quick_element(heap, buffers, o, key.ix())
-                    if v.is_empty() { break }
-                    set_reg(mut stack, dst, v)
-                } else { break }
-            }
-            SCOPED => {
-                let e = reg(stack, base + 1).ix()
-                for _ in 0u32..b { e = word(heap, e + 2).to_u32() }
-                let v = Value { bits: word(heap, if c < ENV_INLINE { e + ENV_FIRST + c } else { (word(heap, e + 1) >> 32).to_u32() + 1 + c - ENV_INLINE }) }
-                if v.is_empty() { break }
-                set_reg(mut stack, dst, v)
-            }
-            SET_SCOPED => {
-                let e = reg(stack, base + 1).ix()
-                for _ in 0u32..b >> 1 { e = word(heap, e + 2).to_u32() }
-                let place = if c < ENV_INLINE { e + ENV_FIRST + c } else { (word(heap, e + 1) >> 32).to_u32() + 1 + c - ENV_INLINE }
-                if b & 1 == 0 && (Value { bits: word(heap, place) }).is_empty() { break }
-                set_word(mut heap, place, reg(stack, dst).bits)
-            }
-            TOP | SET_TOP => {
-                let unit = funcs[func].unit
-                if units[unit].bindings.is_empty() { break }
-                let hit = units[unit].bindings[b]
-                if hit.scope == 0 || (if op == TOP { hit.accessor } else { !hit.writable }) { break }
-                let e = r.lexical
-                if c & 127 != 0 {
-                    e = reg(stack, base + 1).ix()
-                    for _ in 1u32..c & 127 { e = word(heap, e + 2).to_u32() }
-                }
-                if word(heap, e).to_u32() != hit.scope { break }
-                let shape = hit.scope
-                if hit.owner != 0 {
-                    e = if hit.module != 0 { hit.module } else { r.global }
-                    shape = hit.owner
-                    if word(heap, e).to_u32() != shape { break }
-                }
-                let n = shapes[shape].inline_slots.to_u32()
-                let place = if hit.slot < n { e + 2 + shapes[shape].hidden.to_u32() + hit.slot } else { (word(heap, e + 1) >> 32).to_u32() + 1 + hit.slot - n }
-                let v = Value { bits: word(heap, place) }
-                if v.is_empty() { break }
-                if op == TOP { set_reg(mut stack, dst, v) } else { set_word(mut heap, place, reg(stack, dst).bits) }
-            }
-            CALL | BARE_CALL | INVOKE => {
-                if !r.calls || t.fuel <= 1 { break }
-                let args = base + b
-                let f = reg(stack, args)
-                let param = 0u32
-                let receiver = UNDEFINED
-                if op == INVOKE {
-                    let s: view Site = sites[first_site + c]
-                    receiver = reg(stack, args)
-                    let place = quick_read(heap, s, receiver, r.epoch)
-                    if place == 0 { break }
-                    f = Value { bits: word(heap, place) }
-                    args = base + s.scratch.to_u32()
-                    param = s.parameter.to_u32()
-                    c = if param == 0 { 0 } else { 1 }
-                } else if op == CALL { receiver = reg(stack, args + 1) }
-                if !f.is_object() || (word(heap, f.ix()) >> 32).to_u8() != CLASS_FUNCTION { break }
-                let n = word(heap, f.ix() + 2).to_u32()
-                let g: view Func = funcs[n]
-                let end = t.top.to_u64() + g.regs.to_u64()
-                if g.start == NIL || g.leaf != 0 || g.expression.op != 0 || g.scalar != 0 || fi >= 15999 || end > r.room ||
-                    g.async_fn || g.generator || !(g.kind is .Normal | .Method) || (!g.strict && !receiver.is_object()) ||
-                    units[g.unit].realm != r.realm || (funcs[func].strict && tail_return(code, pc, a)) { break }
-                if op != CALL {
-                    if op == INVOKE {
-                        set_reg(mut stack, args, f)
-                        set_reg(mut stack, args + 1, receiver)
-                        if param != 0 { set_reg(mut stack, args + 2, reg(stack, base + param - 1)) }
-                    } else { set_reg(mut stack, args + 1, UNDEFINED) }
-                }
-                t.fuel -= 1
-                let to = t.top
-                set_reg(mut stack, to, UNDEFINED)
-                set_reg(mut stack, to + 1, Value { bits: word(heap, f.ix() + 3) })
-                set_reg(mut stack, to + 2, receiver)
-                set_reg(mut stack, to + 3, f)
-                set_reg(mut stack, to + 4, UNDEFINED)
-                let copied = std.num.min(g.prefix.to_u32(), c)
-                for i in 0u32..copied { set_reg(mut stack, to + 5 + i, reg(stack, args + 2 + i)) }
-                t.top = end.to_u32()
-                frames[fi].pc = pc
-                pc = g.start + copied
-                first_site = g.first_site
-                frames.push(Frame { pc, base: to, first_site, func: n, dst, argc: c, args: args + 2, handler: r.handlers, flags: 0, realm: r.realm, new_target: UNDEFINED })
-                fi += 1
-                base = to
-                func = n
-                t.moved = true
-            }
-            RET => {
-                let f: view Frame = frames[fi]
-                if f.flags != 0 || f.window != NIL || fi <= r.entry || r.handlers != f.handler || frames[fi - 1].realm != r.realm { break }
-                set_reg(mut stack, f.dst, reg(stack, dst))
-                t.top = base
-                frames.truncate(fi)
-                fi -= 1
-                base = frames[fi].base
-                first_site = frames[fi].first_site
-                func = frames[fi].func
-                pc = frames[fi].pc
-                t.moved = true
-            }
-            LOOP_LT => {
-                let x = reg(stack, dst)
-                if t.fuel <= 1 || !x.is_int() || x.as_int() == 2147483647 { break }
-                let right = right_of(stack, consts, base, c)
-                // The limit may be the counter itself.
-                if !right.is_int() || register_of(c) == a { break }
-                let next = x.as_int() + 1
-                set_reg(mut stack, dst, Value.int(next))
-                t.fuel -= 1
-                if next < right.as_int() { pc = b }
-            }
-            STEP_LOCAL | UPDATE => {
-                let x = reg(stack, if op == UPDATE { base + b } else { dst })
-                if !x.is_int() { break }
-                let n = x.as_int().to_i64() + (if c == 0 { 1 } else { -1 })
-                if n.to_i32().to_i64() != n { break }
-                set_reg(mut stack, dst, Value.int(n.to_i32()))
-            }
-            UN => {
-                let x = reg(stack, base + b)
-                let v = match c {
-                    2 => Value.bool(!holds(heap, x))
-                    1 => if x.is_number() { x } else { EMPTY }
-                    0 => if x.is_int() && x.ix() & 0x7FFF_FFFF != 0 { Value.int(-x.as_int()) } else if x.is_number() { Value.num(-x.as_num()) } else { EMPTY }
-                    3 => if x.is_int() { Value.int(~x.as_int()) } else { EMPTY }
-                    5 => UNDEFINED
-                    _ => EMPTY
-                }
-                if v.is_empty() { break }
-                set_reg(mut stack, dst, v)
-            }
-            AS_NUM => {
-                let v = reg(stack, base + b)
-                if !v.is_number() { break }
-                set_reg(mut stack, dst, v)
-            }
-            TO_KEY => {
-                let v = reg(stack, base + b)
-                if !v.is_string() || word(heap, v.ix()) & HF_ATOM == 0 { break }
-                set_reg(mut stack, dst, v)
-            }
-            LEAVE => { set_reg(mut stack, dst, Value { bits: word(heap, reg(stack, dst).ix() + 2) }) }
-            CLEAR => { for i in 0u32..b { set_reg(mut stack, dst + i, if c == 0 { UNDEFINED } else { EMPTY }) } }
-            COERCIBLE => { if reg(stack, dst).is_nullish() { break } }
-            RARE => {
-                match (ins >> 8) & 255 {
-                    LOOP_ENV => {
-                        let x = reg(stack, dst)
-                        if t.fuel <= 1 || !x.is_int() || x.as_int() == 2147483647 { continue }
-                        let e = reg(stack, base + 1).ix()
-                        for _ in 0u32..(c >> 16) & 255 { e = word(heap, e + 2).to_u32() }
-                        let slot = c >> 24
-                        let limit = Value { bits: word(heap, if slot < ENV_INLINE { e + ENV_FIRST + slot } else { (word(heap, e + 1) >> 32).to_u32() + 1 + slot - ENV_INLINE }) }
-                        if !limit.is_int() { continue }
-                        let next = x.as_int() + 1
-                        set_reg(mut stack, dst, Value.int(next))
-                        set_reg(mut stack, base + ((c >> 8) & 255), limit)
-                        t.fuel -= 1
-                        pc = if next < limit.as_int() { b + 5 } else { code[b + 3] }
-                    }
-                    LOOP_GT => {
-                        let x = reg(stack, dst)
-                        if t.fuel <= 1 || !x.is_int() || x.as_int() == -2147483648 { break }
-                        let right = right_of(stack, consts, base, c)
-                        if !right.is_int() || register_of(c) == a { break }
-                        let next = x.as_int() - 1
-                        set_reg(mut stack, dst, Value.int(next))
-                        t.fuel -= 1
-                        if next > right.as_int() { pc = b }
-                    }
-                    SWITCH => {
-                        let x = reg(stack, dst)
-                        if x.is_double() || x.is_bigint() || (x.is_string() && word(heap, x.ix()) & HF_ATOM == 0) { pc += (c + 1) * 2; continue }
-                        let i = case_hash(x.bits) & c
-                        loop {
-                            let constant = code[pc + i * 2]
-                            if constant == NIL { pc = b; break }
-                            if consts[constant].bits == x.bits { pc = code[pc + i * 2 + 1]; break }
-                            i = (i + 1) & c
-                        }
-                    }
-                    _ => { break }
-                }
-            }
-            _ => { break }
-        }
+priv fn frame_at(place: u64) -> Frame {
+    let w: [u64; 7] = [0; 7]
+    for i in 0u64..7 { w[i] = std.mem.word_at(place + i * 8) }
+    Frame { window: w[0].to_u32(), args: (w[0] >> 32).to_u32(), handler: w[1].to_u32(), pc: (w[1] >> 32).to_u32(), base: w[2].to_u32(), func: (w[2] >> 32).to_u32()
+        dst: w[3].to_u32(), argc: (w[3] >> 32).to_u32(), flags: w[4].to_u32(), realm: (w[4] >> 32).to_u32(), new_target: Value { bits: w[5] }
+        caller_realm: w[6].to_u32(), first_site: (w[6] >> 32).to_u32() }
+}
+
+test "what the quick loop reads is where C has it" {
+    let words: (u64, u64) -> Vec<u32> = { place, bytes =>
+        let out: Vec<u32> = []
+        for i in 0..bytes / 8 { let w = std.mem.word_at(place + i * 8); out.push(w.to_u32()); out.push((w >> 32).to_u32()) }
+        move out
     }
-    t.pc = at
+    assert std.mem.size_of<Site>() == 64 && std.mem.size_of<Frame>() == 56 && std.mem.size_of<Shape>() == 20 && std.mem.size_of<NameIC>() == 20
+    let sites = [Site { key: Key { bits: 0x2_0000_0001 }, shapes: [3, 4, 5, 6], slots: [7, 8, 9, 10], next: 11, scratch: 12, parameter: 13, watched: 14, inherited: 15, holder: 16, slot: 17, epoch: 18, inline_offset: 19 }]
+    assert words(std.mem.place_of(sites), 64) == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0x0E0D_0C0B, 15, 16, 17, 18, 19]
+    let frames = [Frame { window: 1, args: 2, handler: 3, pc: 4, base: 5, func: 6, dst: 7, argc: 8, flags: 9, realm: 10, new_target: Value { bits: 0xC_0000_000B }, caller_realm: 13, first_site: 14 }]
+    assert words(std.mem.place_of(frames), 56) == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+    let again = [frame_at(std.mem.place_of(frames))]
+    assert words(std.mem.place_of(again), 56) == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+    let shapes = [Shape { proto: 1, table: 2, count: 3, class: 4, flags: 5, words: 6, hidden: 7, inline_slots: 8, marked: true }, Shape { proto: 9, table: 0, count: 0, class: 0, flags: 0, words: 0, hidden: 0, inline_slots: 0, marked: false }]
+    assert words(std.mem.place_of(shapes), 40)[..6] == [1, 2, 3, 0x0006_0504, 0x0001_0807, 9]
+    let names = [NameIC { scope: 1, owner: 2, slot: 3, module: 4, writable: true, accessor: false }, NameIC { scope: 5, writable: false, accessor: true }]
+    let n = words(std.mem.place_of(names), 40)
+    assert n[..4] == [1, 2, 3, 4] && n[4] & 0xFFFF == 1 && n[5] == 5 && n[9] & 0xFFFF == 256
+    let funcs = [Func { unit: 1, index: 2, start: 3, regs: 4, end: 5, first_site: 6, quick: 7, ctor: false, strict: false, kind: .Normal, generator: false, async_fn: false }, Func { unit: 8, index: 0, start: 0, regs: 0, end: 0, ctor: false, strict: false, kind: .Normal, generator: false, async_fn: false }]
+    let f = words(std.mem.place_of(funcs), std.mem.size_of<Func>() * 2)
+    assert f[..7] == [1, 2, 3, 4, 5, 6, 7] && f[std.mem.size_of<Func>() / 4] == 8
 }
