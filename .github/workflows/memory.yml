@@ -1,0 +1,65 @@
+name: Memory experiment
+# Temporary, on the branch ci-memory only.
+on:
+  push:
+    branches: [ci-memory]
+permissions:
+  contents: read
+concurrency:
+  group: memory-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  try:
+    strategy:
+      fail-fast: false
+      matrix:
+        what: [windows, rest]
+        how: [glibc, arena1, jemalloc, mimalloc, jobs2]
+        exclude:
+          - { what: rest, how: arena1 }
+          - { what: rest, how: jobs2 }
+    name: ${{ matrix.what }} ${{ matrix.how }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/compiler
+        with:
+          system: linux-x64
+      - name: Run
+        run: |
+          sudo apt-get install -y -qq libjemalloc2 libmimalloc2.0 >/dev/null
+          lib=/usr/lib/x86_64-linux-gnu
+          case ${{ matrix.how }} in
+            glibc) set -- ;;
+            arena1) set -- MALLOC_ARENA_MAX=1 ;;
+            jemalloc) set -- LD_PRELOAD=$lib/libjemalloc.so.2 MALLOC_CONF=narenas:4,dirty_decay_ms:2000,muzzy_decay_ms:0 ;;
+            mimalloc) set -- LD_PRELOAD=$(ls $lib/libmimalloc.so.2* | head -1) ;;
+            jobs2) set -- BLOOD_JOBS=2 ;;
+          esac
+          echo "with $*"
+          case ${{ matrix.what }} in
+            windows) run=(blood build app.main --emit-ir --target x86_64-pc-windows-msvc -o ir --all-errors --self-profile) ;;
+            rest) packaging/ci/unit_tests.py plan reports >/dev/null
+              python3 - > args <<'P'
+          import json, sys
+          sys.path.insert(0, "packaging/ci")
+          import unit_tests
+          rows = unit_tests.plan(json.load(open("reports/tests.json")))["rest"]
+          print("\0".join(x for row in rows for x in ("-k", row["name"])), end="")
+          P
+              mapfile -d '' -t names < args
+              run=(blood test --all-reaching --exact "${names[@]}" --self-profile) ;;
+          esac
+          packaging/ci/memory_experiment.py samples.txt packaging/ci/limited.sh 70 env "$@" "${run[@]}" >out.txt 2>err.txt || echo "ended with $?"
+          grep -v "^Still busy" err.txt | grep -A32 "^stage  " | cut -c1-130
+          tail -5 err.txt | cut -c1-300; grep -A400 "^== memory" out.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: memory-${{ matrix.what }}-${{ matrix.how }}
+          path: |
+            samples.txt
+            err.txt
+          retention-days: 3
