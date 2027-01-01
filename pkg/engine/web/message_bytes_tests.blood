@@ -1,0 +1,105 @@
+namespace web
+
+/// What a script sees as `back` after `sent` has gone through bytes: the result of the script `seen`.
+priv fn through_bytes(sent: str, seen: str) -> str fails { std.sys.IoError } {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, true)
+    rt.host.doc.url = "https://example.test/"
+    try {
+        let v = rt.eval_script("var sent = $sent; sent", "sent.js")?
+        let graph = prepare_graph(mut rt, v, [])?
+        let bytes = message_bytes(graph)
+        let arrived = message_graph(move bytes, 0) catch { std.Malformed {} => return "malformed" }
+        let back = wire_decode(mut rt, mut arrived)?
+        rt.define_global("back", back)
+        rt.to_text(rt.eval_script(seen, "seen.js")?)?
+    } catch { js.Throw { v } => rt.format_uncaught(v) }
+}
+
+test "a message is the same after going through bytes" {
+    assert through_bytes("[1, , 'x', undefined, null, -0, NaN, 1.5, true, 2 ** 40, -7]", "[back.length, 1 in back, back[2], 3 in back, back[4], Object.is(back[5], -0), back[6], back[7], back[8], back[9], back[10]].join()")? == "11,false,x,true,,true,NaN,1.5,true,1099511627776,-7"
+    assert through_bytes("({a: 'n\\u00e9', b: '\\u4e16\\ud800', c: {d: [[]]}, 5: 1n << 70n, e: -3n, f: 0n, '': ''})", "[back.a, back.b === sent.b, JSON.stringify(back.c), back[5] === 1n << 70n, back.e, back.f, '' in back, Object.keys(back).join()].join('|')")? == "né|true|{\"d\":[[]]}|true|-3|0|true|5,a,b,c,e,f,"
+    assert through_bytes("(() => { let a = {}; a.me = a; return [a, a, new Map([[a, 1], ['k', a]]), new Set([a, 2])] })()", "[back[0].me === back[0], back[0] === back[1], back[2].get(back[0]), back[2].get('k') === back[0], back[3].has(back[0]), back[3].has(2), back[3].size].join()")? == "true,true,1,true,true,true,2"
+    assert through_bytes("[new Date(5), new Date(NaN), /a+/gi, new Number(3), new String('s'), new Boolean(false), Object(4n)]", "[back[0].getTime(), back[1].getTime(), back[2], typeof back[3], back[3] + 1, back[4] + '!', back[5].valueOf(), typeof back[6]].join()")? == "5,NaN,/a+/gi,object,4,s!,false,object"
+    assert through_bytes("[new TypeError('bad', {cause: [1]}), new Error(), new DOMException('m', 'AbortError')]", "[back[0] instanceof TypeError, back[0].message, back[0].cause[0], Object.hasOwn(back[1], 'message'), back[2] instanceof DOMException, back[2].name, back[2].message].join()")? == "true,bad,1,false,true,AbortError,m"
+    assert through_bytes("undefined", "typeof back")? == "undefined"
+    assert through_bytes("'plain'", "back")? == "plain"
+}
+
+test "buffers, files, pictures and shapes go through bytes" {
+    assert through_bytes("(() => { let b = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]).buffer; return [b, new Uint16Array(b, 2, 2), new DataView(b, 1, 3), new Float64Array(b), new ArrayBuffer(2, {maxByteLength: 9})] })()",
+        "[back[0] === back[1].buffer, back[1].join(), back[2].byteLength, back[2].getUint8(0), back[3].length, back[4].resizable, back[4].maxByteLength].join('|')")? == "true|1027,1541|3|2|1|true|9"
+    assert through_bytes("[new Blob(['abc'], {type: 'text/x'}), new File(['de'], 'n.txt', {lastModified: 7})]", "[back[0].size, back[0].type, back[1].name, back[1].size, back[1].lastModified, back[1] instanceof File].join()")? == "3,text/x,n.txt,2,7,true"
+    assert through_bytes("new ImageData(new Uint8ClampedArray([9, 8, 7, 6]), 1, 1)", "[back.width, back.height, back.data.join('-'), back.colorSpace].join()")? == "1,1,9-8-7-6,srgb"
+    assert through_bytes("[new DOMPoint(1, 2, 3, 4), new DOMRectReadOnly(1, 2, 3, 4), new DOMMatrix([1, 2, 3, 4, 5, 6]), new DOMQuad({x: 1}, {x: 2}, {x: 3}, {x: 4})]", "[back[0].w, back[1].right, back[2].f, back[2].is2D, back[3].p3.x, back[3].p1 instanceof DOMPoint].join()")? == "4,4,6,true,3,true"
+}
+
+test "what only the sender may read has no bytes, and what can't leave is named" {
+    let graph = WireGraph { close: true }
+    graph.nodes.push(WireNode {})
+    assert message_bytes(graph).is_empty()
+    assert stays_here(graph) is .None
+    graph.media.push(.Surface { w: 1, h: 1, placeholder: .None })
+    assert stays_here(graph) == .Some("OffscreenCanvas")
+}
+
+test "bytes that somebody has changed are turned away or read, and hurt nobody" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, true)
+    let good: Vec<u8> = []
+    try {
+        let v = rt.eval_script("""
+            let b = new Uint8Array(16).buffer, o = {name: 'text', list: [1, , {deep: [2.5, 'x']}], b, view: new Uint32Array(b, 4, 2), data: new DataView(b)};
+            o.me = o; o.map = new Map([[o, 'k'], [1, b]]); o.set = new Set([o.list]); o.re = /x/g; o.when = new Date(1); o.num = new Number(1); o.big = 5n;
+            o.file = new File(['f'], 'f'); o.blob = new Blob(['g']); o.px = new ImageData(1, 1); o.quad = new DOMQuad(); o.rect = new DOMRect(1, 2, 3, 4); o.err = new RangeError('r'); o
+            """, "sent.js")?
+        good = message_bytes(prepare_graph(mut rt, v, [])?)
+    } catch { js.Throw { v } => { let _ = dbg(rt.format_uncaught(v)); assert false } }
+    let whole = message_graph(good.clone(), 0) catch { std.Malformed {} => { assert false; return } }
+    assert whole.nodes.len() > 20
+    let seed = 1u32
+    let read = 0
+    let refused = 0
+    for round in 0u32..6000 {
+        let bytes = good.clone()
+        let changes = 1 + round % 3
+        for _ in 0u32..changes {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223)
+            let at = (seed >> 8).to_u64() % bytes.len()
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223)
+            bytes[at] = match seed >> 30 { 0 => 255, 1 => bytes[at].wrapping_add(1), 2 => 0, _ => (seed >> 16).to_u8() }
+        }
+        if round % 5 == 0 { bytes = std.slice.to_vec(bytes[..(seed >> 8).to_u64() % bytes.len()]) }
+        let graph = message_graph(move bytes, 0) catch { std.Malformed {} => { refused += 1; continue } }
+        let _ = try wire_decode(mut rt, mut graph)
+        read += 1
+        if round % 200 == 0 { rt.collect() }
+    }
+    assert read > 100
+    assert refused > 1000
+}
+
+priv fn refuses(g: WireGraph) -> bool { (try message_graph(message_bytes(g), 1)).is_err() }
+
+test "numbers of nodes, names, ports and streams that don't exist are turned away" {
+    let one = WireGraph {}
+    one.nodes.push(WireNode { kind: js.CLASS_ARRAY, length: 1, items: [js.Value.object(1)] })
+    assert refuses(one)
+    one.nodes[0] = WireNode { kind: js.CLASS_OBJECT, edges: [(0, js.TRUE)] }
+    assert refuses(one)
+    one.nodes[0] = WireNode { kind: js.CLASS_HOST, tag: CLS_MESSAGE_PORT.to_u32(), length: 1 }
+    assert refuses(one)
+    one.nodes[0].length = 0
+    assert !refuses(one)
+    one.nodes[0] = WireNode { kind: 3, tag: 7 }
+    assert refuses(one)
+    one.nodes[0] = WireNode { kind: 0, scalar: js.Value.string(5) }
+    assert refuses(one)
+    one.nodes[0] = WireNode { kind: 0, scalar: js.Value.cell(5) }
+    assert refuses(one)
+    one.nodes[0] = WireNode { kind: js.CLASS_PROMISE }
+    assert refuses(one)
+    assert refuses(WireGraph {})
+}
