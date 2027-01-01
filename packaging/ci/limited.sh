@@ -11,6 +11,9 @@ sudo mkdir -p $group
 if grep -q zram /proc/swaps; then memory=8G; else memory=13G; fi
 echo $memory | sudo tee $group/memory.max >/dev/null
 echo $$ | sudo tee $group/cgroup.procs >/dev/null
+# The compiler asks once, before it starts Clang, how much memory is free, and starts one Clang for every 3 GB. It is right then that
+# its own 8 GB are full, so it got one for all 278 parts, and three cores waited for 11 minutes. One takes 0.3 GB.
+export BLOOD_JOBSERVER_SLOTS=${BLOOD_JOBSERVER_SLOTS:-$(nproc)}
 state() { echo "$1 after $((SECONDS / 60)) minutes: $(ps -eo pcpu,rss,args --sort=-pcpu --no-headers | head -1 | cut -c1-120)"; free -m; cat /proc/swaps; cat /sys/block/zram*/mm_stat 2>/dev/null || true; } >&2
 (while sleep 5m; do state "Still busy"; done) &
 busy=$!
