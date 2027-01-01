@@ -1,0 +1,55 @@
+namespace web
+
+priv fn film_page(html: str) -> Page fails { std.sys.IoError } {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    p.host.tools.on = true
+    let _ = p.set_content(html, "https://film.test/")
+    move p
+}
+/// What the client hears, in order: the codec, with a "!" when it was used, and "found".
+priv fn signs(mut p: Page) -> str {
+    let out: Vec<str> = []
+    for e in std.mem.take(mut p.host.tools.events) {
+        match e {
+            .CodecMissing { codec, used, .. } => out.push(if used { "$codec!" } else { codec.clone() })
+            .CodecFound { .. } => out.push("found")
+            _ => {}
+        }
+    }
+    std.text.join(out, ",")
+}
+priv const ASK: str = "document.createElement('video').canPlayType('video/mp4; codecs=\"avc1.42E01E\"'); MediaSource.isTypeSupported('audio/aac'); 1"
+
+test "asking for H.264 counts once the document has a player, until one has loaded something" {
+    let p = film_page("<p>x</p>")?
+    defer p.close()
+    let _ = p.evaluate(ASK)?
+    assert signs(mut p) == ""
+    let _ = p.evaluate("var v = document.createElement('video'); document.body.append(v); 1")?
+    assert signs(mut p) == "H.264"
+    let _ = p.evaluate(ASK)?
+    assert signs(mut p) == ""
+    let _ = p.evaluate("v.srcObject = new AudioContext().createMediaStreamDestination().stream; 1")?
+    p.wait(.Function("v.readyState > 0"), 2000)?
+    assert signs(mut p) == "found"
+}
+
+test "a source passed over for its type counts when no other is left, and what Chromium refuses too never does" {
+    let p = film_page("<video><source src=a.mp4 type='video/mp4; codecs=\"avc1.42E01E\"'><source src=b.mp4 type='video/mp4; codecs=\"hvc1.1.6.L93.B0\"'></video>")?
+    defer p.close()
+    p.wait(.Function("document.querySelector('video').networkState == 3"), 2000)?
+    assert signs(mut p) == "H.264!"
+    let q = film_page("<video><source src=a.mp4 type='video/mp4; codecs=\"avc1.42E01E\"'><source src=b.webm></video><audio><source src=c type='video/mp4; codecs=\"hvc1.1.6.L93.B0\"'></audio>")?
+    defer q.close()
+    q.wait(.Function("document.querySelector('audio').networkState == 3"), 2000)?
+    assert signs(mut q) == ""
+}
+
+test "WebCodecs and addSourceBuffer need no player" {
+    let p = film_page("<p>x</p>")?
+    defer p.close()
+    let _ = p.evaluate("VideoDecoder.isConfigSupported({ codec: 'avc1.42E01E' }); VideoDecoder.isConfigSupported({ codec: 'vp8' }); 1")?
+    assert signs(mut p) == "H.264"
+    let _ = p.evaluate("var d = new AudioDecoder({ output() {}, error() {} }); d.configure({ codec: 'mp4a.40.2', sampleRate: 48000, numberOfChannels: 2 }); 1")?
+    assert signs(mut p) == "AAC!"
+}

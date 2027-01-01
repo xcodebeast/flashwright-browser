@@ -1,0 +1,75 @@
+/// Flashwright: tells the client when a page needed a codec that this browser leaves out and Chromium has, so that it can
+/// run the page there instead. Pages without such media cost nothing here.
+namespace web
+
+/// A document asked whether one of them plays. Libraries ask on pages without any film, so it only counts once the
+/// document has a player, and not any more when one of them has loaded something.
+@derive(Copy)
+priv struct CodecQuestion { codec: mse.Missing, state: QuestionState = .Open, sign: u32 = 0 }
+@derive(Copy)
+priv enum QuestionState { Open, Told, Answered }
+
+pub struct CodecSigns {
+    /// By document.
+    priv questions: Map<u32, CodecQuestion> = Map.new()
+    /// What has been said of which document, each once.
+    priv told: Vec<(u32, mse.Missing, bool)> = []
+    /// Numbers given out.
+    priv last: u32 = 0
+}
+
+/// The open document tried to use it.
+priv fn codec_used(mut h: Host, codec: Option<mse.Missing>) {
+    if codec is .Some(c) { codec_tell(mut h, c, true) }
+}
+/// WebCodecs was asked, which only programs do that are about to decode.
+priv fn codec_wanted(mut h: Host, codec: Option<mse.Missing>) {
+    if codec is .Some(c) { codec_tell(mut h, c, false) }
+}
+priv fn codec_tell(mut h: Host, codec: mse.Missing, used: bool) {
+    let doc = h.at
+    if !h.tools.on || h.html_api.codec_signs.told.any({ t => t.0 == doc && t.1 == codec && t.2 == used }) { return }
+    h.html_api.codec_signs.told.push((doc, codec, used))
+    let _ = codec_say(mut h, codec, used)
+}
+priv fn codec_say(mut h: Host, codec: mse.Missing, used: bool) -> u32 {
+    h.html_api.codec_signs.last += 1
+    let sign = h.html_api.codec_signs.last
+    h.tools.events.push(.CodecMissing { doc: h.at, sign, codec: codec.name(), used })
+    sign
+}
+
+/// A script of the open document asked whether it plays.
+priv fn codec_asked(mut h: Host, codec: Option<mse.Missing>) {
+    let .Some(c) = codec else { return }
+    if !h.tools.on || h.html_api.codec_signs.questions.lookup(h.at) is .Some(_) { return }
+    h.html_api.codec_signs.questions.insert(h.at, CodecQuestion { codec: c })
+    weigh_question(mut h)
+}
+
+/// Called when a question came, a player joined the document, or one has loaded something.
+priv fn weigh_question(mut h: Host) {
+    let .Some(q) = h.html_api.codec_signs.questions.lookup(h.at) else { return }
+    if q.state is .Answered { return }
+    let (any, loaded) = players(h)
+    let now = q
+    if loaded {
+        if q.state is .Told { h.tools.events.push(.CodecFound { doc: h.at, sign: q.sign }) }
+        now.state = .Answered
+    } else if any && q.state is .Open {
+        now.sign = codec_say(mut h, q.codec, false)
+        now.state = .Told
+    } else { return }
+    h.html_api.codec_signs.questions.insert(h.at, now)
+}
+/// Whether the document has players, and whether one of them has loaded something.
+priv fn players(h: Host) -> (bool, bool) {
+    let any = false
+    for i in 0..h.doc.nodes.len() {
+        let n = base.NodeId { ix: i.to_u32() }
+        if !is_media(h.doc, n) || !h.doc.is_connected(n) { continue }
+        any = true
+        if media_known(h, n) is .Some(m) && h.html_api.media[m].ready >= HAVE_METADATA { return (true, true) }
+    }
+    (any, false)
+}
