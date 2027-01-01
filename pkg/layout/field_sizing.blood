@@ -1,0 +1,130 @@
+namespace layout
+
+/// Flashwright: `field-sizing: content` makes fields as large as what they show.
+
+/// The lines of a text area as they're written, for the height they have when wrapped.
+pub struct GrownField {
+    priv lines: Vec<(str,fonts.Run)> = []
+    priv line: f32 = 0.0
+    priv wraps: bool = true
+}
+
+pub fn GrownField.height(g: GrownField, width: f32) -> f32 {
+    let rows: u64 = 0
+    for l in g.lines { rows += if g.wraps && !l.0.is_empty() { editor_rows(l.0,l.1,width).len() } else { 1 } }
+    rows.to_f32() * g.line
+}
+
+/// Wrap at a legal opportunity, falling back to whole shaped clusters for
+/// long words. The run is only measured once; cut points are UTF-8 bytes.
+pub fn editor_rows(text: str, run: fonts.Run, width: f32) -> Vec<u64> {
+    let ends: Vec<u64> = []
+    if run.width <= width || run.rtl { return [text.len()] }
+    let br = fonts.line_breaks(text)
+    let start: u64 = 0
+    let offset: f32 = 0.0
+    let cut: u64 = 0
+    let before: f32 = 0.0
+    let pos: f32 = 0.0
+    let i: u64 = 0
+    while i < run.glyphs.len() {
+        let cluster = run.glyphs[i].cluster
+        let at = cluster.to_u64()
+        let x = pos
+        while i < run.glyphs.len() && run.glyphs[i].cluster == cluster {
+            pos += run.glyphs[i].advance
+            i += 1
+        }
+        if at >= text.len() || at <= start || !text.is_char_boundary(at) { continue }
+        if br[at] != 0 { cut = at; before = x }
+        if pos-offset <= width || text.byte(at) == ' ' { continue }
+        if cut > start {
+            ends.push(cut)
+            start = cut
+            offset = before
+        }
+        if pos-offset > width && at > start {
+            ends.push(at)
+            start = at
+            offset = x
+        }
+    }
+    ends.push(text.len())
+    ends
+}
+
+/// How many rows a list box of `n` has: its options and the names of their groups.
+priv fn list_rows(d: dom.Document, n: base.NodeId) -> u64 {
+    let rows: u64 = 0
+    let at = d.next_in(n,n)
+    while at.is_some() {
+        if d.has_attr(at,base.atom.HIDDEN) { at = d.next_skipping(at,n); continue }
+        if d.is_element(at,base.atom.OPTION) || d.is_element(at,base.atom.OPTGROUP) && d.has_attr(at,base.atom.LABEL) { rows += 1 }
+        at = d.next_in(at,n)
+    }
+    rows
+}
+
+/// Sizes the field `b`, which has its usual size already, by its text, or its placeholder while there is none.
+priv fn fit_field(mut c: Ctx, mut p: Prep, doc: dom.Document, s: css.Styles, mut db: fonts.FontDb, b: u32) {
+    let n = c.t.boxes[b].node
+    let tx = c.st(b).text
+    let size = c.w[b].nat
+    if doc.is_element(n,base.atom.SELECT) {
+        if doc.has_attr(n,base.atom.MULTIPLE) || positive(doc,n,base.atom.SIZE,1) > 1 {
+            let shown = positive(doc,n,base.atom.SIZE,4).to_f32()
+            size.h = size.h / shown * fmax(list_rows(doc,n).to_f32(),1.0)
+        } else if c.typed.get(n.ix) is .Some(label) {
+            let own = label_size(mut c,mut p,s,mut db,tx,label_case(text_at(c,s,tx),label)).0
+            size.w = up64(own) + (if s.pool[c.t.boxes[b].style].appearance_none { 0.0 } else { 20.0 })
+        }
+        c.w[b].nat = size
+        return
+    }
+    let area = doc.is_element(n,base.atom.TEXTAREA)
+    let kind = std.text.ascii_lower_str(base.own(if area { "" } else { doc.attr(n,base.atom.TYPE) ?? "text" }))
+    if !area && !(kind is "text" | "search" | "tel" | "url" | "email" | "password" | "number") { return }
+    let value = ""
+    if c.typed.get(n.ix) is .Some(typed) { value = move typed }
+    else if area { value = doc.text_content(n) }
+    else {
+        value = base.own(doc.attr(n,base.atom.VALUE) ?? "")
+        if kind == "password" {
+            let masked = ""
+            for _ in value.chars() { masked.push("\u{2022}") }
+            value = move masked
+        }
+    }
+    if value.is_empty() && doc.attr(n,base.atom.PLACEHOLDER) is .Some(hint) {
+        value = base.own(hint)
+        let own = s.pseudos.lookup((n.ix,css.Pseudo.Placeholder)) ?? NONE
+        if own < s.pool.len() {
+            tx = s.pool[own].text
+            c.ready_with(mut p,s,mut db,tx)
+        }
+    }
+    let text = label_case(text_at(c,s,tx),value)
+    // The caret has a pixel where there is no text.
+    let widest: f32 = 1.0
+    if !area {
+        widest = fmax(widest,label_size(mut c,mut p,s,mut db,tx,text).0)
+        if kind == "number" { widest += 15.0 }
+        if kind == "search" { widest += c.ts[tx].size }
+        size.w = up64(widest)
+        c.w[b].nat = size
+        return
+    }
+    let g = GrownField { line: c.ts[tx].line_height, wraps: !std.text.eq_ignore_ascii_case(doc.attr(n,base.atom.WRAP) ?? "","off") }
+    for line in text.split("\n") {
+        let first: u32 = 32
+        for ch in line.chars() { if ch > 32 { first = 0u32 + ch; break } }
+        let face = fonts.FaceId { ix: face_for(mut c,mut p,s,mut db,tx,first) }
+        let run = db.shape(line,face,options(text_at(c,s,tx),run_size(c,s,mut db,tx,face),c.ts[tx].rtl))
+        widest = fmax(widest,run.width)
+        g.lines.push((base.own(line),move run))
+    }
+    size.w = up64(widest)
+    size.h = g.height(std.f32.INFINITY)
+    c.w[b].nat = size
+    c.grown.insert(b,move g)
+}
