@@ -75,7 +75,8 @@ Pass `--process-per-page` to the browser or driver (including `serve --cdp`,
 the experimental fork launcher. Reachable popups still share the opener's
 group. Multiple live groups never share a worker.
 
-`--page-sandbox` (Linux) does the same and also keeps page processes from
+`--page-sandbox` (Linux) lets a process only serve pages of one context, one
+after another, and none again in a kept profile. It keeps page processes from
 opening files, starting programs and reaching other processes: see
 [Page sandbox](SANDBOX.md).
 
