@@ -14,11 +14,13 @@
 # and values in memory of their own, std.Kept. What a page keeps is large and goes from thread to thread and from frame to frame,
 # so its parts are in those. compiler.kept.patch has the compiler look through one, so that nothing that uses such a part had to change.
 #
-# Three patches change nothing in the program that comes out:
+# Four patches change nothing in the program that comes out:
 # - compiler.memory.patch: with every function of a program the compiler kept all types that the function's types reach.
 # - compiler.time.patch: for every function it looked through those types for borrowed values, again for each way to a type.
 # - compiler.cycles.patch: types that hold each other have one answer to most questions, but each was asked by itself, and
 #   walked through all of the others for it. The state of a page is such a cycle.
+# - compiler.sooner.patch: it kept all it knew from checking while it wrote a program for another system, and for every type that a
+#   function reaches it kept how it had found it, which nothing reads any more. That was 9 GB of 27.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 version=$(sed -n 's/.*toolchain: "\([0-9.]*\)".*/\1/p' "$root/workspace.blood")

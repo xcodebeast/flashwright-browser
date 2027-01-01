@@ -22,8 +22,8 @@ GROUPS = {
     "web": (("pkg/engine/web/",), 2),
     "scripts": (("pkg/engine/js/",), 1),
     "app": (("pkg/app/",), 1),
-    # Programs of their own around the engine, with a test or two each.
-    "probes": (("bench/memory/", "tests/apps/", "tests/sites/"), 1),
+    # Two tests, but of a program of its own around the engine.
+    "apps": (("tests/apps/",), 1),
 }
 # A workspace of its own, for a tool that is run by hand, and what compiler.sh adds to the library and tests there.
 NOT_OURS = ("tools/idl/", "packaging/flashwright/std/")
