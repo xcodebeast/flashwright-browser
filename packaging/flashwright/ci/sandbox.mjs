@@ -54,8 +54,7 @@ async function round(sandbox) {
   };
   const context = () => browser.send('Target.createBrowserContext');
   const kept = await open(url), { browserContextId } = await context();
-  // In the sandbox, the page of the other context gets a process that was waiting for one.
-  if (sandbox) await open(url, await context());
+  // In the sandbox, the page of the other context gets the process that waits from the start.
   const waiting = sandbox && await wait('a process that waits', () => fs.readdirSync(notes).find((n) => { try { return fs.readFileSync(`/proc/${n}/cmdline`, 'utf8').includes('__cdp-pool-page'); } catch { return false; } }));
   const other = await open(url, { browserContextId });
   if (sandbox) assert.equal(other.pid, waiting, 'the process that waited');
@@ -109,8 +108,11 @@ async function round(sandbox) {
   }
   await assert.rejects(kept.evaluate(`new Promise((ok, bad) => { const s = document.createElement('script'); s.src = 'file://${home}/beside.js'; s.onload = ok; s.onerror = () => bad(new Error('refused')); document.head.append(s); })`), 'a site gets no file by its address');
 
-  // A process ends with its context, or with its page in a profile, and serves nobody else.
+  // A process may take the next page of its context. It ends with that, or with its page in a profile, and serves nobody else.
   if (sandbox) {
+    const again = await context(), one = await open(url, again);
+    await one.send('Page.close');
+    assert.equal((await open(url, again)).pid, one.pid, 'the process of the page before');
     await local.send('Page.close');
     await wait('the end of a process of the profile', () => !fs.existsSync(`/proc/${local.pid}`));
     await browser.send('Target.disposeBrowserContext', { browserContextId });
