@@ -7,7 +7,7 @@
 u32 machine_heat = 600;
 void fwlp_heat(uint32_t n) { machine_heat = n; }
 /* How much memory a heap's machine code may take. Functions that don't fit stay in quick.c's loop. */
-static u32 machine_most = 8 << 20;
+static u32 machine_most = 16 << 20;
 void fwlp_most(uint32_t bytes) { machine_most = bytes; }
 #include "pieces.h"
 #if defined(__x86_64__)
