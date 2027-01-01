@@ -7,21 +7,24 @@ namespace web
 priv const APART_FROM: u32 = 64
 priv const APART_AREA: f32 = 8192.0
 
-/// How long the other way of drawing is tried to compare, and how long at most a way is kept before that.
-priv const PACE_TRY_NS: u64 = 60_000_000
-priv const PACE_KEPT_NS: u64 = 5_000_000_000
+/// How long drawing with the other thread is tried, and without it. The thread slept before: until the clock of its processor is up
+/// takes 60 to 100 ms on a laptop, and so long it's twice as slow.
+priv const PACE_THERE_NS: u64 = 120_000_000
+priv const PACE_HERE_NS: u64 = 40_000_000
+/// How long a way is kept at most before the other is tried.
+priv const PACE_KEPT_NS: u64 = 10_000_000_000
 
 /// Whether tasks with many shapes are faster with the other thread or without. That can't be told from how long both work at once:
 /// processors lower their clock when threads wait for each other, and then all the rest is slower. So now and then the other way is
 /// tried, as an animation draws about the same in each task. Soon at first, when scripts still get faster and a comparison can be
-/// wrong, and later each time it ends the same. It goes by time, not by tasks: a processor needs some until its clock is up.
+/// wrong, and much later each time it ends the same.
 @derive(Copy)
 struct Pace {
-    /// The way that is kept, whether the other one is being tried, and how long all that has been drawn since took.
+    /// The way that is kept, whether the other one is being tried, and how long the tasks since took.
     priv beside: bool = true
     priv trying: bool = false
     priv time: u64 = 0
-    priv keep: u64 = PACE_TRY_NS
+    priv keep: u64 = PACE_THERE_NS
     /// Picoseconds for each shape in the fastest task of each way, lately.
     priv kept: u64 = std.u64.MAX
     priv tried: u64 = std.u64.MAX
@@ -38,11 +41,12 @@ fn Pace.note(mut p: Pace, there: bool, shapes: u64, ns: u64) {
         return
     }
     p.tried = std.num.min(p.tried, each)
-    if p.time < PACE_TRY_NS { return }
+    let enough = if there { PACE_THERE_NS } else { PACE_HERE_NS }
+    if p.time < enough { return }
     // It has to be clearly faster, as it keeps another processor busy.
     let beside = if p.beside { p.kept < p.tried / 8 * 7 } else { p.tried < p.kept / 8 * 7 }
-    if beside == p.beside { p.keep = std.num.min(p.keep * 4, PACE_KEPT_NS) } else {
-        p.keep = PACE_TRY_NS * 2
+    if beside == p.beside { p.keep = std.num.min(p.keep * 8, PACE_KEPT_NS) } else {
+        p.keep = PACE_THERE_NS * 2
         p.kept = p.tried
     }
     p.beside = beside
@@ -52,12 +56,10 @@ fn Pace.note(mut p: Pace, there: bool, shapes: u64, ns: u64) {
 
 pub struct CvApart {
     priv pace: Pace = Pace {}
-    /// In this task: shapes so far, whether pixels went, when it first drew and when last, and how long it then waited for them.
+    /// In this task: shapes so far, whether pixels went, and when it first drew.
     priv shapes: u64 = 0
     priv went: bool = false
     priv first: u64 = 0
-    priv last: u64 = 0
-    priv tail: u64 = 0
     priv of: Ref = NO_REF
     priv batch: raster.Batch = raster.Batch.new()
     priv sent: paint.Sent = paint.Sent.new()
@@ -106,10 +108,11 @@ priv fn cv_stay(mut rt: js.Runtime) {
     rt.host.canvases.apart.area = 0
 }
 
-/// Counts a shape of the task. The time is only looked at now and then.
-priv fn cv_tally(mut a: CvApart) {
-    a.shapes += 1
-    if a.shapes % 16 == 0 { a.last = std.perf.now_ns(); a.tail = 0 }
+/// The task is over, and with it what its promises do. Reading the time can take longer than drawing a letter, so that is only done here.
+pub fn canvas_task_over(mut h: Host) {
+    if h.canvases.apart.shapes < APART_FROM.to_u64() { return }
+    h.canvases.apart.pace.note(h.canvases.apart.went, h.canvases.apart.shapes, std.perf.now_ns().saturating_sub(h.canvases.apart.first))
+    h.canvases.apart.shapes = 0
 }
 
 /// Whether what is drawn next on `r` goes to the other thread, whose list is then ready for it. If not, the pixels are here.
@@ -122,15 +125,11 @@ priv fn cv_parts(mut rt: js.Runtime, r: Ref, area: f32) -> bool {
     }
     let turn = rt.host.canvases.turn
     if rt.host.canvases.apart.turn != turn {
-        let took = rt.host.canvases.apart.last.saturating_sub(rt.host.canvases.apart.first) + rt.host.canvases.apart.tail
-        rt.host.canvases.apart.pace.note(rt.host.canvases.apart.went,rt.host.canvases.apart.shapes,took)
         let now = std.perf.now_ns()
         rt.host.canvases.apart.turn = turn
         rt.host.canvases.apart.shapes = 0
         rt.host.canvases.apart.went = false
         rt.host.canvases.apart.first = now
-        rt.host.canvases.apart.last = now
-        rt.host.canvases.apart.tail = 0
         rt.host.canvases.apart.began = now
         rt.host.canvases.apart.both = 0
         rt.host.canvases.apart.early = false
@@ -142,7 +141,7 @@ priv fn cv_parts(mut rt: js.Runtime, r: Ref, area: f32) -> bool {
         rt.host.canvases.apart.early = false
         rt.host.canvases.apart.from = much_more(rt.host.canvases.apart.from)
     }
-    cv_tally(mut rt.host.canvases.apart)
+    rt.host.canvases.apart.shapes += 1
     rt.host.canvases.apart.drawn = rt.host.canvases.apart.drawn.saturating_add(1)
     rt.host.canvases.apart.area = rt.host.canvases.apart.area.saturating_add(std.num.min(area / APART_AREA, 1000.0).to_u32())
     // Each kind has a threshold of its own, as a frame may have both.
@@ -185,7 +184,7 @@ priv fn cv_part_from(mut rt: js.Runtime, r: Ref) -> bool {
 /// Sends what is listed, once it's enough.
 priv fn cv_pass_on(mut h: Host) {
     h.canvases.apart.drawn = h.canvases.apart.drawn.saturating_add(1)
-    cv_tally(mut h.canvases.apart)
+    h.canvases.apart.shapes += 1
     if !h.canvases.apart.batch.is_full() { return }
     // The thread may have too much to do already.
     let from = std.perf.now_ns()
@@ -210,7 +209,6 @@ pub fn canvas_home(mut h: Host, cut: bool) {
     let back = std.perf.now_ns()
     let both = h.canvases.apart.both + asked.saturating_sub(h.canvases.apart.since + h.canvases.apart.waited)
     let good = both >= back.saturating_sub(h.canvases.apart.began) / 4
-    h.canvases.apart.tail = back - asked
     if cut { h.canvases.apart.both = both } else {
         h.canvases.apart.both = 0
         h.canvases.apart.began = back
@@ -273,7 +271,7 @@ priv fn cv_flat(c: Drawing) -> bool {
 }
 
 test "shapes go to the other thread if that is clearly faster, also when a script still gets faster itself" {
-    for (there, here, least, most) in [(900u64, 1300u64, 320u32, 385u32), (1250, 1300, 10, 60), (1300, 900, 10, 60)] {
+    for (there, here, least, most) in [(900u64, 1300u64, 320u32, 395u32), (1250, 1300, 10, 60), (1300, 900, 10, 60)] {
         let p = Pace {}
         // Not ready, and too little to tell.
         p.note(false, 500, 1)
