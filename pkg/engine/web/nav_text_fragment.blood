@@ -1,0 +1,199 @@
+/// Flashwright: addresses that name a text, such as `#:~:text=first%20words,last%20words`. What follows `:~:` is for the browser:
+/// scripts don't see it. The page scrolls so that the text is in the middle, and the element around it is `:target`.
+namespace web
+
+/// Text may come late: as Chromium, look a last time this long after the load event.
+const TEXT_AGAIN_MS: f64 = 500.0
+
+priv struct TextWish { prefix: Vec<u32> = [], start: Vec<u32> = [], end: Vec<u32> = [], suffix: Vec<u32> = [] }
+@derive(Copy)
+priv struct TextPlace { ch: u32, node: base.NodeId, unit: u32 }
+/// Its first character, and the element around all of it.
+@derive(Copy)
+pub struct TextFound { node: base.NodeId, from: u32, to: u32, around: base.NodeId }
+
+/// An address as scripts see it.
+priv fn without_directive(url: str) -> str {
+    let at = url.find(":~:") ?? return base.own(url)
+    let hash = url.find("#") ?? return base.own(url)
+    if hash > at { return base.own(url) }
+    base.own(url[..if at == hash + 1 { hash } else { at }])
+}
+
+/// How texts are compared: without case and accents, and every run of white space is one space.
+priv fn plain_letters(text: str, mut out: Vec<u32>) {
+    for c in text.chars() {
+        let ch = plain_letter(0u32 + c)
+        if ch == 0 || ch == ' ' && !out.is_empty() && out[out.len() - 1] == ' ' { continue }
+        out.push(ch)
+    }
+}
+priv fn plain_letter(c: u32) -> u32 {
+    if c is ' ' | '\n' | '\t' | 12 | 13 | 0xA0 { return ' ' }
+    if c >= 'A' && c <= 'Z' { return c + 32 }
+    if c < 128 { return c }
+    if c >= 0x300 && c < 0x370 { return 0 }
+    let ch = c
+    loop {
+        let (letter, mark) = fonts.decompose(ch)
+        if letter == 0 || mark < 0x300 || mark >= 0x370 { break }
+        ch = letter
+    }
+    if ch < 128 { return plain_letter(ch) }
+    for low in unorm.lower_locale(one_letter(ch), "").chars() { return 0u32 + low }
+    ch
+}
+
+priv fn one_letter(c: u32) -> str { let out = ""; out.push_char(std.text.Char(c)); out }
+
+/// A word ends between these two. Scripts that don't part their words with spaces may end anywhere.
+priv fn word_ends(a: u32, b: u32) -> bool { !(in_word(a) && in_word(b)) }
+priv fn in_word(c: u32) -> bool {
+    if c < 128 { return c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' }
+    c < 0x2E80 && fonts.is_word_like(one_letter(c))
+}
+
+priv fn text_wishes(url: str) -> Vec<TextWish> {
+    let out: Vec<TextWish> = []
+    let at = url.find(":~:") ?? return out
+    for item in url[at + 3..].split("&") {
+        if !item.starts_with("text=") { continue }
+        let w = TextWish {}
+        let parts: Vec<str> = []
+        let good = true
+        for part in item[5..].split(",") { parts.push(base.own(part)) }
+        if parts.len() > 1 && parts[0].ends_with("-") { good = named_letters(parts[0][..parts[0].len() - 1], mut w.prefix); let _ = try parts.remove(0) }
+        if good && parts.len() > 1 && parts[parts.len() - 1].starts_with("-") { good = named_letters(parts[parts.len() - 1][1..], mut w.suffix); let _ = try parts.pop() }
+        if !good || parts.is_empty() || parts.len() > 2 || !named_letters(parts[0], mut w.start) || parts.len() == 2 && !named_letters(parts[1], mut w.end) { continue }
+        out.push(move w)
+    }
+    out
+}
+priv fn named_letters(text: str, mut out: Vec<u32>) -> bool {
+    let plain = ""
+    std.url.decode_segment(text, mut plain) catch { std.Malformed { .. } => return false }
+    plain_letters(plain, mut out)
+    !out.is_empty()
+}
+
+/// The text of the page with its places. '\n' parts blocks.
+priv fn text_places(mut h: Host) -> Vec<TextPlace> {
+    h.ensure_style()
+    let out: Vec<TextPlace> = []
+    let body = h.doc.find(h.doc.root, base.atom.BODY)
+    if body.is_none() { return out }
+    let n = h.doc.next_in(body, body)
+    let block = body
+    while n.is_some() {
+        if h.doc.at(n).kind is .Element {
+            let id = style_ix(h.view.styles, n)
+            if id == css.NO_STYLE || h.view.styles.pool[id].display is .None || is_replaced(h.doc.at(n).name) && html_tag(h.doc, n) != "button" { n = h.doc.next_skipping(n, body); continue }
+            if html_tag(h.doc, n) == "br" { part_texts(mut out, n) }
+        } else if h.doc.at(n).kind is .Text {
+            let up = h.doc.at(n).parent
+            let id = style_ix(h.view.styles, up)
+            if id != css.NO_STYLE && h.view.styles.texts[h.view.styles.pool[id].text].visibility is .Visible {
+                let own = up
+                while own != body && own.is_some() && style_ix(h.view.styles, own) != css.NO_STYLE && h.view.styles.pool[style_ix(h.view.styles, own)].display is .Inline | .Contents { own = h.doc.at(own).parent }
+                if own != block { part_texts(mut out, n); block = own }
+                let unit: u32 = 0
+                for c in h.doc.at(n).text.chars() {
+                    let ch = plain_letter(0u32 + c)
+                    if ch != 0 && !(ch == ' ' && (out.is_empty() || out[out.len() - 1].ch is ' ' | '\n')) { out.push(TextPlace { ch, node: n, unit }) }
+                    unit += if (0u32 + c) > 65535 { 2 } else { 1 }
+                }
+            }
+        }
+        n = h.doc.next_in(n, body)
+    }
+    out
+}
+priv fn part_texts(mut out: Vec<TextPlace>, n: base.NodeId) {
+    if out.is_empty() || out[out.len() - 1].ch == '\n' { return }
+    if out[out.len() - 1].ch == ' ' { let _ = out.pop() }
+    out.push(TextPlace { ch: '\n', node: n, unit: 0 })
+}
+
+/// `want` at `i`, as whole words. Where it ends.
+priv fn words_at(all: Vec<TextPlace>, i: u64, want: Vec<u32>) -> Option<u64> {
+    let end = i + want.len()
+    if end > all.len() || i > 0 && !word_ends(all[i - 1].ch, all[i].ch) || end < all.len() && !word_ends(all[end - 1].ch, all[end].ch) { return .None }
+    for k in 0..want.len() { if all[i + k].ch != want[k] { return .None } }
+    .Some(end)
+}
+priv fn past_space(all: Vec<TextPlace>, i: u64) -> u64 {
+    let at = i
+    while at < all.len() && all[at].ch is ' ' | '\n' { at += 1 }
+    at
+}
+/// From the first character to the one after the last.
+priv fn find_wish(all: Vec<TextPlace>, w: TextWish) -> Option<(u64, u64)> {
+    for i in 0..all.len() {
+        let from = i
+        if !w.prefix.is_empty() {
+            let .Some(e) = words_at(all, i, w.prefix) else { continue }
+            from = past_space(all, e)
+        }
+        let .Some(end) = words_at(all, from, w.start) else { continue }
+        let last = if w.end.is_empty() { end + 1 } else { all.len() }
+        for k in end..last {
+            let to = end
+            if !w.end.is_empty() {
+                let .Some(e) = words_at(all, k, w.end) else { continue }
+                to = e
+            }
+            if w.suffix.is_empty() || words_at(all, past_space(all, to), w.suffix).is_some() { return .Some((from, to)) }
+        }
+    }
+    .None
+}
+
+/// The first text the address names that the page has.
+priv fn named_text(mut h: Host) -> Option<TextFound> {
+    let wishes = text_wishes(h.doc.url)
+    if wishes.is_empty() { return .None }
+    let all = text_places(mut h)
+    for w in wishes {
+        let .Some(span) = find_wish(all, w) else { continue }
+        let (first, last) = (all[span.0], all[span.1 - 1])
+        let around = h.doc.at(first.node).parent
+        while around.is_some() && !h.doc.is_inclusive_ancestor(around, last.node) { around = h.doc.at(around).parent }
+        return .Some(TextFound { node: first.node, from: first.unit, to: if last.node == first.node { last.unit + 1 } else { first.unit + 1 }, around })
+    }
+    .None
+}
+
+priv fn show_text(mut h: Host, t: TextFound) {
+    if !connected(h.doc, t.node) { return }
+    let list = text_rects(mut h, t.node, t.from, t.to)
+    if list.is_empty() { return }
+    scroll_to_show(mut h, h.doc.at(t.node).parent, .Some(base.Rect { x: list[0].x, y: list[0].y, w: list[0].w, h: 0.0 }), .Center, .Center, false, false)
+}
+
+/// To the text that the address names. False if it names none that is here.
+priv fn text_fragment_scroll(mut rt: js.Runtime) -> bool {
+    if !rt.host.doc.url.contains(":~:") { return false }
+    let .Some(t) = named_text(mut rt.host) else { return false }
+    set_target(mut rt.host, t.around)
+    reveal(mut rt, t.node)
+    show_text(mut rt.host, t)
+    start_tab_at(mut rt.host, t.around)
+    rt.host.view.text_at = .Some(t)
+    true
+}
+
+/// The page has loaded, and the text that it was to open at hasn't come yet.
+priv fn expect_text(mut h: Host) {
+    if h.view.returned || h.view.text_at.is_some() || !h.doc.url.contains(":~:text=") { return }
+    h.view.text_due = h.page_now() + (TEXT_AGAIN_MS * 1000000.0).to_u64()
+}
+priv fn text_wait(mut h: Host) -> Option<f64> {
+    if h.view.text_due == 0 { return .None }
+    .Some((h.view.text_due - std.num.min(h.page_now(), h.view.text_due)).to_f64() / 1000000.0)
+}
+priv fn text_step(mut rt: js.Runtime) {
+    let due = rt.host.view.text_due
+    if due == 0 || rt.host.page_now() < due { return }
+    rt.host.view.text_due = 0
+    if rt.host.view.scroll.y == 0.0 { let _ = text_fragment_scroll(mut rt) }
+}
