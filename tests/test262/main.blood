@@ -19,7 +19,8 @@ priv fn print_mod(mut rt: js.Runtime, _id: u32, base: u32, argc: u32) -> bool {
     true
 }
 
-priv fn run_case(parts: Vec<str>) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+/// `quick`: `web.PageOptions.quick_at`.
+priv fn run_case(parts: Vec<str>, quick: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let file = parts[0]
     let mode = parts[1]
     let phase = parts[2]
@@ -27,7 +28,7 @@ priv fn run_case(parts: Vec<str>) -> str needs { std.sys.Fs } fails { std.sys.Io
     let src = if mode == "strict" { "\"use strict\";\n" } else { "" }
     src.push(std.sys.Fs.read_text(file)?)
     if mode == "web" {
-        let page = web.Page.open(net.Handle.offline()?, web.PageOptions { visuals: false, scripts: true })
+        let page = web.Page.open(net.Handle.offline()?, web.PageOptions { visuals: false, scripts: true, quick_at: quick })
         defer page.close()
         let _ = page.set_content("<!doctype html><html><head></head><body><div id=root></div></body></html>", "https://example.test/")
         let result = page.evaluate(src) catch { web.ScriptError { message } => { return "throw: $message" } }
@@ -42,6 +43,7 @@ priv fn run_case(parts: Vec<str>) -> str needs { std.sys.Fs } fails { std.sys.Io
     }
     if phase == "parse" || phase == "early" { return "expected early error" }
     let rt = js.Runtime.new()?
+    rt.host.o.quick_at = quick
     defer rt.close()
     let m = rt.add_mod(js.NativeMod { f: print_mod })
     let printer = rt.new_native_with(m, 0, "print", 1, [js.UNDEFINED])
@@ -123,16 +125,17 @@ priv fn run_case(parts: Vec<str>) -> str needs { std.sys.Fs } fails { std.sys.Io
     "pass"
 }
 
-/// One line per completed variant. The supervisor restarts at the first unread variant after a trap.
+/// JSPROBE=checked runs scripts in the loop that checks every access, alone. One line per completed variant. The supervisor restarts at the first unread variant after a trap.
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let args = std.os.args()
+    let quick = if std.sys.Env.var("JSPROBE") == .Some("checked") { 0 } else { provide { loops.Native } { loops.Native.quick_at() } }
     if args.len() == 0 { return 2 }
     for line in std.sys.Fs.read_text(args[0])?.lines() {
         if line.is_empty() { continue }
         let parts = line.split("\t")
         if parts.len() < 5 { return 2 }
         let start = std.perf.now_ns()
-        let status = run_case(parts)?
+        let status = run_case(parts, quick)?
         let ns = std.perf.now_ns() - start
         std.sys.Stdio.write_out("$ns\t${std.json.encode(status)}\n")?
     }
