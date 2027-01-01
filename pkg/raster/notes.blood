@@ -1,0 +1,470 @@
+/// Flashwright: a canvas that notes what would be drawn instead of drawing it. Where the same steps touch a pixel of two
+/// pictures, that pixel is the same, so `changes` tells what to paint again without either picture.
+namespace raster
+
+/// Device pixels from `x0`, `y0` up to `x1`, `y1`, which are outside.
+@derive(Copy, Eq, Show)
+pub struct Area { pub x0: i32 = 0, pub y0: i32 = 0, pub x1: i32 = 0, pub y1: i32 = 0 }
+
+@inline
+pub fn Area.is_empty(a: Area) -> bool { a.x1 <= a.x0 || a.y1 <= a.y0 }
+
+pub fn Area.pixels(a: Area) -> i64 { if a.is_empty() { 0 } else { (a.x1 - a.x0).to_i64() * (a.y1 - a.y0).to_i64() } }
+
+@inline
+pub fn Area.meet(a: Area, b: Area) -> Area { Area { x0: imax(a.x0, b.x0), y0: imax(a.y0, b.y0), x1: imin(a.x1, b.x1), y1: imin(a.y1, b.y1) } }
+
+pub fn Area.join(a: Area, b: Area) -> Area {
+    if a.is_empty() { return b }
+    if b.is_empty() { return a }
+    Area { x0: imin(a.x0, b.x0), y0: imin(a.y0, b.y0), x1: imax(a.x1, b.x1), y1: imax(a.y1, b.y1) }
+}
+
+pub fn Area.moved(a: Area, dx: i32, dy: i32) -> Area { Area { x0: a.x0 + dx, y0: a.y0 + dy, x1: a.x1 + dx, y1: a.y1 + dy } }
+
+pub fn Area.grown(a: Area, by: i32) -> Area { Area { x0: a.x0 - by, y0: a.y0 - by, x1: a.x1 + by, y1: a.y1 + by } }
+
+pub fn Area.holds(a: Area, b: Area) -> bool { a.x0 <= b.x0 && a.y0 <= b.y0 && a.x1 >= b.x1 && a.y1 >= b.y1 }
+
+@derive(Copy)
+priv struct NoteStep {
+    /// What it draws, wherever that is.
+    what: u64
+    /// For one colour: what it does to a pixel it covers whole, whatever its shape. 0 for the rest.
+    flat: u64 = 0
+    /// Its corner, before the clip.
+    x: i32
+    y: i32
+    /// The pixels it touches, and those it covers whole.
+    box: Area
+    solid: Area = Area {}
+    /// Index into `clips`.
+    clip: u32
+    /// A group begins or ends here. It has no shape of its own.
+    group: bool = false
+}
+
+/// A clip, without its rectangle: that already limits the boxes of the steps.
+@derive(Copy, Eq)
+priv struct ClipNote {
+    area: Area
+    /// Where it lets everything through.
+    core: Area
+    /// The shape of its edge, seen from `x`, `y`.
+    edge: u64
+    x: i32
+    y: i32
+}
+
+@derive(Copy)
+priv struct MaskNote { print: u64, core: Area }
+
+/// A layer in progress: its first step, how many `fresh` there were, and what it reads of the pixels below.
+@derive(Copy)
+priv struct GroupNote { at: u64, fresh: u64, what: u64, spreads: bool, reads: Option<Area> = .None }
+
+pub struct Notes {
+    priv on: bool = false
+    priv steps: Vec<NoteStep> = []
+    priv clips: Vec<ClipNote> = []
+    /// Of `Canvas.masks`.
+    priv masks: Vec<MaskNote> = []
+    priv groups: Vec<GroupNote> = []
+    /// Parts that show something new although their steps are the same.
+    priv fresh: Vec<Area> = []
+    /// Parts whose pixels depend on their neighbours, so that they are only painted whole.
+    priv whole: Vec<Area> = []
+    /// The next picture drawn: what it is, and which parts of it are new.
+    priv known: Option<(u64, Vec<Area>)> = .None
+    /// Something was drawn that can't be noted.
+    priv lost: bool = false
+}
+
+pub fn Notes.new() -> Notes { Notes {} }
+
+/// Nothing was drawn.
+pub fn Notes.is_blank(n: Notes) -> bool { !n.lost && n.steps.is_empty() && n.groups.is_empty() && n.whole.is_empty() }
+
+/// A canvas that only takes notes.
+pub fn Canvas.noting(w: u32, h: u32) -> Canvas {
+    let c = Canvas.over(Bitmap { w: 0, h: 0, px: [] })
+    if !fits(w, h) { c.notes.lost = true }
+    c.w = w
+    c.h = h
+    c.bm.w = w
+    c.bm.h = h
+    c.clip = Clip { x0: 0, y0: 0, x1: w.to_i32(), y1: h.to_i32() }
+    c.notes.on = true
+    move c
+}
+
+pub fn Canvas.is_noting(c: Canvas) -> bool { c.notes.on }
+
+pub fn Canvas.take_notes(mut c: Canvas) -> Notes { std.mem.replace(mut c.notes, Notes {}) }
+
+/// Nothing can be told from them, so all is painted.
+pub fn Notes.lose(mut n: Notes) { n.lost = true }
+
+/// What was drawn over it afterwards.
+pub fn Notes.append(mut n: Notes, more: Notes) {
+    let first = n.clips.len().to_u32()
+    for k in more.clips { n.clips.push(k) }
+    for s in more.steps { n.steps.push(NoteStep { clip: s.clip + first, ..s }) }
+    for a in more.fresh { n.fresh.push(a) }
+    for a in more.whole { n.whole.push(a) }
+    n.lost = n.lost || more.lost
+}
+
+priv const FOLD: u64 = 0xe703_7ed1_a0b4_28db
+
+@inline
+priv fn fold(h: u64, v: u64) -> u64 { std.hash.wymix(h ^ v, FOLD) }
+
+/// A fingerprint of many bytes, by four sums side by side.
+fn content(b: [u8]) -> u64 {
+    let n = b.len()
+    let sums: [u64; 4] = [n, 0xa076_1d64_78bd_642f, 0x8ebc_6af0_9c88_c6e3, 0x5899_65cc_7537_4cc3]
+    let i: u64 = 0
+    while i + 32 <= n {
+        for k in 0u64..4 { sums[k] = fold(sums[k], std.bytes.load_u64_le(b, i + k * 8)) }
+        i += 32
+    }
+    while i + 8 <= n { sums[0] = fold(sums[0], std.bytes.load_u64_le(b, i)); i += 8 }
+    while i < n { sums[0] = fold(sums[0], b[i].to_u64()); i += 1 }
+    fold(fold(fold(sums[0], sums[1]), sums[2]), sums[3])
+}
+
+@inline
+priv fn whole_pair(x: i32, y: i32) -> u64 { (x.to_i64() + 0x8000_0000).to_u64() << 32 | (y.to_i64() + 0x8000_0000).to_u64() }
+
+/// Two numbers as they are.
+@inline
+priv fn exact_pair(x: f32, y: f32) -> u64 { x.to_bits().to_u64() << 32 | y.to_bits().to_u64() }
+
+/// Where a point is, seen from a pixel. What moves by whole pixels keeps this but for the last bits, which don't show.
+@inline
+priv fn seen_from(p: base.Point, x: i32, y: i32) -> u64 {
+    exact_pair(((p.x - x.to_f32()) * 4096.0).round() + 0.0, ((p.y - y.to_f32()) * 4096.0).round() + 0.0)
+}
+
+priv fn scales(h: u64, m: base.Affine) -> u64 { fold(fold(h, exact_pair(m.a, m.b)), exact_pair(m.c, m.d)) }
+
+priv fn color_bits(c: base.Color) -> u64 { c.r.to_u64() << 24 | c.g.to_u64() << 16 | c.b.to_u64() << 8 | c.a.to_u64() }
+
+priv fn blend_bits(b: Blend) -> u64 {
+    match b {
+        .SrcOver => 1, .SrcIn => 2, .SrcOut => 3, .SrcAtop => 4, .DstOver => 5, .DstIn => 6, .DstOut => 7, .DstAtop => 8, .Xor => 9
+        .Copy => 10, .Lighter => 11, .Multiply => 12, .Screen => 13, .Overlay => 14, .Darken => 15, .Lighten => 16, .ColorDodge => 17
+        .ColorBurn => 18, .HardLight => 19, .SoftLight => 20, .Difference => 21, .Exclusion => 22, .Hue => 23, .Saturation => 24
+        .Color => 25, .Luminosity => 26
+    }
+}
+
+priv fn spread_bits(s: Spread) -> u64 { match s { .Pad => 1, .Repeat => 2, .Reflect => 3 } }
+
+/// A fingerprint of a paint whose coordinates go through `m`, seen from a pixel.
+priv fn source_print(s: Source, m: base.Affine, x: i32, y: i32) -> u64 {
+    let h: u64 = 0
+    let marks: Vec<Stop> = []
+    match s {
+        .Solid(c) => return fold(1, color_bits(c))
+        .Linear { from, to, stops, spread, straight, origin } => {
+            h = fold(2 | spread_bits(spread) << 8 | (if straight { 1u64 << 16 } else { 0 }), seen_from(m.apply(origin.x + from.x, origin.y + from.y), x, y))
+            h = fold(h, seen_from(m.apply(origin.x + to.x, origin.y + to.y), x, y))
+            marks = stops.clone()
+        }
+        .Radial { c0, r0, c1, r1, stops, spread, map, straight } => {
+            let q = m.mul(map)
+            h = scales(fold(3 | spread_bits(spread) << 8 | (if straight { 1u64 << 16 } else { 0 }), seen_from(q.apply(c0.x, c0.y), x, y)), q)
+            h = fold(fold(h, exact_pair(c1.x - c0.x, c1.y - c0.y)), exact_pair(r0, r1))
+            marks = stops.clone()
+        }
+        .Conic { center, angle, stops, spread, straight } => {
+            h = scales(fold(4 | spread_bits(spread) << 8 | (if straight { 1u64 << 16 } else { 0 }), seen_from(m.apply(center.x, center.y), x, y)), m)
+            h = fold(h, angle.to_bits().to_u64())
+            marks = stops.clone()
+        }
+    }
+    for t in marks { h = fold(fold(h, t.at.to_bits().to_u64()), color_bits(t.color)) }
+    h
+}
+
+/// What a shape does to a pixel it covers whole.
+priv fn flat_print(s: Source, blend: Blend) -> u64 { if s is .Solid(c) { fold(fold(5, color_bits(c)), blend_bits(blend)) | 1 } else { 0 } }
+
+priv fn whole_inside(b: Box) -> Area {
+    Area { x0: to_px(snap(b.x0).ceil()), y0: to_px(snap(b.y0).ceil()), x1: to_px(snap(b.x1).floor()), y1: to_px(snap(b.y1).floor()) }
+}
+
+/// Rows that a rectangle, with round corners or without, covers from its left edge to its right. Empty for other shapes.
+priv fn solid_rows(p: Path, m: base.Affine, b: Box) -> Area {
+    if p.verbs.len() > 12 { return Area {} }
+    let ends: Vec<base.Point> = []
+    let at: u64 = 0
+    for i in 0..p.verbs.len() {
+        let n: u64 = match p.verbs[i] { .Move | .Line => 1, .Quad => 2, .Cubic => 3, .Close => 0 }
+        if p.verbs[i] is .Move && i > 0 || at + n > p.pts.len() { return Area {} }
+        // A curve whose points are all on the edges of the box bends outwards.
+        for k in at..at + n {
+            let t = m.apply(p.pts[k].x, p.pts[k].y)
+            if t.x > b.x0 + 0.01 && t.x < b.x1 - 0.01 && t.y > b.y0 + 0.01 && t.y < b.y1 - 0.01 { return Area {} }
+            if k + 1 == at + n { ends.push(t) }
+        }
+        at += n
+    }
+    let (left, right) = ((b.y1, b.y0), (b.y1, b.y0))
+    let (turns_right, turns_left) = (false, false)
+    for i in 0..ends.len() {
+        let (q, r, s) = (ends[i], ends[(i + 1) % ends.len()], ends[(i + 2) % ends.len()])
+        let turn = (r.x - q.x) * (s.y - r.y) - (r.y - q.y) * (s.x - r.x)
+        if turn > 0.01 { turns_right = true }
+        if turn < -0.01 { turns_left = true }
+        if q.x <= b.x0 + 0.01 { left = (min32(left.0, q.y), max32(left.1, q.y)) }
+        if q.x >= b.x1 - 0.01 { right = (min32(right.0, q.y), max32(right.1, q.y)) }
+    }
+    if turns_right == turns_left { return Area {} }
+    whole_inside(Box { x0: b.x0, y0: max32(left.0, right.0), x1: b.x1, y1: min32(left.1, right.1) })
+}
+
+fn Canvas.note(mut c: Canvas, what: u64, flat: u64, reach: Area, solid: Area) {
+    let box = reach.meet(clip_area(c.clip))
+    if box.is_empty() { return }
+    let clip = c.note_clip()
+    c.notes.steps.push(NoteStep { what, flat, x: reach.x0, y: reach.y0, box, solid, clip })
+}
+
+priv fn clip_area(k: Clip) -> Area { Area { x0: k.x0, y0: k.y0, x1: k.x1, y1: k.y1 } }
+
+priv fn Canvas.note_clip(mut c: Canvas) -> u32 {
+    let k = c.clip
+    let area = clip_area(k)
+    let n = ClipNote { area, core: area, edge: 0, x: 0, y: 0 }
+    if k.mask != NO_MASK {
+        let m = c.notes.masks[k.mask]
+        n.x = c.masks[k.mask].m.x
+        n.y = c.masks[k.mask].m.y
+        n.core = n.core.meet(m.core)
+        n.edge = m.print | 1
+    } else if k.soft {
+        n.x = to_px(k.fx0.floor())
+        n.y = to_px(k.fy0.floor())
+    }
+    if k.soft {
+        n.core = n.core.meet(whole_inside(Box { x0: k.fx0, y0: k.fy0, x1: k.fx1, y1: k.fy1 }))
+        n.edge = fold(fold(n.edge, seen_from(base.Point { x: k.fx0, y: k.fy0 }, n.x, n.y)), seen_from(base.Point { x: k.fx1, y: k.fy1 }, n.x, n.y))
+    }
+    let last = c.notes.clips.len()
+    if last == 0 || c.notes.clips[last - 1] != n { c.notes.clips.push(n) }
+    c.notes.clips.len().to_u32() - 1
+}
+
+/// The newest of `Canvas.masks`.
+fn Canvas.note_clip_mask(mut c: Canvas) {
+    let i = c.masks.len() - 1
+    c.notes.masks.truncate(i)
+    let k: view ClipMask = c.masks[i]
+    // The longest run of rows that are open from side to side.
+    let best = (0u64, 0u64)
+    let from: u64 = 0
+    for y in 0..k.solid.len() {
+        if k.solid[y].x0 != 0 || k.solid[y].x1 != k.m.w || k.solid[y].v != 255 { from = y + 1 }
+        else if y + 1 - from > best.1 - best.0 { best = (from, y + 1) }
+    }
+    let core = Area { x0: k.m.x, y0: k.m.y + best.0.to_i32(), x1: k.m.x + k.m.w.to_i32(), y1: k.m.y + best.1.to_i32() }
+    let print = fold(content(k.m.a), k.m.w.to_u64())
+    c.notes.masks.push(MaskNote { print, core })
+}
+
+fn Canvas.note_rect(mut c: Canvas, b: Box, color: base.Color) {
+    let reach = Area { x0: to_px(b.x0.floor()), y0: to_px(b.y0.floor()), x1: to_px(b.x1.ceil()), y1: to_px(b.y1.ceil()) }
+    let h = fold(fold(6, color_bits(color)), seen_from(base.Point { x: b.x0, y: b.y0 }, reach.x0, reach.y0))
+    c.note(fold(h, seen_from(base.Point { x: b.x1, y: b.y1 }, reach.x0, reach.y0)), flat_print(.Solid(color), .SrcOver), reach, whole_inside(b))
+}
+
+/// A path, drawn up to `beyond` pixels past its points.
+priv fn Canvas.note_path(mut c: Canvas, p: Path, m: base.Affine, beyond: f32, how: u64, s: Source, blend: Blend, flat: bool) {
+    let .Some(b) = device_bounds(p, m) else { return }
+    let reach = Area { x0: to_px((b.x0 - beyond).floor()), y0: to_px((b.y0 - beyond).floor()), x1: to_px((b.x1 + beyond).ceil()), y1: to_px((b.y1 + beyond).ceil()) }
+    if reach.meet(clip_area(c.clip)).is_empty() { return }
+    let h = fold(fold(fold(7, how), blend_bits(blend) << 2 | (if p.free { 1u64 } else { 0 }) | (if c.hard { 2u64 } else { 0 })), source_print(s, c.m, reach.x0, reach.y0))
+    for v in p.verbs { h = fold(h, match v { .Move => 1, .Line => 2, .Quad => 3, .Cubic => 4, .Close => 5 }) }
+    for q in p.pts { h = fold(h, seen_from(m.apply(q.x, q.y), reach.x0, reach.y0)) }
+    let print = if flat { flat_print(s, blend) } else { 0 }
+    let solid = if print == 0 { Area {} } else if path_box(p) is .Some(r) && upright(m, r) is .Some(e) { whole_inside(e) } else { solid_rows(p, m, b) }
+    c.note(h, print, reach, solid)
+}
+
+fn Canvas.note_fill(mut c: Canvas, p: Path, rule: FillRule, s: Source, blend: Blend) {
+    c.note_path(p, c.m, 0.0, if rule is .NonZero { 1 } else { 2 }, s, blend, rule is .NonZero)
+}
+
+/// `host`: the space that the width of the line is measured in.
+fn Canvas.note_stroke(mut c: Canvas, p: Path, st: Stroke, s: Source, blend: Blend, host: base.Affine) {
+    let h = fold(scales(3, host), exact_pair(st.width, st.miter))
+    h = fold(h, (match st.cap { .Butt => 1u64, .Round => 2, .Square => 3 }) << 8 | (match st.join { .Miter => 1u64, .Round => 2, .Bevel => 3 }) << 4 | (if st.prune_empty { 1u64 } else { 0 }))
+    h = fold(h, st.dash_offset.to_bits().to_u64())
+    for d in st.dash { h = fold(h, d.to_bits().to_u64()) }
+    let corner = if st.join is .Miter { max32(st.miter, 1.5) } else { 1.5 }
+    c.note_path(p, c.m, 2.0 + max32(st.width * stretch(host), 1.0) * 0.5 * corner, h, s, blend, false)
+}
+
+/// `sigma` in device pixels.
+fn Canvas.note_shadow(mut c: Canvas, p: Path, sigma: f32, color: base.Color) {
+    c.note_path(p, c.m, spread_of(sigma).to_f32() + 2.0, fold(4, sigma.to_bits().to_u64()), .Solid(color), .SrcOver, false)
+}
+
+/// Coverage in one colour: a letter. `table` as in `cover`.
+fn Canvas.note_mask(mut c: Canvas, m: Mask, x: i32, y: i32, px: u32, table: u64) {
+    c.note_letter(m, x, y, m.w, fold(fold(8, px.to_u64()), table))
+}
+
+/// A letter with a coverage for each colour of a pixel.
+pub fn Canvas.note_lcd(mut c: Canvas, m: Mask, x: i32, y: i32, color: base.Color) {
+    c.note_letter(m, x, y, m.w / 3, fold(9, color_bits(color)))
+}
+
+priv fn Canvas.note_letter(mut c: Canvas, m: Mask, x: i32, y: i32, w: u32, how: u64) {
+    let (l, t) = (x.wrapping_add(m.x), y.wrapping_add(m.y))
+    let reach = Area { x0: l, y0: t, x1: l.saturating_add(w.to_i32()), y1: t.saturating_add(m.h.to_i32()) }
+    if reach.meet(clip_area(c.clip)).is_empty() { return }
+    c.note(fold(fold(how, content(m.a)), m.w.to_u64()), 0, reach, Area {})
+}
+
+/// Notes a picture of `w` by `h` pixels that is known by `print`, so nobody has to look at them. Only `parts` of it differ from the
+/// last time it was drawn.
+pub fn Canvas.note_picture(mut c: Canvas, print: u64, w: u32, h: u32, parts: Vec<Area>, src: base.Rect, dst: base.Rect, q: Sampling, alpha: f32) {
+    c.notes.known = .Some((print, parts.clone()))
+    c.image(Bitmap { w, h, px: [] }, src, dst, q, alpha, .SrcOver)
+    c.notes.known = .None
+}
+
+/// A fingerprint of a file.
+pub fn print_of(bytes: [u8]) -> u64 { content(bytes) }
+
+fn Canvas.note_texture(mut c: Canvas, p: Path, rule: FillRule, img: Bitmap, m: base.Affine, src: base.Rect, step_x: f32, step_y: f32, clamp: bool, q: Sampling, alpha: f32, blend: Blend) {
+    let known = std.mem.replace(mut c.notes.known, .None)
+    let whole = c.m.mul(m)
+    let .Some(b) = device_bounds(p, c.m) else { return }
+    let shown = Area { x0: to_px(b.x0.floor()), y0: to_px(b.y0.floor()), x1: to_px(b.x1.ceil()), y1: to_px(b.y1.ceil()) }.meet(clip_area(c.clip))
+    if shown.is_empty() { return }
+    let print = if known is .Some(k) { k.0 } else { content(img.px) }
+    let h = fold(fold(scales(10, whole), print), img.w.to_u64() << 32 | img.h.to_u64())
+    h = fold(fold(h, exact_pair(src.x, src.y)), exact_pair(src.w, src.h))
+    h = fold(fold(h, exact_pair(step_x, step_y)), alpha.to_bits().to_u64() << 8 | (if clamp { 1u64 } else { 0 }))
+    h = fold(h, match q { .Nearest => 1u64, .Smooth => 2, .Linear => 3, .Cubic => 4, .Level => 5, .Picture => 6 })
+    // Where the bitmap's own corner lies counts like a colour of the path.
+    let corner = whole.apply(0.0, 0.0)
+    let (x, y) = (to_px(b.x0.floor()), to_px(b.y0.floor()))
+    c.note_path(p, c.m, 0.0, fold(fold(h, seen_from(corner, x, y)), if rule is .NonZero { 1 } else { 2 }), .Solid(base.BLACK), blend, false)
+    if known is .Some(k) {
+        for a in k.1 {
+            let r = Path.new()
+            r.rect(base.Rect { x: a.x0.to_f32(), y: a.y0.to_f32(), w: (a.x1 - a.x0).to_f32(), h: (a.y1 - a.y0).to_f32() })
+            let .Some(e) = device_bounds(r, whole) else { c.notes.fresh.push(shown); continue }
+            // Smoothing takes from the pixels next to it, of the picture and of the canvas.
+            let by = 2.0 + 2.0 * stretch(whole)
+            let part = Area { x0: to_px((e.x0 - by).floor()), y0: to_px((e.y0 - by).floor()), x1: to_px((e.x1 + by).ceil()), y1: to_px((e.y1 + by).ceil()) }.meet(shown)
+            if !part.is_empty() { c.notes.fresh.push(if step_x > 0.0 || step_y > 0.0 { shown } else { part }) }
+        }
+    }
+}
+
+/// Everything was drawn anew in a way that can't be noted.
+fn Canvas.note_lost(mut c: Canvas) { c.notes.lose() }
+
+priv fn matrix_print(kind: u64, m: [f32; 20]) -> u64 {
+    let h = kind
+    for v in m { h = fold(h, v.to_bits().to_u64()) }
+    h
+}
+
+priv fn filter_print(f: Filter) -> u64 {
+    match f {
+        .Blur { x, y } => fold(1, exact_pair(x, y))
+        .Matrix(m) => matrix_print(2, m)
+        .LinearMatrix(m) => matrix_print(3, m)
+        .DropShadow { dx, dy, sigma, color } => fold(fold(fold(4, exact_pair(dx, dy)), sigma.to_bits().to_u64()), color_bits(color))
+        .Offset { dx, dy } => fold(5, exact_pair(dx, dy))
+        .Noise(n) => {
+            let h = scales(fold(fold(6, exact_pair(n.fx, n.fy)), n.octaves.to_u64() << 3 | (if n.fractal { 1u64 } else { 0 }) | (if n.linear { 2u64 } else { 0 }) | (if n.stitch { 4u64 } else { 0 })), n.inv)
+            h = fold(fold(h, whole_pair(n.seed, 0)), exact_pair(n.inv.e, n.inv.f))
+            fold(fold(h, exact_pair(n.within.x, n.within.y)), exact_pair(n.within.w, n.within.h))
+        }
+    }
+}
+
+/// Before the clip and the transform change.
+fn Canvas.note_push(mut c: Canvas, alpha: u32, blend: Blend, filters: Vec<Filter>) {
+    let h = fold(fold(11, alpha.to_u64()), blend_bits(blend))
+    let spreads = false
+    for f in filters {
+        h = fold(h, filter_print(f))
+        if !(f is .Matrix(_) | .LinearMatrix(_)) { spreads = true }
+    }
+    c.notes.groups.push(GroupNote { at: c.notes.steps.len(), fresh: c.notes.fresh.len(), what: h, spreads })
+    let clip = c.note_clip()
+    c.notes.steps.push(NoteStep { what: h, x: 0, y: 0, box: Area {}, clip, group: true })
+}
+
+/// Once clip and transform are those from before the layer.
+fn Canvas.note_pop(mut c: Canvas, blend: Blend, filters: Vec<Filter>) {
+    let .Some(g) = (try c.notes.groups.pop()).ok() else { return }
+    let used = Area {}
+    for i in g.at + 1..c.notes.steps.len() { used = used.join(c.notes.steps[i].box) }
+    let clip = clip_area(c.clip)
+    let part = clip
+    if leaves_rest(blend) && filters.all({ f => keeps_clear(f) }) {
+        let r = filter_reach(filters)
+        part = if used.is_empty() { used } else { Area { x0: used.x0 - r.x1, y0: used.y0 - r.y1, x1: used.x1 + r.x0, y1: used.y1 + r.y0 }.meet(clip) }
+    }
+    if part.is_empty() { c.notes.steps.truncate(g.at); c.notes.fresh.truncate(g.fresh); return }
+    let k = c.note_clip()
+    if !g.spreads {
+        c.notes.steps[g.at].box = part
+        c.notes.steps.push(NoteStep { what: fold(12, g.what), x: 0, y: 0, box: part, clip: k, group: true })
+        return
+    }
+    // A blurred pixel shows its neighbours, so all of it is one step.
+    let h = g.what
+    for i in g.at + 1..c.notes.steps.len() { h = fold(h, print_step(c.notes.steps[i], c.notes.clips, 0 - part.x0, 0 - part.y0, FAR_AND_WIDE)) }
+    c.notes.steps.truncate(g.at)
+    c.notes.steps.push(NoteStep { what: h, x: part.x0, y: part.y0, box: part, clip: k })
+    if c.notes.fresh.len() > g.fresh { c.notes.fresh.truncate(g.fresh); c.notes.fresh.push(part) }
+    if g.reads is .Some(a) { c.notes.whole.push(part.join(a.meet(Area { x0: 0, y0: 0, x1: c.w.to_i32(), y1: c.h.to_i32() }))) }
+}
+
+/// The layer in progress starts as a copy of what is below `r`.
+fn Canvas.note_backdrop(mut c: Canvas, r: base.Rect) {
+    let p = Path.new()
+    p.rect(r)
+    let n = c.notes.groups.len()
+    if n == 0 { return }
+    let .Some(b) = device_bounds(p, c.m) else { return }
+    c.notes.groups[n - 1].reads = .Some(Area { x0: to_px(b.x0.floor()) - 1, y0: to_px(b.y0.floor()) - 1, x1: to_px(b.x1.ceil()) + 1, y1: to_px(b.y1.ceil()) + 1 })
+}
+
+/// What follows is drawn as if in a layer. `note_faded` tells its opacity.
+pub fn Canvas.note_fade(mut c: Canvas) { c.note_push(0, .SrcOver, []) }
+
+pub fn Canvas.note_faded(mut c: Canvas, opacity: f32) {
+    let n = c.notes.groups.len()
+    if n > 0 { c.notes.groups[n - 1].what = fold(13, opacity.to_bits().to_u64()) }
+    c.note_pop(.SrcOver, [])
+}
+
+const FAR_AND_WIDE: Area = Area { x0: -1_500_000_000, y0: -1_500_000_000, x1: 1_500_000_000, y1: 1_500_000_000 }
+
+/// What the step does to the pixels of `area` once it is moved by `dx`, `dy`. The same print means the same change to each. 0 when it
+/// touches none.
+priv fn print_step(s: NoteStep, clips: Vec<ClipNote>, dx: i32, dy: i32, area: Area) -> u64 {
+    let box = s.box.moved(dx, dy).meet(area)
+    if box.is_empty() { return 0 }
+    let h = s.what
+    if !s.group {
+        h = if s.flat != 0 && s.solid.moved(dx, dy).holds(box) { s.flat } else { fold(s.what, whole_pair(s.x + dx, s.y + dy)) }
+        h = fold(fold(h, whole_pair(box.x0, box.y0)), whole_pair(box.x1, box.y1))
+    }
+    let k = clips[s.clip]
+    if !k.core.moved(dx, dy).holds(box) { h = fold(fold(h, k.edge), whole_pair(k.x + dx, k.y + dy)) }
+    h | 1
+}

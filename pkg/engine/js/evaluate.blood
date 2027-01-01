@@ -50,6 +50,16 @@ priv fn may_eval(mut rt: Runtime) fails { Throw } {
 }
 
 priv fn evaluate_string(mut rt: Runtime, source: [u8], env: Value, receiver: Value, move options: js.parse.Options, within: Option<js.ast.FuncKind> = .None) -> Value fails { Throw } {
+    let e = evaluated_string(mut rt, source, env, move options, within)?
+    if e.runs { rt.call_open(e.v, receiver, [])? } else { e.v }
+}
+/// Flashwright: what is left to do of an evaluation once its source is parsed and linked: call `v`, or nothing, as it's the value. That
+/// takes a lot of stack, so it's done before the script runs, which may evaluate again and again.
+@derive(Copy)
+priv struct Evaluated { v: Value, runs: bool = false }
+
+@inline(never)
+priv fn evaluated_string(mut rt: Runtime, source: [u8], env: Value, move options: js.parse.Options, within: Option<js.ast.FuncKind>) -> Evaluated fails { Throw } {
     options.web_compat = rt.host.o.scripts
     let direct = options.direct
     let tree = js.parse.parse(source, js.ast.Goal.Eval, move options) catch {
@@ -57,17 +67,22 @@ priv fn evaluate_string(mut rt: Runtime, source: [u8], env: Value, receiver: Val
     }
     if direct {
         let v = immediate_primitive(mut rt, tree, true)?
-        if !v.is_empty() { return v }
+        if !v.is_empty() { return Evaluated { v } }
     }
     if within is .Some(kind) {
         tree.in_function = true
         tree.outer_kind = kind
     }
-    evaluate_tree(mut rt, move tree, env, receiver)?
+    evaluated_tree(mut rt, move tree, env)?
 }
 
 /// ShadowRealm parses in the caller but evaluates in the target realm.
 priv fn evaluate_tree(mut rt: Runtime, move tree: js.ast.Program, env: Value, receiver: Value) -> Value fails { Throw } {
+    let e = evaluated_tree(mut rt, move tree, env)?
+    if e.runs { rt.call_open(e.v, receiver, [])? } else { e.v }
+}
+@inline(never)
+priv fn evaluated_tree(mut rt: Runtime, move tree: js.ast.Program, env: Value) -> Evaluated fails { Throw } {
     // A named script remains observable through Debugger.scriptParsed and
     // getScriptSource even when it contains no statements. Otherwise keep
     // the empty-eval fast path: no closure, binding or import can escape.
@@ -75,7 +90,7 @@ priv fn evaluate_tree(mut rt: Runtime, move tree: js.ast.Program, env: Value, re
         if rt.host.view.debug_evals && !source_url(tree.text()).is_empty() {
             let _ = link_unit(mut rt, move tree, "<eval>")
         }
-        return UNDEFINED
+        return Evaluated { v: UNDEFINED }
     }
     // A standalone RegExp literal cannot close over the eval scope. Materialize
     // it directly after normal parsing, without permanently retaining code.
@@ -87,7 +102,7 @@ priv fn evaluate_tree(mut rt: Runtime, move tree: js.ast.Program, env: Value, re
                 .Regex => {
                     let pattern = rt.str_wtf8(tree.str(item.a))
                     let flags = rt.str_wtf8(tree.str(item.b))
-                    return regexp_literal(mut rt, pattern, flags)
+                    return Evaluated { v: regexp_literal(mut rt, pattern, flags) }
                 }
                 _ => {}
             }
@@ -100,8 +115,7 @@ priv fn evaluate_tree(mut rt: Runtime, move tree: js.ast.Program, env: Value, re
     let scope = rt.new_object_with(NULL, CLASS_ENV, 3)
     rt.set_hidden(scope, 0, env)
     if strict { rt.set_hidden(scope, 2, Value.raw(2)) }
-    let f = closure(mut rt, first, scope)
-    rt.call_open(f, receiver, [])?
+    Evaluated { v: closure(mut rt, first, scope), runs: true }
 }
 
 priv fn eval_bindings(mut rt: Runtime, env: Value, unit: u32) fails { Throw } {

@@ -8,7 +8,7 @@ The website's landing page is built from the two lists below, so keep each item 
 - **Pages.** HTML, CSS with flexbox, grid, tables, 3D transforms and vertical text, web fonts, images and SVG.
 - **Output.** PNG and JPEG screenshots, Markdown, HTML, text, links, metadata, tables, PDF and structured extraction.
 - **Audio and video.** Files, streams from scripts (hls.js, dash.js, Shaka), subtitles, Web Audio, calls, recordings and WebCodecs, with VP8, VP9, AV1, MP3, Opus, Vorbis and FLAC. Nothing comes out of a speaker.
-- **Not H.264 and AAC.** Both are patented, so we don't ship them, like every build of Chromium without Google's licences. Pages get the same answers there as in such a build: `canPlayType` says no, and a file with only these ends with `MEDIA_ERR_SRC_NOT_SUPPORTED`.
+- **Not H.264 and AAC.** Both are patented, so we don't ship them, like every build of Chromium without Google's licences. Pages get the same answers there as in such a build: `canPlayType` says no, and a file with only these ends with `MEDIA_ERR_SRC_NOT_SUPPORTED`. A client hears of it: [CDP.md](CDP.md#codecs-only-chromium-has).
 - **Actions.** Click, type, press, hover, select, scroll, wait and run scripts before reading a page.
 - **Network.** HTTP and HTTPS, cookies, compression, and HTTP, HTTPS and SOCKS5 proxies.
 - **Playwright and Puppeteer.** Common scripts run unmodified over the Chrome DevTools Protocol, with isolated script worlds, workers, popups and downloads.
@@ -32,6 +32,7 @@ The website's landing page is built from the two lists below, so keep each item 
 - **Long WebGL draws.** What a page draws waits until something looks at it (a paint, `readPixels`, a query) and is then drawn together by compiled shaders on up to four threads (`pkg/webgl/c`). It may take as long as it needs, as in Chromium: the page waits. Only where the script that draws has a time limit (`evaluate` on the command line, for example) does a draw end with it, and then reports `OUT_OF_MEMORY` and one console warning per context, because its framebuffer may contain partial geometry. On the command line and on x64 processors without AVX2, shaders are interpreted, which takes many times longer.
 - **WebGL limits.** Canvases are antialiased with four samples, as Chromium draws them without a GPU. Compressed textures and anisotropic filtering are missing, and some limits are lower than Chromium's: 16 texture units for a shader (Chromium 32), 16 varying vectors (31) and uniform blocks of 16 KB (64 KB).
 - **One long built-in call in a worker.** A worker's script leaves the page free, but only between two steps. A single call that takes long, such as a regular expression, `sort()` without a function or `JSON.parse` of a large text, holds the page until it's done.
+- **Objects of another tab.** A `blob:` address that another tab of the same site made isn't found.
 - **A frame's canvas in a worker of the page.** `postMessage` refuses an `OffscreenCanvas` that a script of another document made with `transferControlToOffscreen()`. The document that has the canvas can hand it to a worker of its own.
 
 ## Details

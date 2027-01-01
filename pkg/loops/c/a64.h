@@ -45,13 +45,15 @@ static void one(J *j, int k) {
             if (i->op == UNBOX_I) { jcc(j, C_NE, NO(i->x)); op3(b, 0x2a0003e0, d, 0, a); put(b, D, d); break; }
             jcc(j, C_HI, NO(i->x)); op2(b, 0x1e620000, F1, a); op2(b, 0x9e670000, F2, a); op3(b, 0x1e600c00 | C_EQ << 12, d, F1, F2); putd(b, D, d); break;
         }
-        case ADD_I: case SUB_I: { int x = hold(b, A, S0), y = hold(b, B, S1); op3(b, i->op == ADD_I ? 0x2b000000 : 0x6b000000, S0, x, y); jcc(j, C_VS, NO(i->x)); put(b, D, S0); break; }
+        case ADD_I: case SUB_I: { int x = hold(b, A, S0), y = hold(b, B, S1); if (i->sure) { op3(b, i->op == ADD_I ? 0x0b000000 : 0x4b000000, d, x, y); put(b, D, d); break; }
+            op3(b, i->op == ADD_I ? 0x2b000000 : 0x6b000000, S0, x, y); jcc(j, C_VS, NO(i->x)); put(b, D, S0); break; }
         case NEG_I: { int a = hold(b, A, S0); op3(b, 0x2b000000, S1, a, a); jcc(j, C_EQ, NO(i->x)); op3(b, 0x4b0003e0, d, 0, a); put(b, D, d); break; }
+        case IMUL_I: op3(b, 0x1b007c00, d, hold(b, A, S0), hold(b, B, S1)); put(b, D, d); break;
         case MUL_I: { /* Zero from a negative number is -0. */
-            int x = hold(b, A, S0), y = hold(b, B, S1); op3(b, 0x9b207c00, S2, x, y); op3(b, 0xeb20c01f, 0, S2, S2); jcc(j, C_NE, NO(i->x));
+            int x = hold(b, A, S0), y = hold(b, B, S1); if (i->sure) { op3(b, 0x1b007c00, d, x, y); put(b, D, d); break; }
+            op3(b, 0x9b207c00, S2, x, y); op3(b, 0xeb20c01f, 0, S2, S2); jcc(j, C_NE, NO(i->x));
             op3(b, 0x2a000000, S3, x, y); word(b, 0x35000000u | 3 << 5 | S2); op2(b, 0x7100001f, 0, S3); jcc(j, C_MI, NO(i->x)); op3(b, 0x2a0003e0, d, 0, S2); put(b, D, d); break;
         }
-        case IMUL_I: op3(b, 0x1b007c00, d, hold(b, A, S0), hold(b, B, S1)); put(b, D, d); break;
         case MOD_I: {
             int x = hold(b, A, S0), y = hold(b, B, S1); word(b, 0x11000400u | (uint32_t)y << 5 | S2); op2(b, 0x7100041f, 0, S2); jcc(j, C_LS, NO(i->x)); /* 0 and -1 */
             op3(b, 0x1ac00c00, S2, x, y); word(b, 0x1b008000u | (uint32_t)y << 16 | (uint32_t)x << 10 | S2 << 5 | S3); word(b, 0x35000000u | 3 << 5 | S3); op2(b, 0x7100001f, 0, x); jcc(j, C_MI, NO(i->x)); put(b, D, S3); break;
@@ -84,7 +86,7 @@ static void one(J *j, int k) {
         case LOAD: case STORE: {
             static const uint32_t loads[] = {0x38e06800, 0x38606800, 0x38606800, 0x78e07800, 0x78607800, 0xb8607800, 0xb8607800, 0, 0, 0, 0xbc607800, 0xfc607800, 0xf8607800},
                 stores[] = {0x38206800, 0x38206800, 0x38206800, 0x78207800, 0x78207800, 0xb8207800, 0xb8207800, 0, 0, 0, 0xbc207800, 0xfc207800, 0xf8207800};
-            int kind = i->kind & 15, x = hold(b, B, S1); op3(b, 0x6b00001f, 0, x, hold(b, place(j, i->a + 1), S2)); jcc(j, C_HS, NO(i->x)); int base = hold(b, A, S2);
+            int kind = i->kind & 15, x = hold(b, B, S1); if (!i->sure) { op3(b, 0x6b00001f, 0, x, hold(b, place(j, i->a + 1), S2)); jcc(j, C_HS, NO(i->x)); } int base = hold(b, A, S2);
             if (i->op == LOAD) { op3(b, loads[kind], d, base, x); if (kind == FLOAT32) op2(b, 0x1e22c000, d, d); if (kind == FLOAT32 || kind == FLOAT64) putd(b, D, d); else put(b, D, d); break; }
             int v;
             if (kind == FLOAT64) v = holdd(b, D, F0); else if (kind == FLOAT32) { op2(b, 0x1e624000, F0, holdd(b, D, F0)); v = F0; }

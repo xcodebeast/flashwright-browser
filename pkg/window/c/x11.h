@@ -30,6 +30,7 @@ typedef struct { XID seg; int shmid; char *addr; int read_only; } XShm;
 typedef struct { long flags; int x, y, w, h, min_w, min_h, max_w, max_h, inc_w, inc_h, a[4], base_w, base_h, gravity; } XSizeHints;
 typedef struct { char *name, *class; } XClassHint;
 typedef struct { Display *display; int error; unsigned long resource, serial; unsigned char code, request, minor; } XError;
+typedef struct { unsigned long pixel; unsigned short red, green, blue; char flags, pad; } XColor;
 typedef struct { void *im; } *XIC;
 typedef struct XIMStruct *XIM;
 
@@ -38,10 +39,10 @@ enum { KeyPress = 2, KeyRelease, ButtonPress, ButtonRelease, MotionNotify, Enter
     ClientMessage = 33, MappingNotify };
 
 #define X_FUNCTIONS(F) \
-    F(int, XInitThreads, (void)) \
     F(Display *, XOpenDisplay, (const char *)) \
     F(int, XCloseDisplay, (Display *)) \
     F(int, XConnectionNumber, (Display *)) \
+    F(char *, XResourceManagerString, (Display *)) \
     F(int, XPending, (Display *)) \
     F(int, XNextEvent, (Display *, XEvent *)) \
     F(int, XPeekEvent, (Display *, XEvent *)) \
@@ -55,7 +56,8 @@ enum { KeyPress = 2, KeyRelease, ButtonPress, ButtonRelease, MotionNotify, Enter
     F(int, XDisplayWidth, (Display *, int)) \
     F(int, XDisplayHeight, (Display *, int)) \
     F(XID, XCreateSimpleWindow, (Display *, XID, int, int, unsigned, unsigned, unsigned, unsigned long, unsigned long)) \
-    F(int, XSetWindowBackgroundPixmap, (Display *, XID, XID)) \
+    F(int, XSetWindowBackground, (Display *, XID, unsigned long)) \
+    F(int, XClearArea, (Display *, XID, int, int, unsigned, unsigned, int)) \
     F(int, XDestroyWindow, (Display *, XID)) \
     F(int, XSelectInput, (Display *, XID, long)) \
     F(int, XMapRaised, (Display *, XID)) \
@@ -80,6 +82,8 @@ enum { KeyPress = 2, KeyRelease, ButtonPress, ButtonRelease, MotionNotify, Enter
     F(XImage *, XCreateImage, (Display *, Visual *, unsigned, int, int, char *, unsigned, unsigned, int, int)) \
     F(int, XPutImage, (Display *, XID, GC, XImage *, int, int, int, int, unsigned, unsigned)) \
     F(XID, XCreateFontCursor, (Display *, unsigned)) \
+    F(XID, XCreateBitmapFromData, (Display *, XID, const char *, unsigned, unsigned)) \
+    F(XID, XCreatePixmapCursor, (Display *, XID, XID, XColor *, XColor *, unsigned, unsigned)) \
     F(int, XDefineCursor, (Display *, XID, XID)) \
     F(int, XSetSelectionOwner, (Display *, Atom, XID, Time)) \
     F(XID, XGetSelectionOwner, (Display *, Atom)) \

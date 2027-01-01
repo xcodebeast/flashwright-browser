@@ -25,6 +25,8 @@ pub struct Top {
     /// Clients have heard that its blank document is committed.
     pub landed: bool = false
     pub submission: Option<net.Request> = .None
+    /// Flashwright: its size and screen while a document of another window is the current one.
+    pub measures: Measures = Measures {}
 }
 
 /// A page to open in a process of its own, for the embedder to do.
@@ -71,7 +73,7 @@ priv fn open_top(mut h: Host, opener: bool, name: str, size: base.Size) -> u32 {
     let base_url = if h.doc.base_url.is_empty() { h.doc.url.clone() } else { h.doc.base_url.clone() }
     let ix = h.add_document(move v)
     h.parked[ix].view.context = ix
-    h.tops.push(Top { context: ix, doc: ix, opener: by, name: base.own(name) })
+    h.tops.push(Top { context: ix, doc: ix, opener: by, name: base.own(name), measures: measures_now(h) })
     if opener {
         for i in 0..h.tools.preload.len() {
             let script = h.tools.preload[i].clone()
@@ -155,7 +157,7 @@ priv fn find_window(h: Host, name: str) -> u32 {
     NO_SLOT
 }
 
-priv struct Features { popup: Option<bool> = .None, any: bool = false, bars: bool = false, menu: bool = false, fixed: bool = false, scroll: bool = false, status: bool = false, apart: bool = false, quiet: bool = false, w: f32 = 0.0, h: f32 = 0.0 }
+priv struct Features { popup: Option<bool> = .None, any: bool = false, bars: bool = false, menu: bool = false, fixed: bool = false, scroll: bool = false, status: bool = false, apart: bool = false, quiet: bool = false, w: f32 = 0.0, h: f32 = 0.0, left: Option<i32> = .None, top: Option<i32> = .None }
 
 priv fn feature_gap(c: u8) -> bool { c is ' ' | '\t' | '\n' | '\r' | 12 | '=' | ',' }
 
@@ -197,16 +199,22 @@ priv fn read_features(text: str) -> Features {
             "noreferrer" => if feature_on(value) { f.apart = true; f.quiet = true }
             "width" | "innerwidth" => f.w = (std.num.parse_f64(value) ?? 0.0).to_f32()
             "height" | "innerheight" => f.h = (std.num.parse_f64(value) ?? 0.0).to_f32()
+            "left" | "screenx" => f.left = web.bind.integer(value)
+            "top" | "screeny" => f.top = web.bind.integer(value)
             _ => {}
         }
     }
     f
 }
 
+/// Asking for anything but all of a normal window's bars makes a popup.
+priv fn asks_popup(f: Features) -> bool { f.popup ?? (f.any && !(f.bars && f.menu && !f.fixed && f.scroll && f.status)) }
+
 /// Open a page nobody here can reach. Automation gives it a process of its own.
 /// With `alone` clients don't hear who opened it either: a person did, with a key held.
-priv fn open_apart(mut h: Host, url: str, quiet: bool, name: str, alone: bool = false, referer_policy: str = "") {
+priv fn open_apart(mut h: Host, url: str, quiet: bool, name: str, alone: bool = false, referer_policy: str = "", asked: Features = Features { apart: true }) {
     if is_script_url(url) || url.starts_with("data:") { return }
+    if !alone { tell_opening(h, url, name, asked) }
     let policy = if quiet { "no-referrer" } else { referer_policy }
     if h.tools.on {
         let referrer = document_referrer_policy(h.doc.url, url, policy)
@@ -241,13 +249,17 @@ pub fn Window_open(mut rt: js.Runtime, url: str, target: str, features: str) -> 
     // window rather than freezing two windows without a safe independent clock.
     if rt.host.scheduler.virtual_ns != 0 { rt.host.note("window.open blocked while virtual time is paused"); return js.NULL }
     let name = if blank { "" } else { base.own(target) }
-    if f.apart { open_apart(mut rt.host, if to.is_empty() { "about:blank" } else { to }, f.quiet, name, false, policy.clone()); return js.NULL }
+    if f.apart { open_apart(mut rt.host, if to.is_empty() { "about:blank" } else { to }, f.quiet, name, false, policy.clone(), f); return js.NULL }
     if rt.host.tops.len() >= MAX_WINDOWS { rt.host.note("window.open blocked: too many windows"); return js.NULL }
     let page = frame_view(rt.host, frame_top(rt.host, rt.host.at)).size
     let size = base.Size { w: if f.w > 0.0 { std.f32.clamp(f.w, 100.0, 16384.0) } else { page.w }, h: if f.h > 0.0 { std.f32.clamp(f.h, 100.0, 16384.0) } else { page.h } }
+    tell_opening(rt.host, if to.is_empty() { "about:blank" } else { to }, name, f)
     let context = open_top(mut rt.host, true, name, size)
-    // Asking for anything but all of a normal window's bars makes a popup.
-    if top_index(rt.host, context) is .Some(i) { rt.host.tops[i].popup = f.popup ?? (f.any && !(f.bars && f.menu && !f.fixed && f.scroll && f.status)) }
+    if top_index(rt.host, context) is .Some(i) {
+        rt.host.tops[i].popup = asks_popup(f)
+        if f.w > 0.0 { rt.host.tops[i].measures.width = size.w }
+        if f.h > 0.0 { rt.host.tops[i].measures.height = size.h }
+    }
     if is_script_url(to) {
         if top_index(rt.host, context) is .Some(i) { rt.host.tops[i].scripted = true }
         send_script_url(mut rt.host, context, to)
@@ -277,6 +289,7 @@ priv fn follow_elsewhere(mut rt: js.Runtime, n: base.NodeId, url: str) -> bool {
     if apart { open_apart(mut rt.host, url, quiet, name, false, policy.clone()); return true }
     if rt.host.tops.len() >= MAX_WINDOWS || !rt.host.o.scripts { return true }
     let size = frame_view(rt.host, frame_top(rt.host, rt.host.at)).size
+    tell_opening(rt.host, url, name, Features {})
     let context = open_top(mut rt.host, true, name, size)
     if is_script_url(url) { send_script_url(mut rt.host, context, url) } else if url != "about:blank" { send_to(mut rt.host, context, url, policy) }
     true
@@ -443,16 +456,21 @@ pub fn Window_toolbar(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_B
 /// Pages may ask to move and size their window; only a popup's size follows.
 pub fn Window_move_to(x: i32, y: i32) { let _ = (x, y) }
 pub fn Window_move_by(x: i32, y: i32) { let _ = (x, y) }
-pub fn Window_resize_to(mut rt: js.Runtime, w: i32, h: i32) {
+pub fn Window_resize_to(mut rt: js.Runtime, w: i32, h: i32) { resize_window(mut rt, w, h, true) }
+
+priv fn resize_window(mut rt: js.Runtime, w: i32, h: i32, outer: bool) {
     let .Some(i) = own_top(rt) else { return }
     if rt.host.tops[i].context == 0 { return }
     rt.host.view.size = base.Size { w: std.f32.clamp(w.to_f32(), 100.0, 16384.0), h: std.f32.clamp(h.to_f32(), 100.0, 16384.0) }
     rt.host.view.layout_dirty = true
+    // Flashwright: the window on the desktop follows.
+    if rt.host.tools.window.on { let size = rt.host.view.size; rt.host.tools.window.sized.insert(rt.host.tops[i].context, (size, outer)) }
     let _ = fire_event(mut rt, WINDOW, "resize", false, false, false)
 }
+
 pub fn Window_resize_by(mut rt: js.Runtime, dx: i32, dy: i32) {
     let s = rt.host.view.size
-    Window_resize_to(mut rt, s.w.to_i32().wrapping_add(dx), s.h.to_i32().wrapping_add(dy))
+    resize_window(mut rt, s.w.to_i32().wrapping_add(dx), s.h.to_i32().wrapping_add(dy), false)
 }
 
 // Documents that were left behind. Their numbers are never used again: much is remembered by them.

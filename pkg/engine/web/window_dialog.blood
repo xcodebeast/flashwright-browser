@@ -1,0 +1,223 @@
+/// Flashwright: `alert`, `confirm`, `prompt` and `beforeunload` in a page's window, for a person to answer. The page stands still
+/// meanwhile, inside the script that asked, so the sheet is drawn over what the window shows already.
+namespace web
+
+/// A page's window: its number for the desktop, its pixels for one of the page, the size of the picture it shows, and the rows above the page.
+@derive(Copy)
+pub struct WindowSeat { pub id: u32, pub scale: f32, pub w: u32 = 0, pub h: u32 = 0, pub top: u32 = 0 }
+
+/// A client that answers dialogs does so before a person sees them.
+priv const CLIENT_NS: u64 = 200_000_000
+priv const SHEET_WIDTH: f32 = 440.0
+priv const SHEET_EDGE: f32 = 20.0
+priv const SHEET_LINE: f32 = 20.0
+priv const SHEET_LINES: u64 = 20
+
+priv struct Sheet {
+    seat: WindowSeat
+    title: str
+    lines: Vec<str>
+    yes: str
+    no: str = ""
+    /// What is typed.
+    line: Option<LineEdit> = .None
+    area: base.Rect = base.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    /// The button that is held: 1 for yes, 2 for no.
+    held: u8 = 0
+}
+
+/// What the person decided, once they have.
+@derive(Copy, Eq)
+priv enum Decision { Open, Yes, No }
+
+priv fn sheet_run(mut db: fonts.FontDb, text: str, size: f32, bold: bool) -> fonts.Run {
+    let ch: u32 = '0'
+    for c in text.chars() { if c > 32 { ch = 0u32 + c; break } }
+    let face = db.select_language(fonts.Query { families: ["system-ui", "Arial", "sans-serif"], weight: if bold { 700 } else { 400 } }, ch, "")
+    db.shape(text, face, fonts.ShapeOptions { size })
+}
+
+/// Breaks a message at its line ends, between words, and in words that are too long.
+priv fn sheet_lines(mut db: fonts.FontDb, message: str, width: f32) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in message.split("\n") {
+        let line = ""
+        for word in part.split(" ") {
+            let longer = if line == "" { base.own(word) } else { "$line $word" }
+            if sheet_run(mut db, longer, 13.0, false).width <= width { line = move longer; continue }
+            if line != "" { out.push(move line) }
+            line = ""
+            for c in word.chars() {
+                let more = line.clone()
+                more.push_scalar(0u32 + c)
+                if line != "" && sheet_run(mut db, more, 13.0, false).width > width { out.push(move line); line = ""; line.push_scalar(0u32 + c) } else { line = move more }
+            }
+            if out.len() > SHEET_LINES { break }
+        }
+        out.push(move line)
+        if out.len() > SHEET_LINES { out.truncate(SHEET_LINES); out.push("…"); break }
+    }
+    out
+}
+
+/// Where the text field and the buttons are.
+priv fn Sheet.field(s: Sheet) -> base.Rect { base.Rect { x: s.area.x + SHEET_EDGE, y: s.area.bottom() - 102.0, w: s.area.w - 2.0 * SHEET_EDGE, h: 32.0 } }
+priv fn sheet_button(s: Sheet, which: u8) -> base.Rect {
+    let place = if which == 1 || s.no == "" { 0.0f32 } else { 1.0 }
+    base.Rect { x: s.area.right() - SHEET_EDGE - 84.0 - place * 94.0, y: s.area.bottom() - SHEET_EDGE - 32.0, w: 84.0, h: 32.0 }
+}
+priv fn Sheet.button_at(s: Sheet, x: f32, y: f32) -> u8 {
+    if sheet_button(s, 1).contains(x, y) { return 1 }
+    if s.no != "" && sheet_button(s, 2).contains(x, y) { 2 } else { 0 }
+}
+
+priv fn sheet_box(mut c: raster.Canvas, r: base.Rect, corner: f32, color: base.Color) {
+    let p = raster.Path.new()
+    let s = base.Size { w: corner, h: corner }
+    p.round_rect(r, raster.Radii { tl: s, tr: s, br: s, bl: s })
+    c.fill(p, .NonZero, .Solid(color), .SrcOver)
+}
+
+priv fn grey(v: u8) -> base.Color { base.Color { r: v, g: v, b: v, a: 255 } }
+
+/// Draws the sheet and shows it in the window.
+priv fn show_sheet(mut h: Host, s: Sheet) {
+    let k = s.seat.scale
+    let (x, y) = ((s.area.x * k).to_i32(), (s.area.y * k).to_i32())
+    let w = std.num.min((s.area.w * k).ceil().to_u32(), s.seat.w - x.to_u32())
+    let height = std.num.min((s.area.h * k).ceil().to_u32(), s.seat.h - y.to_u32())
+    if w == 0 || height == 0 { return }
+    let canvas = raster.Canvas.new(w, height)
+    canvas.fill_rect(base.Rect { x: 0.0, y: 0.0, w: w.to_f32(), h: height.to_f32() }, grey(120))
+    canvas.concat(base.Affine { a: k, d: k, e: 0.0 - x.to_f32(), f: 0.0 - y.to_f32(), ..base.IDENTITY })
+    let a = s.area
+    sheet_box(mut canvas, base.Rect { x: a.x + 1.0, y: a.y + 1.0, w: a.w - 2.0, h: a.h - 2.0 }, 0.0, base.WHITE)
+    if s.line.is_some() {
+        let f = s.field()
+        sheet_box(mut canvas, f, 4.0, base.Color { r: 25, g: 103, b: 210, a: 255 })
+        sheet_box(mut canvas, base.Rect { x: f.x + 2.0, y: f.y + 2.0, w: f.w - 4.0, h: f.h - 4.0 }, 2.0, base.WHITE)
+    }
+    sheet_box(mut canvas, sheet_button(s, 1), 4.0, if s.held == 1 { base.Color { r: 18, g: 78, b: 160, a: 255 } } else { base.Color { r: 25, g: 103, b: 210, a: 255 } })
+    if s.no != "" { sheet_box(mut canvas, sheet_button(s, 2), 4.0, if s.held == 2 { grey(200) } else { grey(228) }) }
+    let desk = paint.Desk { canvas: move canvas, cache: paint.Cache.new() }
+    let title = sheet_run(mut h.db, s.title, 14.0, true)
+    desk = paint.draw_letters(move desk, mut h.db, [(title, 0.0)], a.x + SHEET_EDGE, a.y + SHEET_EDGE + 12.0, grey(32))
+    for i in 0..s.lines.len() {
+        let run = sheet_run(mut h.db, s.lines[i], 13.0, false)
+        desk = paint.draw_letters(move desk, mut h.db, [(run, 0.0)], a.x + SHEET_EDGE, a.y + SHEET_EDGE + 40.0 + i.to_f32() * SHEET_LINE, grey(60))
+    }
+    for b in [1u8, 2] {
+        let name = if b == 1 { s.yes.clone() } else { s.no.clone() }
+        if name == "" { continue }
+        let (r, run) = (sheet_button(s, b), sheet_run(mut h.db, name, 13.0, false))
+        let left = r.x + (r.w - run.width) / 2.0
+        desk = paint.draw_letters(move desk, mut h.db, [(run, 0.0)], left, r.y + 21.0, if b == 1 { base.WHITE } else { grey(32) })
+    }
+    if s.line is .Some(e) { desk = e.draw(mut h.db, move desk, s.field(), true) }
+    let paint.Desk { canvas: done, .. } = move desk
+    let raster.Bitmap { px, .. } = done.finish()
+    h.io.send(.Picture { window: s.seat.id, whole: (s.seat.w, s.seat.h), at: [x, y, w.to_i32(), height.to_i32()], by: (0, 0), more: false, pixels: move px })
+    if h.repaint_for_fonts() { show_sheet(mut h, s) }
+}
+
+/// Opens a sheet in the window of the page `window`.
+priv fn open_sheet(mut h: Host, window: u32, move s: Sheet) -> Sheet {
+    if s.seat.w == 0 {
+        // The script asks before the page has shown anything.
+        let doc = h.window_doc(window)
+        let size = if doc == NO_SLOT { h.view.size } else { frame_view(h, doc).size }
+        s.seat.w = pixels_of(size.w, s.seat.scale)
+        s.seat.h = pixels_of(size.h, s.seat.scale) + s.seat.top
+        let white: Vec<u8> = Vec.filled(s.seat.w.to_u64() * s.seat.h.to_u64() * 4, 255)
+        h.io.send(.Picture { window: s.seat.id, whole: (s.seat.w, s.seat.h), at: [0, 0, s.seat.w.to_i32(), s.seat.h.to_i32()], by: (0, 0), more: true, pixels: move white })
+        h.tools.window.seats.insert(window, s.seat)
+    }
+    let port = s.seat.w.to_f32() / s.seat.scale
+    let w = std.f32.min(SHEET_WIDTH, port)
+    s.lines = sheet_lines(mut h.db, s.lines[0], w - 2.0 * SHEET_EDGE)
+    let tall = SHEET_EDGE + 24.0 + s.lines.len().to_f32() * SHEET_LINE + (if s.line.is_some() { 46.0 } else { 4.0 }) + 10.0 + 32.0 + SHEET_EDGE
+    s.area = base.Rect { x: ((port - w) / 2.0).round(), y: std.f32.min(8.0, std.f32.max(0.0, s.seat.h.to_f32() / s.seat.scale - tall)).round(), w, h: tall }
+    show_sheet(mut h, s)
+    // The page is painted again after it.
+    h.tools.window.covered.insert(window)
+    s
+}
+
+/// What a message of the desktop does to the sheet. Messages about anything but keys and the pointer wait for the page.
+priv fn sheet_event(mut h: Host, mut s: Sheet, move bytes: Vec<u8>) -> Decision {
+    let r = net.DeskReading { bytes: bytes.clone() }
+    let kind = r.small()
+    if r.large() != s.seat.id { h.backlog.push(.Window { bytes: move bytes }); return .Open }
+    match kind {
+        net.FROM_POINTER => {
+            let what = r.small()
+            let (x, y) = (r.number().to_f32() / s.seat.scale, r.number().to_f32() / s.seat.scale)
+            if r.number() != 1 { return .Open }
+            let at = s.button_at(x, y)
+            if what == net.POINTER_DOWN { s.held = at; show_sheet(mut h, s) }
+            if what == net.POINTER_UP && s.held != 0 {
+                if s.held == at { return if at == 1 { .Yes } else { .No } }
+                s.held = 0
+                show_sheet(mut h, s)
+            }
+        }
+        net.FROM_KEY => {
+            let what = r.small()
+            let _ = r.large()
+            let (sym, state) = (r.large(), r.large())
+            if what != 1 { return sheet_key(mut h, mut s, sym, state, what == 2, r.line()) }
+        }
+        net.FROM_PASTED => if move std.mem.replace(mut s.line, .None) is .Some(e) {
+            e.put(r.line())
+            s.line = .Some(move e)
+            show_sheet(mut h, s)
+        }
+        net.FROM_CLOSE => { h.backlog.push(.Window { bytes: move bytes }); return .No }
+        _ => h.backlog.push(.Window { bytes: move bytes })
+    }
+    .Open
+}
+
+/// `sym` is X11's number for what the key means.
+priv fn sheet_key(mut h: Host, mut s: Sheet, sym: u32, state: u32, again: bool, text: str) -> Decision {
+    match sym {
+        0xff0d | 0xff8d => return if again { .Open } else { .Yes }
+        0xff1b => return .No
+        _ => {}
+    }
+    let .Some(e) = move std.mem.replace(mut s.line, .None) else { return .Open }
+    let wish = e.key(sym, state, text)
+    if wish == .Paste { h.io.send(.Window { bytes: std.bytes.Bytes.into_vec(net.desk_message(net.TO_PASTE, s.seat.id)) }) }
+    if wish == .Copy && e.all {
+        let b = net.desk_message(net.TO_COPY, s.seat.id)
+        net.desk_line(mut b, e.text)
+        h.io.send(.Window { bytes: std.bytes.Bytes.into_vec(move b) })
+    }
+    s.line = .Some(move e)
+    show_sheet(mut h, s)
+    .Open
+}
+
+/// The sheet for a dialog of a script.
+priv fn dialog_sheet(h: Host, seat: WindowSeat, d: Dialog) -> Sheet {
+    if d.kind == "beforeunload" { return Sheet { seat, title: "Leave site?", lines: ["Changes you made may not be saved."], yes: "Leave", no: "Cancel" } }
+    let origin = if h.doc.url.starts_with("http") { location_field(h.doc.url, "host") } else { "" }
+    let title = if origin == "" { "This page says" } else { "$origin says" }
+    Sheet {
+        seat, title: move title, lines: [d.message.clone()], yes: "OK", no: if d.kind == "alert" { "" } else { "Cancel" }
+        line: if d.kind == "prompt" { .Some(LineEdit { text: d.fallback.clone(), at: d.fallback.len(), all: d.fallback != "" }) } else { .None }
+    }
+}
+
+/// Tells the person something that has no place in the page. It waits for them.
+pub fn Host.tell_person(mut h: Host, window: u32, title: str, message: str) {
+    let .Some(seat) = h.tools.window.seats.lookup(window) else { return }
+    let s = open_sheet(mut h, window, Sheet { seat, title: base.own(title), lines: [base.own(message)], yes: "OK" })
+    loop {
+        let .Some(ev) = move h.io.next_until(now() + 3_600_000_000_000) else { return }
+        match move ev {
+            .Window { bytes } => if sheet_event(mut h, mut s, move bytes) != .Open { return }
+            other => h.backlog.push(move other)
+        }
+    }
+}
