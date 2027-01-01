@@ -248,8 +248,7 @@ fn Canvas.window(mut c: Canvas, p: Path, m: base.Affine, rule: FillRule) -> bool
     let y1 = imin(c.clip.y1, to_px(b.y1.ceil()))
     if x1 <= x0 || y1 <= y0 { return false }
     c.scan.begin(x0, y0, (x1 - x0).to_u32(), (y1 - y0).to_u32())
-    // Flashwright: outlines of strokes are many short lines already.
-    c.scan.snapped(p, m, rule)
+    c.scan.snapped(p, m, rule, b)
 }
 
 /// The box around a path's points after `m`. `None` when empty or not finite.
@@ -357,6 +356,7 @@ fn Canvas.fill_ink(mut c: Canvas, p: Path, m: base.Affine, rule: FillRule, ink: 
         c.box_ink(if p.free { c.path_edges(b) } else { b }, ink, img)
         return
     }
+    if c.paint_dot(p, m, ink) { return }
     if !c.window(p, m, rule) || !c.afford(c.scan.w, c.scan.h, if ink.sh.kind is .Image { 100 } else { 1 }) { return }
     c.touch(c.scan.x, c.scan.y, c.scan.x + c.scan.w.to_i32(), c.scan.y + c.scan.h.to_i32())
     if c.paint_convex(ink) { return }
@@ -588,14 +588,16 @@ fn Canvas.fill_mip(mut c: Canvas, p: Path, rule: FillRule, img: Bitmap, smaller:
 
 /// Draws coverage in one colour at device pixel (`x`, `y`) plus the mask's own offset.
 fn Canvas.cover(mut c: Canvas, m: Mask, x: i32, y: i32, px: u32, table: u64) {
-    if c.clip.is_empty() || m.a.len() < m.w.to_u64() * m.h.to_u64() { return }
-    if c.notes.on { c.note_mask(m, x, y, px, table); return }
-    let l = x.wrapping_add(m.x)
-    let t = y.wrapping_add(m.y)
+    if c.notes.on { if !c.clip.is_empty() && m.a.len() >= m.w.to_u64() * m.h.to_u64() { c.note_mask(m, x, y, px, table) }; return }
+    c.cover_box(m.a, x.wrapping_add(m.x), y.wrapping_add(m.y), m.w, m.h, px, table)
+}
+/// Flashwright: the same for coverage that lies among other. `l`, `t` is its corner.
+fn Canvas.cover_box(mut c: Canvas, a: [u8], l: i32, t: i32, w: u32, h: u32, px: u32, table: u64) {
+    if c.clip.is_empty() || a.len() < w.to_u64() * h.to_u64() { return }
     let x0 = imax(c.clip.x0, l)
     let y0 = imax(c.clip.y0, t)
-    let x1 = imin(c.clip.x1, l.saturating_add(m.w.to_i32()))
-    let y1 = imin(c.clip.y1, t.saturating_add(m.h.to_i32()))
+    let x1 = imin(c.clip.x1, l.saturating_add(w.to_i32()))
+    let y1 = imin(c.clip.y1, t.saturating_add(h.to_i32()))
     if x1 <= x0 || y1 <= y0 { return }
     c.touch(x0, y0, x1, y1)
     let from = (x0 - l).to_u64()
@@ -604,15 +606,15 @@ fn Canvas.cover(mut c: Canvas, m: Mask, x: i32, y: i32, px: u32, table: u64) {
     if c.half.is_empty() && c.clip.mask == NO_MASK && !c.clip.soft {
         let pitch = c.bm.w.to_u64() * 4
         let first = (y0 - c.oy).to_u64() * pitch + (x0 - c.ox).to_u64() * 4
-        if table >= 264 && glyph_rows(mut c.bm.px, first, pitch, m.a, (y0 - t).to_u64() * m.w.to_u64() + from, m.w.to_u64(), n, (y1 - y0).to_u64(), px) { return }
+        if table >= 264 && glyph_rows(mut c.bm.px, first, pitch, a, (y0 - t).to_u64() * w.to_u64() + from, w.to_u64(), n, (y1 - y0).to_u64(), px) { return }
         for y in 0..(y1 - y0).to_u32() {
             let dy = y0 + y.to_i32()
-            let at = (dy - t).to_u64() * m.w.to_u64() + from
+            let at = (dy - t).to_u64() * w.to_u64() + from
             if table < 264 {
-                text_row(mut c.scan.cov, m.a[at..at + n], table)
+                text_row(mut c.scan.cov, a[at..at + n], table)
                 glyph_row(mut row_of(mut c.bm, c.ox, c.oy, x0, x1, dy), c.scan.cov[0..n], px)
             } else {
-                glyph_row(mut row_of(mut c.bm, c.ox, c.oy, x0, x1, dy), m.a[at..at + n], px)
+                glyph_row(mut row_of(mut c.bm, c.ox, c.oy, x0, x1, dy), a[at..at + n], px)
             }
         }
         return
@@ -624,11 +626,11 @@ fn Canvas.cover(mut c: Canvas, m: Mask, x: i32, y: i32, px: u32, table: u64) {
     c.scan.need_row()
     for row in 0..c.scan.h {
         let dy = y0 + row.to_i32()
-        let at = (dy - t).to_u64() * m.w.to_u64() + from
+        let at = (dy - t).to_u64() * w.to_u64() + from
         c.scan.runs.clear()
         c.scan.runs.push(Run { x0: 0, x1: c.scan.w, v: FROM_COV })
-        if table < 264 { text_row(mut c.scan.cov, m.a[at..at + n], table) }
-        else { let _ = std.slice.copy_from(mut c.scan.cov[0..n], m.a[at..at + n]) }
+        if table < 264 { text_row(mut c.scan.cov, a[at..at + n], table) }
+        else { let _ = std.slice.copy_from(mut c.scan.cov[0..n], a[at..at + n]) }
         clip_runs(mut c.scan, c.clip, c.masks, dy)
         paint_runs(mut c.bm, mut c.half, c.ox, c.oy, c.scan, dy, ink, none, mut c.line)
     }
