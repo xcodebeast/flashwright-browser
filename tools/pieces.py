@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""pieces.py CLANG: compiles pkg/loops/c/pieces.c for x64 and arm64 and writes its machine code down in pieces.h, pieces_x64.h and pieces_a64.h.
+"""pieces.py CLANG: compiles tools/pieces.c for x64 and arm64 and writes its machine code down in pieces.h, pieces_x64.h and pieces_a64.h.
 
 CLANG is clang 19 or newer, which knows `preserve_none`: `zig clang` of zig 0.17.1 made the files in the repository. Run this after every change of pieces.c, values.h
 or quick.h. The same compiler makes the same files, so a build needs none."""
@@ -63,7 +63,7 @@ with tempfile.TemporaryDirectory() as d:
     made = []
     for cpu, to in [('x86_64', 'pieces_x64.h'), ('aarch64', 'pieces_a64.h')]:
         obj = pathlib.Path(d) / (cpu + '.o'); more = ['-ffixed-x18'] if cpu == 'aarch64' else []
-        subprocess.run([*sys.argv[1:], f'--target={cpu}-linux-gnu', *FLAGS, *more, '-c', str(C / 'pieces.c'), '-o', str(obj)], check=True); made.append(read(obj)); print(to, len(made[-1]), 'pieces,', write(C / to, made[-1]), 'bytes')
+        subprocess.run([*sys.argv[1:], f'--target={cpu}-linux-gnu', *FLAGS, *more, '-c', f'-I{C}', str(pathlib.Path(__file__).with_suffix('.c')), '-o', str(obj)], check=True); made.append(read(obj)); print(to, len(made[-1]), 'pieces,', write(C / to, made[-1]), 'bytes')
     names = [p[0] for p in made[0]]
     if names != [p[0] for p in made[1]]: raise SystemExit('the processors have different pieces')
     (C / 'pieces.h').write_text('/* Made by tools/pieces.py from pieces.c. */\n#pragma once\n#include <stdint.h>\nenum { ' + ', '.join('P_' + n for n in names) + ' };\n'

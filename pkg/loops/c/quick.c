@@ -9,6 +9,10 @@
 #include "machine.h"
 #include "makes.h"
 #include "loops.h"
+#ifdef __clang__
+/* The table of jumps first says `out` for everything. */
+#pragma clang diagnostic ignored "-Winitializer-overrides"
+#endif
 
 uint64_t fwlp_quick(uint64_t *q, uint64_t words) {
     if (words == 1) { machine_free((Machine *)q[0]); return 0; }

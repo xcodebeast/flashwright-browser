@@ -1,5 +1,5 @@
 /* Flashwright: machine code for functions that run often, in pieces: one for each usual instruction and kind of operands. tools/pieces.py compiles this file for x64
- * and arm64 and writes the code down in pieces_x64.h and pieces_a64.h. machine.c copies them one after the other and fills in the operands. So a processor's
+ * and arm64 and writes the code down in pkg/loops/c/pieces_x64.h and pieces_a64.h. machine.c copies them one after the other and fills in the operands. So a processor's
  * instructions are written by a compiler, and what the pieces do is what quick.c does, with the same values.h.
  *
  * A piece ends with a jump: to the next one (`next`), to where its instruction jumps (`target`), or out (`leave`), which puts the machine aside and has quick.c go on
