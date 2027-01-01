@@ -6,6 +6,9 @@
 #include "makes.h"
 u32 machine_heat = 600;
 void fwlp_heat(uint32_t n) { machine_heat = n; }
+/* How much memory a heap's machine code may take. Functions that don't fit stay in quick.c's loop. */
+static u32 machine_most = 8 << 20;
+void fwlp_most(uint32_t bytes) { machine_most = bytes; }
 #include "pieces.h"
 #if defined(__x86_64__)
 #include "pieces_x64.h"
@@ -24,7 +27,8 @@ void fwlp_heat(uint32_t n) { machine_heat = n; }
 #endif
 enum { SPACE = 256 * 1024, NONE = 0xFFFFFFFF };
 typedef struct { uint8_t *at; size_t size, used; u32 ways[W_ALL]; } Space;
-struct Machine { Space *spaces; u32 n, entries_n; Entry *entries; HELPER void (*enter)(u64 *q); };
+/* `off`: memory can't be made to run, or not any more. */
+struct Machine { Space *spaces; size_t taken; u32 n, entries_n; int off; Entry *entries; HELPER void (*enter)(u64 *q); };
 typedef struct { u32 at, to; uint8_t what; } Jump; /* A jump that isn't filled in yet. `to` is an instruction; NONE to leave for good. */
 typedef struct { uint8_t *p; size_t n, room; Jump *jumps; u32 jn, jroom; u32 from, v[W_next], target, other, pc; int failed; } Draft;
 
@@ -166,14 +170,21 @@ static Space *space_for(Machine *m, size_t n) {
     for (u32 i = 0; i < sizeof shared / sizeof *shared; i++) { s->ways[shared[i][1]] = (u32)d.n; piece(&d, shared[i][0]); }
     u32 enter = (u32)d.n; piece(&d, P_enter);
     for (u32 i = 0; i < d.jn; i++) aim(d.p, d.jumps[i].at, s->ways[d.jumps[i].what]);
-    size_t size = d.n + n > SPACE ? d.n + n : SPACE; s->at = d.failed ? NULL : code_space(size, &s->size);
-    if (s->at && code_write(s->at, s->size, 0, d.p, d.n)) { s->used = (d.n + 15) & ~(size_t)15; if (!m->enter) m->enter = (HELPER void (*)(u64 *))(uintptr_t)(s->at + enter); m->n++; } else { code_free(s->at, s->size); s = NULL; }
+    size_t size = ((d.n + 15) & ~(size_t)15) + n; if (size < SPACE) size = SPACE;
+    s->at = d.failed || m->taken + size > machine_most ? NULL : code_space(size, &s->size);
+    if (s->at && code_write(s->at, s->size, 0, d.p, d.n)) { s->used = (d.n + 15) & ~(size_t)15; m->taken += s->size; if (!m->enter) m->enter = (HELPER void (*)(u64 *))(uintptr_t)(s->at + enter); m->n++; } else { if (s->at) m->off = 1; code_free(s->at, s->size); s = NULL; }
     free(d.p); free(d.jumps); return s;
 }
 
+/* No machine code for this heap from now on. Whoever calls this isn't in any, and nobody else knows where it was: machine code looks a function up at each call and return. */
+static void give_up(Machine *m) {
+    for (u32 i = 0; i < m->entries_n; i++) { free(m->entries[i].pos); m->entries[i] = (Entry){.heat = NO_CODE}; }
+    for (u32 i = 0; i < m->n; i++) code_free(m->spaces[i].at, m->spaces[i].size);
+    m->n = 0; m->taken = 0; m->enter = NULL; m->off = 1;
+}
 int machine_make(u64 *q, u32 n) {
     Machine *m = (Machine *)q[Q_MACHINE]; const Func *f = (const Func *)(q[Q_FUNCS] + n * q[Q_FUNC_BYTES]); const u32 *code = (const u32 *)q[Q_CODE]; u32 end = f->scalar ? f->scalar : f->end;
-    if (!m || f->start == NIL || end <= f->start || end > q[Q_CODE_N]) return 0;
+    if (!m || m->off || f->start == NIL || end <= f->start || end > q[Q_CODE_N]) return 0;
     u32 from = f->start, n_words = end - from, *pos = malloc(n_words * sizeof *pos); if (!pos) return 0;
     memset(pos, 0xFF, n_words * sizeof *pos);
     Draft d = {.from = f->first_site};
@@ -193,7 +204,8 @@ int machine_make(u64 *q, u32 n) {
         if (j.what != W_target && j.what != W_other) { aim(d.p, j.at, (size_t)s->ways[j.what] - s->used); continue; }
         if (j.to < from || j.to >= end || pos[j.to - from] == NONE) ok = 0; else aim(d.p, j.at, pos[j.to - from]);
     }
-    if (ok) ok = code_write(s->at, s->size, s->used, d.p, d.n);
+    /* The functions beside it may not run any more either. */
+    if (ok && !code_write(s->at, s->size, s->used, d.p, d.n)) { give_up(m); ok = 0; }
     if (ok) {
         Entry *e = (Entry *)q[Q_ENTRIES] + n; *e = (Entry){(u64)s->at + s->used, pos, f->regs, f->first_site, from, f->quick, f->unit, 0};
         s->used += (d.n + 15) & ~(size_t)15;
