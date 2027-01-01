@@ -1,0 +1,60 @@
+/// `DOMDebugger.getEventListeners`: what listens on an object, for tests that look whether a library cleans up after itself or
+/// stays passive.
+namespace app
+
+priv fn dom_debugger_command(mut c: Cdp, mut p: web.Page, session: u32, method: str, v: std.json.Value) -> Option<str> fails { CdpError } {
+    if method != "DOMDebugger.getEventListeners" { fail unknown(method) }
+    let r = find_object(c, j_str(v, "objectId"))?
+    let depth = j_num(v, "depth", 1.0)
+    let b = Book { next: c.next_object, made: [] }
+    let h = open_context(c, mut p, r.ctx)?
+    let o = p.runtimes[h.ix].rooted(r.root)
+    let target = web.unwrap(p.runtimes[h.ix], o)
+    let targets: Vec<web.Ref> = [target]
+    if target.as_node().is_some() && depth != 1.0 { near_targets(p.runtimes[h.ix].host.doc, target.as_node(), if depth < 0.0 { 1.0e9 } else { depth }, j_bool(v, "pierce", false), mut targets) }
+    let out: Vec<str> = []
+    for capture in [true, false] {
+        for t in targets {
+            for l in web.listeners_of(mut p.runtimes[h.ix], t) {
+                if l.capture != capture { continue }
+                let node = if t.as_node().is_some() { ",\"backendNodeId\":${node_number(r.doc, t.as_node())}" } else { "" }
+                let (script, line, column) = function_place(c, p.runtimes[h.ix], l.callback)
+                let handler = if r.group.is_empty() { "" } else { ",\"handler\":${remote(mut p.runtimes[h.ix], l.callback, r.ctx, mut b)},\"originalHandler\":${remote(mut p.runtimes[h.ix], l.callback, r.ctx, mut b)}" }
+                out.push("{\"type\":${q(l.name)},\"useCapture\":$capture,\"passive\":${l.passive},\"once\":${l.once},\"scriptId\":\"$script\",\"lineNumber\":$line,\"columnNumber\":$column$handler$node}")
+            }
+        }
+    }
+    p.close_heap(h)
+    c.keep(b, r.doc, r.ctx, r.group, if r.session != 0 { r.session } else { session })
+    .Some("{\"listeners\":[${std.text.join(out, ",")}]}")
+}
+
+/// The nodes under `n`, `depth` levels with itself, with those of shadow trees when `pierce` says so.
+priv fn near_targets(d: dom.Document, n: base.NodeId, depth: f64, pierce: bool, mut out: Vec<web.Ref>) {
+    if depth <= 1.0 { return }
+    if pierce && d.at(n).shadow.is_some() { out.push(web.node_target(d, d.at(n).shadow)); near_targets(d, d.at(n).shadow, depth - 1.0, pierce, mut out) }
+    let child = d.at(n).first
+    while child.is_some() {
+        out.push(web.node_target(d, child))
+        near_targets(d, child, depth - 1.0, pierce, mut out)
+        child = d.at(child).next
+    }
+}
+
+/// The script a function is from, as the debugger numbers it, and its line and column there, counted from 0.
+priv fn function_place(c: Cdp, rt: js.Runtime, f: js.Value) -> (u64, u64, u64) {
+    if rt.class_of(f) != js.CLASS_FUNCTION { return (0, 0, 0) }
+    let info = rt.funcs[rt.hidden(f, 0).ix()]
+    let src: [u8] = rt.units[info.unit].tree.text()
+    let from = rt.units[info.unit].tree.funcs[info.index].from.to_u64()
+    // Where its parameters start, as V8 counts.
+    if !(rt.units[info.unit].tree.funcs[info.index].kind is .Arrow) { while from < src.len() && src[from] != '(' { from += 1 } }
+    let line: u64 = 0
+    let start: u64 = 0
+    for i in 0..std.num.min(from, src.len()) { if src[i] == '\n' { line += 1; start = i + 1 } }
+    let script: u64 = 0
+    for s in c.cover.scripts { if s.unit == info.unit && s.frame < c.frames.len() && c.frames[s.frame].live { script = s.id } }
+    let pos = Utf16 {}
+    let before = Utf16.at(mut pos, src, start)
+    (script, line, Utf16.at(mut pos, src, from) - before)
+}
