@@ -16,6 +16,8 @@ priv struct Spare {
     until: u64
     received: u64 = 0
     ready: bool = false
+    /// Flashwright: it was the home of a service worker, so it has never drawn a page. Each kind is kept for its own.
+    home: bool = false
 }
 
 priv fn discard_spare(mut f: Front, i: u64) needs { std.sys.Poll, std.sys.ProcSys, Sys } {
@@ -44,20 +46,21 @@ priv fn expire_spares(mut f: Front) needs { std.sys.Poll, std.sys.ProcSys, Sys }
 /// A short write or any unprocessed traffic is reason to retire rather
 /// than carry an incomplete frame or a blocked script over the boundary.
 priv fn park_page(mut f: Front, t: u64) -> bool needs { std.sys.Poll, Sys } {
-    if f.cfg.process_per_page || f.cfg.tool_policy.enabled || f.quit || f.spares.len() >= MAX_SPARES { return false }
+    let home = f.targets[t].home != 0
+    if f.cfg.process_per_page || f.cfg.tool_policy.enabled || f.quit || f.spares.count({ s => s.home == home }) >= (if home { 1 } else { MAX_SPARES }) { return false }
     let fd = f.targets[t].fd
     let pid = f.targets[t].pid
     if fd >= 0 && !f.targets[t].tx.is_empty() { flush_page(mut f, t) }
     // A second process starts when the first takes long to clean up. Once it is there and nobody has two
     // pages open, one is enough: keep the one that is ready, not the one that has to clean up.
-    if f.spares.any({ s => s.ready }) && !f.targets.any({ x => x.live && x.fd >= 0 && x.fd != fd }) { return false }
+    if !home && f.spares.any({ s => s.ready && !s.home }) && !f.targets.any({ x => x.live && x.home == 0 && x.fd >= 0 && x.fd != fd }) { return false }
     if fd < 0 || pid <= 0 || f.targets[t].discard || !f.targets[t].tx.is_empty() || !f.targets[t].rx.is_empty() { return false }
     let ticket = f.targets[t].tag
     let b = turn_marker(ticket, FRAME_RETIRE)
     if put(fd,b,false) != b.len().to_i64() { return false }
     let token = std.sys.Token { raw: ticket | TAG_SPARE }
     std.sys.Poll.modify(mut f.poller, fd, token, std.sys.Interest.of(.Readable)) ?? return false
-    f.spares.push(Spare { pid, fd, ticket, until: std.perf.now_ns() + CLEANUP_NS })
+    f.spares.push(Spare { pid, fd, ticket, until: std.perf.now_ns() + CLEANUP_NS, home })
     f.homes.page_gone(t.to_u32(), f.targets[t].ctx)
     f.targets[t].pid = 0
     f.targets[t].fd = -1
@@ -91,12 +94,24 @@ priv fn spare_event(mut f: Front, e: std.sys.PollEvent) needs { std.sys.Poll, st
     if e.error || e.hangup || !accept_clean(mut f, i) { discard_spare(mut f, i) }
 }
 
-priv fn take_spare(mut f: Front, tag: u64) -> Option<(i32, i32)> needs { std.sys.Poll, std.sys.ProcSys, Sys } {
+/// Flashwright: the process to take for a page, or for the home of a service worker. Another kind is for when none of its own is
+/// left, or about to be ready for who `may_wait`.
+priv fn spare_for(f: Front, home: bool, may_wait: bool) -> Option<u64> {
     let i = f.spares.len()
+    let other: Option<u64> = .None
+    let soon = false
     while i != 0 {
         i -= 1
-        if std.perf.now_ns() >= f.spares[i].until { discard_spare(mut f,i); continue }
-        if !f.spares[i].ready { continue }
+        if f.spares[i].home != home { if f.spares[i].ready && other.is_none() { other = .Some(i) } }
+        else if f.spares[i].ready { return .Some(i) }
+        else { soon = true }
+    }
+    if soon && may_wait { .None } else { other }
+}
+
+priv fn take_spare(mut f: Front, tag: u64, home: bool, may_wait: bool) -> Option<(i32, i32)> needs { std.sys.Poll, std.sys.ProcSys, Sys } {
+    expire_spares(mut f)
+    while spare_for(f, home, may_wait) is .Some(i) {
         let fd = f.spares[i].fd
         if (try std.sys.Poll.modify(mut f.poller, fd, std.sys.Token { raw: tag }, std.sys.Interest.of(.Readable))).is_err() {
             discard_spare(mut f,i)
@@ -116,7 +131,7 @@ priv struct AwaitPage { t: u64, until: u64 }
 priv fn assign_waiters(mut f: Front) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
     while !f.queue.is_empty() {
         if f.queue.len() <= f.spares.len() && std.perf.now_ns() < f.queue[0].until
-            && !f.spares.any({ s => s.ready }) { return }
+            && spare_for(f, f.targets[f.queue[0].t].home != 0, true).is_none() { return }
         let w = f.queue.remove(0) ?? return
         let t = w.t
         f.targets[t].waiting = false
