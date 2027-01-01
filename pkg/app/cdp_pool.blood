@@ -18,17 +18,24 @@ priv struct Spare {
     ready: bool = false
     /// Flashwright: it was the home of a service worker, so it has never drawn a page. Each kind is kept for its own.
     home: bool = false
+    /// Flashwright: of one in the sandbox.
+    door: i32 = -1
+    folder: str = ""
+    /// The only context it may serve, or nothing if it has seen none.
+    ctx: str = ""
 }
 
-priv fn discard_spare(mut f: Front, i: u64) needs { std.sys.Poll, std.sys.ProcSys, Sys } {
+priv fn discard_spare(mut f: Front, i: u64) needs { std.sys.Fs, std.sys.Poll, std.sys.ProcSys, Sys } {
     let old = f.spares.swap_remove(i) ?? return
     std.sys.Poll.deregister(mut f.poller, old.fd) ?? ()
     let _ = Sys.kill(old.pid, 9)
     let _ = Sys.close(old.fd)
+    if old.door >= 0 { let _ = Sys.close(old.door) }
+    if old.folder != "" { let _ = try std.sys.Fs.remove_tree(old.folder) }
     f.dead.push(old.pid)
 }
 
-priv fn expire_spares(mut f: Front) needs { std.sys.Poll, std.sys.ProcSys, Sys } {
+priv fn expire_spares(mut f: Front) needs { std.sys.Fs, std.sys.Poll, std.sys.ProcSys, Sys } {
     if f.spares.is_empty() { return }
     let now = std.perf.now_ns()
     // The last target may have closed after another worker was parked.
@@ -47,20 +54,21 @@ priv fn expire_spares(mut f: Front) needs { std.sys.Poll, std.sys.ProcSys, Sys }
 /// than carry an incomplete frame or a blocked script over the boundary.
 priv fn park_page(mut f: Front, t: u64) -> bool needs { std.sys.Poll, Sys } {
     let home = f.targets[t].home != 0
-    if f.cfg.process_per_page || f.cfg.tool_policy.enabled || f.quit || f.spares.count({ s => s.home == home }) >= (if home { 1 } else { MAX_SPARES }) { return false }
+    let full = if f.cfg.sandbox { !may_return(f, t) } else { f.spares.count({ s => s.home == home }) >= (if home { 1 } else { MAX_SPARES }) }
+    if f.cfg.process_per_page || f.cfg.tool_policy.enabled || f.quit || full { return false }
     let fd = f.targets[t].fd
     let pid = f.targets[t].pid
     if fd >= 0 && !f.targets[t].tx.is_empty() { flush_page(mut f, t) }
     // A second process starts when the first takes long to clean up. Once it is there and nobody has two
     // pages open, one is enough: keep the one that is ready, not the one that has to clean up.
-    if !home && f.spares.any({ s => s.ready && !s.home }) && !f.targets.any({ x => x.live && x.home == 0 && x.fd >= 0 && x.fd != fd }) { return false }
+    if !f.cfg.sandbox && !home && f.spares.any({ s => s.ready && !s.home }) && !f.targets.any({ x => x.live && x.home == 0 && x.fd >= 0 && x.fd != fd }) { return false }
     if fd < 0 || pid <= 0 || f.targets[t].discard || !f.targets[t].tx.is_empty() || !f.targets[t].rx.is_empty() { return false }
     let ticket = f.targets[t].tag
     let b = turn_marker(ticket, FRAME_RETIRE)
     if put(fd,b,false) != b.len().to_i64() { return false }
     let token = std.sys.Token { raw: ticket | TAG_SPARE }
     std.sys.Poll.modify(mut f.poller, fd, token, std.sys.Interest.of(.Readable)) ?? return false
-    f.spares.push(Spare { pid, fd, ticket, until: std.perf.now_ns() + CLEANUP_NS, home })
+    f.spares.push(Spare { pid, fd, ticket, until: std.perf.now_ns() + CLEANUP_NS, home, door: take_door(mut f, t), ctx: if f.cfg.sandbox { f.targets[t].ctx.clone() } else { "" } })
     f.homes.page_gone(t.to_u32(), f.targets[t].ctx)
     f.targets[t].pid = 0
     f.targets[t].fd = -1
@@ -89,7 +97,7 @@ priv fn accept_clean(mut f: Front, i: u64) -> bool needs { Sys } {
     true
 }
 
-priv fn spare_event(mut f: Front, e: std.sys.PollEvent) needs { std.sys.Poll, std.sys.ProcSys, Sys } {
+priv fn spare_event(mut f: Front, e: std.sys.PollEvent) needs { std.sys.Fs, std.sys.Poll, std.sys.ProcSys, Sys } {
     let i = f.spares.find_index({ s => (s.ticket | TAG_SPARE) == e.token.raw }) ?? return
     if e.error || e.hangup || !accept_clean(mut f, i) { discard_spare(mut f, i) }
 }
@@ -109,7 +117,7 @@ priv fn spare_for(f: Front, home: bool, may_wait: bool) -> Option<u64> {
     if soon && may_wait { .None } else { other }
 }
 
-priv fn take_spare(mut f: Front, tag: u64, home: bool, may_wait: bool) -> Option<(i32, i32)> needs { std.sys.Poll, std.sys.ProcSys, Sys } {
+priv fn take_spare(mut f: Front, tag: u64, home: bool, may_wait: bool) -> Option<(i32, i32)> needs { std.sys.Fs, std.sys.Poll, std.sys.ProcSys, Sys } {
     expire_spares(mut f)
     while spare_for(f, home, may_wait) is .Some(i) {
         let fd = f.spares[i].fd
@@ -130,7 +138,8 @@ priv struct AwaitPage { t: u64, until: u64 }
 
 priv fn assign_waiters(mut f: Front) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
     while !f.queue.is_empty() {
-        if f.queue.len() <= f.spares.len() && std.perf.now_ns() < f.queue[0].until
+        if f.cfg.sandbox { if std.perf.now_ns() < f.queue[0].until && cleaning(f, f.queue[0].t) { return } }
+        else if f.queue.len() <= f.spares.len() && std.perf.now_ns() < f.queue[0].until
             && spare_for(f, f.targets[f.queue[0].t].home != 0, true).is_none() { return }
         let w = f.queue.remove(0) ?? return
         let t = w.t
@@ -145,6 +154,8 @@ priv fn assign_waiters(mut f: Front) needs { std.sys.Host, std.os.Libc, std.sys.
 /// initializing, just like a fresh exec. There is no retiring owner.
 /// Only do this once, not on each checkout or idle expiry.
 priv fn prime_pool(mut f: Front) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+    // Flashwright: a kept profile never gets a process that waits, so with a first page of its own there's no use for one yet.
+    if f.cfg.sandbox { if !f.cfg.process_per_page && (f.contexts[0].keep.dir == "" || !f.cfg.first_page) { warm_page(mut f) }; return }
     if f.cfg.process_per_page || f.cfg.tool_policy.enabled || f.launcher.fd >= 0 { return }
     let (pid, fd) = spawn_page("", ["blood-browser", POOL_PAGE_ARG], f.env) ?? return
     let token = std.sys.Token { raw: TAG_SPARE | TAG_TARGET }

@@ -7,11 +7,14 @@
 #include <signal.h>
 #include <stdio.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <time.h>
 
 int64_t fww_start(uint8_t *, size_t); int32_t fww_scale(void); int32_t fww_serve(void);
 uint64_t fww_open(void); int32_t fww_descriptor(uint64_t); void fww_send(uint64_t, const uint8_t *, size_t); int64_t fww_next(uint64_t); void fww_take(uint64_t, uint8_t *, size_t); void fww_close(uint64_t);
 void fww_picture(uint64_t, uint32_t, uint32_t, uint32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, const uint8_t *, size_t);
+
+int32_t fwb_sandbox(const char *, size_t); int64_t fwb_windows_told(uint8_t *, size_t);
 
 static int failed;
 #define CHECK(what, ok) do { bool held = ok; printf("%s %s\n", held ? "ok  " : "FAIL", what); if (!held) failed++; } while (0)
@@ -70,6 +73,32 @@ static Msg *changed(uint32_t id, int x0, int y0, int x1, int y1) { Msg *m = msg_
 static void fill(uint8_t *px, int n, uint8_t r, uint8_t g, uint8_t b) { for (int i = 0; i < n; i++) { px[i * 4] = r; px[i * 4 + 1] = g; px[i * 4 + 2] = b; px[i * 4 + 3] = 255; } }
 static bool becomes(int x, int y, uint32_t color) { for (double end = ms() + 1500; ms() < end; usleep(5000)) if (pixel(x, y) == color) return true; return false; }
 static int processes(void) { FILE *f = popen("ps -eo comm,stat | grep -c '^browser-windows *[^Z ]*$'", "r"); int n = 0; if (fscanf(f, "%d", &n) != 1) n = -1; pclose(f); return n; }
+
+// A page in the page sandbox: what it couldn't do, or 0.
+static int sandboxed_page(void) {
+    enum { W = 200, H = 100 };
+    static uint8_t px[W * H * 4];
+    if (fwb_sandbox("W", 2)) return 1;
+    int type = 0, two[2];
+    socklen_t n = sizeof type;
+    if (getsockopt(DOOR, SOL_SOCKET, SO_TYPE, &type, &n) || type != SOCK_STREAM || !socketpair(AF_UNIX, SOCK_STREAM, 0, two)) return 2;
+    uint64_t p = fww_open();
+    open_at(p, 1, 600, 400, W, H);
+    fill(px, W * H, 0x44, 0x55, 0x66);
+    fww_picture(p, 1, W, H, 0, 0, W, H, 0, 0, 0, px, sizeof px);
+    if (!await(p, OUT_OPENED, 3000)) return 3;
+    say(p, msg_for(IN_RAISE, 1));
+    if (!await(p, OUT_KEY, 3000)) return 4;
+    Msg *m = msg_for(IN_ASK, 1);
+    put(m, "", 1); put_text(m, "", 0); put_text(m, "", 0);
+    say(p, m);
+    m = await(p, OUT_ASKED, 3000);
+    if (!m || get_u8(m) || get_i32(m) != 14 || memcmp(m->data + m->at, "/etc/hostname\n", 14)) return 5;
+    fww_close(p);
+    p = fww_open();
+    open_at(p, 1, 0, 0, W, H);
+    return await(p, OUT_FAILED, 1000) ? 0 : 6; // its connection was the only one
+}
 
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "__window")) return fww_serve();
@@ -136,6 +165,18 @@ int main(int argc, char **argv) {
     await(good, OUT_KEY, 2000); usleep(100000);
     CHECK("the clipboard when a person pastes", pasted(good, 1) == 6);
     CHECK("only once", pasted(good, 1) == 0);
+
+    pid_t page = fork();
+    if (!page) _exit(sandboxed_page());
+    CHECK("the window of a page in the sandbox", becomes(700, 450, 0x445566));
+    usleep(200000);
+    press(30, 1); press(30, 0);
+    int code = -1;
+    waitpid(page, &code, 0);
+    printf("     it ended with %d\n", code >> 8);
+    CHECK("it has one connection and no other", !code);
+    struct { pid_t of; char text[60]; } told = { 0 };
+    CHECK("the browser hears which file a person chose, and for which page", fwb_windows_told((uint8_t *)&told, sizeof told) == 18 && told.of == page && !memcmp(told.text, "/etc/hostname\n", 14));
 
     static uint8_t large[1280 * 720 * 4];
     int slow = bad_page();

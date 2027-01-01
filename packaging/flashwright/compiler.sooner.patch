@@ -1,0 +1,100 @@
+diff --git a/compiler/drive/qv2/artifacts.blood b/compiler/drive/qv2/artifacts.blood
+index eeaeae8..d8c80a2 100644
+--- a/compiler/drive/qv2/artifacts.blood
++++ b/compiler/drive/qv2/artifacts.blood
+@@ -1065,6 +1065,17 @@ fn qv2_artifacts(
+             }
+             let library_prog = qv2_target_program(prog, env.shape.kind)
+             if release_dbg_warning(link, library_prog, .EmitIr) is .Some(warning) { product.warnings.push(warning) }
++            // As a build does before it emits: nothing below asks the query session, and it is half of what this process holds.
++            lazy = Qv2LazySites {}
++            sites = ImportSites {}
++            sources = Map.new()
++            link.units = []
++            link.graph = []
++            link.cones = []
++            link.cases = []
++            link.runtime = []
++            blood.drive_core.advance_span(mut prof, mut phase, .ReleaseForEmit)
++            cs.release_for_emit()
+             blood.drive_core.advance_span(mut prof, mut phase, .Emit)
+             let report = try {
+                 blood.emit.emit_ir_export(mut disk, library_prog, env.identity.emitter, root.name, triple, out, root.native)?
+diff --git a/compiler/link/bir_frames.blood b/compiler/link/bir_frames.blood
+index 58adca2..ca10d41 100644
+--- a/compiler/link/bir_frames.blood
++++ b/compiler/link/bir_frames.blood
+@@ -293,3 +293,12 @@ priv fn solved_hash(strings: Vec<str>, types: Vec<compiler.BirTypeNode>, refs: V
+     bind.Pack.pack(forwarded_caps, mut bytes)
+     blood.digest(blood.SOLVED_UNIT_DOMAIN, bytes.view_of())
+ }
++
++/// The hash of a changed copy of `lu`, which `hash` is of. In a large program `lu.unit.refs` say less than they did when `lu` was
++/// hashed (`blood.query.ClosedNominals`), so the hash of `lu` stands for the rest.
++fn copied_hash(lu: LinkUnit, hash: blood.Hash) -> blood.Hash {
++    let bytes = std.buf.new<u8>()
++    bind.Pack.pack(lu.unit.hash, mut bytes)
++    bind.Pack.pack(hash, mut bytes)
++    blood.digest("flashwright.copied-unit.v1", bytes.view_of())
++}
+diff --git a/compiler/link/own_sink.blood b/compiler/link/own_sink.blood
+index f47702d..095a91b 100644
+--- a/compiler/link/own_sink.blood
++++ b/compiler/link/own_sink.blood
+@@ -566,7 +566,7 @@ priv fn sink_spec_callee(lu: LinkUnit, mask: u64, sid: blood.Hash, sym: compiler
+     let strings = lu.unit.strings.clone()
+     let index = string_index(strings)
+     let (_, body) = write_exact_indexed_owned(move f, move fr, mut strings, mut index, 0) ?? return Option.None
+-    let hash = solved_hash(strings, lu.unit.types, lu.unit.refs, body, lu.unit.type_args, lu.unit.group, lu.unit.forwarded_caps) ?? return Option.None
++    let hash = copied_hash(lu, solved_hash(strings, lu.unit.types, lu.unit.refs, body, lu.unit.type_args, lu.unit.group, lu.unit.forwarded_caps) ?? return Option.None)
+     Option.Some(LinkUnit { id: sid, unit: blood.Unit { hash, strings, body, ..lu.unit.clone() }, refs, nominals: lu.nominals.clone(), symbol: Option.Some(sym.clone()), origin: LinkOrigin.Plain })
+ }
+ 
+@@ -672,7 +672,7 @@ priv fn sink_rewrite_caller(lu: LinkUnit, picks: Vec<SinkPick>, inputs: SinkInpu
+     let strings = lu.unit.strings.clone()
+     let index = string_index(strings)
+     let (_, body) = write_exact_indexed_owned(move f, move fr, mut strings, mut index, 0) ?? return Option.None
+-    let hash = solved_hash(strings, types, urefs, body, lu.unit.type_args, lu.unit.group, lu.unit.forwarded_caps) ?? return Option.None
++    let hash = copied_hash(lu, solved_hash(strings, types, urefs, body, lu.unit.type_args, lu.unit.group, lu.unit.forwarded_caps) ?? return Option.None)
+     Option.Some(LinkUnit { unit: blood.Unit { hash, strings, refs: urefs, body, ..lu.unit.clone() }, refs: rrefs, ..lu.clone() })
+ }
+ 
+diff --git a/compiler/link/release_dbg.blood b/compiler/link/release_dbg.blood
+index d933998..d6c72b0 100644
+--- a/compiler/link/release_dbg.blood
++++ b/compiler/link/release_dbg.blood
+@@ -209,6 +209,6 @@ pub fn strip_release_dbg_unit(lu: LinkUnit) -> LinkUnit fails { std.Malformed }
+     } catch {
+         std.Malformed { .. } => fail std.Malformed { at: 23u64 }
+     }
+-    let hash = solved_hash(strings, lu.unit.types, lu.unit.refs, body, lu.unit.type_args, lu.unit.group, lu.unit.forwarded_caps) ?? fail std.Malformed { at: 24u64 }
++    let hash = copied_hash(lu, solved_hash(strings, lu.unit.types, lu.unit.refs, body, lu.unit.type_args, lu.unit.group, lu.unit.forwarded_caps) ?? fail std.Malformed { at: 24u64 })
+     LinkUnit { id: lu.id, unit: blood.Unit { hash, strings, body, ..lu.unit.clone() }, refs: lu.refs.clone(), nominals: lu.nominals.clone(), symbol: lu.symbol.clone(), origin: lu.origin.clone(), inst_digest: lu.inst_digest }
+ }
+diff --git a/compiler/query/close.blood b/compiler/query/close.blood
+index c3f69f4..eb1db1d 100644
+--- a/compiler/query/close.blood
++++ b/compiler/query/close.blood
+@@ -110,7 +110,22 @@ struct ClosedNominals { first: Map<blood.Hash, blood.Hash> = Map.new(), listed:
+ /// About 100 MB of keys.
+ const CLOSE_WHOLE_NOMINALS: u64 = 500_000
+ 
++/// What a reference was closed from: the slot, the types and the proofs. `InstanceBody.refs` has what it is, and who comes after a
++/// close only asks which kind it is. A unit has a reference for every type its types reach, so in such a program this was a third
++/// of all memory.
++priv fn drop_details(mut refs: Vec<blood.UnitRef>) {
++    for i in 0..refs.len() {
++        match refs[i] {
++            .Slot { .. } => { refs[i] = .Slot { slot: blood.SlotPath { slots: [] }, type_args: [], evidence: [] } }
++            .Member { index, .. } => { refs[i] = .Member { index, type_args: [], evidence: [] } }
++            .Impl { .. } => { refs[i] = .Impl { slot: blood.SlotPath { slots: [] }, type_args: [], inner: [] } }
++            _ => {}
++        }
++    }
++}
++
+ fn ClosedNominals.keep_first(mut seen: ClosedNominals, mut unit: PredecodedUnit) {
++    if seen.listed > seen.whole { drop_details(mut unit.body.unit.refs) }
+     let ids = move unit.nominal_ids
+     unit.nominal_ids = []
+     if ids.len() != unit.body.nominals.len() { return }
