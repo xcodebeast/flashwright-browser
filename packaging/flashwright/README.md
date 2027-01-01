@@ -24,6 +24,8 @@ Then set the revision of `flashwright-browser` in Flashwright's `packages/playwr
 
 `compiler.sh` builds the pinned release of Blood with `compiler.patch` and installs it. The released compiler refuses the browser's code since the state of a page reaches more than 4,096 types ([anomalyco/blood#12246](https://github.com/anomalyco/blood/issues/12246)). It also has two later fixes that programs for Intel Macs need, and a function for sockets on Windows. Its library has the files of `std/` in addition: memory that threads share (`std.sync`), and a value in memory of its own that is used as if it were in place (`std.Kept`), which `compiler.kept.patch` makes possible. `compiler.memory.patch`, `compiler.time.patch` and `compiler.cycles.patch` halve the memory it needs for the browser and the time it takes to check it; the program that comes out is the same. Run it before `./install.sh build`. CI keeps the result in its cache.
 
+On GitHub `compiler.yml` also makes a fast build of the compiler, optimized across its parts and with a profile. The program is the same, and compiling takes a tenth to a fifth less. After a change of the compiler the other jobs use the plain one for the half hour that takes.
+
 ## Tests on GitHub
 
 `branch.yml` compiles every pushed branch and runs the unit tests in the files it changes; with `[all tests]` in the commit message it runs all, which `build.yml` always does. Both use `unit-tests.yml`: `packaging/ci/unit_tests.py` splits the tests into groups, each group has a job, and the job `Count` fails unless every test of the workspace ran once and passed.
