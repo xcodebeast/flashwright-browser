@@ -79,6 +79,7 @@ priv fn nav_download(mut c: Cdp, mut p: web.Page, id: u64, head: net.Head, url: 
     let guid = c.fresh_id()
     c.begin_download(guid, url, suggested_name(head, url, ""))
     p.host.io.tap.bodies = true
+    let _ = p.host.io.slow.insert(id)
     c.downloads.push(Download { req: id, guid, announced: true, total: std.num.parse_u64(web.header(head, "content-length")) ?? 0 })
 }
 
@@ -94,6 +95,7 @@ priv fn link_downloads(mut c: Cdp, mut p: web.Page) {
         }
         p.host.io.tap.bodies = true
         let id = p.host.io.start(net.Request { url: l.0.clone(), dest: .Other, stream: true, referrer: p.host.doc.url.clone() })
+        let _ = p.host.io.slow.insert(id.raw)
         c.downloads.push(Download { req: id.raw, guid, name: l.1.clone(), url: l.0.clone() })
     }
 }
@@ -114,15 +116,18 @@ priv fn cancel_download(mut c: Cdp, mut p: web.Page, guid: str) {
     let id = net.ReqId { raw: c.downloads[i].req }
     p.host.io.drop_response(id)
     p.host.io.send(.Cancel(id))
+    let _ = p.host.io.slow.remove(id.raw)
     let _ = try c.downloads.remove(i)
     net_modes(mut c, mut p)
 }
 
 /// Bytes of a request that may be a download. True when it was one.
-priv fn download_data(mut c: Cdp, mut p: web.Page, id: u64, bytes: [u8], last: bool, failed: bool) -> bool {
+priv fn download_data(mut c: Cdp, mut p: web.Page, id: u64, bytes: [u8], last: bool, failed: bool, due: u64 = 0) -> bool {
     let i = c.downloads.find_index({ d => d.req == id }) ?? return false
     let guid = c.downloads[i].guid.clone()
     send_pieces(mut c, guid, bytes)
+    // Flashwright: it comes back when the pieces before it are in the file, and then the network goes on.
+    if due != 0 { c.tell_front("{\"op\":\"saved\",\"guid\":\"$guid\",\"bytes\":$due}") }
     c.downloads[i].received += bytes.len()
     if !last && !failed {
         let d: view Download = c.downloads[i]
@@ -136,6 +141,7 @@ priv fn download_data(mut c: Cdp, mut p: web.Page, id: u64, bytes: [u8], last: b
         return true
     }
     let d = c.downloads.remove(i) catch { NotFound {} => return true }
+    let _ = p.host.io.slow.remove(id)
     // A user-requested download can fail before the first response
     // (TLS or connection error). Publish the start before canceling, or
     // the front sees an unknown id and silently loses the terminal event.
