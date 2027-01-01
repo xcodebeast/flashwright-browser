@@ -25,6 +25,8 @@ priv struct PageLayer {
     group: u64
     text: bool = false
     grey: bool = false
+    /// The part with text that isn't sure of its ground, when that's only in boxes that clip.
+    unsure: base.Rect = EMPTY
     /// It's said to move soon, and text that moves is grey whatever is behind it.
     moves: bool = false
     /// The box it's in or under whose `transform` is animated, and how far that is allowed to get. Chromium doesn't work out
@@ -224,7 +226,10 @@ priv fn part_alone(plan: LayerPlan, mut db: fonts.FontDb, v: View, ix: u32, reac
     if !clipped.is_empty() {
         for k in plan.boxes[ix] {
             let at = if k == b { NONE } else { place_of(clipped,clipped_by(v,ix,k)) }
-            if at != NONE { note_solid(mut inner[at],v,k) }
+            if at != NONE {
+                note_solid(mut inner[at],v,k)
+                if decorated(v,k) && visible(text_style(v,k)) { inner[at].area = join(inner[at].area,shown_part(v,k,own_ink(style(v,k),border_box(v,k)))) }
+            }
         }
     }
     for k in plan.boxes[ix] {
@@ -233,10 +238,18 @@ priv fn part_alone(plan: LayerPlan, mut db: fonts.FontDb, v: View, ix: u32, reac
         let at = if clipped.is_empty() || box.lines_from == box.lines_to { NONE } else { place_of(clipped,if clips(v,k) { k } else { clipped_by(v,ix,k) }) }
         for l in box.lines_from..box.lines_to { for f in v.tree.lines[l].from..v.tree.lines[l].to {
             if v.scene.layer[v.tree.frags[f].box] != ix { continue }
-            if at == NONE { note_letters(mut own,mut db,v,k,f) } else { note_letters(mut inner[at],mut db,v,k,f) }
+            if at == NONE { note_letters(mut own,mut db,v,k,f); continue }
+            note_letters(mut inner[at],mut db,v,k,f)
+            let r = text_spot(v,k,f)
+            inner[at].area = join(inner[at].area,shown_part(v,k,if clips(v,k) { r.intersect(padding_box(v,k)) } else { r }))
         } }
     }
-    for l in inner { own.text = own.text || l.text; own.grey = own.grey || l.grey }
+    let sure = !own.grey
+    for l in inner {
+        own.text = own.text || l.text
+        own.grey = own.grey || l.grey
+        if sure && l.grey { own.unsure = join(own.unsure,l.area) }
+    }
     own
 }
 
@@ -250,7 +263,7 @@ priv fn place_of(of: [u32], b: u32) -> u32 {
 priv fn spoils_text(plan: LayerPlan, l: PageLayer, own: PageLayer) -> bool {
     if plan.dense || l.grey == own.grey { return false }
     let solid = most_covered(l.solid,own.solid)
-    if l.grey { own.text && !within(l.area,solid) } else { l.text && !within(own.area,solid) }
+    if l.grey { own.text && !within(l.area,solid) } else { l.text && !within(if own.unsure.is_empty() { own.area } else { own.unsure },solid) }
 }
 
 /// Another layer that moves with `l`.
@@ -430,11 +443,13 @@ priv fn note_solid(mut l: PageLayer, v: View, b: u32) {
     if s.background.a != 255 && !solid_gradient(s) || !(v.css.texts[s.text].visibility is .Visible) { return }
     let r = snap(border_box(v,b),v.scale)
     let round = radii(v.css,s,border_box(v,b),r)
-    let most: f32 = 0.0
-    for i in 0u64..4 { most = max2(most,max2(round.rx[i],round.ry[i])) }
-    if most > 0.0 { r = grow(r,0.0 - std.f32.ceil(most * 0.29290 * v.scale) / v.scale) }
+    // What's surely inside of round corners (DrawingDisplayItem::CalculateRectKnownToBeOpaqueForRecord).
+    r = ltrb(r.x + corner_cut(round.rx[0],round.rx[3]),r.y + corner_cut(round.ry[0],round.ry[1]),r.right() - corner_cut(round.rx[1],round.rx[2]),r.bottom() - corner_cut(round.ry[2],round.ry[3]))
+    if r.w <= 0.0 || r.h <= 0.0 { return }
     l.solid = most_covered(l.solid,r)
 }
+
+priv fn corner_cut(a: f32, b: f32) -> f32 { std.f32.ceil(max2(a,b) * 0.3 - 0.0001) }
 
 /// Whether a gradient without a see-through colour fills the box.
 priv fn solid_gradient(s: css.ComputedStyle) -> bool {
@@ -482,6 +497,19 @@ priv fn text_extent(mut db: fonts.FontDb, v: View, r: base.Rect, run: fonts.Run)
     rect(x / k,y / k,(std.f32.ceil(to - 0.001) - x) / k,(std.f32.ceil(r.bottom() * k - 0.001) - y) / k)
 }
 
+/// Where a piece of text in block `b` is: its line starts on a whole pixel.
+priv fn text_spot(v: View, b: u32, f: u32) -> base.Rect {
+    let fr = v.tree.frags[f]
+    let (x, y) = (v.scene.at[b].x - v.tree.boxes[b].scroll_x,v.scene.at[b].y - v.tree.boxes[b].scroll_y)
+    let (from, to) = (v.tree.boxes[b].lines_from,v.tree.boxes[b].lines_to)
+    while to - from > 1 {
+        let mid = from + (to - from) / 2
+        if v.tree.lines[mid].from > f { to = mid } else { from = mid }
+    }
+    let top = if from < to { y + v.tree.lines[from].y } else { y }
+    rect(x + fr.x,y + fr.y + (fonts.whole(top) - top),fr.w,fr.h)
+}
+
 /// Text that isn't all on the opaque part makes its layer grey.
 priv fn note_text(mut plan: LayerPlan, mut db: fonts.FontDb, v: View, b: u32) {
     let box = v.tree.boxes[b]
@@ -496,7 +524,7 @@ priv fn note_letters(mut l: PageLayer, mut db: fonts.FontDb, v: View, b: u32, f:
     if fr.run == NONE || fr.w <= 0.0 || !visible(text_style(v,fr.box)) { return }
     l.text = true
     if l.grey { return }
-    let r = rect(v.scene.at[b].x - v.tree.boxes[b].scroll_x + fr.x,v.scene.at[b].y - v.tree.boxes[b].scroll_y + fr.y,fr.w,fr.h)
+    let r = text_spot(v,b,f)
     let solid = grow(l.solid,0.01)
     let run = v.tree.runs[fr.run]
     // Far from the edges the letters needn't be looked at.
