@@ -57,8 +57,13 @@ priv const Q_HANDLERS_MAX: u64 = 45
 priv const Q_MARKS: u64 = 46
 priv const Q_LOOP: u64 = 47
 priv const Q_FRESH: u64 = 48
-/// The rest is the code's own.
-priv const Q_WORDS: u64 = 96
+/// The native that it stopped to have called, or 0, with the places of its arguments and its result, and `new.target`.
+priv const Q_OUTSIDE: u64 = 49
+priv const Q_ARGS: u64 = 50
+priv const Q_ARGC: u64 = 51
+priv const Q_TO: u64 = 52
+priv const Q_TARGET: u64 = 53
+// The rest of `HotLoops.quick`'s 96 words is the code's own.
 
 // Bits of `Func.quick` above its `prefix`, as in quick.h.
 priv const QUICK_READY: u32 = 256
@@ -94,10 +99,20 @@ priv fn quick_code(rt: Runtime) -> u64 { if rt.host.tools.recording_coverage { 0
 /// Runs the top frame on from `pc`, and those it calls and returns to, as far as the code at `at` can. The place of the next instruction, in
 /// what is the top frame then.
 @inline(never)
-priv fn run_quick(mut rt: Runtime, at: u64, pc: u32, entry: u64) -> u32 {
+priv fn run_quick(mut rt: Runtime, at: u64, pc: u32, entry: u64) -> u32 fails { Throw } {
     let from = pc
     loop {
         let next = quick_part(mut rt, at, from, entry)
+        if rt.loops.quick[Q_OUTSIDE] != 0 {
+            // It has prepared the call of a native as `dispatch` does.
+            let f = Value { bits: rt.loops.quick[Q_OUTSIDE] }
+            rt.loops.quick[Q_OUTSIDE] = 0
+            let to = rt.loops.quick[Q_TO]
+            let v = native_window(mut rt, f, rt.loops.quick[Q_ARGS].to_u32(), rt.loops.quick[Q_ARGC].to_u32(), Value { bits: rt.loops.quick[Q_TARGET] })?
+            rt.stack[to] = v
+            from = next
+            continue
+        }
         if !rt.loops.asked { return next }
         rt.loops.asked = false
         let on = marked_loop(mut rt, next)
@@ -114,89 +129,84 @@ priv fn quick_part(mut rt: Runtime, at: u64, pc: u32, entry: u64) -> u32 {
     let guards = rt.handlers.len()
     if rt.handlers.cap() - guards < 8 { rt.handlers.reserve(32) }
     let unit = rt.funcs[rt.frames[before - 1].func].unit
-    let q = std.mem.take(mut rt.loops.quick)
-    if q.len() != Q_WORDS {
-        q = Vec.filled(Q_WORDS, 0)
+    if rt.loops.quick[Q_FUNC_BYTES] == 0 {
         // What never changes.
-        q[Q_FUNC_BYTES] = std.mem.size_of<Func>()
-        q[Q_BUFFER_BYTES] = std.mem.size_of<Vec<u8>>()
-        q[Q_TABLE_BYTES] = std.mem.size_of<PropTable>()
-        q[Q_LENGTH] = js.sym.LENGTH.bits
-        q[Q_PROTOTYPE] = js.sym.PROTOTYPE.bits
+        rt.loops.quick[Q_FUNC_BYTES] = std.mem.size_of<Func>()
+        rt.loops.quick[Q_BUFFER_BYTES] = std.mem.size_of<Vec<u8>>()
+        rt.loops.quick[Q_TABLE_BYTES] = std.mem.size_of<PropTable>()
+        rt.loops.quick[Q_LENGTH] = js.sym.LENGTH.bits
+        rt.loops.quick[Q_PROTOTYPE] = js.sym.PROTOTYPE.bits
     }
-    // Known from here on, so that none of the words below is checked: this runs after every call of a native.
-    if q.len() != Q_WORDS { return pc }
-    q[Q_STACK] = std.mem.place_of(rt.stack)
-    q[Q_HEAP] = std.mem.place_of(rt.heap)
-    q[Q_CODE] = std.mem.place_of(rt.code)
-    q[Q_CONSTS] = std.mem.place_of(rt.consts)
-    q[Q_SITES] = std.mem.place_of(rt.sites)
-    q[Q_FUNCS] = std.mem.place_of(rt.funcs)
-    q[Q_FRAMES] = std.mem.place_of(rt.frames)
-    q[Q_FRAMES_N] = before
-    q[Q_FRAMES_MAX] = std.num.min(rt.frames.cap(), 15999)
-    q[Q_SHAPES] = std.mem.place_of(rt.shapes)
-    q[Q_NAMES] = if rt.units[unit].bindings.is_empty() { 0 } else { std.mem.place_of(rt.units[unit].bindings) }
-    q[Q_UNIT] = unit.to_u64()
-    q[Q_REALM] = rt.realm.to_u64()
-    q[Q_EPOCH] = rt.epoch.to_u64()
-    q[Q_LEXICAL] = rt.realms[rt.realm].lexical.ix().to_u64()
-    q[Q_GLOBAL] = rt.global().ix().to_u64()
-    q[Q_HANDLERS] = guards
-    q[Q_ENTRY] = entry
-    q[Q_ROOM] = std.num.min(rt.stack.len(), rt.max_stack.to_u64())
-    q[Q_PC] = pc.to_u64()
-    q[Q_TOP] = rt.top.to_u64()
-    q[Q_FUEL] = rt.fuel.to_i64().to_u64()
-    q[Q_CODE_N] = rt.code.len()
-    q[Q_BUFFERS] = std.mem.place_of(rt.buffers)
-    q[Q_AT] = at
+    rt.loops.quick[Q_STACK] = std.mem.place_of(rt.stack)
+    rt.loops.quick[Q_HEAP] = std.mem.place_of(rt.heap)
+    rt.loops.quick[Q_CODE] = std.mem.place_of(rt.code)
+    rt.loops.quick[Q_CONSTS] = std.mem.place_of(rt.consts)
+    rt.loops.quick[Q_SITES] = std.mem.place_of(rt.sites)
+    rt.loops.quick[Q_FUNCS] = std.mem.place_of(rt.funcs)
+    rt.loops.quick[Q_FRAMES] = std.mem.place_of(rt.frames)
+    rt.loops.quick[Q_FRAMES_N] = before
+    rt.loops.quick[Q_FRAMES_MAX] = std.num.min(rt.frames.cap(), 15999)
+    rt.loops.quick[Q_SHAPES] = std.mem.place_of(rt.shapes)
+    rt.loops.quick[Q_NAMES] = if rt.units[unit].bindings.is_empty() { 0 } else { std.mem.place_of(rt.units[unit].bindings) }
+    rt.loops.quick[Q_UNIT] = unit.to_u64()
+    rt.loops.quick[Q_REALM] = rt.realm.to_u64()
+    rt.loops.quick[Q_EPOCH] = rt.epoch.to_u64()
+    rt.loops.quick[Q_LEXICAL] = rt.realms[rt.realm].lexical.ix().to_u64()
+    rt.loops.quick[Q_GLOBAL] = rt.global().ix().to_u64()
+    rt.loops.quick[Q_HANDLERS] = guards
+    rt.loops.quick[Q_ENTRY] = entry
+    rt.loops.quick[Q_ROOM] = std.num.min(rt.stack.len(), rt.max_stack.to_u64())
+    rt.loops.quick[Q_PC] = pc.to_u64()
+    rt.loops.quick[Q_TOP] = rt.top.to_u64()
+    rt.loops.quick[Q_FUEL] = rt.fuel.to_i64().to_u64()
+    rt.loops.quick[Q_CODE_N] = rt.code.len()
+    rt.loops.quick[Q_BUFFERS] = std.mem.place_of(rt.buffers)
+    rt.loops.quick[Q_AT] = at
     let bump = rt.bump
-    q[Q_BUMP] = bump.to_u64()
-    q[Q_BUMP_END] = rt.bump_end.to_u64()
-    q[Q_TABLES] = std.mem.place_of(rt.tables)
-    q[Q_TRANSITIONS] = std.mem.place_of(rt.transitions)
-    q[Q_TRANSITIONS_N] = rt.transitions.len()
-    q[Q_INTRINSICS] = std.mem.place_of(rt.intrinsics) + (rt.realm * INTRINSICS).to_u64() * 8
-    q[Q_NATIVES] = if rt.quick.is_empty() { 0 } else { std.mem.place_of(rt.quick) }
-    q[Q_LATIN] = std.mem.place_of(rt.latin)
-    q[Q_WIDE] = std.mem.place_of(rt.wide)
-    q[Q_INDEX_PROTOS] = if rt.index_protos { 1 } else { 0 }
-    q[Q_ARRAY_NEXT] = rt.proto(F_ARRAY_ITERATOR_NEXT).bits
+    rt.loops.quick[Q_BUMP] = bump.to_u64()
+    rt.loops.quick[Q_BUMP_END] = rt.bump_end.to_u64()
+    rt.loops.quick[Q_TABLES] = std.mem.place_of(rt.tables)
+    rt.loops.quick[Q_TRANSITIONS] = std.mem.place_of(rt.transitions)
+    rt.loops.quick[Q_TRANSITIONS_N] = rt.transitions.len()
+    rt.loops.quick[Q_INTRINSICS] = std.mem.place_of(rt.intrinsics) + (rt.realm * INTRINSICS).to_u64() * 8
+    rt.loops.quick[Q_NATIVES] = if rt.quick.is_empty() { 0 } else { std.mem.place_of(rt.quick) }
+    rt.loops.quick[Q_LATIN] = std.mem.place_of(rt.latin)
+    rt.loops.quick[Q_WIDE] = std.mem.place_of(rt.wide)
+    rt.loops.quick[Q_INDEX_PROTOS] = if rt.index_protos { 1 } else { 0 }
+    rt.loops.quick[Q_ARRAY_NEXT] = rt.proto(F_ARRAY_ITERATOR_NEXT).bits
     let text = rt.latin.len()
-    q[Q_LATIN_N] = text
-    q[Q_LATIN_MAX] = rt.latin.cap()
+    rt.loops.quick[Q_LATIN_N] = text
+    rt.loops.quick[Q_LATIN_MAX] = rt.latin.cap()
     // An empty list has no place of its own: `place_of` answers with one that all empty lists share, and that isn't for writing.
     if guards == 0 { rt.handlers.push(Handler { frame: 0, pc: 0, env: UNDEFINED, dst: 0, cleanup: false }) }
-    q[Q_HANDLERS_AT] = std.mem.place_of(rt.handlers)
+    rt.loops.quick[Q_HANDLERS_AT] = std.mem.place_of(rt.handlers)
     if guards == 0 { rt.handlers.truncate(0) }
-    q[Q_HANDLERS_MAX] = rt.handlers.cap()
+    rt.loops.quick[Q_HANDLERS_MAX] = rt.handlers.cap()
     if rt.loops.eager || !rt.loops.marks.is_empty() {
         while rt.loops.marks.len() * 64 <= rt.code.len() { rt.loops.marks.push(if rt.loops.eager { std.u64.MAX } else { 0 }) }
     }
-    q[Q_MARKS] = if rt.loops.marks.is_empty() { 0 } else { std.mem.place_of(rt.loops.marks) }
-    if rt.loops.fresh != 0 { q[Q_FRESH] = rt.loops.fresh.to_u64(); rt.loops.fresh = 0 }
-    let _ = std.mem.enter_code(at, mut q)
-    rt.loops.asked = q[Q_LOOP] & 1 != 0
-    rt.loops.eager = q[Q_LOOP] & 2 != 0
-    rt.top = q[Q_TOP].to_u32()
-    rt.fuel = q[Q_FUEL].to_i64().to_i32()
-    rt.bump = q[Q_BUMP].to_u32()
+    rt.loops.quick[Q_MARKS] = if rt.loops.marks.is_empty() { 0 } else { std.mem.place_of(rt.loops.marks) }
+    if rt.loops.fresh != 0 { rt.loops.quick[Q_FRESH] = rt.loops.fresh.to_u64(); rt.loops.fresh = 0 }
+    let _ = std.mem.enter_code(at, mut rt.loops.quick)
+    rt.loops.asked = rt.loops.quick[Q_LOOP] & 1 != 0
+    rt.loops.eager = rt.loops.quick[Q_LOOP] & 2 != 0
+    rt.top = rt.loops.quick[Q_TOP].to_u32()
+    rt.fuel = rt.loops.quick[Q_FUEL].to_i64().to_i32()
+    rt.bump = rt.loops.quick[Q_BUMP].to_u32()
     // As `alloc` counts them.
     if rt.entry.level != 0 { rt.handed += (rt.bump - bump).to_u64() }
-    if q[Q_LATIN_N] != text {
-        std.mem.adopt_bytes(mut rt.latin, q[Q_LATIN_N])
-        rt.charge(q[Q_LATIN_N] - text)
+    if rt.loops.quick[Q_LATIN_N] != text {
+        std.mem.adopt_bytes(mut rt.latin, rt.loops.quick[Q_LATIN_N])
+        rt.charge(rt.loops.quick[Q_LATIN_N] - text)
     }
-    let guarded = q[Q_HANDLERS]
+    let guarded = rt.loops.quick[Q_HANDLERS]
     if guarded < guards { rt.handlers.truncate(guarded) }
-    for i in guards..guarded { rt.handlers.push(handler_at(q[Q_HANDLERS_AT] + i * std.mem.size_of<Handler>())) }
-    let after = q[Q_FRAMES_N]
+    for i in guards..guarded { rt.handlers.push(handler_at(rt.loops.quick[Q_HANDLERS_AT] + i * std.mem.size_of<Handler>())) }
+    let after = rt.loops.quick[Q_FRAMES_N]
     if after < before { rt.frames.truncate(after) }
     // The new ones are in the room after the last, where the list doesn't see them yet.
-    for i in before..after { rt.frames.push(frame_at(q[Q_FRAMES] + i * std.mem.size_of<Frame>())) }
-    let next = q[Q_PC].to_u32()
-    rt.loops.quick = move q
+    for i in before..after { rt.frames.push(frame_at(rt.loops.quick[Q_FRAMES] + i * std.mem.size_of<Frame>())) }
+    let next = rt.loops.quick[Q_PC].to_u32()
     next
 }
 
@@ -207,10 +217,10 @@ fn close_quick(mut rt: Runtime) {
         let _ = std.mem.enter_code(rt.loops.at, mut job)
         rt.loops.session = 0
     }
-    let q = std.mem.take(mut rt.loops.quick)
-    if q.is_empty() || q[Q_MACHINE] == 0 { return }
-    let kept: Vec<u64> = [q[Q_MACHINE]]
-    let _ = std.mem.enter_code(q[Q_AT], mut kept)
+    if rt.loops.quick[Q_MACHINE] == 0 { return }
+    let kept: Vec<u64> = [rt.loops.quick[Q_MACHINE]]
+    let _ = std.mem.enter_code(rt.loops.quick[Q_AT], mut kept)
+    rt.loops.quick = [0; 96]
 }
 
 @overflow(wrap)

@@ -104,7 +104,7 @@ call: { /* `fn` on `on`, with its window at register `args` and `argc` arguments
         /* `f.call(on, ...)`: its window is that of `f`, one place further. */
         if (argc && !param && native_kind(q, fn) == NATIVE_CALL) { fn = on; on = S[++args + 1]; argc--; goto call; }
         if (argc && argc <= 2 && !param && native_kind(q, fn) == NATIVE_APPLY) { v = argc == 2 ? S[args + 3] : UNDEFINED; fn = on; on = S[args + 2]; goto listed; }
-        if ((v = native(q, fn, on, param ? S + param - 1 : S + args + 2, argc)) == EMPTY) END;
+        if ((v = native(q, fn, on, param ? S + param - 1 : S + args + 2, argc)) == EMPTY) { v = UNDEFINED; goto outside; }
         S[to] = v; ip += place; NEXT;
     }
     u32 n = (u32)H[(u32)fn + 2], is; const Func *g = FUNC(n); u64 self = on;
@@ -134,6 +134,13 @@ call: { /* `fn` on `on`, with its window at register `args` and `argc` arguments
     if ((mine->heat += HEAT_CALL) < machine_heat || mine->heat >= NO_CODE) NEXT;
     goto make;
 }
+outside: { /* A built-in function that isn't here, called with `new` unless `v` is undefined: everything is ready for it, so quick_loop.blood calls it and comes back behind the
+            * call, and nobody looks it up twice. */
+    u32 which = native_kind(q, fn); if (fuel <= 1 || which == NATIVE_CALL || which == NATIVE_APPLY) END;
+    u64 *W = S + args; W[0] = fn; W[1] = on; if (param) W[2] = S[param - 1];
+    fuel--; ip += place; f->pc = (u32)(ip - code);
+    q[Q_OUTSIDE] = fn; q[Q_ARGS] = (u64)(W - stack) + 2; q[Q_ARGC] = argc; q[Q_TO] = (u64)(S - stack) + to; q[Q_TARGET] = v; END;
+}
 listed: { /* `fn` on `on` with the arguments that `v` lists. They go to the top of the stack, and then nothing in `call` may end this any more. */
     const u64 *from = NULL; u32 n, top = (u32)q[Q_TOP], is; u64 *W = stack + top; const Func *g;
     if (!IS_OBJ(fn) || CLASS(H[(u32)fn]) != C_FUNCTION || (n = spread(q, v, &from)) == NIL) END;
@@ -144,7 +151,8 @@ listed: { /* `fn` on `on` with the arguments that `v` lists. They go to the top 
 }
 construct: { /* `fn` as the constructor of a `new` of `on`; otherwise like a call. */
 #define BACK_OUT do { if (under != NIL) { q[Q_TOP] = under; under = NIL; } END; } while (0)
-    if (!IS_OBJ(fn) || CLASS(H[(u32)fn]) != C_FUNCTION) BACK_OUT;
+    if (!IS_OBJ(fn)) BACK_OUT;
+    if (CLASS(H[(u32)fn]) != C_FUNCTION) { if (CLASS(H[(u32)fn]) != C_NATIVE || under != NIL || fn != on || (ins & 127) != O_NEW) BACK_OUT; on = S[args + 1]; param = 0; v = fn; goto outside; }
     u32 n = (u32)H[(u32)fn + 2], is; const Func *g = FUNC(n); is = g->quick; if (!(is & (F_CTOR | F_DERIVED)) || g->unit != q[Q_UNIT] || fuel <= 1) BACK_OUT;
     u32 top = (u32)q[Q_TOP], dst = (u32)(S - stack) + to; u64 *W = S + args;
     if (q[Q_FRAMES_N] >= q[Q_FRAMES_MAX] || top + g->regs > q[Q_ROOM] || (v = is & F_DERIVED ? EMPTY : instance(q, fn, is, on), v == EMPTY && !(is & F_DERIVED))) BACK_OUT;
