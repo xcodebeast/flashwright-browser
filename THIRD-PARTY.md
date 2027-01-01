@@ -23,7 +23,7 @@ The [MIT licence](LICENSE) covers our own code. What comes from others keeps its
 | Numeric tables of the AV1 specification | `pkg/avif` | [Notice of the Alliance for Open Media](pkg/avif/NOTICE) |
 | WebGL names | `pkg/engine/web/webgl_names.blood` | Khronos Group, notice in the file |
 | Encoding tables and named characters of the WHATWG standards | `pkg/html/encoding_tables.blood`, `entities_table.blood` | BSD 3-Clause, copyright WHATWG (Apple, Google, Mozilla, Microsoft) |
-| The sign for a missing picture, from Chromium | `pkg/paint/broken_image.blood` | BSD 3-Clause, copyright The Chromium Authors (notice below) |
+| The signs for a missing picture and for emptying a search field, from Chromium | `pkg/paint/broken_image.blood`, `pkg/paint/cross.blood` | BSD 3-Clause, copyright The Chromium Authors (notice below) |
 | Interface definitions of the web standards, from web-platform-tests | `tools/idl/*.idl` and the bindings generated from them | BSD 3-Clause, copyright web-platform-tests contributors; W3C and WHATWG specification terms |
 
 The font code is ours. Its fitting and shaping rules follow the behaviour of FreeType and HarfBuzz, and shapes, strokes, dashes and letters are cut into pixels by the rules of Skia (BSD 3-Clause, copyright Google). Borders, table widths, the layers that decide how text is smoothed and the controls of players follow the rules of Chromium's Blink (BSD 3-Clause, copyright The Chromium Authors).
