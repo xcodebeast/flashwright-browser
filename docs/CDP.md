@@ -187,6 +187,7 @@ Rules that keep it whole: a command's function answers `Some(json)`, or `None` w
   request is sent. A synchronous wait in the page can still force release
   of held requests after 500 ms. Rule-based shaping delays delivery rather
   than limiting bandwidth on the socket itself.
+- A download goes to its file in pieces (`GUID.crdownload` until it's whole), never through the page's memory. Bodies over 64 MB aren't kept for clients: `Network.getResponseBody` says "Request content was evicted from inspector cache", as in Chrome.
 - Navigating with `Page.navigate` to a download gives `net::ERR_ABORTED` and
   `isDownload:true`. Use `Browser.setDownloadBehavior` to accept, choose a
   directory and enable progress events. Only the front process creates
