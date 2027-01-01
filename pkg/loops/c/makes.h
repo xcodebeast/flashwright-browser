@@ -13,7 +13,7 @@ typedef struct { u32 from, to; u64 key; u32 flags; } Transition;
 typedef struct { u32 frame, pc; u64 env; u32 dst; uint8_t cleanup; } Handler;
 _Static_assert(sizeof(Prop) == 16 && sizeof(Transition) == 24 && sizeof(Handler) == 24, "layouts");
 enum { PF_WRITABLE = 1, PF_ENUMERABLE = 2, PF_ACCESSOR = 8, SF_NO_EXTEND = 2, SF_INDEXES = 4, C_NATIVE = 19, C_STATE = 41, K_LIST = 1, CHARS = 4, STATE_ARRAY_ITERATOR = 1 };
-enum { C_MAP = 31, C_SET, C_PROXY = 39, PLAIN = 7, NATIVE_CALL = 14, NATIVE_HAS_INSTANCE, NATIVE_MAP_GET = 19, NATIVE_MAP_SET, NATIVE_MAP_HAS, NATIVE_SET_HAS, NATIVE_SET_ADD, NATIVE_APPLY, C_ARGUMENTS = 27, C_PLAIN_ARGUMENTS, HIDDEN = 5, I_ARRAY_VALUES = 66 };
+enum { C_MAP = 31, C_SET, C_PROXY = 39, PLAIN = 7, NATIVE_CALL = 14, NATIVE_HAS_INSTANCE, NATIVE_MAP_GET = 19, NATIVE_MAP_SET, NATIVE_MAP_HAS, NATIVE_SET_HAS, NATIVE_SET_ADD, NATIVE_APPLY, C_ARGUMENTS = 27, C_PLAIN_ARGUMENTS, HIDDEN = 5, I_ARRAY_VALUES = 66, I_ARRAY_ITERATOR = 20 };
 enum { I_GLOBAL, I_OBJECT, I_FUNCTION, I_ARRAY };
 #define HF_WIDE 0x010000000000ull
 #define HF_ROPE 0x020000000000ull
@@ -290,12 +290,24 @@ ALSO u32 spread(const u64 *q, u64 list, const u64 **at) {
     *at = H + elems + 1; for (u32 i = 0; i < (u32)len; i++) if ((*at)[i] == EMPTY) return NIL;
     return (u32)len;
 }
-/* The object that `new fn` starts with, or EMPTY. `is`: `Func.quick`. */
-ALSO u64 instance(u64 *q, u64 fn, u32 is) {
-    const u64 *H = HEAP; u32 f = (u32)fn, shape = (u32)H[f], p, o; if (!(is & F_CTOR) || H[f] & HF_LAZY || IS_OBJ(H[f + 5]) || (p = find_prop(q, shape, q[Q_PROTOTYPE])) == NIL) return EMPTY;
+/* `[...list]` for the array `o`, which has nothing yet. 0: not here. */
+ALSO int append_all(u64 *q, u32 o, u64 list) {
+    u64 *H = HEAP; const u64 *intrinsics = (const u64 *)q[Q_INTRINSICS], *from = NULL; u32 arrays = (u32)intrinsics[I_ARRAY], steps = (u32)intrinsics[I_ARRAY_ITERATOR], n, p, to, at;
+    if (!IS_OBJ(list) || CLASS(H[(u32)list]) != C_ARRAY || H[o + 2] != INTV(0) || (u32)H[o + 1] || SHAPES[(u32)H[(u32)list]].count || SHAPES[(u32)H[(u32)list]].proto != arrays || H[arrays] & HF_LAZY || H[steps] & HF_LAZY) return 0;
+    if ((p = find_prop(q, at = (u32)H[arrays], BITS(T_SYMBOL) | 748)) == NIL || H[slot_at(q, arrays, at, props_of(q, at)[p].slot)] != intrinsics[I_ARRAY_VALUES]) return 0;
+    if ((p = find_prop(q, at = (u32)H[steps], BITS(T_STRING) | 542)) == NIL || H[slot_at(q, steps, at, props_of(q, at)[p].slot)] != q[Q_ARRAY_NEXT]) return 0;
+    if ((n = spread(q, list, &from)) == NIL) return 0;
+    if (!n) return 1;
+    if (!(to = new_list(q, n + 1))) return 0;
+    for (u32 i = 0; i < n; i++) H[to + 1 + i] = from[i];
+    H[o + 1] = (H[o + 1] & 0xFFFFFFFF00000000ull) | to; H[o + 2] = INTV(n); return 1;
+}
+/* The object that `fn` starts with as the constructor of a `new target`, or EMPTY. `is`: `Func.quick`. */
+ALSO u64 instance(u64 *q, u64 fn, u32 is, u64 target) {
+    const u64 *H = HEAP; u32 f = (u32)target, shape = (u32)H[f], p, o; if (!(is & F_CTOR) || H[f] & HF_LAZY || IS_OBJ(H[(u32)fn + 5]) || (p = find_prop(q, shape, q[Q_PROTOTYPE])) == NIL) return EMPTY;
     const Prop *x = props_of(q, shape) + p; if (x->flags & PF_ACCESSOR) return EMPTY;
     u64 proto = H[slot_at(q, f, shape, x->slot)]; if (!IS_OBJ(proto)) return EMPTY;
-    u32 slots = is >> 24, made = root_shape(q, (u32)proto, C_OBJECT, 0, slots < 4 ? 4 : slots); return made && (o = new_cell(q, made)) ? OBJ(o) : EMPTY;
+    u32 slots = (is >> 24) + (fn == target ? 0 : ((const Func *)(q[Q_FUNCS] + H[f + 2] * q[Q_FUNC_BYTES]))->quick >> 24), made = root_shape(q, (u32)proto, C_OBJECT, 0, slots < 4 ? 4 : slots); return made && (o = new_cell(q, made)) ? OBJ(o) : EMPTY;
 }
 /* Instructions of their own, with their operands: what goes to register `a`, or EMPTY. */
 ALSO u64 makes(u64 *q, u64 *S, const Frame *f, u32 op, u32 a, u32 b, u32 c) {
@@ -316,6 +328,9 @@ ALSO u64 makes(u64 *q, u64 *S, const Frame *f, u32 op, u32 a, u32 b, u32 c) {
         case O_INSTANCEOF: case O_IN: return c < 128 ? relation(q, op, S[b], S[c]) : EMPTY;
         case O_DEFINE: { u64 k = S[b]; return CLASS(H[(u32)S[a]]) == C_OBJECT && IS_STR(k) && H[(u32)k] & HF_ATOM && named(q, k) && define(q, (u32)S[a], k, S[c]) ? S[a] : EMPTY; }
         case O_TO_ARGS: return arguments(q, S, f);
+        case O_INIT_INSTANCE: { u64 fn = S[b]; return IS_OBJ(fn) && CLASS(H[(u32)fn]) == C_FUNCTION && !IS_OBJ(H[(u32)fn + 5]) ? S[a] : EMPTY; }
+        case O_REST: { u32 from = f->argc > b ? b : f->argc; if (!(o = new_array(q, f->argc - from))) return EMPTY; if (f->argc > from) memcpy(H + (u32)H[o + 1] + 1, (const u64 *)q[Q_STACK] + f->args + from, (f->argc - from) * 8ull); return OBJ(o); }
+        case O_SPREAD: return append_all(q, (u32)S[a], S[b]) ? S[a] : EMPTY;
         case O_COPY: return copy(q, S[a], S[b]) ? S[a] : EMPTY;
         case O_UN: return c == 4 ? type_of(q, S[b]) : EMPTY;
         case O_TO_TEXT: { char own[12]; Text t; u64 v = S[b]; if (IS_STR(v)) return v; if (!text_of(q, v, own, &t) || t.n > q[Q_LATIN_MAX] - q[Q_LATIN_N]) return EMPTY; if (t.n == 1) return BITS(T_STRING) | (CHARS + *t.at * 2);

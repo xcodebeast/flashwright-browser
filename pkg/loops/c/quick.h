@@ -14,10 +14,11 @@ typedef struct { uint32_t window, args, handler, pc, base, func, dst, argc, flag
 typedef struct { uint32_t proto, table, count; uint8_t cls, flags; uint16_t words; uint8_t hidden, inline_slots, marked; } Shape;
 typedef struct { uint32_t scope, owner, slot, module; uint8_t writable, accessor; } NameIC;
 /* `quick`: how many arguments its frame starts with (`prefix`), the bits below, and from bit 24 on `slots`. F_READY: calls of it may run here. F_CTOR: `new` of it, too. F_ARGUMENTS: its `arguments` can be made here.
+ * F_DERIVED: the constructor of a derived class; F_OWN_THIS: whose `this` is nowhere else than in its register.
  * `made`: the name that its function objects have, or 0. */
 typedef struct { uint32_t unit, index, start, regs, end, first_site, scalar, quick, made; } Func;
 /* F_ARROW: register 2 gets the global object, or nothing in a module. */
-enum { FRAME_CONSTRUCT = 2, F_READY = 256, F_STRICT = 512, F_ARROW = 1024, F_MODULE = 2048, F_CTOR = 4096, F_ARGUMENTS = 8192 };
+enum { FRAME_CONSTRUCT = 2, F_READY = 256, F_STRICT = 512, F_ARROW = 1024, F_MODULE = 2048, F_CTOR = 4096, F_ARGUMENTS = 8192, F_DERIVED = 16384, F_OWN_THIS = 32768 };
 _Static_assert(sizeof(Site) == 64 && sizeof(Frame) == 56 && sizeof(Shape) == 20 && sizeof(NameIC) == 20, "layouts");
 /* Words from Q_OWN on. HERE, FRAME, LAST_FRAME and FIRST_FRAME are addresses for the machine code of pieces.c, as Q_FRAMES_N and the like would take it a division. */
 enum { Q_HERE = Q_OWN, Q_FRAME, Q_LAST_FRAME, Q_FIRST_FRAME, Q_ENTRIES, Q_ENTRIES_N, Q_BASE, Q_READ, Q_WRITE, Q_TOP_PLACE, Q_SAME, Q_SWITCH, Q_MOD, Q_HEAT, Q_EXTRA, Q_NATIVE, Q_INSTANCE, Q_INDEX, Q_SET_INDEX, Q_END };

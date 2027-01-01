@@ -76,8 +76,9 @@ L(ARG): { u32 b = B; S[A] = b < f->argc ? stack[f->args + b] : UNDEFINED; STEP; 
 L(CALL): args = B; argc = C; to = A; fn = S[args]; on = S[args + 1]; param = 0; place = SIZE; goto call;
 L(BARE_CALL): args = B; argc = C; to = A; fn = S[args]; on = UNDEFINED; param = 0; place = SIZE; goto call;
 L(INVOKE): { const Site *s = sites + C; if (!(place = read_place(H, s, S[B], epoch, q[Q_LENGTH]))) END; fn = H[place]; on = S[B]; args = s->scratch; param = s->parameter; argc = param != 0; to = A; place = SIZE; goto call; }
+L(CALL_LIST): args = B; to = A; fn = S[args]; on = S[args + 1]; v = S[C]; place = SIZE; if (NULLISH(v)) END; goto listed;
 L(EXIT): if (q[Q_HANDLERS] > f->handler + C) END; S[1] = S[A]; GO(B);
-L(NEW): args = B; argc = C; to = A; place = SIZE; goto construct;
+L(NEW): args = B; fn = on = S[args]; argc = C; to = A; place = SIZE; goto construct;
 L(RET): {
     v = S[A];
     if (f->flags) { if (f->flags != FRAME_CONSTRUCT) END; if (!IS_OBJ(v)) { if (v != UNDEFINED || (v = S[2]) == EMPTY) END; } }

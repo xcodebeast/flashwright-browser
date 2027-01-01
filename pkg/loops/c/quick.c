@@ -27,7 +27,7 @@ uint64_t fwlp_quick(uint64_t *q, uint64_t words) {
         BOTH(O_RET, RET), BOTH(O_ARG, ARG), BOTH(O_LEAVE, LEAVE), BOTH(O_TO_KEY, TO_KEY), BOTH(O_AS_NUM, AS_NUM), BOTH(O_UPDATE, UPDATE), BOTH(O_CLEAR, CLEAR), BOTH(O_TOP, TOP), BOTH(O_SET_TOP, SET_TOP),
         BOTH(O_SCOPED, SCOPED), BOTH(O_SET_SCOPED, SET_SCOPED), BOTH(O_COERCIBLE, COERCIBLE), BOTH(O_LOOP_LT, LOOP_LT), BOTH(O_STEP_LOCAL, STEP_LOCAL), BOTH(O_JFCMP, JFCMP), BOTH(O_NEW, NEW),
         BOTH(O_ENV, MAKE), BOTH(O_OBJECT, MAKE), BOTH(O_RECORD, MAKE), BOTH(O_ARRAY, MAKE), BOTH(O_APPEND, MAKE), BOTH(O_CLOSURE, MAKE), BOTH(O_NEXT, MAKE),
-        BOTH(O_TRY, MAKE), BOTH(O_FINALLY, MAKE), BOTH(O_END_TRY, MAKE), BOTH(O_TO_TEXT, MAKE), BOTH(O_ENUM_NEXT, MAKE), BOTH(O_INSTANCEOF, MAKE), BOTH(O_IN, MAKE), BOTH(O_DEFINE, MAKE), BOTH(O_COPY, MAKE), BOTH(O_TO_ARGS, MAKE), BOTH(O_EXIT, EXIT), [O_RARE | 128] = &&w_RARE };
+        BOTH(O_TRY, MAKE), BOTH(O_FINALLY, MAKE), BOTH(O_END_TRY, MAKE), BOTH(O_TO_TEXT, MAKE), BOTH(O_ENUM_NEXT, MAKE), BOTH(O_INSTANCEOF, MAKE), BOTH(O_IN, MAKE), BOTH(O_DEFINE, MAKE), BOTH(O_COPY, MAKE), BOTH(O_INIT_INSTANCE, MAKE), BOTH(O_REST, MAKE), BOTH(O_SPREAD, MAKE), BOTH(O_CALL_LIST, CALL_LIST), BOTH(O_TO_ARGS, MAKE), BOTH(O_EXIT, EXIT), [O_RARE | 128] = &&w_RARE };
 #define NEXT do { ins = *ip; goto *go[ins & 255]; } while (0)
 #define GO(to) do { ip = code + (to); NEXT; } while (0)
 #define END goto out
@@ -79,6 +79,14 @@ w_RARE:
             if (!IS_INT(r)) END;
             int32_t n = (int32_t)v - 1; S[A] = INTV(n); if (n > (int32_t)r) BACK(B); fuel--; ip += 4; NEXT;
         }
+        case O_SUPER_CALL: {
+            /* Like `apply` above: its arguments go to the top of the stack. `construct` takes them back if it can't. */
+            u64 self = S[B], *W = stack + q[Q_TOP]; const u64 *from = NULL; u32 n, parent; on = S[B + 1];
+            if (!IS_OBJ(self) || CLASS(H[(u32)self]) != C_FUNCTION || !IS_OBJ(on) || CLASS(H[(u32)on]) != C_FUNCTION || !(parent = SHAPES[(u32)H[(u32)self]].proto) || (n = spread(q, S[C], &from)) == NIL || q[Q_TOP] + n + 2 > q[Q_ROOM]) END;
+            for (u32 i = 0; i < n; i++) W[2 + i] = from[i];
+            under = (u32)q[Q_TOP]; args = (u32)(W - S); argc = n; to = A; fn = OBJ(parent); place = 4; W[0] = fn; W[1] = UNDEFINED; q[Q_TOP] += n + 2; goto construct;
+        }
+        case O_BIND_THIS: if (!(FUNC(f->func)->quick & F_OWN_THIS) || S[2] != EMPTY) END; S[2] = S[A]; ip += 4; NEXT;
         case O_SWITCH: {
             GO(switch_place(code, K, H, ip, S[A]));
         }
@@ -91,13 +99,7 @@ call: { /* `fn` on `on`, with its window at register `args` and `argc` arguments
         if (CLASS(H[(u32)fn]) != C_NATIVE) END;
         /* `f.call(on, ...)`: its window is that of `f`, one place further. */
         if (argc && !param && native_kind(q, fn) == NATIVE_CALL) { fn = on; on = S[++args + 1]; argc--; goto call; }
-        if (argc && argc <= 2 && !param && native_kind(q, fn) == NATIVE_APPLY && IS_OBJ(on) && CLASS(H[(u32)on]) == C_FUNCTION) {
-            /* Its arguments go to the top of the stack, and nothing below may end this any more. */
-            const u64 *from = NULL; u32 n = argc == 2 ? spread(q, S[args + 3], &from) : 0, top = (u32)q[Q_TOP], is; const Func *g = FUNC((u32)H[(u32)on + 2]); u64 self = S[args + 2], *W = stack + top; is = g->quick;
-            if (n == NIL || !(is & F_READY) || g->unit != q[Q_UNIT] || fuel <= 1 || q[Q_FRAMES_N] >= q[Q_FRAMES_MAX] || top + n + 2 + g->regs > q[Q_ROOM] || !(is & (F_ARROW | F_STRICT) || IS_OBJ(self) || NULLISH(self))) END;
-            for (u32 i = 0; i < n; i++) W[2 + i] = from[i];
-            under = top; args = (u32)(W - S); argc = n; fn = on; on = self; q[Q_TOP] = top + n + 2; goto call;
-        }
+        if (argc && argc <= 2 && !param && native_kind(q, fn) == NATIVE_APPLY) { v = argc == 2 ? S[args + 3] : UNDEFINED; fn = on; on = S[args + 2]; goto listed; }
         if ((v = native(q, fn, on, param ? S + param - 1 : S + args + 2, argc)) == EMPTY) END;
         S[to] = v; ip += place; NEXT;
     }
@@ -128,17 +130,26 @@ call: { /* `fn` on `on`, with its window at register `args` and `argc` arguments
     if ((mine->heat += HEAT_CALL) < machine_heat || mine->heat >= NO_CODE) NEXT;
     goto make;
 }
-construct: { /* `new` of the function at register `args`; otherwise like a call. */
-    fn = S[args]; if (!IS_OBJ(fn) || CLASS(H[(u32)fn]) != C_FUNCTION) END;
-    u32 n = (u32)H[(u32)fn + 2], is; const Func *g = FUNC(n); is = g->quick; if (!(is & F_CTOR) || g->unit != q[Q_UNIT] || fuel <= 1) END;
+listed: { /* `fn` on `on` with the arguments that `v` lists. They go to the top of the stack, and then nothing in `call` may end this any more. */
+    const u64 *from = NULL; u32 n, top = (u32)q[Q_TOP], is; u64 *W = stack + top; const Func *g;
+    if (!IS_OBJ(fn) || CLASS(H[(u32)fn]) != C_FUNCTION || (n = spread(q, v, &from)) == NIL) END;
+    g = FUNC((u32)H[(u32)fn + 2]); is = g->quick;
+    if (!(is & F_READY) || g->unit != q[Q_UNIT] || fuel <= 1 || q[Q_FRAMES_N] >= q[Q_FRAMES_MAX] || top + n + 2 + g->regs > q[Q_ROOM] || !(is & (F_ARROW | F_STRICT) || IS_OBJ(on) || NULLISH(on))) END;
+    for (u32 i = 0; i < n; i++) W[2 + i] = from[i];
+    under = top; args = (u32)(W - S); argc = n; param = 0; q[Q_TOP] = top + n + 2; goto call;
+}
+construct: { /* `fn` as the constructor of a `new` of `on`; otherwise like a call. */
+#define BACK_OUT do { if (under != NIL) { q[Q_TOP] = under; under = NIL; } END; } while (0)
+    if (!IS_OBJ(fn) || CLASS(H[(u32)fn]) != C_FUNCTION) BACK_OUT;
+    u32 n = (u32)H[(u32)fn + 2], is; const Func *g = FUNC(n); is = g->quick; if (!(is & (F_CTOR | F_DERIVED)) || g->unit != q[Q_UNIT] || fuel <= 1) BACK_OUT;
     u32 top = (u32)q[Q_TOP], dst = (u32)(S - stack) + to; u64 *W = S + args;
-    if (q[Q_FRAMES_N] >= q[Q_FRAMES_MAX] || top + g->regs > q[Q_ROOM] || (v = instance(q, fn, is)) == EMPTY) END;
+    if (q[Q_FRAMES_N] >= q[Q_FRAMES_MAX] || top + g->regs > q[Q_ROOM] || (v = is & F_DERIVED ? EMPTY : instance(q, fn, is, on), v == EMPTY && !(is & F_DERIVED))) BACK_OUT;
     fuel--; f->pc = (u32)(ip - code) + place; f++; q[Q_FRAMES_N]++;
-    S = stack + top; S[0] = UNDEFINED; S[1] = H[(u32)fn + 3]; S[2] = v; S[3] = fn; S[4] = fn;
+    S = stack + top; S[0] = UNDEFINED; S[1] = H[(u32)fn + 3]; S[2] = v; S[3] = fn; S[4] = on;
     u32 copied = is & 255; if (copied > argc) copied = argc;
     for (u32 i = 0; i < copied; i++) S[5 + i] = W[2 + i];
     q[Q_TOP] = top + g->regs;
-    *f = (Frame){NIL, (u32)(W - stack) + 2, (u32)q[Q_HANDLERS], g->start + copied, top, n, dst, argc, FRAME_CONSTRUCT, (u32)q[Q_REALM], fn, (u32)q[Q_REALM], g->first_site};
+    *f = (Frame){under, (u32)(W - stack) + 2, (u32)q[Q_HANDLERS], g->start + copied, top, n, dst, argc, FRAME_CONSTRUCT, (u32)q[Q_REALM], on, (u32)q[Q_REALM], g->first_site}; under = NIL;
     sites = (const Site *)q[Q_SITES] + g->first_site; ip = code + g->start + copied;
     mine = machine_entry(q, n); pos = NULL; if (UNLIKELY(!mine)) NEXT;
     if (mine->code) { pos = mine->pos; goto machine; }

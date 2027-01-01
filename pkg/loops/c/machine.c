@@ -37,7 +37,7 @@ HELPER static u64 top_help(u64 *q, u64 S, u64 at, u64 c) { return top_place((con
 HELPER static u64 index_help(u64 *q, u64 o, u64 i, u64 c) { (void)c; return index_more(q, o, i); }
 HELPER static u64 set_index_help(u64 *q, u64 o, u64 i, u64 x) { return (u64)set_index_more(q, o, i, x); }
 HELPER static u64 native_help(u64 *q, u64 window, u64 argc, u64 c) { const u64 *W = (const u64 *)window; (void)c; return CLASS(((const u64 *)q[Q_HEAP])[(u32)W[0]]) == C_NATIVE ? native(q, W[0], W[1], W + 2, (u32)argc) : EMPTY; }
-HELPER static u64 instance_help(u64 *q, u64 fn, u64 is, u64 c) { (void)c; return instance(q, fn, (u32)is); }
+HELPER static u64 instance_help(u64 *q, u64 fn, u64 is, u64 c) { (void)c; return instance(q, fn, (u32)is, fn); }
 HELPER static u64 extra_help(u64 *q, u64 S, u64 pc, u64 f) { const u32 *ip = (const u32 *)q[Q_CODE] + pc; u32 i = *ip; return i & 128 ? makes(q, (u64 *)S, (const Frame *)f, i & 127, ip[1], ip[2], ip[3]) : makes(q, (u64 *)S, (const Frame *)f, i & 127, i >> 8 & 255, i >> 16 & 255, i >> 24); }
 HELPER static u64 same_help(u64 *q, u64 k, u64 x, u64 y) { return other(q, (const u64 *)q[Q_HEAP], (u32)k, x, y); }
 HELPER static u64 mod_help(u64 *q, u64 x, u64 y, u64 c) { (void)q; (void)c; return MOD(num(x), num(y)); }
@@ -133,7 +133,7 @@ static int instruction(Draft *d, const u64 *q, const u32 *code, const u64 *K, u3
         }
         case O_EXIT: if (back) return 0; V(m, c); piece(d, P_exit); return 1;
         case O_NEW: V(n, pc); V(m, c); V(a, a * 8 | (size == 4)); piece(d, P_new); return 1;
-        case O_ENV: case O_OBJECT: case O_RECORD: case O_ARRAY: case O_APPEND: case O_CLOSURE: case O_NEXT: case O_TRY: case O_FINALLY: case O_END_TRY: case O_TO_TEXT: case O_ENUM_NEXT: case O_INSTANCEOF: case O_IN: case O_DEFINE: case O_COPY: case O_TO_ARGS: V(n, pc); piece(d, P_make); return 1;
+        case O_ENV: case O_OBJECT: case O_RECORD: case O_ARRAY: case O_APPEND: case O_CLOSURE: case O_NEXT: case O_TRY: case O_FINALLY: case O_END_TRY: case O_TO_TEXT: case O_ENUM_NEXT: case O_INSTANCEOF: case O_IN: case O_DEFINE: case O_COPY: case O_INIT_INSTANCE: case O_REST: case O_SPREAD: case O_TO_ARGS: V(n, pc); piece(d, P_make); return 1;
         case O_RET: V(n, pc); piece(d, P_ret); return 1;
         case O_LOOP_LT: if ((c < 128 ? c : c >= 0x80000000u ? c & 0x7FFFFFFF : NIL) == a) return 0; r = right(d, K, c); if (r > 1) return 0; piece(d, P_loop_lt_r + r); return 1;
         case O_STEP_LOCAL: V(b, a * 8); piece(d, c == 0 ? P_more : P_less); return 1;
