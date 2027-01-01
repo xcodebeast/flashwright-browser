@@ -1,0 +1,418 @@
+/// Flashwright: date and time fields are edited part by part, as Chromium does it (DateTimeEditElement): digits fill the part with
+/// the focus and go on to the next one, arrows step it or move, and Tab stops at each part and at the picker's icon.
+namespace web
+
+@derive(Copy, Eq, Show)
+pub enum DateUnit { Year, Month, Named, Week, Day, Hour, Minute, Second, Milli, Half }
+
+/// `value` is -1 without one. Hours go from 1 to 12, `Half` is 0 for AM and 1 for PM.
+@derive(Copy)
+pub struct DatePart { pub unit: DateUnit, pub value: i32 = -1 }
+
+pub struct DateEdit {
+    pub kind: str = ""
+    pub parts: Vec<DatePart> = []
+    /// The part with the focus. After the last one comes the picker's icon.
+    pub at: u64 = 0
+    /// What was typed into it so far.
+    pub typed: str = ""
+    pub typed_at: u64 = 0
+    pub cycling: u32 = 0
+    /// The value these parts stand for. With another one they start over.
+    pub told: str = ""
+}
+
+priv const MONTH_NAMES: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+priv const HALF_NAMES: [str; 2] = ["AM", "PM"]
+/// Letters typed within this time belong together (TypeAhead), in nanoseconds.
+priv const TYPE_AHEAD: u64 = 1_000_000_000
+
+priv fn dated(d: dom.Document, n: base.NodeId) -> bool { n.is_some() && d.is_element(n, base.atom.INPUT) && temporal(input_type(d, n)) }
+
+priv fn date_part(unit: DateUnit, known: bool, value: i64) -> DatePart { DatePart { unit, value: if known { value.to_i32() } else { -1 } } }
+
+/// The parts of a value in the order they are shown, all empty when it's none.
+priv fn date_parts(kind: str, s: str) -> Vec<DatePart> {
+    let x = input_parse(kind, s)
+    let known = x.is_finite()
+    if kind == "week" {
+        let cut = if known { s.find("-W") ?? 0 } else { 0 }
+        return [date_part(.Week, known, if known { decimal_field(s[cut + 2..], 1, 2) } else { 0 }), date_part(.Year, known, if known { decimal_field(s[..cut], 1, 6) } else { 0 })]
+    }
+    if kind == "month" {
+        let m: i64 = if known { x.to_i64() + 23628 } else { 0 }
+        return [date_part(.Named, known, m % 12 + 1), date_part(.Year, known, m / 12 + 1)]
+    }
+    let p = js.date.parts(if known { x.to_i64() } else { 0 })
+    let out: Vec<DatePart> = []
+    if kind != "time" {
+        out.push(date_part(.Month, known, p.month.to_i64() + 1))
+        out.push(date_part(.Day, known, p.day.to_i64()))
+        out.push(date_part(.Year, known, p.year.to_i64()))
+        if kind == "date" { return out }
+    }
+    let hour = p.hour.to_i64()
+    out.push(date_part(.Hour, known, (hour + 11) % 12 + 1))
+    out.push(date_part(.Minute, known, p.minute.to_i64()))
+    let clock = if kind == "time" { 0u64 } else { 11 }
+    if known && s.len() > clock + 5 {
+        out.push(date_part(.Second, true, p.second.to_i64()))
+        if s.len() > clock + 8 { out.push(date_part(.Milli, true, p.ms.to_i64())) }
+    }
+    out.push(date_part(.Half, known, hour / 12))
+    out
+}
+
+priv fn date_of(parts: [DatePart], unit: DateUnit) -> i32 {
+    for x in parts { if x.unit == unit { return x.value } }
+    -1
+}
+
+/// From midnight, -1 without one.
+priv fn hour_of(parts: [DatePart]) -> i32 {
+    let (hour, half) = (date_of(parts, .Hour), date_of(parts, .Half))
+    if hour < 0 || half < 0 { -1 } else { hour % 12 + half * 12 }
+}
+
+/// The value the parts stand for, "" while one is empty.
+priv fn date_value(kind: str, parts: [DatePart]) -> str {
+    for x in parts { if x.value < 0 && !(x.unit is .Second | .Milli) { return "" } }
+    let year = digits(date_of(parts, .Year).to_i64(), 4)
+    if kind == "week" { return "${year}-W${digits(date_of(parts, .Week).to_i64(), 2)}" }
+    if kind == "month" { return "${year}-${digits(date_of(parts, .Named).to_i64(), 2)}" }
+    let out = ""
+    if kind != "time" {
+        out = "${year}-${digits(date_of(parts, .Month).to_i64(), 2)}-${digits(date_of(parts, .Day).to_i64(), 2)}"
+        if kind == "date" { return out }
+        out.push("T")
+    }
+    out.push("${digits(hour_of(parts).to_i64(), 2)}:${digits(date_of(parts, .Minute).to_i64(), 2)}")
+    let (second, ms) = (date_of(parts, .Second), date_of(parts, .Milli))
+    if second > 0 || ms > 0 { out.push(":${digits(std.num.max(second, 0).to_i64(), 2)}") }
+    if ms > 0 { out.push(".${digits(ms.to_i64(), 3)}") }
+    out
+}
+
+/// What a part can be at all.
+priv fn date_hard(unit: DateUnit) -> (i32, i32) {
+    match unit { .Year => (1, 275760), .Month | .Named | .Hour => (1, 12), .Week => (1, 53), .Day => (1, 31), .Minute | .Second => (0, 59), .Milli => (0, 999), .Half => (0, 1) }
+}
+
+/// What a part steps through: `min` and `max` narrow it where everything before it is the same in both.
+priv fn date_range(d: dom.Document, n: base.NodeId, kind: str, unit: DateUnit) -> (i32, i32) {
+    let all = date_hard(unit)
+    let low = date_parts(kind, ha(d, n, "min"))
+    let high = date_parts(kind, ha(d, n, "max"))
+    if unit is .Year {
+        let (a, b) = (date_of(low, unit), date_of(high, unit))
+        if a < 0 { a = all.0 }
+        if b < 0 { b = all.1 }
+        return if a > b { (b, a) } else { (a, b) }
+    }
+    if low[0].value < 0 || high[0].value < 0 || unit is .Half { return all }
+    let order: [DateUnit; 8] = [.Year, .Month, .Named, .Week, .Day, .Hour, .Minute, .Second]
+    for u in order {
+        let (a, b) = if u is .Hour { (hour_of(low), hour_of(high)) } else { (date_of(low, u), date_of(high, u)) }
+        if u == unit {
+            if a > b || a < 0 { return all }
+            if !(u is .Hour) { return (a, b) }
+            if b >= 12 {
+                if a < 12 { return all }
+                a -= 12
+                b -= 12
+            }
+            if a == 0 { a = 12 }
+            if b == 0 { b = 12 }
+            return if a > b { all } else { (a, b) }
+        }
+        if a != b { return all }
+    }
+    all
+}
+
+/// How far a part of the time steps, and from where.
+priv fn date_pace(d: dom.Document, n: base.NodeId, kind: str, unit: DateUnit) -> (i32, i32) {
+    let (one, whole): (i64, i64) = match unit { .Hour => (3600000, 43200000), .Minute => (60000, 3600000), .Second => (1000, 60000), .Milli => (1, 1000), _ => (1, 1) }
+    if whole == 1 { return (1, 0) }
+    let step = input_step(d, n, kind).to_i64()
+    if step <= 0 { step = 60000 }
+    if step % whole == 0 { step = whole }
+    if whole % step != 0 || step % one != 0 { return (1, 0) }
+    ((step / one).to_i32(), (step_origin(d, n, kind).to_i64() / one % (whole / one)).to_i32())
+}
+
+priv fn date_round(x: i32, pace: (i32, i32), up: bool) -> i32 {
+    let by = pace.0
+    let n = x - pace.1
+    let over = (n % by + by) % by
+    n - over + (if up && over > 0 { by } else { 0 }) + pace.1
+}
+
+/// The state of the parts of `n`, which starts over when something else changed its value.
+priv fn date_edit(mut h: Host, n: base.NodeId) -> u64 {
+    let i = field_ix(mut h, n)
+    let kind = base.own(input_type(h.doc, n))
+    let value = input_clean(h.doc, n, kind, field_text(h, n))
+    let k = h.html_api.data[i].date
+    if k == NO_SLOT {
+        k = h.html_api.date_edits.len().to_u32()
+        h.html_api.date_edits.push(DateEdit {})
+        h.html_api.data[i].date = k
+    }
+    let e = k.to_u64()
+    if h.html_api.date_edits[e].kind != kind || h.html_api.date_edits[e].told != value {
+        h.html_api.date_edits[e].parts = date_parts(kind, value)
+        h.html_api.date_edits[e].kind = move kind
+        h.html_api.date_edits[e].told = move value
+        h.html_api.date_edits[e].typed = ""
+    }
+    e
+}
+
+/// A script or the form gave the field `i` its value: parts that made none are gone.
+priv fn date_reset(mut h: Host, i: u32) {
+    let k = h.html_api.data[i].date
+    if k != NO_SLOT { h.html_api.date_edits[k].kind = "" }
+}
+
+/// A part has another value. If that makes another one of the field, the page hears of it.
+priv fn date_told(mut rt: js.Runtime, n: base.NodeId, e: u64) {
+    let kind = rt.host.html_api.date_edits[e].kind.clone()
+    let value = input_clean(rt.host.doc, n, kind, date_value(kind, rt.host.html_api.date_edits[e].parts))
+    let some = false
+    for x in rt.host.html_api.date_edits[e].parts { if x.value >= 0 { some = true } }
+    let i = field_ix(mut rt.host, n)
+    let changed = value != HTMLInputElement_value(rt, n)
+    let bad = value.is_empty() && some
+    if changed {
+        rt.host.html_api.date_edits[e].told = value.clone()
+        field_set(mut rt.host, n, move value, true)
+        rt.host.html_api.date_edits[e].kind = move kind
+    }
+    rt.host.html_api.data[i].user_edited = true
+    rt.host.html_api.data[i].bad_input = bad
+    rt.host.doc.note_state(n)
+    if changed { input_changed(mut rt, n) }
+}
+
+/// The part `at` gets `value`. An hour after noon changes AM to PM.
+priv fn date_put(mut rt: js.Runtime, n: base.NodeId, e: u64, at: u64, value: i32) {
+    let unit = rt.host.html_api.date_edits[e].parts[at].unit
+    let (low, high) = date_hard(unit)
+    let x = value
+    if unit is .Hour && x > 12 {
+        set_half(mut rt.host, e, 1)
+        x = std.num.min(x, 24) % 12
+        if x == 0 { x = 12 }
+    }
+    rt.host.html_api.date_edits[e].parts[at].value = std.num.max(low, std.num.min(high, x))
+    date_told(mut rt, n, e)
+}
+
+priv fn set_half(mut h: Host, e: u64, half: i32) {
+    for i in 0..h.html_api.date_edits[e].parts.len() {
+        if h.html_api.date_edits[e].parts[i].unit is .Half { h.html_api.date_edits[e].parts[i].value = half }
+    }
+}
+
+priv fn by_name(unit: DateUnit) -> bool { unit is .Named | .Half }
+
+/// What was typed stays in the part as it's left.
+priv fn date_leave(mut rt: js.Runtime, n: base.NodeId) {
+    let e = date_edit(mut rt.host, n)
+    let typed = std.mem.take(mut rt.host.html_api.date_edits[e].typed)
+    rt.host.html_api.date_edits[e].cycling = 0
+    let at = rt.host.html_api.date_edits[e].at
+    if typed.is_empty() || at >= rt.host.html_api.date_edits[e].parts.len() || by_name(rt.host.html_api.date_edits[e].parts[at].unit) { return }
+    date_put(mut rt, n, e, at, decimal_field(typed, 1, 6).to_i32())
+}
+
+priv fn date_move(mut rt: js.Runtime, n: base.NodeId, to: u64) {
+    date_leave(mut rt, n)
+    if input_focused(rt.host) != n { return }
+    let e = date_edit(mut rt.host, n)
+    rt.host.html_api.date_edits[e].at = to
+    // The icon has a ring of its own.
+    html_flag(mut rt.host.doc, n, dom.F_NO_RING, to >= rt.host.html_api.date_edits[e].parts.len())
+    rt.host.doc.note_state(n)
+}
+
+/// The focus comes to `n`: to its first part.
+priv fn date_focus(mut h: Host, n: base.NodeId) {
+    let e = date_edit(mut h, n)
+    h.html_api.date_edits[e].at = 0
+    h.html_api.date_edits[e].typed = ""
+}
+
+/// How many places Tab stops at in `n`.
+priv fn date_stops(mut h: Host, n: base.NodeId) -> u64 {
+    let e = date_edit(mut h, n)
+    let icon = !h.doc.has_attr(n, base.atom.READONLY) && h.view.styles.picker(n, h.html_api.date_edits[e].kind == "time", 16.0).shown
+    h.html_api.date_edits[e].parts.len() + if icon { 1 } else { 0 }
+}
+
+/// Tab within `n`. False when it goes on to another element.
+priv fn date_tab(mut rt: js.Runtime, n: base.NodeId, reverse: bool) -> bool {
+    if !dated(rt.host.doc, n) { return false }
+    let e = date_edit(mut rt.host, n)
+    let at = rt.host.html_api.date_edits[e].at
+    let ends = if reverse { at == 0 } else { at + 1 >= date_stops(mut rt.host, n) }
+    if ends { return false }
+    date_move(mut rt, n, if reverse { at - 1 } else { at + 1 })
+    true
+}
+
+/// Shift+Tab comes in at the end.
+priv fn date_last(mut rt: js.Runtime, n: base.NodeId) {
+    if !dated(rt.host.doc, n) { return }
+    let end = date_stops(mut rt.host, n)
+    if end > 0 { date_move(mut rt, n, end - 1) }
+}
+
+/// A press in `n` gives the focus to the part under the mouse.
+priv fn date_press(mut rt: js.Runtime, n: base.NodeId) {
+    if !dated(rt.host.doc, n) || input_focused(rt.host) != n { return }
+    let at = rt.host.events.input.point
+    if date_under(mut rt.host, n, at) is .Some(to) { date_move(mut rt, n, to) }
+}
+
+priv fn date_under(mut h: Host, n: base.NodeId, at: base.Point) -> Option<u64> {
+    let (area, style) = field_area(mut h, n)?
+    let e = date_edit(mut h, n)
+    let (text, spans) = date_text(h.html_api.date_edits[e])
+    let ts = h.view.styles.texts[h.view.styles.pool[style].text].clone()
+    let spot = paint.date_spot(mut h.db, h.doc, h.view.styles, n, ts, area, text, at.x)?
+    if spot >= text.len() { return .Some(spans.len()) }
+    for i in 0..spans.len() { if spot >= spans[i].0 && spot < spans[i].1 { return .Some(i) } }
+    .None
+}
+
+/// What the field shows, and where its parts are in that.
+priv fn date_text(e: DateEdit) -> (str, Vec<(u64, u64)>) {
+    let text = ""
+    let spans: Vec<(u64, u64)> = []
+    for i in 0..e.parts.len() {
+        let x = e.parts[i]
+        text.push(match x.unit {
+            .Week => "Week ", .Day => "/", .Minute | .Second => ":", .Milli => ".", .Half => "\u{202f}"
+            .Hour => if i > 0 { ", " } else { "" }
+            .Year => if e.kind == "month" { " " } else if e.kind == "week" { ", " } else { "/" }
+            _ => ""
+        })
+        let from = text.len()
+        let value = if i == e.at && !e.typed.is_empty() && !by_name(x.unit) { decimal_field(e.typed, 1, 6).to_i32() } else { x.value }
+        let shown: str = if value < 0 {
+            base.own(match x.unit { .Year => if e.kind is "month" | "week" { "----" } else { "yyyy" }, .Month => "mm", .Day => "dd", .Named => "---------", .Milli => "---", _ => "--" })
+        } else if x.unit is .Named { base.own(MONTH_NAMES[(value - 1).to_u64()]) } else if x.unit is .Half { base.own(HALF_NAMES[value.to_u64()]) } else { digits(value.to_i64(), date_wide(x.unit)) }
+        text.push(shown)
+        spans.push((from, text.len()))
+    }
+    (text, spans)
+}
+
+priv fn date_wide(unit: DateUnit) -> u64 { match unit { .Year => 4, .Milli => 3, _ => 2 } }
+
+/// For the painter: what each edited field of this document shows.
+priv fn date_shown(mut h: Host, n: base.NodeId) -> paint.DateShown {
+    let e = date_edit(mut h, n)
+    let (text, spans) = date_text(h.html_api.date_edits[e])
+    let at = h.html_api.date_edits[e].at
+    let here = input_focused(h) == n && !control_disabled(h.doc, n)
+    let (from, to) = if here && at < spans.len() { spans[at] } else { (0u64, 0u64) }
+    paint.DateShown { text: move text, from, to, icon: here && at >= spans.len() }
+}
+
+/// A key pressed in a date or time field. False when it means there what it does everywhere.
+priv fn date_key(mut rt: js.Runtime, n: base.NodeId, k: KeyStroke) -> bool {
+    if !dated(rt.host.doc, n) || input_focused(rt.host) != n || control_disabled(rt.host.doc, n) { return false }
+    let e = date_edit(mut rt.host, n)
+    let at = rt.host.html_api.date_edits[e].at
+    let count = rt.host.html_api.date_edits[e].parts.len()
+    if at >= count { return k.key is "Enter" | " " }
+    if k.key == "Enter" { return false }
+    if k.key == "ArrowLeft" { if at > 0 { date_move(mut rt, n, at - 1) }; return true }
+    if k.key == "ArrowRight" { if at + 1 < count { date_move(mut rt, n, at + 1) }; return true }
+    // The space bar opens the picker, as Alt with the arrow does.
+    if rt.host.doc.has_attr(n, base.atom.READONLY) || k.ctrl || k.meta || k.alt || k.key == " " { return true }
+    let unit = rt.host.html_api.date_edits[e].parts[at].unit
+    if k.key is "ArrowUp" | "ArrowDown" { date_step(mut rt, n, e, k.key == "ArrowUp"); return true }
+    if k.key is "Backspace" | "Delete" {
+        rt.host.html_api.date_edits[e].typed = ""
+        rt.host.html_api.date_edits[e].cycling = 0
+        rt.host.html_api.date_edits[e].parts[at].value = -1
+        date_told(mut rt, n, e)
+        return true
+    }
+    if k.character == 0 { return true }
+    if by_name(unit) { date_pick(mut rt, n, e, k); return true }
+    if k.character < '0' || k.character > '9' { return true }
+    let (low, high) = date_hard(unit)
+    let room = std.num.max(date_wide(unit), digits(date_range(rt.host.doc, n, rt.host.html_api.date_edits[e].kind, unit).1.to_i64(), 1).len())
+    let typed = rt.host.html_api.date_edits[e].typed.clone()
+    if typed.len() >= room { typed = base.own(typed[typed.len() + 1 - room..]) }
+    typed.push(k.key)
+    let value = decimal_field(typed, 1, 6).to_i32()
+    let full = typed.len() >= room || value * 10 > high
+    rt.host.html_api.date_edits[e].typed = move typed
+    if value >= low { date_put(mut rt, n, e, at, value) } else {
+        rt.host.html_api.date_edits[e].parts[at].value = -1
+        date_told(mut rt, n, e)
+    }
+    if full && at + 1 < count && input_focused(rt.host) == n { date_move(mut rt, n, at + 1) }
+    true
+}
+
+priv fn date_step(mut rt: js.Runtime, n: base.NodeId, e: u64, up: bool) {
+    let at = rt.host.html_api.date_edits[e].at
+    let x = rt.host.html_api.date_edits[e].parts[at]
+    let kind = rt.host.html_api.date_edits[e].kind.clone()
+    rt.host.html_api.date_edits[e].typed = ""
+    let (low, high) = date_range(rt.host.doc, n, kind, x.unit)
+    let pace = date_pace(rt.host.doc, n, kind, x.unit)
+    let step: i32 = if up { 1 } else { -1 }
+    let next = if x.value >= 0 { x.value + step } else if up { low } else { high }
+    if x.value < 0 && x.unit is .Year && (if up { low == 1 } else { high == 275760 }) {
+        next = js.date.parts(js.date.local_time(rt.host.page_time_ms().floor(), rt.date_zone).to_i64()).year
+    }
+    next = date_round(next, pace, up)
+    if next < low || next > high { next = date_round(if up { low } else { high }, pace, up) }
+    // Past noon or midnight the other half of the day begins.
+    if x.unit is .Hour && x.value >= 0 && next != x.value && x.value + step * pace.0 == next && (if up { next == 12 } else { x.value == 12 }) {
+        let half = date_of(rt.host.html_api.date_edits[e].parts, .Half)
+        set_half(mut rt.host, e, if half == 0 { 1 } else { 0 })
+    }
+    date_put(mut rt, n, e, at, next)
+}
+
+/// Letters choose a month, AM or PM by the start of its name, the same one again the next that starts so, and digits by number.
+priv fn date_pick(mut rt: js.Runtime, n: base.NodeId, e: u64, k: KeyStroke) {
+    let at = rt.host.html_api.date_edits[e].at
+    let x = rt.host.html_api.date_edits[e].parts[at]
+    let names: Vec<str> = []
+    if x.unit is .Half { for s in HALF_NAMES { names.push(base.own(s)) } } else { for s in MONTH_NAMES { names.push(base.own(s)) } }
+    let first: i32 = if x.unit is .Half { 0 } else { 1 }
+    let time = now()
+    if x.unit is .Half || time - rt.host.html_api.date_edits[e].typed_at > TYPE_AHEAD {
+        rt.host.html_api.date_edits[e].typed = ""
+        rt.host.html_api.date_edits[e].cycling = 0
+    }
+    rt.host.html_api.date_edits[e].typed_at = time
+    rt.host.html_api.date_edits[e].typed.push(k.key)
+    let start = if x.value < 0 { 0u64 } else { (x.value - first).to_u64() }
+    let prefix = base.own(k.key)
+    if rt.host.html_api.date_edits[e].cycling == k.character { start += 1 } else {
+        prefix = rt.host.html_api.date_edits[e].typed.clone()
+        let one = prefix == k.key
+        rt.host.html_api.date_edits[e].cycling = if one { k.character } else { 0 }
+        if one { start += 1 }
+    }
+    for i in 0..names.len() {
+        let j = (start + i) % names.len()
+        if names[j].len() >= prefix.len() && names[j].is_char_boundary(prefix.len()) && std.text.eq_ignore_ascii_case(names[j][..prefix.len()], prefix) {
+            date_put(mut rt, n, e, at, j.to_i32() + first)
+            return
+        }
+    }
+    let number = decimal_field(rt.host.html_api.date_edits[e].typed, 1, 6)
+    if number > 0 && number <= names.len().to_i64() { date_put(mut rt, n, e, at, number.to_i32() - 1 + first) }
+}
