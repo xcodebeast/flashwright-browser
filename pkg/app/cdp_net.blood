@@ -268,13 +268,14 @@ priv fn net_notes(mut c: Cdp, mut p: web.Page) {
                     finish_frame_request(mut c, mut p, id, .Some(head.clone()))
                 }
             }
-            .Data { id, bytes, .. } => if download_data(mut c, mut p, id.raw, bytes, false, false) {} else { body_came(mut c, id.raw, move bytes) }
-            .Done { id, bytes, .. } => {
+            .Data { id, bytes, size, .. } => if download_data(mut c, mut p, id.raw, bytes, false, false) {} else { body_came(mut c, mut p.host.io.tap.long, id.raw, move bytes, size) }
+            .Done { id, bytes, size, .. } => {
                 // A synthetic 3xx can enqueue Head and Done together.
                 // Its terminal event belongs to the final hop, not this one.
                 if c.nav is .Some(next) && next.req != id.raw && c.net.reqs.get_view(id.raw) is .Some(previous) && previous.id == next.loader { continue }
                 if download_data(mut c, mut p, id.raw, bytes, true, false) { request_done(mut c, id.raw); continue }
-                if bytes.len() > 0 { body_came(mut c, id.raw, move bytes) }
+                if size > 0 { body_came(mut c, mut p.host.io.tap.long, id.raw, move bytes, size) }
+                let _ = p.host.io.tap.long.remove(id.raw)
                 request_done(mut c, id.raw)
             }
             .EncodedSize { id, bytes } => encoded_size(mut c,id.raw,bytes)
@@ -540,22 +541,31 @@ priv fn response_came(mut c: Cdp, raw: u64, head: net.Head, _at: f64) {
     }
 }
 
-priv fn body_came(mut c: Cdp, raw: u64, move bytes: Vec<u8>) {
+priv fn body_came(mut c: Cdp, mut dropped: Set<u64>, raw: u64, move bytes: Vec<u8>, n: u64) {
     if !c.net.reqs.contains(raw) { return }
     let name = ""
     let stream = ""
-    let n = bytes.len()
+    // Flashwright: Chrome doesn't keep long answers for clients either. A page may stream gigabytes.
+    let long = false
+    if c.net.reqs.get_view(raw) is .Some(r) && (r.size > r.body.len() || r.size + n > net.KEEP_BODY) {
+        long = true
+        c.net.kept -= std.num.min(r.body.len(), c.net.kept)
+        // Who reads along still gets every piece.
+        if !r.streaming { let _ = dropped.insert(raw); bytes = [] }
+        edit(mut c.net.reqs, raw, { mut r => r.body = std.bytes.Bytes.new() })
+    }
+    let kept: u64 = if long { 0 } else { bytes.len() }
     edit(mut c.net.reqs, raw, { mut r =>
         if r.streaming { stream = ",\"data\":\"${std.enc.base64_str(bytes, .Standard)}\"" }
         r.size += n
         // The tap already made a copy for DevTools. Hand that buffer to
         // the request instead of allocating another (usually the whole
         // response). Streaming bodies can still arrive in many pieces.
-        if r.body.is_empty() { r.body = std.bytes.Bytes.from_vec(std.mem.take(mut bytes)) }
+        if long {} else if r.body.is_empty() { r.body = std.bytes.Bytes.from_vec(std.mem.take(mut bytes)) }
         else { r.body.push_bytes(bytes) }
         name = r.id.clone()
     })
-    c.net.kept += n
+    c.net.kept += kept
     if network_audience(c) {
         let home = c.request_home(raw)
         c.emit_in(home, .Network, "Network.dataReceived", "{\"requestId\":\"$name\",\"timestamp\":${num(mono())},\"dataLength\":$n,\"encodedDataLength\":$n$stream}")

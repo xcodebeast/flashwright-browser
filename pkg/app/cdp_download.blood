@@ -1,11 +1,15 @@
 /// Files instead of pages. The page process fetches one and hands its bytes to the front process, which
 /// may write to disk and tells clients of `Browser.downloadWillBegin` and `Browser.downloadProgress`.
+/// Flashwright: piece by piece, so that neither of them holds the file (cdp_pieces.blood).
 namespace app
 
 priv struct Download {
     req: u64
     guid: str
-    body: std.bytes.Bytes
+    received: u64 = 0
+    /// What clients were told last, and when.
+    told: u64 = 0
+    told_at: f64 = 0.0
     name: str = ""
     url: str = ""
     total: u64 = 0
@@ -66,7 +70,8 @@ pub fn Cdp.begin_download(mut c: Cdp, guid: str, url: str, name: str) {
 }
 
 pub fn Cdp.end_download(mut c: Cdp, guid: str, body: [u8]) {
-    c.tell_front("{\"op\":\"downloaded\",\"guid\":\"$guid\",\"data\":\"${std.enc.base64_str(body, .Standard)}\"}")
+    send_pieces(mut c, guid, body)
+    c.tell_front("{\"op\":\"downloaded\",\"guid\":\"$guid\",\"size\":${body.len()}}")
 }
 
 /// The navigation `id` turned out to be a file: keep its body for the client.
@@ -74,7 +79,7 @@ priv fn nav_download(mut c: Cdp, mut p: web.Page, id: u64, head: net.Head, url: 
     let guid = c.fresh_id()
     c.begin_download(guid, url, suggested_name(head, url, ""))
     p.host.io.tap.bodies = true
-    c.downloads.push(Download { req: id, guid, announced: true, total: std.num.parse_u64(web.header(head, "content-length")) ?? 0, body: std.bytes.Bytes.new() })
+    c.downloads.push(Download { req: id, guid, announced: true, total: std.num.parse_u64(web.header(head, "content-length")) ?? 0 })
 }
 
 /// Links with `download` that were followed since the last turn.
@@ -89,7 +94,7 @@ priv fn link_downloads(mut c: Cdp, mut p: web.Page) {
         }
         p.host.io.tap.bodies = true
         let id = p.host.io.start(net.Request { url: l.0.clone(), dest: .Other, stream: true, referrer: p.host.doc.url.clone() })
-        c.downloads.push(Download { req: id.raw, guid, name: l.1.clone(), url: l.0.clone(), body: std.bytes.Bytes.new() })
+        c.downloads.push(Download { req: id.raw, guid, name: l.1.clone(), url: l.0.clone() })
     }
 }
 
@@ -116,9 +121,18 @@ priv fn cancel_download(mut c: Cdp, mut p: web.Page, guid: str) {
 /// Bytes of a request that may be a download. True when it was one.
 priv fn download_data(mut c: Cdp, mut p: web.Page, id: u64, bytes: [u8], last: bool, failed: bool) -> bool {
     let i = c.downloads.find_index({ d => d.req == id }) ?? return false
-    c.downloads[i].body.push_bytes(bytes)
+    let guid = c.downloads[i].guid.clone()
+    send_pieces(mut c, guid, bytes)
+    c.downloads[i].received += bytes.len()
     if !last && !failed {
-        c.tell_front("{\"op\":\"progress\",\"guid\":\"${c.downloads[i].guid}\",\"total\":${c.downloads[i].total},\"received\":${c.downloads[i].body.len()}}")
+        let d: view Download = c.downloads[i]
+        let received = d.received
+        // Flashwright: a long file comes in thousands of pieces.
+        if d.told != 0 && received - d.told < 1_048_576 && mono() - d.told_at < 0.1 { return true }
+        let total = d.total
+        c.downloads[i].told = received
+        c.downloads[i].told_at = mono()
+        c.tell_front("{\"op\":\"progress\",\"guid\":\"$guid\",\"total\":$total,\"received\":$received}")
         return true
     }
     let d = c.downloads.remove(i) catch { NotFound {} => return true }
@@ -126,7 +140,7 @@ priv fn download_data(mut c: Cdp, mut p: web.Page, id: u64, bytes: [u8], last: b
     // (TLS or connection error). Publish the start before canceling, or
     // the front sees an unknown id and silently loses the terminal event.
     if !d.announced { c.begin_download(d.guid, d.url, safe_name(d.name)) }
-    if failed { c.tell_front("{\"op\":\"downloaded\",\"guid\":\"${d.guid}\",\"failed\":true}") } else { c.end_download(d.guid, d.body) }
+    if failed { c.tell_front("{\"op\":\"downloaded\",\"guid\":\"${d.guid}\",\"failed\":true}") } else { c.tell_front("{\"op\":\"downloaded\",\"guid\":\"${d.guid}\",\"size\":${d.received}}") }
     if c.downloads.is_empty() { net_modes(mut c, mut p) }
     true
 }
@@ -141,8 +155,6 @@ priv fn tell_downloads(mut f: Front, ctx: u64, method: str, params: str) needs {
 
 priv fn front_download(mut f: Front, ctx: u64, v: std.json.Value) needs { std.sys.Host, Sys } {
     let guid = j_str(v, "guid")
-    let rules = std.json.Value.parse(f.contexts[ctx].downloads) ?? .Null
-    let behavior = j_str(rules, "behavior")
     if j_str(v, "op") == "download" {
         f.contexts[ctx].names.insert(guid.clone(), j_str(v, "name"))
         driver_download_start(mut f,ctx,v)
@@ -160,13 +172,11 @@ priv fn front_download(mut f: Front, ctx: u64, v: std.json.Value) needs { std.sy
     let state = "canceled"
     let size: u64 = 0
     let place = ""
-    if behavior is "allow" | "allowAndName" && (f.cfg.page.files || f.cfg.tool_policy.enabled && f.cfg.tool_policy.downloads != "") && !j_bool(v, "failed", false) {
-        let data = std.enc.base64_decode_vec(j_str(v, "data"), .Standard) ?? []
-        let dir = j_str(rules, "downloadPath")
-        size = data.len()
-        if dir != "" { place = save_download(dir, if behavior == "allow" { name } else { guid }, data) }
+    if !j_bool(v, "failed", false) {
+        size = j_num(v, "size", 0.0).to_u64()
+        place = keep_pieces(mut f, ctx, guid, name, size)
         if place != "" { state = "completed" }
-    }
+    } else { drop_pieces(mut f, ctx, guid) }
     driver_download_end(mut f,ctx,guid,place)
     let at = if state == "completed" { ",\"filePath\":${q(place)}" } else { "" }
     tell_downloads(mut f, ctx, "Browser.downloadProgress", "{\"guid\":\"$guid\",\"totalBytes\":$size,\"receivedBytes\":$size,\"state\":\"$state\"$at}")
@@ -194,6 +204,7 @@ priv fn save_download(dir: str, suggested: str, data: [u8]) -> str needs { std.s
 
 priv fn front_cancel_download(mut f: Front, ctx: u64, guid: str) needs { std.sys.Poll, Sys } {
     if f.contexts[ctx].names.remove(guid).is_none() { return }
+    drop_pieces(mut f, ctx, guid)
     let msg = "{\"op\":\"cancelDownload\",\"guid\":${q(guid)}}"
     for i in 0..f.targets.len() {
         if f.targets[i].live && f.targets[i].ctx == f.contexts[ctx].id { control(mut f, i, msg) }
