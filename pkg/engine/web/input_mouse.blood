@@ -67,6 +67,7 @@ priv fn mouse_notify(mut rt: js.Runtime, node: base.NodeId, name: str, detail: i
     rt.host.events.input.veiled = kept
     let go = dispatch_event(mut rt, target, h, true)
     player_mouse(mut rt, node, name, kept, go)
+    if go && name == "click" { field_click(mut rt, node) }
     go
 }
 
@@ -98,6 +99,7 @@ priv fn pointer_target(mut rt: js.Runtime, node: base.NodeId, pt: base.Point, mo
             for item in enter { let _ = mouse_notify(mut rt, item, "${prefix}enter", 0, previous) }
         }
     }
+    note_touch(mut rt.host, n)
     if !moving { return }
     if WindowOrWorkerGlobalScope_is_secure_context(rt.host.doc) {
         let _ = mouse_notify(mut rt, n, "pointerrawupdate", 0, base.NO_NODE)
@@ -115,6 +117,7 @@ priv fn click_disabled(d: dom.Document, n: base.NodeId) -> bool {
 priv fn input_down(mut rt: js.Runtime, node: base.NodeId, count: i32) -> (bool, bool, bool) {
     rt.host.events.input.pointer_focus = true
     rt.host.events.input.down = true
+    rt.host.events.input.field_down = .None
     let disabled = click_disabled(rt.host.doc, node)
     if !disabled { press_chain(mut rt.host, node) }
     let compat = mouse_notify(mut rt, node, "pointerdown", 0, base.NO_NODE)
@@ -126,10 +129,12 @@ priv fn input_down(mut rt: js.Runtime, node: base.NodeId, count: i32) -> (bool, 
         let selection = if is_field(rt.host.doc, node) { rt.host.html_api.data[field].selection_moves } else { 0 }
         let editor_selection = focus_mouse(mut rt, node)
         player_focus(mut rt.host, node)
+        let part = rt.host.events.input.button == 0 && field_press(mut rt, node)
+        if part { allow_selection = false }
         // Keep explicit selections made by synchronous focus handlers in both
         // text controls and editing hosts.
         let unchanged = if is_field(rt.host.doc, node) { rt.host.html_api.data[field].selection_moves == selection } else { !editor_selection }
-        if unchanged && rt.host.events.input.button == 0 {
+        if unchanged && !part && rt.host.events.input.button == 0 {
             let r = node_target(rt.host.doc, node)
             if !(html_tag(rt.host.doc, node) is "button" | "select" | "option" | "img" | "video" | "audio" | "canvas" | "iframe") && !is_slider(rt.host.doc, node) && !fire_event(mut rt, r, "selectstart", true, true, false) {
                 allow_selection = false
@@ -139,7 +144,7 @@ priv fn input_down(mut rt: js.Runtime, node: base.NodeId, count: i32) -> (bool, 
     } else { false }
     // Capture a range only after its default press ran; a cancelled press must
     // not affect CDP selection or drag processing. Explicit page capture stays.
-    if go && rt.host.events.input.button == 0 && rt.host.events.input.captured.is_none() && rt.host.doc.is_element(node, base.atom.INPUT) && input_type(rt.host.doc, node) == "range" { rt.host.events.input.captured = node }
+    if go && rt.host.events.input.button == 0 && rt.host.events.input.captured.is_none() && rt.host.doc.is_element(node, base.atom.INPUT) && (input_type(rt.host.doc, node) == "range" || rt.host.events.input.field_holds && rt.host.events.input.field_down is .Some(t) && t.part is .Spin) { rt.host.events.input.captured = node }
     let cap = rt.host.events.input.captured
     if cap.is_some() { let _ = mouse_notify(mut rt, cap, "gotpointercapture", 0, base.NO_NODE) }
     (compat, allow_selection, preserve_selection)
@@ -152,6 +157,7 @@ priv fn input_up(mut rt: js.Runtime, pressed: base.NodeId, node: base.NodeId, co
     let n = if cap.is_some() { cap } else { node }
     let _ = mouse_notify(mut rt, n, "pointerup", 0, base.NO_NODE)
     if compat && n.is_some() && connected(rt.host.doc, n) && !click_disabled(rt.host.doc, n) { let _ = mouse_notify(mut rt, n, "mouseup", count, base.NO_NODE) }
+    field_release(mut rt)
     rt.host.events.input.captured = base.NO_NODE
     if cap.is_some() { let _ = mouse_notify(mut rt, cap, "lostpointercapture", 0, base.NO_NODE) }
     player_release(mut rt)
@@ -237,7 +243,7 @@ priv fn input_wheel(mut rt: js.Runtime, n: base.NodeId, pt: base.Point, delta: b
     let init = mouse_init(rt, "wheel", 0, base.NO_NODE)
     let h = WheelEvent_new(mut rt, "wheel", WheelEventInit { base: move init, delta_x: delta.x.to_f64(), delta_y: delta.y.to_f64() })
     let r = node_target(rt.host.doc, n)
-    if !dispatch_event(mut rt, r, h, true) { return true }
+    if !dispatch_event(mut rt, r, h, true) || field_wheel(mut rt, n, delta.y) { return true }
     wheel_scroll(mut rt.host, n, delta)
 }
 

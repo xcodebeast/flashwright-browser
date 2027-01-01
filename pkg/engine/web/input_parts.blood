@@ -1,0 +1,142 @@
+/// Flashwright: the parts of a field and the mouse: the arrows of a number field and the cross of a search field, see
+/// field_parts.blood of the painter.
+namespace web
+
+/// How long an arrow is held before it goes on by itself, and how often it does then (ScrollbarTheme).
+priv const SPIN_FIRST: u32 = 250
+priv const SPIN_NEXT: u32 = 50
+
+/// What's typed in a field, or what it came with.
+priv fn field_text(h: Host, n: base.NodeId) -> str {
+    let ix = h.html_api.fields.get(html_key(h, n)) ?? NO_SLOT
+    if ix < h.html_api.data.len() && h.html_api.data[ix].dirty { h.html_api.data[ix].value.clone() } else { base.own(ha(h.doc, n, "value")) }
+}
+
+/// Where the text and the parts of an `<input>` are on the screen.
+priv fn field_line(mut h: Host, n: base.NodeId) -> Option<paint.FieldLine> {
+    if n.is_none() || !h.doc.is_element(n, base.atom.INPUT) || !paint.has_field_parts(h.doc, n) { return .None }
+    let b = fresh_box(mut h, n)
+    if b == layout.NONE { return .None }
+    let r = bounding_rect(mut h, n)
+    let x = h.view.tree.boxes[b]
+    if x.style >= h.view.styles.pool.len() { return .None }
+    let ts = h.view.styles.texts[h.view.styles.pool[x.style].text].clone()
+    let area = base.Rect { x: r.x + x.border.l + x.padding.l, y: r.y + x.border.t + x.padding.t, w: r.w - x.border.l - x.border.r - x.padding.l - x.padding.r, h: r.h - x.border.t - x.border.b - x.padding.t - x.padding.b }
+    let row = paint.field_row(mut h.db, h.view.styles, x.style, ts)
+    .Some(paint.field_parts(h.doc, h.view.styles, n, ts, area, row, field_text(h, n)))
+}
+
+/// The room for the text of an `<input>`: how far from its content box that begins, and how wide it is.
+priv fn text_room(mut h: Host, n: base.NodeId, w: f32) -> (f32, f32) {
+    let .Some(line) = field_line(mut h, n) else { return (0.0, w) }
+    let wide: f32 = 0.0
+    for x in line.parts { wide = std.f32.max(wide, if x.r.x < line.text.x { line.text.x - x.r.x } else { 0.0 }) }
+    (wide, line.text.w)
+}
+
+priv fn field_part(mut h: Host, n: base.NodeId, at: base.Point) -> Option<paint.FieldTouch> {
+    let line = field_line(mut h, n)?
+    for x in line.parts {
+        if !x.live || at.x < x.r.x || at.x >= x.r.x + x.r.w || at.y < x.r.y || at.y >= x.r.y + x.r.h { continue }
+        return .Some(paint.FieldTouch { node: n, part: x.part, up: at.y - x.r.y < x.r.h / 2.0 })
+    }
+    .None
+}
+
+/// The mouse is over `n`, or its button went up or down there: what the painter shows of the part under it.
+priv fn note_touch(mut h: Host, n: base.NodeId) {
+    let at = h.events.input.point
+    let held = h.events.input.field_down
+    let now: Option<paint.FieldTouch> = .None
+    if h.events.input.field_holds && held is .Some(t) {
+        // The part has the mouse until the button is up.
+        now = .Some(paint.FieldTouch { node: t.node, part: t.part, up: t.up, down: true })
+        if t.part is .Spin && field_line(mut h, t.node) is .Some(line) {
+            for x in line.parts { if x.part is .Spin { now = .Some(paint.FieldTouch { node: t.node, part: t.part, up: at.y - x.r.y < x.r.h / 2.0, down: true }) } }
+        }
+    } else if n.is_some() && h.doc.is_element(n, base.atom.INPUT) { now = field_part(mut h, n, at) }
+    let here = h.at
+    h.tools.touch = if now is .Some(t) { .Some((here, t)) } else { .None }
+}
+
+/// The main button goes down in a field. False when that's on none of its parts.
+priv fn field_press(mut rt: js.Runtime, n: base.NodeId) -> bool {
+    let at = rt.host.events.input.point
+    let .Some(t) = field_part(mut rt.host, n, at) else { return false }
+    rt.host.events.input.field_down = .Some(t)
+    rt.host.events.input.field_holds = true
+    if t.part is .Spin {
+        edit_set(mut rt.host, n, 0, html_units(edit_value(rt, n)))
+        rt.host.schedule(.FieldHold, n.ix, SPIN_FIRST, false)
+        field_step(mut rt, n, t.up)
+    }
+    note_touch(mut rt.host, n)
+    true
+}
+
+/// The value goes up or down by a step, which the page hears as `input`.
+priv fn field_step(mut rt: js.Runtime, n: base.NodeId, up: bool) {
+    let old = edit_value(rt, n)
+    if up { HTMLInputElement_step_up(mut rt, n, 1) catch { js.Throw { .. } => return } }
+    else { HTMLInputElement_step_down(mut rt, n, 1) catch { js.Throw { .. } => return } }
+    let now = edit_value(rt, n)
+    if now == old { return }
+    let end = html_units(now)
+    edit_set(mut rt.host, n, end, end)
+    let target = node_target(rt.host.doc, n)
+    let _ = fire_event(mut rt, target, "input", true, false, true)
+}
+
+/// The arrow is still held.
+priv fn field_hold(mut rt: js.Runtime, ix: u32) {
+    let .Some(t) = rt.host.events.input.field_down else { return }
+    if !rt.host.events.input.field_holds || t.node.ix != ix || !connected(rt.host.doc, t.node) || control_disabled(rt.host.doc, t.node) || rt.host.doc.has_attr(t.node, base.atom.READONLY) { return }
+    rt.host.schedule(.FieldHold, ix, SPIN_NEXT, false)
+    field_step(mut rt, t.node, if rt.host.tools.touch is .Some(x) { x.1.up } else { t.up })
+}
+
+/// The button is up again.
+priv fn field_release(mut rt: js.Runtime) {
+    if !rt.host.events.input.field_holds { return }
+    rt.host.events.input.field_holds = false
+    let .Some(t) = rt.host.events.input.field_down else { return }
+    rt.host.cancel_callback(.FieldHold, t.node.ix)
+    if t.part is .Spin && connected(rt.host.doc, t.node) {
+        if rt.host.events.input.edited == t.node { rt.host.events.input.edited = base.NO_NODE }
+        let target = node_target(rt.host.doc, t.node)
+        let _ = fire_event(mut rt, target, "change", true, false, false)
+    }
+    let over = rt.host.events.input.over
+    note_touch(mut rt.host, over)
+}
+
+/// A click that began and ended on the cross of a search field empties it.
+priv fn field_click(mut rt: js.Runtime, n: base.NodeId) {
+    let .Some(t) = rt.host.events.input.field_down else { return }
+    let at = rt.host.events.input.point
+    if !(t.part is .Clear) || t.node != n { return }
+    if field_part(mut rt.host, n, at) is .Some(x) && x.part is .Clear { field_empty(mut rt, n) }
+}
+
+/// Empties a search field as its user does.
+priv fn field_empty(mut rt: js.Runtime, n: base.NodeId) {
+    HTMLInputElement_set_value(mut rt, n, "") catch { js.Throw { .. } => return }
+    rt.host.events.input.edited = n
+    let over = rt.host.events.input.over
+    note_touch(mut rt.host, over)
+    let target = node_target(rt.host.doc, n)
+    let _ = fire_event(mut rt, target, "input", true, false, true)
+    if !connected(rt.host.doc, n) { return }
+    target = node_target(rt.host.doc, n)
+    let _ = fire_event(mut rt, target, "search", true, false, false)
+}
+
+/// The wheel over a number field with the focus changes its value. True when it does.
+priv fn field_wheel(mut rt: js.Runtime, n: base.NodeId, dy: f32) -> bool {
+    if n.is_none() || dy == 0.0 || input_focused(rt.host) != n || !rt.host.doc.is_element(n, base.atom.INPUT) || input_type(rt.host.doc, n) != "number" { return false }
+    if control_disabled(rt.host.doc, n) || rt.host.doc.has_attr(n, base.atom.READONLY) { return false }
+    let .Some(line) = field_line(mut rt.host, n) else { return false }
+    if !line.parts.any({ x => x.part is .Spin }) { return false }
+    field_step(mut rt, n, dy < 0.0)
+    true
+}
