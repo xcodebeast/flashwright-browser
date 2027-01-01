@@ -14,7 +14,7 @@ pub fn Io.refuse(io: Io, id: net.ReqId, kind: net.ErrorKind, why: str) {
 }
 
 pub fn Io.job_start(mut io: Io, id: net.ReqId, move req: net.Request)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, Door } {
     if io.config.block.contains(req.dest) { io.refuse(id, .Blocked, "this type of request is blocked"); return }
     let head = req.url[0..req.url.floor_char_boundary(std.num.min(req.url.len(), 64))].trim()
     if head.len() >= 5 && head.is_char_boundary(5) && std.text.eq_ignore_ascii_case(head[0..5], "data:") { io.data_url(id, req); return }
@@ -676,7 +676,7 @@ priv fn hex_digit(c: u8) -> u8 {
 }
 
 /// Reads the file at once: local files are quick, and nothing else is served meanwhile.
-priv fn Io.file_url(io: Io, id: net.ReqId, req: net.Request, url: std.url.Url) needs { std.sys.Fs } {
+priv fn Io.file_url(io: Io, id: net.ReqId, req: net.Request, url: std.url.Url) needs { std.sys.Fs, Door } {
     // A page from the network must not read the disk.
     let web = !req.referrer.is_empty() && !req.referrer.starts_with("file:")
     if !io.config.allow_file || web { io.refuse(id, .Blocked, "local files are blocked"); return }
@@ -690,22 +690,13 @@ priv fn Io.file_url(io: Io, id: net.ReqId, req: net.Request, url: std.url.Url) n
         }
         path = base.own(path[1..])
     }
-    let changed = std.time.Timestamp { ns: 0 }
-    match try std.sys.Fs.stat(path) {
-        .Err(e) => { io.refuse(id, .NotFound, "$e"); return }
-        .Ok(st) => {
-            if st.kind is .Dir { io.refuse(id, .NotFound, "$path is a directory"); return }
-            if !(st.kind is .File) { io.refuse(id, .Blocked, "$path is not a file"); return }
-            if st.len > io.config.max_body { io.refuse(id, .TooLarge, "$path is larger than allowed"); return }
-            changed = st.modified
-        }
-    }
-    match move (try std.sys.Fs.read_regular_bounded(path, io.config.max_body)) {
-        .Err(e) => io.refuse(id, .NotFound, "$e")
-        .Ok(raw) => {
-            let bytes = std.bytes.Bytes.into_vec(move raw)
-            let mime = std.mime.from_path(path) ?? std.mime.sniff_with(bytes, std.mime.SniffOptions { scriptable: true })
-            io.answer_locally(id, url.text, mime, move bytes, "file", req.stream, .Some(changed))
-        }
-    }
+    let f = local_file(path, io.config.max_body) catch { e => { io.refuse(id, .NotFound, "$e"); return } }
+    if f.folder { io.refuse(id, .NotFound, "$path is a directory"); return }
+    if !f.file { io.refuse(id, .Blocked, "$path is not a file"); return }
+    if f.len > io.config.max_body { io.refuse(id, .TooLarge, "$path is larger than allowed"); return }
+    let changed = f.modified
+    let .Some(raw) = move f.data else { io.refuse(id, .NotFound, "$path can't be read"); return }
+    let bytes = std.bytes.Bytes.into_vec(move raw)
+    let mime = std.mime.from_path(path) ?? std.mime.sniff_with(bytes, std.mime.SniffOptions { scriptable: true })
+    io.answer_locally(id, url.text, mime, move bytes, "file", req.stream, .Some(changed))
 }

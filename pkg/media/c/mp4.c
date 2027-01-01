@@ -1,4 +1,4 @@
-// MP4 in fragments, for recordings: H.264 and Opus. The boxes are those of Chromium's files.
+// MP4 in fragments, for recordings: VP9 and Opus. The boxes are those of Chromium's files.
 #include "fwm.h"
 #include <time.h>
 
@@ -50,19 +50,22 @@ static void track(Mp4 *m, Out *o, int i, bool known) {
     size_t stbl = box(o, "stbl");
     for (int k = 0; k < 4; k++) { at = full(o, (const char *[]){"stsc", "stts", "stsz", "stco"}[k], 0, 0); zeros(o, k == 2 ? 8 : 4); end(o, at); }
     size_t stsd = full(o, "stsd", 0, 0); u32(o, 1);
-    size_t entry = box(o, i ? "Opus" : s->inside ? "avc3" : "avc1"); zeros(o, 6); u16(o, 1);
+    size_t entry = box(o, i ? "Opus" : "vp09"); zeros(o, 6); u16(o, 1);
     if (i) {
-        zeros(o, 8); u16(o, s->channels); u16(o, 32); u32(o, 0); u32(o, 48000u << 16);
+        zeros(o, 8); u16(o, s->channels); u16(o, 16); u32(o, 0); u32(o, 48000u << 16);
+        at = box(o, "btrt"); zeros(o, 12); end(o, at);
         at = box(o, "dOps"); u8(o, 0); u8(o, s->channels); u16(o, s->delay); u32(o, 48000); u16(o, 0); u8(o, 0); end(o, at);
     } else {
-        zeros(o, 16); u16(o, s->w); u16(o, s->h); u32(o, 0x480000); u32(o, 0x480000); u32(o, 0); u16(o, 1); out_bytes(o, s->inside ? "\13AVC3 Coding" : "\13AVC1 Coding", 12); zeros(o, 20); u16(o, 24); u16(o, 0xffff);
-        at = box(o, "avcC"); out_bytes(o, s->sets, s->sets_len); end(o, at);
+        zeros(o, 16); u16(o, s->w); u16(o, s->h); u32(o, 0x480000); u32(o, 0x480000); u32(o, 0); u16(o, 1); out_bytes(o, "\12VPC Coding", 12); zeros(o, 20); u16(o, 24); u16(o, 0xffff);
+        at = box(o, "pasp"); u32(o, 1); u32(o, 1); end(o, at);
+        at = box(o, "btrt"); zeros(o, 12); end(o, at);
+        at = full(o, "vpcC", 1, 0); u8(o, 0); u8(o, 0); u8(o, 0x81); u8(o, 1); u8(o, 13); u8(o, 1); u16(o, 0); end(o, at); // eight bits, 4:2:0, the full range
         at = box(o, "colr"); out_bytes(o, "nclx", 4); u16(o, 1); u16(o, 13); u16(o, 1); u8(o, 0x80); end(o, at);
     }
     end(o, entry); end(o, stsd); end(o, stbl); end(o, minf); end(o, mdia); end(o, trak);
 }
 static void header(Mp4 *m, Out *o, bool known) {
-    size_t at = box(o, "ftyp"); out_bytes(o, "isom", 4); u32(o, 0x200); out_bytes(o, "isomiso6iso2avc1mp41", 20); end(o, at);
+    size_t at = box(o, "ftyp"); out_bytes(o, "isom", 4); u32(o, 0x200); out_bytes(o, "isomiso6iso2vp09mp41", 20); end(o, at);
     size_t moov = box(o, "moov");
     int64_t longest = 0;
     for (int i = 0; known && i < 2; i++) if (there(m, i) && length(&m->tracks[i], 1000) > longest) longest = length(&m->tracks[i], 1000);
@@ -117,9 +120,6 @@ Mp4 *mp4_new(Mp4Setup set) {
     Mp4 *m = calloc(1, sizeof *m);
     if (!m) abort();
     m->set = set;
-    m->set.sets = malloc(set.sets_len + 1);
-    if (!m->set.sets) abort();
-    if (set.sets_len) memcpy(m->set.sets, set.sets, set.sets_len);
     m->tracks[0].scale = 30000; m->tracks[1].scale = 48000;
     m->tracks[0].lasts = 1000; m->tracks[1].lasts = 960;
     m->born = (uint64_t)time(NULL) + 2082844800; // since 1904
@@ -163,5 +163,5 @@ void mp4_take(Mp4 *m, bool last, Out *to) {
 void mp4_free(Mp4 *m) {
     if (!m) return;
     for (int i = 0; i < 2; i++) { free(m->tracks[i].list); free(m->tracks[i].data.p); }
-    free(m->body.p); free(m->places.p); free(m->set.sets); free(m);
+    free(m->body.p); free(m->places.p); free(m);
 }

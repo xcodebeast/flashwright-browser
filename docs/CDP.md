@@ -75,6 +75,10 @@ Pass `--process-per-page` to the browser or driver (including `serve --cdp`,
 the experimental fork launcher. Reachable popups still share the opener's
 group. Multiple live groups never share a worker.
 
+`--page-sandbox` (Linux) does the same and also keeps page processes from
+opening files, starting programs and reaching other processes: see
+[Page sandbox](SANDBOX.md).
+
 The pool holds at most two workers, including those still cleaning up.
 At startup, before serving clients, the front launches one unused worker
 alongside any initial target. It can accept its first open while it prepares
@@ -101,6 +105,23 @@ The last two arguments are the number of fresh contexts and a deterministic
 fuzz seed. This also checks alternating existing contexts on one PID,
 replacement and the opt-out. For split headers, large commands and the
 dialog-to-retirement write barrier run `python3 tests/cdp/page-wire.py BIN` on Linux.
+
+### The environment of page processes
+
+A page process gets only the variables it uses, by exact name. The front process keeps the rest, such as a build server's tokens.
+
+| For | Variables |
+|---|---|
+| Time zone, fonts, caches | `TZ`, `TZDIR`, `HOME`, `XDG_CACHE_HOME`, `XDG_DATA_HOME`, `FONTCONFIG_FILE`, `TMPDIR` |
+| C library and loader | `LANG`, `LANGUAGE`, `LC_ALL`, `LC_COLLATE`, `LC_CTYPE`, `LC_MESSAGES`, `LC_NUMERIC`, `LC_TIME`, `LOCPATH`, `GLIBC_TUNABLES`, `MALLOC_ARENA_MAX`, `LD_LIBRARY_PATH`, `LD_PRELOAD`, `DYLD_LIBRARY_PATH`, `DYLD_FALLBACK_LIBRARY_PATH`, `DYLD_INSERT_LIBRARIES` |
+| Windows | `SystemRoot`, `SystemDrive`, `windir`, `TEMP`, `TMP`, `USERPROFILE`, `LOCALAPPDATA` |
+| A window on the desktop | `DISPLAY`, `XAUTHORITY`, `XLOCALEDIR`, `XCURSOR_THEME`, `XCURSOR_SIZE`, `XCURSOR_PATH` |
+| Blood's own switches | `BLOOD_JS_CACHE`, `BLOOD_REPLAY_TASKS`, `BLOOD_THREADS`, `BLOOD_BACKTRACE`, `BLOOD_RT_*`, `BLOOD_PROFILE_*` |
+
+- `launch({ env })` sets the environment of the front process, and the same list decides what reaches a page process. If another one has to, for example for a library in `LD_PRELOAD`, name it: `BLOOD_BROWSER_PAGE_ENV=FAKETIME,ASAN_OPTIONS`.
+- Proxy variables (`HTTPS_PROXY` and so on) and `SSL_CERT_FILE` aren't in the list because the browser doesn't read them. Use the `proxy` option, `--proxy-server` or the system's certificates. A proxy's address can hold a password.
+- The MCP server gives page processes no variables at all.
+- This keeps secrets out of a page process's memory. It isn't a sandbox: whoever takes over a page process can still read the front process's variables from `/proc` on Linux.
 
 ### Long-lived pages
 
@@ -138,6 +159,7 @@ All in `pkg/app` unless a path is given.
 | `cdp_target` | Targets, contexts, `Browser`, `Target` |
 | `cdp_storage`, `cdp_cookies` | What a context's pages share |
 | `cdp_pool`, `cdp_cycle` | Worker handoff, lifetime and teardown |
+| `cdp_close` | Closing a page: answers and `pagehide` first |
 | `cdp_page` | The page process: its loop and `settle` |
 | `cdp_nav` | Navigation, history, load states |
 | `cdp_frames` | Frames and worlds |
@@ -178,6 +200,7 @@ Rules that keep it whole: a command's function answers `Some(json)`, or `None` w
   records the requested filters in `metadata["trace-config"]`, including
   patterns that matched no supported category.
 - **Coverage** of scripts is by function. After setup, send `Profiler.enable` and `Profiler.startPreciseCoverage`. Call `Profiler.takePreciseCoverage` after each test on the same page. Each take starts a fresh interval for that session. A call to a previously compiled function counts again. Filter for ranges with `count: 1` and use the script URL and UTF-16 offsets to identify the source. Counts are boolean, even for repeated calls. Take the final result before `Profiler.stopPreciseCoverage`. Only scripts of live documents visible to the session are reported. `Profiler.getBestEffortCoverage` uses compilation over the script's lifetime and leaves intervals intact. Coverage of styles is by rule, with the conditions around used ones.
+- **A closed page** answers the commands that came before and its documents hear `pagehide` and `unload`, for at most 500 ms, as in Chrome. A page that owes nothing and has nobody listening goes at once. Closing a context doesn't wait.
 - **A page that crashes** stays a target until somebody closes it. Its commands fail with `Target crashed`. It can't be navigated back to life.
 - **Files, frames and policies**: every `file:` address is an origin of its own for style sheets. Natives given a node of another frame run in that frame, but a node can't be moved from one frame's document to another's: that throws. The Content Security Policy is enforced ([how](../pkg/engine/web/csp.blood)) unless `Page.setBypassCSP` is on; reports aren't sent, and Trusted Types and `upgrade-insecure-requests` do nothing.
 - **Virtual time** for a loaded page with mocked I/O: send `Emulation.setVirtualTimePolicy`
