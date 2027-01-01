@@ -84,20 +84,11 @@ pub struct Pool {
 /// Poll tokens for workers have this bit; the caller's must not.
 pub const WORKER_TOKEN: u64 = 0x8000_0000_0000_0000
 
-/// Variables a page process has no business seeing.
-priv const HIDDEN_ENV: [str; 4] = ["BLOOD_BROWSER_TOKEN=", "CREDENTIALS_DIRECTORY=", "NOTIFY_SOCKET=", "INVOCATION_ID="]
-
 pub fn Pool.new(move config: PoolConfig) -> Pool needs { std.sys.ProcSys, Sys } {
-    let env: Vec<str> = []
-    for e in std.sys.inherited_env() {
-        let hide = false
-        for h in HIDDEN_ENV { if e.starts_with(h) { hide = true } }
-        if !hide { env.push(e.clone()) }
-    }
     let workers: Vec<Worker> = []
     for _i in 0..config.size { workers.push(Worker { tx: std.bytes.Bytes.new(), rx: std.bytes.Bytes.new() }) }
     Pool {
-        config: move config, workers, dead: [], finished: [], stats: PoolStats {}, env, flops: 0, retry_at: 0, next_look: 0
+        config: move config, workers, dead: [], finished: [], stats: PoolStats {}, env: page_env(std.sys.inherited_env(), std.os.target() is .Windows), flops: 0, retry_at: 0, next_look: 0
         page_size: Sys.getpagesize().to_u64(), scratch: std.bytes.Bytes.zeroed(262_144)
     }
 }
@@ -115,8 +106,8 @@ priv fn start_process(p: Pool) -> (i32, i32) needs { std.os.Libc, std.sys.ProcSy
     spawn_page(p.config.exe, ["blood-browser", WORKER_ARG, "${p.config.max_output}", "${p.config.memory * 4 + 2_147_483_648}", if p.config.warm { "warm" } else { "fresh" }], p.env)?
 }
 
-/// Starts `program` ("" is this executable) with its end of a socket pair as descriptor 0.
-priv fn spawn_page(program: str, argv: Vec<str>, env: Vec<str>) -> (i32, i32) needs { std.os.Libc, std.sys.ProcSys, std.sys.Process, Sys } fails { std.os.Errno } {
+/// Starts `program` ("" is this executable) with its end of a socket pair as descriptor 0. Flashwright: and `door` as 3.
+priv fn spawn_page(program: str, argv: Vec<str>, env: Vec<str>, door: i32 = -1) -> (i32, i32) needs { std.os.Libc, std.sys.ProcSys, std.sys.Process, Sys } fails { std.os.Errno } {
     let own = program == ""
     // Through /proc the kernel starts the very file we run, even if an upgrade has replaced it on disk.
     let exe: str = if !own { program.clone() } else if std.os.target() is .Linux { "/proc/self/exe" } else { std.sys.Process.self_path() ?? "" }
@@ -135,6 +126,7 @@ priv fn spawn_page(program: str, argv: Vec<str>, env: Vec<str>) -> (i32, i32) ne
     if rc == 0 { rc = std.sys.ProcSys.actions_init(mut actions) }
     if rc == 0 {
         rc = std.sys.ProcSys.actions_dup(mut actions, their_raw, 0)
+        if rc == 0 && door >= 0 { rc = std.sys.ProcSys.actions_dup(mut actions, door, 3) }
         if rc == 0 { rc = std.sys.ProcSys.actions_open(mut actions, 1, "/dev/null", std.os.O_WRONLY, 0) }
         // A renderer trap or console diagnostic must not put page data in server logs.
         if rc == 0 { rc = std.sys.ProcSys.actions_open(mut actions, 2, "/dev/null", std.os.O_WRONLY, 0) }

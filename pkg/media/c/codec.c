@@ -155,8 +155,10 @@ static void lane_shut(Lane *l) {
     swr_free(&l->swr); av_channel_layout_uninit(&l->swr_layout);
     free(l->fifo); l->fifo = NULL;
 }
+// Of the tracks there's a decoder for: the others count as little as in Chromium, so a film whose pictures can't be shown is heard.
 static int best(AVFormatContext *f, bool video) {
-    int i = av_find_best_stream(f, video ? AVMEDIA_TYPE_VIDEO : AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0);
+    const AVCodec *codec;
+    int i = av_find_best_stream(f, video ? AVMEDIA_TYPE_VIDEO : AVMEDIA_TYPE_AUDIO, -1, -1, &codec, 0);
     if (i >= 0 && (f->streams[i]->disposition & AV_DISPOSITION_ATTACHED_PIC)) return -1; // the cover of a song
     return i;
 }
@@ -576,15 +578,14 @@ static void do_frame(Lane *l, Job *j) {
     }
 }
 
+enum { INFO_UNREADABLE, INFO_PLAYS, INFO_NOTHING }; // the last: no track there's a decoder for
 static void do_info(Lane *l) {
     Out o; out_begin(&o, OUT_INFO, l->s->id);
     bool ok = lane_open(l);
     int a = ok ? best(l->fmt, false) : -1, v = l->stream;
-    if (ok && a >= 0 && !avcodec_find_decoder(l->fmt->streams[a]->codecpar->codec_id)) a = -1;
-    if (ok && v >= 0 && !avcodec_find_decoder(l->fmt->streams[v]->codecpar->codec_id)) v = -1;
-    ok = ok && (a >= 0 || v >= 0);
-    out_u8(&o, ok);
-    if (ok) {
+    bool plays = ok && (a >= 0 || v >= 0);
+    out_u8(&o, !ok ? INFO_UNREADABLE : plays ? INFO_PLAYS : INFO_NOTHING);
+    if (plays) {
         double d = l->fmt->duration == AV_NOPTS_VALUE ? INFINITY : l->fmt->duration / (double)AV_TIME_BASE;
         uint32_t w = 0, h = 0;
         if (v >= 0) natural_size(l, &w, &h);

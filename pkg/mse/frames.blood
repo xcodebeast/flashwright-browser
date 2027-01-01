@@ -1,4 +1,4 @@
-/// MP3 and ADTS: frames that carry everything themselves and no times.
+/// MP3: frames that carry everything themselves and no times.
 namespace mse
 
 pub struct Frames {
@@ -8,19 +8,19 @@ pub struct Frames {
     /// Samples since the start.
     priv done: u64 = 0
 }
-struct Frame { size: u64, samples: u32, hz: u32, channels: u32, extra: Vec<u8> = [], blank: bool = false }
+struct Frame { size: u64, samples: u32, hz: u32, channels: u32, blank: bool = false }
 
-fn Frames.take(mut f: Frames, codec: Codec, move x: Frame, b: [u8], from: u64, mut out: Vec<Found>) {
+fn Frames.take(mut f: Frames, x: Frame, b: [u8], mut out: Vec<Found>) {
     if x.hz != f.hz || x.channels != f.channels {
         f.done = if f.hz == 0 { 0 } else { f.done * x.hz.to_u64() / f.hz.to_u64() }
         f.hz = x.hz
         f.channels = x.channels
-        out.push(.Init { tracks: [Track { id: 1, codec, hz: x.hz, channels: x.channels, extra: move x.extra }], duration: .None })
+        out.push(.Init { tracks: [Track { id: 1, codec: .Mp3, hz: x.hz, channels: x.channels }], duration: .None })
     }
     let at = micros(f.done.to_i64(), x.hz.to_u64())
     f.done += x.samples.to_u64()
     if x.blank { f.done -= x.samples.to_u64(); return }
-    add_packets(mut out, [Packet { track: 1, pts: at, dts: at, dur: micros(x.samples.to_i64(), x.hz.to_u64()), data: b[from..x.size].to_vec() }])
+    add_packets(mut out, [Packet { track: 1, pts: at, dts: at, dur: micros(x.samples.to_i64(), x.hz.to_u64()), data: b[..x.size].to_vec() }])
 }
 /// `ID3` tags in front of the frames and a `TAG` behind them.
 priv fn tag_size(b: [u8]) -> Option<u64> {
@@ -69,32 +69,6 @@ fn Frames.step_mp3(mut f: Frames, b: [u8], mut out: Vec<Found>) -> u64 fails { B
         let name = b[side..side + 4]
         x.blank = std.bytes.eq(name, b"Xing") || std.bytes.eq(name, b"Info") || std.bytes.eq(b[36..40], b"VBRI")
     }
-    let size = x.size
-    f.take(.Mp3, move x, b, 0, mut out)
-    size
-}
-
-/// A frame with an ADTS header, and how long that is.
-priv fn adts_frame(b: [u8]) -> Option<(Frame, u64)> {
-    if b[0] != 0xFF || b[1] & 0xF6 != 0xF0 { return .None }
-    let rate = (b[2] >> 2 & 15).to_u64()
-    let size = ((b[3] & 3).to_u64() << 11) | b[4].to_u64() << 3 | b[5].to_u64() >> 5
-    let head: u64 = if b[1] & 1 == 0 { 9 } else { 7 }
-    if rate >= 13 || size < head { return .None }
-    let object = (b[2] >> 6).to_u32() + 1
-    let channels = (b[2] & 1).to_u32() << 2 | (b[3] >> 6).to_u32()
-    let config = object << 11 | rate.to_u32() << 7 | channels << 3
-    .Some((Frame { size, samples: 1024 * ((b[6] & 3).to_u32() + 1), hz: AAC_RATES[rate], channels: if channels == 7 { 8 } else { channels }, extra: [(config >> 8).to_u8(), (config & 255).to_u8()] }, head))
-}
-fn Frames.step_adts(mut f: Frames, b: [u8], mut out: Vec<Found>) -> u64 fails { Bad } {
-    if b.len() < 10 { return 0 }
-    if tag_size(b) is .Some(n) { return n }
-    let .Some((x, head)) = adts_frame(b) else {
-        if mp3_frame(b) is .Some(_) { fail Bad {} }
-        return next_sync(b)
-    }
-    if b.len() < x.size { return 0 }
-    let size = x.size
-    f.take(.Aac, move x, b, head, mut out)
-    size
+    f.take(x, b, mut out)
+    x.size
 }

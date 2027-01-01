@@ -238,8 +238,7 @@ priv fn service_stream_start(mut rt:js.Runtime,raw:u64,ref:Ref) fails { js.Throw
     let stream = value_handle(rt,v)
     let _ = acquire_reader(mut rt,stream,false)?
     let reg = service_current(rt.host)
-    let root = rt.root(v)
-    let .Some(f) = rt.host.services.fetches.remove(raw) else { rt.unroot(root); return }
+    let .Some(f) = rt.host.services.fetches.remove(raw) else { return }
     let id = net.ReqId {raw}
     let saved = saved_response(rt,Handle {ix:ref.ix})
     let head = net.Head {status:saved.status,status_text:saved.text.clone(),url:strip_fragment(f.req.url),
@@ -248,11 +247,40 @@ priv fn service_stream_start(mut rt:js.Runtime,raw:u64,ref:Ref) fails { js.Throw
         let at = rt.host.io.now_ms()
         rt.host.io.tap.notes.push(.Start {id,req:f.req.clone(),held:false,at})
     }
-    f.stream = .Some(root)
+    if service_body_whole(rt,stream) {
+        rt.host.service_emit(.Head {id,head:move head})
+        service_body_give(mut rt,id,stream)?
+        return
+    }
+    f.stream = .Some(rt.root(v))
     rt.host.services.fetches.insert(raw,move f)
     rt.host.service_emit(.Head {id,head:move head})
     let doc = rt.host.at
     service_post(mut rt.host,doc,ServiceJob {reg,op:13,request:raw})
+}
+
+/// Whether the stream has ended and only its chunks are left to read, all of them bytes.
+priv fn service_body_whole(rt:js.Runtime,h:Handle) -> bool {
+    let s:view ReadableStream = rt.host.slots.readable_stream.at[h.ix]
+    if !s.ended || !s.failure.is_empty() { return false }
+    for i in s.first..s.queue.len() {
+        if rt.class_of(s.queue[i]) != js.CLASS_TYPED_ARRAY || rt.hidden(s.queue[i],3).ix() != 1 || rt.buffer_span(s.queue[i]).is_none() { return false }
+    }
+    true
+}
+
+/// Flashwright: a body that is all there goes along with its head. Other browsers have a thread for the worker. Here
+/// every piece, and then the end, would wait for a turn between the page's frames and the client's commands.
+priv fn service_body_give(mut rt:js.Runtime,id:net.ReqId,h:Handle) fails { js.Throw } {
+    rt.host.slots.readable_stream.at[h.ix].disturbed = true
+    while read_available(rt.host.slots.readable_stream.at[h.ix]) {
+        let first = rt.host.slots.readable_stream.at[h.ix].first
+        let chunk = rt.host.slots.readable_stream.at[h.ix].queue[first]
+        let bytes = source_bytes(mut rt,chunk)?
+        read_drop(mut rt.host.slots.readable_stream.at[h.ix])
+        if !bytes.is_empty() { rt.host.service_emit(.Data {id,bytes:move bytes}) }
+    }
+    rt.host.service_emit(.Done {id,bytes:[]})
 }
 
 priv fn service_stream_pull(mut rt:js.Runtime,raw:u64) {
