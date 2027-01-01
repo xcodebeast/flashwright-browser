@@ -10,6 +10,8 @@ priv const MAX_HOMES: u64 = 128
 priv const MAX_KEPT_HOMES: u64 = 2048
 priv const HOME_CALLS: u64 = 4096
 priv const MAX_CLIENTS: u64 = 1024
+/// How long after the last document that came. Measured in Chromium.
+priv const LOOK_NS: u64 = 2_000_000_000
 /// What is on its way when a body reaches its limit.
 priv const WINDOW_SLACK: u64 = 16_777_216
 priv const FIRST_NUMBER: u64 = 1u64 << 41
@@ -32,8 +34,12 @@ pub struct Home {
     /// How many messages its process got, and whether it had nothing to do after all of them.
     said: u64 = 0
     idle: bool = false
-    /// From the folder of its context, and nobody has asked yet whether there is a newer script.
+    /// From the folder of its context, and no page has used it yet.
     aged: bool = false
+    /// A document came in its scope, so there may be a newer script. Chromium asks when no other one has come for a while.
+    visited: bool = false
+    /// When to ask.
+    look_at: u64 = 0
     /// It was unregistered, and stays for the pages it still controls. Who registers the scope now gets another home.
     gone: bool = false
     /// The clients it was told of last.
@@ -327,6 +333,10 @@ priv fn Homes.documents(mut h: Homes, t: u32, ctx: str, body: [u8]) -> bool {
         now.push(HomeClient { page: t, ctx: base.own(ctx), number: h.client_number(t, n.to_u64()), url: j_str(x, "url"), origin: j_str(x, "origin"), home: if h.mine(home, ctx).is_some() { home } else { 0 }
             top: j_bool(x, "top", true), hidden: j_bool(x, "hidden", false), focus: j_bool(x, "focus", false) })
     }
+    for x in now {
+        if x.home == 0 || h.clients.any({ c => c.number == x.number }) { continue }
+        if h.at(x.home) is .Some(i) { h.list[i].visited = true; h.list[i].aged = false }
+    }
     h.clients.retain({ x => x.page != t })
     for x in move now { h.clients.push(move x) }
     h.clients_changed(ctx)
@@ -342,11 +352,18 @@ priv fn Homes.clients_changed(mut h: Homes, ctx: str) {
         let number = h.list[i].number
         if h.list[i].gone && !h.clients.any({ x => x.home == number }) { h.end(i, true); continue }
         if h.list[i].t != NONE_IX { h.tell_clients(i) }
-        if h.list[i].aged && h.clients.any({ x => x.home == number }) {
-            h.list[i].aged = false
-            let asked = h.fresh()
-            h.to_home(i, web.service_call(web.SW_UPDATE, 0, asked, []))
-        }
+    }
+}
+
+/// Ask for newer scripts where documents came. `now` in ns. Nobody waits for the answer.
+pub fn Homes.look_for_newer(mut h: Homes, now: u64) {
+    for i in 0..h.list.len() {
+        if h.list[i].visited { h.list[i].visited = false; h.list[i].look_at = now + LOOK_NS; continue }
+        if h.list[i].look_at == 0 || h.list[i].look_at > now { continue }
+        h.list[i].look_at = 0
+        if h.list[i].gone || h.list[i].image.is_empty() { continue }
+        let asked = h.fresh()
+        h.to_home(i, web.service_call(web.SW_UPDATE, 0, asked, []))
     }
 }
 
