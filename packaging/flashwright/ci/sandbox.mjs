@@ -19,7 +19,7 @@ const wait = async (what, f) => { for (let i = 0; i < 1000; i++) { const r = awa
 
 // The system itself may refuse these to everybody, so without the sandbox they needn't work.
 const mayBeOff = /^(bpf|measure|page-faults|mount|raw-packets|keys|io-uring|user-namespace|enter-namespace|new-filter|take-descriptor|open-front-memory|own-hard-link)$/;
-const page = '<!doctype html><title>t</title><p>words<input type=file id=f multiple><script>localStorage.a = 1</script>';
+const page = '<!doctype html><title>t</title><p>words<input type=file id=f webkitdirectory><script>localStorage.a = 1</script>';
 const server = http.createServer((q, r) => { r.setHeader('content-type', 'text/html'); r.setHeader('cache-control', 'max-age=600'); r.end(page); }).listen(0, '127.0.0.1');
 await new Promise((r) => server.on('listening', r));
 const url = `http://127.0.0.1:${server.address().port}/`;
