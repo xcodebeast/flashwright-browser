@@ -55,7 +55,7 @@ client ── WebSocket or pipe ── front process ── socket pair ── p
 ## CDP page memory
 
 If Playwright reports `RangeError: Page memory limit exceeded`, you can
-give each CDP page a larger budget. For example, start the server with:
+give each CDP page another budget. For example, start the server with:
 
 ```sh
 blood-browser serve --cdp --port 9222 --page-memory-mb=1536
@@ -63,7 +63,8 @@ blood-browser serve --cdp --port 9222 --page-memory-mb=1536
 
 Connect with `chromium.connectOverCDP('http://127.0.0.1:9222')` instead
 of launching another browser. Only `serve --cdp` accepts this flag.
-The default is 768 MiB per page and the range is 768–1536 MiB. Allow
+The default is 4096 MiB per page, about what Chrome's pages may take, and
+the range is 768–4096 MiB. Allow
 for all the pages open at once. The render pool's `--memory-mb` setting
 does not change this limit.
 
