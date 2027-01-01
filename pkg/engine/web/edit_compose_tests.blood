@@ -1,0 +1,50 @@
+/// What a page hears of an input method. Every value is Chromium's.
+namespace web
+
+priv const HEARS: str = """
+L=[];show=()=>'value' in x?x.value+'|'+[...new Set([x.selectionStart,x.selectionEnd])].join('-'):x.innerHTML+'|'+getSelection().anchorOffset+(getSelection().isCollapsed?'':'-'+getSelection().focusOffset);
+for(const t of ['keydown','keyup','beforeinput','input','compositionstart','compositionupdate','compositionend','change','blur'])document.addEventListener(t,e=>L.push(t.replace('composition','').replace('beforeinput','before')+('data' in e?'='+e.data:'')+(e.isComposing?'~':'')+(e.cancelable||/blur|change|^input/.test(t)?'':'!')+('inputType' in e&&e.inputType!=='insertCompositionText'?':'+e.inputType:'')+'{'+show()+'}'),true);
+took=()=>{const s=L.join(' ');L=[];return s}
+"""
+
+/// `steps`: what the input method shows, "!" and what it settles on, or "@" and what else happens.
+priv fn composed_in(html: str, steps: str) -> str fails { std.sys.IoError, ScriptError } {
+    let p = input_page("$html<input id=other>")?
+    defer p.close()
+    let _ = p.evaluate("${HEARS};x.focus();if('value' in x)x.setSelectionRange(9,9);else{const s=getSelection();s.selectAllChildren(x);s.collapse(x.firstChild.firstChild,x.firstChild.firstChild.length??0)};L=[];0")?
+    for step in steps.split(" ") {
+        if step.starts_with("@") { let _ = p.evaluate(step[1..])?; continue }
+        let .Some(h) = p.open_heap(0) else { return "no page" }
+        if step.starts_with("!") { user_text(mut p.runtimes[h.ix], step[1..]) } else { user_compose(mut p.runtimes[h.ix], step, html_units(step), html_units(step), .None) }
+        p.close_heap(h)
+    }
+    p.evaluate("took()+' => '+show()")
+}
+
+test "text that an input method composes: what a page hears in a field and in rich text" {
+    assert composed_in("<input id=x value=ab>", "k ka !K")? == "\"start={ab|2} update=k{ab|2} before=k~!{ab|2} input=k~{abk|3} update=ka{abk|2-3} before=ka~!{abk|2-3} input=ka~{abka|4} update=K{abka|2-4} before=K~!{abka|2-4} input=K~{abK|3} end=K{abK|3} => abK|3\""
+    assert composed_in("<div id=x contenteditable><p>ab</p></div>", "k ka !K")? == "\"start={<p>ab</p>|2} update=k{<p>ab</p>|2} before=k~!{<p>ab</p>|2} input=k~{<p>abk</p>|3} update=ka{<p>abk</p>|2-3} before=ka~!{<p>abk</p>|2-3} input=ka~{<p>abka</p>|4} update=K{<p>abka</p>|2-4} before=K~!{<p>abka</p>|2-4} input=K~{<p>abK</p>|3} end=K{<p>abK</p>|3} => <p>abK</p>|3\""
+}
+
+test "text that an input method composes: given up, left, replaced by the page, and longer than fits" {
+    assert composed_in("<input id=x value=ab>", "ka !")? == "\"start={ab|2} update=ka{ab|2} before=ka~!{ab|2} input=ka~{abka|4} update={abka|2-4} before=~!{abka|2-4} input=null~{ab|2} end={ab|2} => ab|2\""
+    assert composed_in("<input id=x value=ab>", "@took() ka @L=[] @other.focus()")? == "\"end=ka{abka|4} change{abka|4} blur{abka|4} => abka|4\""
+    assert composed_in("<input id=x value=ab>", "ka @x.value='zz' @L=[] !K")? == "\"before=K:insertText{zz|2} input=K:insertText{zzK|3} => zzK|3\""
+    assert composed_in("<input id=x maxlength=3 value=ab>", "ka @L=[] !KA")? == "\"update=KA{abka|2-4} before=KA~!{abka|2-4} input=K~{abK|3} end=KA{abK|3} => abK|3\""
+}
+
+test "text that an input method composes stays in its text node, and undo takes all of it back at once" {
+    let p = input_page("<div id=x contenteditable><p>a<b>b</b></p></div>")?
+    defer p.close()
+    let _ = p.evaluate("x.focus();t=x.querySelector('b').firstChild;getSelection().setBaseAndExtent(t,0,t,1);0")?
+    for step in ["k", "ka", "kan", ""] {
+        let .Some(h) = p.open_heap(0) else { assert false; return }
+        if step.is_empty() { user_text(mut p.runtimes[h.ix], "K") } else { user_compose(mut p.runtimes[h.ix], step, 1, 1, .None) }
+        p.close_heap(h)
+        if step == "k" { let _ = p.evaluate("t=x.querySelector('b').firstChild;0")? }
+        if step == "kan" { assert p.evaluate("getSelection().anchorOffset+t.data")? == "\"1kan\"" }
+    }
+    assert p.evaluate("t.isConnected+x.innerHTML")? == "\"true<p>a<b>K</b></p>\""
+    p.press("Control+z")?
+    assert p.evaluate("x.innerHTML")? == "\"<p>a<b>b</b></p>\""
+}

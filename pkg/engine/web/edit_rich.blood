@@ -241,6 +241,20 @@ priv fn put_break(mut rt: js.Runtime, top: base.NodeId, b: Bound) -> Bound fails
     Bound { node: rt.host.doc.nodes[br.ix].parent, at: rt.host.doc.index_of(br) + 1 }
 }
 
+/// Flashwright: nothing that's left in `block` can be edited, so a caret needs a break there.
+priv fn only_islands(d: dom.Document, block: base.NodeId) -> bool {
+    let found = false
+    let n = d.at(block).first
+    while n.is_some() {
+        if text_node(d, n) && !d.at(n).text.trim_view().is_empty() { return false }
+        let island = d.at(n).kind is .Element && ElementContentEditable_content_editable(d, n) == "false"
+        if !island && d.at(n).kind is .Element && (html_tag(d, n) == "br" || edit_atomic(d, n)) { return false }
+        if island { found = true }
+        n = if island { d.next_skipping(n, block) } else { d.next_in(n, block) }
+    }
+    found
+}
+
 /// A break in a block that shows nothing, so that a caret has a line to be on.
 priv fn hold_open(mut rt: js.Runtime, block: base.NodeId) -> bool {
     let n = rt.host.doc.nodes[block.ix].first
@@ -316,6 +330,7 @@ priv fn put_paragraph(mut rt: js.Runtime, top: base.NodeId, b: Bound) -> Bound f
     html_attr(mut rt, next, "id", .None)
     insert_node(mut rt, next, part, base.NO_NODE)
     let _ = hold_open(mut rt, block)
+    if only_islands(rt.host.doc, block) { let br = new_break(mut rt, top); insert_node(mut rt, block, br, base.NO_NODE) }
     let _ = hold_open(mut rt, next)
     insert_node(mut rt, rt.host.doc.nodes[block.ix].parent, next, rt.host.doc.nodes[block.ix].next)
     first_place(rt.host.doc, next)
@@ -362,8 +377,8 @@ priv fn edit_bounds(mut rt: js.Runtime, top: base.NodeId, kind: str) -> (Bound, 
         let hi = std.num.max(k, to)
         let last = c.list[hi - 1]
         // Flashwright: an island goes with everything between the text before and after it.
-        a = if c.list[lo].ch == ISLAND { caret_place(c, lo) } else { c.list[lo].at }
-        b = if last.kind is .Edge { range_place(rt.host.doc, c, hi, true, top) } else if last.ch == ISLAND && hi < c.list.len() && c.list[hi].kind is .Char { c.list[hi].at } else { last.end }
+        a = if c.list[lo].ch is ISLAND | MARK { caret_place(c, lo) } else { c.list[lo].at }
+        b = if last.kind is .Edge { range_place(rt.host.doc, c, hi, true, top) } else if last.ch is ISLAND | MARK && hi < c.list.len() && c.list[hi].kind is .Char { c.list[hi].at } else { last.end }
     }
     (a, b)
 }
@@ -400,6 +415,15 @@ priv fn rich_edit(mut rt: js.Runtime, top: base.NodeId, kind: str, data: str) ->
     let (a, b) = edit_bounds(mut rt, top, kind)
     let deletes = kind.starts_with("delete")
     if a == b && deletes { return false }
+    if kind == "insertText" && a != b && a.node == b.node && text_node(rt.host.doc, a.node) && in_one_piece(data) {
+        // Flashwright: Chromium puts such text right in the place of the other, so a link or formatting around all of that stays.
+        rt.host.events.input.styles.clear()
+        replace_data(mut rt, a.node, a.at, b.at - a.at, data)?
+        let end = Bound { node: a.node, at: a.at + html_units(data) }
+        if !space_kept(mut rt, a.node) { show_spaces(mut rt, a.node, a.at, end.at)? }
+        select_between(mut rt, end, end)
+        return true
+    }
     // Only the edit after the one that emptied it brings formatting back.
     let kept = std.mem.take(mut rt.host.events.input.styles)
     let at = if a != b { delete_between(mut rt, top, a, b)? } else { a }
@@ -411,14 +435,13 @@ priv fn rich_edit(mut rt: js.Runtime, top: base.NodeId, kind: str, data: str) ->
     if deletes {
         let block = block_of(rt.host.doc, at.node, top)
         if hold_open(mut rt, block) { at = first_place(rt.host.doc, block) }
-        else {
+        else if last_after_break(rt.host.doc, at) {
+            // Flashwright: the line after a break needs one of its own when nothing is left on it.
+            let br = new_break(mut rt, top)
+            insert_node(mut rt, at.node, br, rt.host.doc.child_at(at.node, at.at))
+        } else {
             at = shown_place(mut rt, top, at)
             if text_node(rt.host.doc, at.node) { if !space_kept(mut rt, at.node) { at = drop_unseen(mut rt, at)?; show_spaces(mut rt, at.node, at.at, at.at)? } }
-            else if at.node.is_some() && at.at > 0 && html_tag(rt.host.doc, rt.host.doc.child_at(at.node, at.at - 1)) == "br" {
-                // Flashwright: the line after a break needs one of its own when nothing is left on it.
-                let next = rt.host.doc.child_at(at.node, at.at)
-                if next.is_none() || rt.host.doc.at(next).kind is .Element && edit_block(rt.host.doc, next) { let br = new_break(mut rt, top); insert_node(mut rt, at.node, br, next) }
-            }
         }
     }
     let plain = ElementContentEditable_content_editable(rt.host.doc, top) == "plaintext-only"
@@ -452,12 +475,34 @@ priv fn rich_edit(mut rt: js.Runtime, top: base.NodeId, kind: str, data: str) ->
     if splits {
         // Flashwright: a space at the new end or start of a line stays visible.
         if connected(rt.host.doc, split.node) { show_spaces(mut rt, split.node, split.at, split.at)? }
-        at = shown_place(mut rt, top, at)
+        at = into_text(rt.host.doc, at)
         if text_node(rt.host.doc, at.node) { show_spaces(mut rt, at.node, at.at, at.at)? }
+        at = shown_place(mut rt, top, at)
     }
     let end = if text_node(rt.host.doc, at.node) && at.at > 0 { at } else { shown_place(mut rt, top, settle_place(rt.host.doc, at)) }
     select_between(mut rt, end, end)
     true
+}
+
+priv fn in_one_piece(text: str) -> bool {
+    for c in text.chars() { if c is ' ' | '\t' | '\n' | '\r' { return false } }
+    !text.is_empty()
+}
+
+priv fn last_after_break(d: dom.Document, b: Bound) -> bool {
+    if b.node.is_none() || !(d.at(b.node).kind is .Element) || b.at == 0 || html_tag(d, d.child_at(b.node, b.at - 1)) != "br" { return false }
+    let next = d.child_at(b.node, b.at)
+    next.is_none() || d.at(next).kind is .Element && edit_block(d, next)
+}
+
+/// Flashwright: the start of the text that follows `b` at once.
+priv fn into_text(d: dom.Document, b: Bound) -> Bound {
+    if text_node(d, b.node) { return b }
+    let next = d.child_at(b.node, b.at)
+    if text_node(d, next) { return Bound { node: next } }
+    if next.is_none() || !(d.at(next).kind is .Element) || edit_block(d, next) || edit_atomic(d, next) || html_tag(d, next) == "br" { return b }
+    let first = first_place(d, next)
+    if text_node(d, first.node) { first } else { b }
 }
 
 /// Flashwright: where a caret at `b` is for the keys: in the text beside it if there is some on its line.
@@ -502,22 +547,28 @@ priv fn selection_has_focus(rt: js.Runtime, n: base.NodeId, top: base.NodeId) ->
 /// A key that moves the caret of an editable element, or selects.
 priv fn rich_move(mut rt: js.Runtime, top: base.NodeId, k: KeyStroke) -> bool {
     let c = caret_spots(mut rt.host, top)
-    let (anchor, focus) = edit_ends(mut rt, top)
+    let (_, focus) = edit_ends(mut rt, top)
     let i = caret_index(rt.host.doc, c, focus)
     let word = k.ctrl || k.alt
     let key = k.key.clone()
     if key is "ArrowLeft" | "ArrowRight" && reads_left(rt.host, block_of(rt.host.doc, focus.node, top)) { key = if key == "ArrowLeft" { "ArrowRight" } else { "ArrowLeft" } }
+    walk_to(mut rt, top, c, i, key, word, k.shift)
+}
+
+/// Move the focus of the selection from `i` in `c` as `key` does. The anchor comes along, or stays with `extend`.
+priv fn walk_to(mut rt: js.Runtime, top: base.NodeId, c: Spots, i: u64, key: str, word: bool, extend: bool) -> bool {
+    let (anchor, focus) = edit_ends(mut rt, top)
     let walk = rt.host.events.input.walk
     if walk.at != focus { walk = CaretWalk {} }
     let .Some(to) = caret_move(mut rt.host, c, i, key, word, mut walk) else { return false }
     let j = caret_index(rt.host.doc, c, anchor)
-    if !k.shift && !word && anchor != focus && key is "ArrowLeft" | "ArrowRight" {
+    if !extend && !word && anchor != focus && key is "ArrowLeft" | "ArrowRight" {
         to = if key == "ArrowLeft" { std.num.min(i, j) } else { std.num.max(i, j) }
     }
-    let b = if k.shift && to != j { range_place(rt.host.doc, c, to, to > j, top) } else { caret_place(c, to) }
+    let b = if extend && to != j { range_place(rt.host.doc, c, to, to > j, top) } else { caret_place(c, to) }
     rt.host.events.input.styles.clear()
     walk.at = b
     rt.host.events.input.walk = walk
-    select_between(mut rt, if k.shift { anchor } else { b }, b)
+    select_between(mut rt, if extend { anchor } else { b }, b)
     true
 }

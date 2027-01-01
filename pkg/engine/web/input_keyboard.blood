@@ -100,7 +100,8 @@ priv fn key_notify(mut rt: js.Runtime, node: base.NodeId, name: str, k: KeyStrok
         else if k.code is "ShiftLeft" | "AltLeft" | "ControlLeft" | "MetaLeft" { 1 }
         else if k.code is "ShiftRight" | "AltRight" | "ControlRight" | "MetaRight" { 2 }
         else { 0 }
-    let h = KeyboardEvent_new(mut rt, name, KeyboardEventInit { base: move mods, location, repeat: k.repeat, key: k.key.clone(), code: k.code.clone(), key_code: if ch > 0 { ch } else { k.vk }, char_code: ch })
+    let is_composing = composing(mut rt) is .Some(_)
+    let h = KeyboardEvent_new(mut rt, name, KeyboardEventInit { base: move mods, location, repeat: k.repeat, is_composing, key: k.key.clone(), code: k.code.clone(), key_code: if ch > 0 { ch } else { k.vk }, char_code: ch })
     let target = node_target(rt.host.doc, node)
     // Flashwright: the controls of a video or a sound have the keys.
     let kept = player_key(mut rt, node, name, k)
@@ -182,7 +183,7 @@ priv fn tab_stops(mut h: Host, from: base.NodeId, reverse: bool, after: bool) ->
         let at = todo.pop() catch { NotFound {} => break }
         if at == from { start = .Some(list.len()) }
         if h.doc.at(at).kind is .Element && can_focus(h.doc, at) && (input_bounds(mut h, at).is_some() || h.doc.at(at).ns is .Svg && input_focusable(mut h, at)) {
-            let rank = HTMLOrSVGOrMathMLElement_tab_index(h.doc, at)
+            let rank = tab_rank(h.doc, at)
             if rank >= 0 && modal_focusable(h, modal, at) && !quiet_radio(mut h, modal, at) { list.push((if rank == 0 { 2147483647 } else { rank }, at)) }
         }
         // An explicitly negative host excludes its whole focus scope from
@@ -223,6 +224,12 @@ priv fn tab_stops(mut h: Host, from: base.NodeId, reverse: bool, after: bool) ->
     out
 }
 
+/// Flashwright: an editor is a tab stop also without a `tabindex`.
+priv fn tab_rank(d: dom.Document, n: base.NodeId) -> i32 {
+    let rank = HTMLOrSVGOrMathMLElement_tab_index(d, n)
+    if rank < 0 && web.bind.integer(ha(d, n, "tabindex")).is_none() && editing_host(d, n) == n { 0 } else { rank }
+}
+
 /// A radio button whose group has another one checked: Tab goes to that one only.
 priv fn quiet_radio(mut h: Host, modal: base.NodeId, n: base.NodeId) -> bool {
     if !h.doc.is_element(n, base.atom.INPUT) || input_type(h.doc, n) != "radio" || HTMLInputElement_checked(h.doc, n) { return false }
@@ -259,6 +266,8 @@ priv fn input_tab(mut rt: js.Runtime, from: base.NodeId, reverse: bool, after: b
         rt.host.events.input.leap = .Out
     } else {
         input_focus(mut rt, base.NO_NODE)
+        // Flashwright: the focus has left the page, so the next Tab comes in from the other side.
+        start_tab_at(mut rt.host, base.NO_NODE)
     }
 }
 
@@ -357,8 +366,8 @@ priv fn edit_shortcut(mut rt: js.Runtime, n: base.NodeId, k: KeyStroke) -> bool 
     match lower(k.key) {
         "a" => { if !k.shift { select_all(mut rt, n) } }
         "c" => { let _ = clip_command(mut rt, "copy") }
-        "x" => { let _ = clip_command(mut rt, "cut") }
-        "v" => { let _ = clip_command(mut rt, "paste") }
+        "x" => if clip_command(mut rt, "cut") { show_caret(mut rt, key_node(rt.host)) }
+        "v" => if clip_command(mut rt, "paste") { show_caret(mut rt, key_node(rt.host)) }
         "z" => { let _ = travel_edit(mut rt, !k.shift) }
         "y" => { let _ = travel_edit(mut rt, false) }
         _ => return false
@@ -379,13 +388,14 @@ priv fn select_all(mut rt: js.Runtime, n: base.NodeId) {
 priv fn rich_key(mut rt: js.Runtime, n: base.NodeId, k: KeyStroke) {
     let top = editing_host(rt.host.doc, n)
     if !selection_has_focus(rt, n, top) { return }
-    if rich_move(mut rt, top, k) { return }
+    let (anchor, focus) = (ends(rt, true), ends(rt, false))
+    if rich_move(mut rt, top, k) { if ends(rt, true) != anchor || ends(rt, false) != focus { show_caret(mut rt, n) }; return }
     let kind = edit_kind(k, true)
     if kind == "" { return }
     let data: Option<str> = if kind == "insertText" { .Some(k.key.clone()) } else { .None }
     if !edit_notify(mut rt, n, kind, data, true) || !connected(rt.host.doc, n) { return }
     if data is .Some(piece) { if !text_input(mut rt, n, piece) { return } }
-    let _ = edit_apply(mut rt, n, kind, data)
+    if edit_apply(mut rt, n, kind, data) { show_caret(mut rt, n) }
 }
 
 /// Arrow keys on controls that aren't text: another option, another radio button, a step of a range.
@@ -422,8 +432,7 @@ priv fn control_key(mut rt: js.Runtime, n: base.NodeId, typ: str, k: KeyStroke) 
 priv fn step_input(mut rt: js.Runtime, n: base.NodeId, up: bool) {
     if has_html(rt.host.doc, n, "readonly") { return }
     let old = HTMLInputElement_value(rt, n)
-    if up { HTMLInputElement_step_up(mut rt, n, 1) catch { js.Throw { .. } => return } }
-    else { HTMLInputElement_step_down(mut rt, n, 1) catch { js.Throw { .. } => return } }
+    html_step(mut rt, n, if up { 1.0 } else { -1.0 }, true) catch { js.Throw { .. } => return }
     if HTMLInputElement_value(rt, n) == old { return }
     input_changed(mut rt, n)
     // That told of what was typed before too.
@@ -437,8 +446,10 @@ priv fn edit_value(rt: js.Runtime, n: base.NodeId) -> str {
 }
 
 priv fn edit_notify(mut rt: js.Runtime, n: base.NodeId, kind: str, data: Option<str>, before: bool) -> bool {
-    let flags = EventInit { bubbles: true, composed: true, cancelable: before }
-    let init = InputEventInit { base: UIEventInit { base: move flags, r#view: WINDOW }, input_type: base.own(kind), data: data.clone() }
+    // Flashwright: nobody can keep an input method from showing what it composes.
+    let composed = kind == COMPOSED
+    let flags = EventInit { bubbles: true, composed: true, cancelable: before && !composed }
+    let init = InputEventInit { base: UIEventInit { base: move flags, r#view: WINDOW }, input_type: base.own(kind), data: data.clone(), is_composing: composed }
     if before { init.target_ranges = edit_target_ranges(mut rt, n, kind) }
     let has_ranges = !init.target_ranges.is_empty()
     let h = InputEvent_new(mut rt, if before { "beforeinput" } else { "input" }, init)
@@ -474,6 +485,7 @@ priv fn edit_key(mut rt: js.Runtime, n: base.NodeId, k: KeyStroke) {
         let next = caret_place(c, to).at
         if !k.shift && !word && start != end && k.key is "ArrowLeft" | "ArrowRight" { next = if k.key == "ArrowRight" { end } else { start } }
         edit_set(mut rt.host, n, if k.shift { anchor } else { next }, next)
+        if next != (if back { start } else { end }) { show_caret(mut rt, n) }
         return
     }
     if rt.host.doc.has_attr(n, base.atom.READONLY) { return }
@@ -482,7 +494,7 @@ priv fn edit_key(mut rt: js.Runtime, n: base.NodeId, k: KeyStroke) {
     let data: Option<str> = if kind == "insertText" { .Some(k.key.clone()) } else { .None }
     if !edit_notify(mut rt, n, kind, data, true) || !connected(rt.host.doc, n) { return }
     if data is .Some(piece) { if !text_input(mut rt, n, piece) { return } }
-    let _ = edit_apply(mut rt, n, kind, data)
+    if edit_apply(mut rt, n, kind, data) { show_caret(mut rt, n) }
 }
 
 /// `textInput` is the legacy, independently cancelable step between `beforeinput` and the mutation, for typed
@@ -549,7 +561,7 @@ priv fn field_edit(mut rt: js.Runtime, n: base.NodeId, kind: str, mut data: Opti
     if tag == "input" { if insert == "\n" { return false }; insert = insert.replace("\r\n", " ").replace("\n", " ").replace("\r", "") }
     let added = html_units(insert)
     let max = web.bind.integer(ha(rt.host.doc, n, "maxlength")) ?? -1
-    if added > 0 && max >= 0 && !(tag == "input" && input_type(rt.host.doc, n) == "number") {
+    if added > 0 && max >= 0 && kind != COMPOSED && !(tag == "input" && input_type(rt.host.doc, n) == "number") {
         // The selection is replaced. Count only the UTF-16 units that survive it.
         let kept = units.to_u64() - (b-a).to_u64()
         if kept >= max.to_u64() { return false }

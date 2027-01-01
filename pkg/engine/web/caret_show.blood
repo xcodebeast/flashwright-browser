@@ -1,0 +1,75 @@
+/// Flashwright: what a person types is brought into view, as is a caret that they move. Scripts' edits scroll nothing.
+namespace web
+
+/// After an edit or move in `n`, a field or editable content: scroll everything around it the least that shows its caret.
+priv fn show_caret(mut rt: js.Runtime, n: base.NodeId) {
+    if n.is_none() || !connected(rt.host.doc, n) || !(is_field(rt.host.doc, n) || editing_host(rt.host.doc, n).is_some()) || !could_scroll(rt.host, n) { return }
+    rt.host.ensure_layout()
+    let .Some((at, r)) = caret_rect(mut rt, n) else { return }
+    scroll_to_show(mut rt.host, at, .Some(r), .Nearest, .Nearest, false, false)
+    if rt.host.view.parent == NO_SLOT { return }
+    // Where it is now, for the pages around this frame.
+    let .Some((_, moved)) = caret_rect(mut rt, n) else { return }
+    scroll_frames(mut rt.host, at, .Nearest, .Nearest, .Some(moved))
+}
+
+/// By the last layout, so that typing in a page that has room for everything asks for none.
+priv fn could_scroll(h: Host, n: base.NodeId) -> bool {
+    if h.view.parent != NO_SLOT { return true }
+    let (all, port) = size_of(h, .Viewport)
+    if all.w > port.w + 0.5 || all.h > port.h + 0.5 { return true }
+    let at = if is_field(h.doc, n) { flat_parent(h.doc, n) } else { n }
+    while at.is_some() { if scroll_container(h, at) { return true }; at = flat_parent(h.doc, at) }
+    false
+}
+
+/// The caret as a rectangle of the viewport, and the node that it's in.
+priv fn caret_rect(mut rt: js.Runtime, n: base.NodeId) -> Option<(base.NodeId, base.Rect)> {
+    if is_field(rt.host.doc, n) {
+        let value = edit_value(rt, n)
+        let r = field_line(mut rt.host, n, value) ?? return .None
+        return .Some((n, r))
+    }
+    let at = ends(rt, false)
+    let top = editing_host(rt.host.doc, at.node)
+    if top.is_none() { return .None }
+    let block = block_of(rt.host.doc, at.node, top)
+    let c = caret_spots(mut rt.host, block)
+    let k = caret_index(rt.host.doc, c, at)
+    let r = spot_line(mut rt.host, c, k) ?? bounding_rect(mut rt.host, if c.list.is_empty() { block } else { at.node })
+    let high = css_px(rt.host, block, css.prop.LINE_HEIGHT)
+    let more = std.f32.max(high - r.h, 0.0) * 0.5
+    .Some((at.node, base.Rect { x: r.x, y: r.y - more, w: 1.0, h: r.h + more * 2.0 }))
+}
+priv fn spot_line(mut h: Host, c: Spots, k: u64) -> Option<base.Rect> {
+    if k < c.list.len() {
+        if spot_rect(mut h, c, k) is .Some(r) { return .Some(r) }
+        let s = c.list[k]
+        if s.kind is .Break && (k == 0 || c.list[k - 1].ch == '\n') {
+            let br = h.doc.child_at(s.at.node, s.at.at)
+            if br.is_some() { let r = bounding_rect(mut h, br); if r.h > 0.0 { return .Some(r) } }
+        }
+    }
+    if k > 0 && c.list[k - 1].ch != '\n' { if spot_rect(mut h, c, k - 1) is .Some(r) { return .Some(base.Rect { x: r.right(), y: r.y, w: 0.0, h: r.h }) } }
+    .None
+}
+
+/// The row of a field's text with the caret, which the field itself scrolls to first.
+priv fn field_line(mut h: Host, n: base.NodeId, value: str) -> Option<base.Rect> {
+    follow_caret(mut h)
+    if n.ix >= h.view.tree.of_node.len() || h.view.tree.of_node[n.ix] == layout.NONE { return .None }
+    let box = h.view.tree.boxes[h.view.tree.of_node[n.ix]]
+    if box.style >= h.view.styles.pool.len() { return .None }
+    let ts = h.view.styles.texts[h.view.styles.pool[box.style].text].clone()
+    let whole = bounding_rect(mut h, n)
+    let w = box.client_width() - box.padding.l - box.padding.r
+    let x = whole.x + box.border.l + box.padding.l
+    if h.doc.is_element(n, base.atom.TEXTAREA) {
+        let caret = h.html_api.data[field_ix(mut h, n)].end
+        let (top, high) = paint.editor_reach(mut h.db, ts, value, w, lower(ha(h.doc, n, "wrap")) != "off", unit_to_byte(value, caret))
+        return .Some(base.Rect { x, y: whole.y + box.border.t + box.padding.t + top - box.scroll_y, w: 1.0, h: high })
+    }
+    let high = paint.editor_reach(mut h.db, ts, "", w, false, 0).1
+    let inner = box.h - box.border.t - box.border.b - box.padding.t - box.padding.b
+    .Some(base.Rect { x, y: whole.y + box.border.t + box.padding.t + std.f32.max((inner - high) * 0.5, 0.0), w: 1.0, h: high })
+}
