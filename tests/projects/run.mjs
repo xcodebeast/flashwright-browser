@@ -59,15 +59,22 @@ async function startServer({ command, url }) {
   throw new Error(`${url} didn't answer\n${fs.readFileSync(path.join(out, 'server.log'), 'utf8').slice(-4000)}`);
 }
 
+let firstRunMs = 0;
 /** Runs the suite. Gives each test's result by its name, and the time all of it took. */
 function runSuite({ cli }, browser, label, more = []) {
-  const report = path.join(temp, `${label}.json`);
-  const args = [cli, 'test', ...(project.args ?? []), '--reporter=json', '--retries=0', `--output=${path.join(temp, 'output-' + label)}`, ...more];
+  const report = path.join(temp, `${label}.json`), running = path.join(temp, 'running.txt'), hang = path.join(out, `hang-${label}.txt`);
+  // Four times what the first run took is more than any that still goes on.
+  const longest = firstRunMs ? Math.max(4 * firstRunMs, 6 * 60_000) : LONGEST_RUN_MS;
+  const watcher = spawn(fileURLToPath(new URL('hang.sh', import.meta.url)), [String(Math.round(longest / 1000) - 100), running, hang], { detached: true, stdio: 'ignore' });
+  const args = [cli, 'test', ...(project.args ?? []), `--reporter=json,${fileURLToPath(new URL('started.cjs', import.meta.url))}`, '--retries=0', `--output=${path.join(temp, 'output-' + label)}`, ...more];
   console.log(`${label}: playwright ${args.slice(1).join(' ')}`);
   const start = Date.now();
-  const { status, stderr } = spawnSync('node', args, { cwd, timeout: LONGEST_RUN_MS, killSignal: 'SIGINT', maxBuffer: 1 << 30, stdio: ['ignore', 'pipe', 'pipe'],
-    env: { ...env, PLAYWRIGHT_BROWSERS_PATH: browsers[browser], PLAYWRIGHT_JSON_OUTPUT_NAME: report, PLAYWRIGHT_JSON_OUTPUT_FILE: report } });
+  const { status, stderr } = spawnSync('node', args, { cwd, timeout: longest, killSignal: 'SIGINT', maxBuffer: 1 << 30, stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...env, PLAYWRIGHT_BROWSERS_PATH: browsers[browser], PLAYWRIGHT_JSON_OUTPUT_NAME: report, PLAYWRIGHT_JSON_OUTPUT_FILE: report, RUNNING_TESTS: running } });
   const ms = Date.now() - start;
+  firstRunMs ||= ms;
+  try { process.kill(-watcher.pid); } catch {}
+  if (fs.existsSync(hang)) console.log(fs.readFileSync(hang, 'utf8'));
   if (!fs.existsSync(report)) throw new Error(`${label}: no report, exit code ${status}\n${String(stderr).slice(-4000)}`);
   const { suites, errors } = JSON.parse(fs.readFileSync(report));
   fs.rmSync(report);
