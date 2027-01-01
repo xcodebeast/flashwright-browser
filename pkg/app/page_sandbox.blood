@@ -1,0 +1,193 @@
+/// `--page-sandbox`: page processes that can't open files, start programs or reach other processes: docs/SANDBOX.md. Linux only.
+/// c/sandbox.c has the rules. A process gets them before its first thread, for one context, and never serves another.
+namespace app
+
+/// What every page process may read: fonts, certificates, time zones, how names are looked up, libraries, and itself.
+priv const PAGE_READS: [str; 40] = [
+    "/usr/share", "/usr/local/share", "/etc/fonts", "/nix/store", "/gnu/store"
+    "/etc/ssl", "/etc/pki", "/etc/ca-certificates", "/var/lib/ca-certificates"
+    "/etc/localtime", "/etc/timezone"
+    "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/etc/host.conf", "/etc/gai.conf", "/etc/services", "/etc/protocols"
+    "/run/systemd/resolve", "/run/NetworkManager", "/run/resolvconf", "/mnt/wsl"
+    "/usr/lib", "/usr/lib64", "/lib", "/lib64", "/etc/ld.so.cache"
+    "/sys/devices/system/cpu", "/sys/fs/cgroup", "/proc/cpuinfo", "/proc/meminfo", "/proc/net", "/proc/self/net"
+    "/proc/self/statm", "/proc/self/status", "/proc/self/cgroup", "/proc/self/mountinfo", "/proc/self/maps"
+    "/dev/null", "/dev/urandom"
+]
+
+priv const TAG_DOOR: u64 = 1u64 << 60
+
+/// Why page processes can't have a sandbox here, or nothing.
+priv fn sandbox_problem() -> str needs { Sys } {
+    if !(std.os.target() is .Linux) { return "--page-sandbox is only there on Linux" }
+    match Sys.sandbox_missing() {
+        0 => ""
+        1 => "--page-sandbox needs Landlock, which this kernel doesn't have or doesn't allow (Linux 5.13 or later has it)"
+        _ => "--page-sandbox needs seccomp, which this kernel doesn't have or doesn't allow"
+    }
+}
+
+/// In the page process. `places`: what it may open besides PAGE_READS.
+priv fn enter_sandbox(places: [str]) -> bool needs { Sys } {
+    if !(std.os.target() is .Linux) { return false }
+    let all = std.bytes.Bytes.new()
+    for p in PAGE_READS { all.push_str("r$p"); all.push_byte(0) }
+    for p in places { all.push_str(p); all.push_byte(0) }
+    Sys.sandbox(all.view_of()) == 0
+}
+
+/// Where the fonts of this computer are, as `enter_sandbox` wants them. A folder that has the home folder in it is no font folder.
+priv fn font_reads(config: net.Config) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for p in net.font_places(config) { if !within(p, config.home) { out.push("r$p") } }
+    out
+}
+
+priv fn within(folder: str, path: str) -> bool {
+    let end = folder.len()
+    while end > 0 && folder.byte(end - 1) == '/' { end -= 1 }
+    "$path/".starts_with("${folder[..end]}/")
+}
+
+/// What the context of `t` has on disk: a profile's sites to read, and its cache. Each context has a folder of its own for that, so
+/// a process never sees another's.
+priv fn context_places(mut f: Front, t: u64) -> Vec<str> needs { std.sys.Host } {
+    let c = find_context(f, f.targets[t].ctx) ?? return []
+    let kept = f.contexts[c].keep.dir.clone()
+    if kept != "" { return ["r$kept/Sites", "w${cache_root(kept)}"] }
+    if f.cfg.user_data_dir == "" { return [] }
+    let own = "${http_root(mut f)}/${f.contexts[c].id}"
+    let _ = try std.sys.Fs.make_dir_all(own)
+    ["w$own"]
+}
+
+/// A file from the front process: only in the sandbox, NO_DOOR otherwise.
+pub layer NativeDoor: net.Door needs { Sys } {
+    fn ask(path: str) -> i32 { if std.os.target() is .Linux { Sys.door_ask(octets(path)) } else { net.NO_DOOR } }
+    fn names(folder: i32) -> Vec<str> {
+        let out: Vec<str> = []
+        if !(std.os.target() is .Linux) { return out }
+        let all = std.bytes.Bytes.zeroed(1_048_576)
+        let n = Sys.door_names(folder, mut all.slice_mut(0, 1_048_576))
+        let at: u64 = 0
+        while n > 0 && at < n.to_u64() {
+            let end = std.bytes.find_byte(all.view_range(0, n.to_u64()), at, n.to_u64(), 0)
+            if (try std.bytes.to_str(std.slice.to_vec(all.view_range(at, end)))).ok() is .Some(name) { out.push(name) }
+            at = end + 1
+        }
+        out
+    }
+}
+
+/// Start the process of `t` in the sandbox.
+priv fn sandboxed_page(mut f: Front, t: u64) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let argv: Vec<str> = ["blood-browser", CDP_PAGE_ARG]
+    for p in f.font_reads { argv.push(p.clone()) }
+    for p in context_places(mut f, t) { argv.push(p.clone()) }
+    let pair: [i32; 2] = [-1; 2]
+    let bad = Sys.door(mut pair)
+    if bad < 0 { fail std.os.Errno { code: 0 - bad } }
+    let (pid, fd) = spawn_page("", argv, f.env, pair[1]) catch {
+        std.os.Errno { code } => { let _ = Sys.close(pair[0]); let _ = Sys.close(pair[1]); fail std.os.Errno { code } }
+    }
+    let _ = Sys.close(pair[1])
+    f.targets[t].pid = pid
+    f.targets[t].fd = fd
+    f.targets[t].door = pair[0]
+    let tag = f.targets[t].tag
+    std.sys.Poll.register(mut f.poller, fd, std.sys.Token { raw: tag }, std.sys.Interest.of(.Readable)) ?? ()
+    std.sys.Poll.register(mut f.poller, pair[0], std.sys.Token { raw: (tag & ~TAG_TARGET) | TAG_DOOR }, std.sys.Interest.of(.Readable)) ?? ()
+}
+
+/// The page process has nothing more to ask, or is gone.
+priv fn shut_door(mut f: Front, t: u64) needs { std.sys.Poll, Sys } {
+    let fd = f.targets[t].door
+    if fd < 0 { return }
+    std.sys.Poll.deregister(mut f.poller, fd) ?? ()
+    let _ = Sys.close(fd)
+    f.targets[t].door = -1
+    f.targets[t].files = []
+    f.targets[t].any_file = false
+}
+
+/// A page process asks for a file. It gets those a client has chosen, wherever links lead.
+priv fn door_event(mut f: Front, t: u64) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+    if !(std.os.target() is .Linux) { return }
+    let door = f.targets[t].door
+    let n = Sys.door_next(door, mut f.scratch.slice_mut(0, 4097))
+    if n == -11 || n == -4 { return }
+    if n <= 0 { shut_door(mut f, t); return }
+    let path = std.slice.to_vec(f.scratch.view_range(0, n.to_u64()))
+    if path.view_of() == octets(net.FONT_CACHE) { Sys.door_give(door, -13); index_fonts(mut f); return }
+    let file = Sys.door_open(path)
+    if file >= 0 && !(door_place(mut f, file) is .Some(place) && door_allows(f.targets[t].files, f.targets[t].any_file, place)) {
+        let _ = Sys.close(file)
+        file = -13
+    }
+    Sys.door_give(door, file)
+}
+
+/// Where an open file really is.
+priv fn door_place(mut f: Front, file: i32) -> Option<str> needs { Sys } {
+    if !(std.os.target() is .Linux) { return .None }
+    let n = Sys.door_place(file, mut f.scratch.slice_mut(0, 4097))
+    if n <= 0 { return .None }
+    (try std.bytes.to_str(std.slice.to_vec(f.scratch.view_range(0, n.to_u64())))).ok()
+}
+
+/// `files`: what a client has chosen, and with a folder all in it. What the system shows as files, such as the memory of processes,
+/// is never among them.
+priv fn door_allows(files: [str], any: bool, place: str) -> bool {
+    if within("/proc", place) || within("/sys", place) || within("/dev", place) { return false }
+    any || files.any({ f => within(f, place) })
+}
+
+/// A client asks for `method`: from now on the page's process may have the files that it names. Only a client's words count for that,
+/// never those of a page.
+priv fn grant_files(mut f: Front, at: u64, method: str, params: std.json.Value) needs { Sys } {
+    if !f.cfg.sandbox || !f.cfg.page.files { return }
+    let t = host_of(f, at)
+    match method {
+        "Page.navigate" | "browsingContext.navigate" => if is_file_url(j_str(params, "url")) { opens_file(mut f, at) }
+        "Page.navigateToHistoryEntry" | "browsingContext.traverseHistory" => if f.targets[t].had_file { f.targets[t].any_file = true }
+        "DOM.setFileInputFiles" | "input.setFiles" => {
+            let list = j_at(params, "files")
+            for i in 0..list.len() {
+                let path = if list.at_view(i) is .Some(x) { base.own(x.as_str() ?? "") } else { "" }
+                let file = if std.os.target() is .Linux { Sys.door_open(octets(path)) } else { -1 }
+                if file < 0 { continue }
+                if door_place(mut f, file) is .Some(place) && !f.targets[t].files.contains(place) { f.targets[t].files.push(place) }
+                let _ = Sys.close(file)
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A client opens a file as a page.
+priv fn opens_file(mut f: Front, at: u64) {
+    if !f.cfg.sandbox || !f.cfg.page.files { return }
+    let t = host_of(f, at)
+    f.targets[t].any_file = true
+    f.targets[t].had_file = true
+}
+
+/// A page opened from a file may read others, as in Chrome. Once it goes to a site, its process may not any more.
+priv fn left_files(mut f: Front, at: u64, url: str) {
+    let t = host_of(f, at)
+    if !f.targets[t].any_file || !is_file_url(f.targets[at].url) || is_file_url(url) { return }
+    for i in 0..f.targets.len() { if i != at && f.targets[i].live && host_of(f, i) == t && is_file_url(f.targets[i].url) { return } }
+    f.targets[t].any_file = false
+}
+
+priv fn is_file_url(url: str) -> bool { if (try std.url.parse(url.trim())).ok() is .Some(u) { u.scheme == "file" } else { false } }
+
+/// The index of fonts is for all pages, so one in the sandbox can't write it. A process that has seen no page does, once.
+priv fn index_fonts(mut f: Front) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+    if f.fonts_indexed { return }
+    f.fonts_indexed = true
+    let (pid, fd) = spawn_page("", ["blood-browser", "screenshot", "--html", "<p>x"], f.env) ?? return
+    let _ = Sys.close(fd)
+    f.dead.push(pid)
+}
