@@ -194,6 +194,10 @@ priv struct Front {
 
     /// Flashwright: page_sandbox.blood.
     font_reads: Vec<str> = []
+    /// Flashwright: when to start the next page process of the sandbox ahead of its page, or 0.
+    warm_at: u64 = 0
+    /// The context whose page a process started for last.
+    served: str = ""
     fonts_indexed: bool = false
 
     /// Flashwright: the size of the desktop, once a window is on it.
@@ -592,7 +596,8 @@ priv fn start_page(mut f: Front, t: u64) needs { std.sys.Host, std.os.Libc, std.
     // An implicit, untouched startup blank has no page code or network
     // load. The front already owns its target, sessions and initial URL.
     // Buffer the same open/run/attach sequence as for a pending checkout.
-    if f.starting && !f.cfg.page.window.on && f.targets[t].install.is_none() && f.cfg.first_url == "about:blank" && !f.cfg.process_per_page
+    if f.starting && !f.cfg.page.window.on && f.targets[t].install.is_none() && f.cfg.first_url == "about:blank"
+        && !f.cfg.process_per_page && (!f.cfg.sandbox || f.contexts[0].keep.dir == "")
         && !f.cfg.tool_policy.enabled && !f.cfg.webdriver && !f.cfg.addons
         && f.addons.is_empty() && f.launcher.fd < 0 {
         f.targets[t].waiting = true
@@ -603,7 +608,13 @@ priv fn start_page(mut f: Front, t: u64) needs { std.sys.Host, std.os.Libc, std.
 }
 
 priv fn assign_page(mut f: Front, t: u64, may_wait: bool) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { std.os.Errno } {
-    if f.cfg.sandbox { sandboxed_page(mut f, t)?; return }
+    if f.cfg.sandbox {
+        if may_wait && cleaning(f, t) {
+            f.targets[t].waiting = true
+            f.queue.push(AwaitPage { t, until: std.perf.now_ns() + 8_000_000 })
+        } else { sandboxed_page(mut f, t)? }
+        return
+    }
     let tag = f.targets[t].tag
     if take_spare(mut f, tag) is .Some(pair) {
         f.targets[t].pid = pair.0
@@ -835,6 +846,7 @@ priv fn front_wait(f: Front) -> Option<u64> {
     for call in f.calls { end = std.num.min(end, call.deadline) }
     for s in f.spares { end = std.num.min(end, s.until) }
     for w in f.queue { end = std.num.min(end, w.until) }
+    if f.warm_at != 0 { end = std.num.min(end, f.warm_at) }
     for l in f.leaving { end = std.num.min(end, l.until) }
     let wait = std.u64.MAX
     if end != std.u64.MAX {
@@ -857,6 +869,7 @@ priv fn front_loop(mut f: Front, listeners: Vec<std.os.Fd>, signals: std.sys.Sig
         reap(mut f)
         if f.cfg.tool_policy.enabled && !f.browsers.is_empty() { mcp_tick(mut f) }
         flush_owed(mut f)
+        if f.warm_at != 0 && std.perf.now_ns() >= f.warm_at { warm_page(mut f) }
         let wait = front_wait(f)
         if save_due_cookies(mut f) is .Some(due) { wait = .Some(std.num.min(wait ?? due, due)) }
         if f.cfg.tool_policy.enabled && !f.browsers.is_empty() {
@@ -960,7 +973,7 @@ priv fn serve_kept(move cfg: CdpConfig, kept: str) -> u8 needs { std.sys.Host, s
     // A multi-session driver must expose each worker as a direct child
     // for independent supervision. Keep both, and authenticated listeners,
     // on fresh exec.
-    if !f.cfg.process_per_page && !f.cfg.tool_policy.enabled && !f.cfg.private_clients && f.cfg.token == "" && (!f.cfg.webdriver || f.cfg.standalone && f.cfg.max_sessions == 1)
+    if !f.cfg.process_per_page && !f.cfg.sandbox && !f.cfg.tool_policy.enabled && !f.cfg.private_clients && f.cfg.token == "" && (!f.cfg.webdriver || f.cfg.standalone && f.cfg.max_sessions == 1)
         && std.sys.Env.var("BLOOD_BROWSER_PAGE_FORK") == .Some("1") { start_launcher(mut f) }
     // The usual startup blank is not the spare for the first client.
     f.starting = true
