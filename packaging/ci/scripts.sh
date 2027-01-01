@@ -8,7 +8,7 @@ python3 -c 'import sys; sys.path.insert(0, "tests/test262"); import run; run.pre
 for mode in machine quick checked; do JSPROBE=$mode python3 tests/test262/run.py --no-build --full --jobs "$(nproc)" --report "out/test262-$mode.json" | tail -1 || true; done
 python3 - <<'P' || failed=1
 import json
-def read(m): r = json.load(open(f'out/test262-{m}.json')); return r['directories']['.'], {(f[0], f[1]): f[2] for f in r['failures']}
+def read(m): r = json.load(open(f'out/test262-{m}.json')); return r['directories']['.'], {(f[0], f[1]): f[2].split('backtrace:')[0] for f in r['failures']}
 (total, b) = read('checked'); print('test262:', total); failed = False
 # A test that is ended by the clock says nothing about how it ran.
 slow = lambda x: x in ('limit', 'timeout')
