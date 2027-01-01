@@ -1,0 +1,83 @@
+/// HTML inside an SVG's `<foreignObject>`. The page's layout has no boxes for it: as when it's painted, it's laid out on its
+/// own, in a viewport inside the picture's coordinates.
+namespace web
+
+/// What the page's layout was before `enter_foreign` put the other one in its place.
+priv struct Outside { tree: layout.Tree, reads: InlineReads, scroll: base.Point, m: base.Affine }
+
+/// The `<foreignObject>` around a node that isn't itself part of the picture.
+priv fn foreign_around(d: dom.Document, n: base.NodeId) -> base.NodeId {
+    let at = n
+    while at.is_some() {
+        if d.at(at).kind is .Element && d.at(at).ns is .Svg { return if at != n && d.at(at).name == base.atom.FOREIGN_OBJECT { at } else { base.NO_NODE } }
+        at = flat_parent(d, at)
+    }
+    base.NO_NODE
+}
+
+/// Lets everything that reads the layout see the one inside of `<foreignObject>` `n`, until `leave_foreign`.
+priv fn enter_foreign(mut h: Host, n: base.NodeId) -> Option<Outside> {
+    if h.view.inside || n.is_none() { return .None }
+    let top = svg_top(h.doc, n)
+    if top.is_none() { return .None }
+    let b = fresh_box(mut h, top)
+    if b == layout.NONE { return .None }
+    let area = svg_area(h, b)
+    let m = box_matrix(h, b, layout.NONE).mul(paint.svg_matrix(h.doc, h.view.styles, top, n, area))
+    let r = paint.foreign_area(h.doc, h.view.styles, top, n, area)
+    let scale = std.f32.sqrt((m.a * m.d - m.b * m.c).abs()) * h.o.scale
+    let tree = layout.run_inside(h.doc, n, h.view.styles, mut h.db, Map.new(), layout.Options { viewport: base.Size { w: r.w, h: r.h }, scale })
+    h.view.inside = true
+    .Some(Outside {
+        tree: std.mem.replace(mut h.view.tree, move tree)
+        reads: std.mem.replace(mut h.view.inline_reads, InlineReads {})
+        scroll: std.mem.replace(mut h.view.scroll, base.Point { x: 0.0, y: 0.0 })
+        m: m.mul(moved(r.x, r.y))
+    })
+}
+
+priv fn leave_foreign(mut h: Host, move was: Outside) {
+    h.view.tree = was.tree
+    h.view.inline_reads = was.reads
+    h.view.scroll = was.scroll
+    h.view.inside = false
+}
+
+priv fn foreign_rects(mut h: Host, n: base.NodeId) -> Option<Vec<base.Rect>> {
+    let around = foreign_around(h.doc, n)
+    let was = enter_foreign(mut h, around)?
+    let m = was.m
+    let b = fresh_box(mut h, n)
+    let rects = if b == layout.NONE { [] } else { box_rects(h, b) }
+    leave_foreign(mut h, move was)
+    if b == layout.NONE { return .None }
+    for r in mut rects { r = map_bounds(m, r) }
+    .Some(rects)
+}
+
+priv fn foreign_size(mut h: Host, n: base.NodeId) -> (i32, i32) {
+    let around = foreign_around(h.doc, n)
+    let .Some(was) = enter_foreign(mut h, around) else { return (0, 0) }
+    let size = offset_size(mut h, n)
+    leave_foreign(mut h, move was)
+    size
+}
+
+/// What is at a point of the viewport in `<foreignObject>` `n`, or that itself.
+priv fn foreign_hit(mut h: Host, n: base.NodeId, x: f32, y: f32) -> base.NodeId {
+    let .Some(was) = enter_foreign(mut h, n) else { return n }
+    let found = n
+    if turned_back(was.m) is .Some(back) {
+        let p = back.apply(x, y)
+        let list = hits_at(mut h, p.x, p.y)
+        let i = list.len()
+        while i > 0 {
+            i -= 1
+            if !hit_visible(h, list[i].box) { continue }
+            let node = element_of(h, list[i].box)
+            if node.is_some() { found = node; break }
+        }
+    }
+    leave_foreign(mut h, move was)
+    found
+}
