@@ -38,11 +38,23 @@ priv fn edit_block(d: dom.Document, n: base.NodeId) -> bool {
 priv const PICTURE: u32 = 0xfffc
 priv const ISLAND: u32 = 0xfffb
 priv const BLOCK_ISLAND: u32 = 0xfffa
+/// One that holds no text, as editors put at the start of a list item to draw its mark with. Lines and words begin after it.
+priv const MARK: u32 = 0xfff9
+/// One that has no room in its line, as it's placed by itself. Between it and the text after it is a place of its own, GAP.
+priv const APART: u32 = 0xfff8
+priv const GAP: u32 = 0xfff7
+priv fn is_mark(ch: u32) -> bool { ch is MARK | APART | GAP }
+priv fn past_marks(c: Spots, k: u64) -> u64 {
+    let i = k
+    while i < c.list.len() && is_mark(c.list[i].ch) { i += 1 }
+    i
+}
 
 priv fn island_mark(h: Host, n: base.NodeId) -> u32 {
     if ElementContentEditable_content_editable(h.doc, n) != "false" { return PICTURE }
     let id = style_of(h, n)
-    if id >= h.view.styles.pool.len() || h.view.styles.pool[id].display is .Inline | .InlineBlock | .InlineFlex | .InlineGrid | .InlineTable | .Contents { ISLAND } else { BLOCK_ISLAND }
+    if id < h.view.styles.pool.len() && h.view.styles.pool[id].position is .Absolute | .Fixed { return APART }
+    if id >= h.view.styles.pool.len() || h.view.styles.pool[id].display is .Inline | .InlineBlock | .InlineFlex | .InlineGrid | .InlineTable | .Contents { if h.doc.at(n).first.is_none() { MARK } else { ISLAND } } else { BLOCK_ISLAND }
 }
 
 /// One thing to the caret, whatever is in it.
@@ -113,6 +125,10 @@ priv fn caret_spots(mut h: Host, top: base.NodeId) -> Spots {
                 let blank = !keep && (ch == ' ' || ch == '\n' || ch == '\t' || ch == 13)
                 if !(blank && spaced) {
                     if edge { add_edge(mut out, Bound { node: n, at: unit }); edge = false }
+                    else if !out.is_empty() && out[out.len() - 1].ch == APART {
+                        let place = out[out.len() - 1].end
+                        out.push(Spot { kind: .Object, at: place, end: Bound { node: n, at: unit }, ch: GAP })
+                    }
                     out.push(Spot { kind: .Char, at: Bound { node: n, at: unit }, end: Bound { node: n, at: next }, ch: if blank { ' ' } else { ch } })
                     spaced = blank
                 }
@@ -224,7 +240,7 @@ priv fn caret_index(d: dom.Document, c: Spots, b: Bound) -> u64 {
 /// Flashwright: 0 for space, 1 for letters, 2 for signs, 3 for pictures in text, which are words by themselves, then scripts that don't part words.
 priv fn letter_class(c: Spots, i: u64) -> u32 {
     let ch = c.list[i].ch
-    if ch is ' ' | '\n' | '\t' | 0xa0 | 0x200b { return 0 }
+    if ch is ' ' | '\n' | '\t' | 0xa0 | 0x200b || is_mark(ch) { return 0 }
     if digit(ch) || ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch is '_' | 0x200c | ISLAND { return 1 }
     if ch is '.' | ',' | '\'' | 0x2019 && i > 0 && i + 1 < c.list.len() {
         let (a, b) = (c.list[i - 1].ch, c.list[i + 1].ch)
@@ -277,7 +293,7 @@ priv fn caret_word(c: Spots, k: u64, right: bool) -> u64 {
     let len = c.list.len()
     if right {
         if i >= len { return i }
-        if c.list[i].ch == '\n' { return i + 1 }
+        if c.list[i].ch == '\n' { return past_marks(c, i + 1) }
         while i < len && c.list[i].ch != '\n' && letter_class(c, i) == 0 { i += 1 }
         if i >= len || c.list[i].ch == '\n' { return i }
         let class = letter_class(c, i)
@@ -289,6 +305,7 @@ priv fn caret_word(c: Spots, k: u64, right: bool) -> u64 {
     if i == 0 { return 0 }
     if c.list[i - 1].ch == '\n' { return i - 1 }
     while i > 0 && c.list[i - 1].ch != '\n' && letter_class(c, i - 1) == 0 { i -= 1 }
+    if i < k && is_mark(c.list[i].ch) && (i == 0 || c.list[i - 1].ch == '\n') { return if i == 0 { past_marks(c, 0) } else { i - 1 } }
     if i == 0 || c.list[i - 1].ch == '\n' { return i }
     let class = letter_class(c, i - 1)
     if class == 3 { return caret_step(c, i, false) }
@@ -328,6 +345,7 @@ priv fn spot_rect(mut h: Host, c: Spots, i: u64) -> Option<base.Rect> {
     if c.field { return .None }
     let s = c.list[i]
     if s.kind is .Object {
+        if s.ch == GAP { return .None }
         let n = h.doc.child_at(s.at.node, s.at.at)
         return if n.is_some() { .Some(bounding_rect(mut h, n)) } else { .None }
     }
@@ -406,6 +424,7 @@ priv fn caret_line(mut h: Host, c: Spots, k: u64, down: bool, mut w: CaretWalk) 
             let d = (caret_x(mut h, c, start, i) - x).abs()
             if d <= gap { gap = d; best = i }
         }
+        if best == start { best = past_marks(c, best) }
         w.upper = best == stop && best > start && line_goes_on(c, best)
         if !beside_island(c, best) { return best }
         at = best
@@ -457,7 +476,7 @@ priv fn caret_move(mut h: Host, c: Spots, k: u64, key: str, word: bool, mut w: C
         "ArrowUp" => .Some(caret_line(mut h, c, k, false, mut w))
         "ArrowDown" => .Some(caret_line(mut h, c, k, true, mut w))
         "PageUp" | "PageDown" => if c.field { .None } else { .Some(caret_page(mut h, c, k, key == "PageDown", mut w)) }
-        "Home" => .Some(if word { 0 } else { line_from(mut h, c, k, upper) })
+        "Home" => .Some(if word { 0 } else { past_marks(c, line_from(mut h, c, k, upper)) })
         "End" => {
             let to = if word { c.list.len() } else { line_to(mut h, c, k, upper) }
             w.upper = !word && line_goes_on(c, to)
