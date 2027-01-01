@@ -10,18 +10,24 @@ priv struct Rest {
     /// `Document.version` and `Cssom.moves` when this was last looked at.
     version: u64 = 0
     moves: u64 = 0
-    arrival: Arriving = .No
 }
 
-/// `Unseen`: the page had no listener for the move when it came.
-@derive(Copy, Eq)
-priv enum Arriving { No, Due, Unseen }
+/// The move that the first page gets, until it has it. `unseen`: nobody listened when it came.
+@derive(Copy)
+pub struct Arrival { doc: u32, unseen: bool = false }
 
-pub fn mouse_arrives(mut h: Host) { h.events.input.rest = .Some(Rest { doc: h.at, arrival: .Due }) }
+/// It's for the current document. Input belongs to a heap, and that has none yet, so this waits with the page.
+pub fn mouse_arrives(mut h: Host) { h.tools.arrival = .Some(Arrival { doc: h.at }) }
 
-/// The document is complete, and the move comes with its first frame.
-priv fn mouse_arrived(mut h: Host) {
-    if h.events.input.rest is .Some(r) && r.doc == h.at && r.arrival is .Due && !hears_mouse(h) { h.events.input.rest = .Some(Rest { doc: r.doc, arrival: .Unseen }) }
+/// After each task.
+priv fn note_arrival(mut h: Host) {
+    let .Some(a) = h.tools.arrival else { return }
+    if a.doc == h.at && !a.unseen && h.view.phase is .Complete && !hears_mouse(h) { h.tools.arrival = .Some(Arrival { doc: a.doc, unseen: true }) }
+}
+
+priv fn arrival_due(h: Host) -> bool {
+    let .Some(a) = h.tools.arrival else { return false }
+    a.doc == h.at && !a.unseen && h.view.phase is .Complete
 }
 
 priv fn hears_mouse(h: Host) -> bool {
@@ -32,71 +38,100 @@ priv fn hears_mouse(h: Host) -> bool {
 }
 
 priv fn rest_due(h: Host) -> bool {
+    if h.events.input.dragging { return false }
+    if arrival_due(h) { return true }
     let .Some(r) = h.events.input.rest else { return false }
-    if r.doc != h.at || h.events.input.dragging { return false }
-    match r.arrival {
-        .No => r.version != h.doc.version || r.moves != h.cssom.moves || h.view.layout_dirty
-        .Due => h.view.phase is .Complete
-        .Unseen => false
-    }
+    r.doc == h.at && (r.version != h.doc.version || r.moves != h.cssom.moves || h.view.layout_dirty)
 }
 
 /// What's under the mouse, if that has to be looked at again.
-priv fn under_rest(mut h: Host) -> Option<base.NodeId> {
-    let r = h.events.input.rest?
+priv fn under_rest(mut h: Host, arrives: bool) -> Option<base.NodeId> {
+    let before = h.events.input.rest
+    if arrives { h.tools.arrival = .None } else if before.is_none() { return .None }
     h.ensure_layout()
-    let same = r.arrival is .No && r.moves == h.cssom.moves
-    h.events.input.rest = .Some(Rest { doc: r.doc, version: h.doc.version, moves: h.cssom.moves })
-    if same { return .None }
+    h.events.input.rest = .Some(Rest { doc: h.at, version: h.doc.version, moves: h.cssom.moves })
+    if !arrives && before is .Some(r) && r.moves == h.cssom.moves { return .None }
     let at = h.events.input.point
+    .Some(hit_or_root(mut h, at))
+}
+
+priv fn hit_or_root(mut h: Host, at: base.Point) -> base.NodeId {
     let n = pointer_hit(mut h, at.x, at.y)
-    .Some(if n.is_none() { root_element(h.doc) } else { n })
+    if n.is_none() { root_element(h.doc) } else { n }
 }
 
 /// At the start of a frame.
 priv fn rest_step(mut rt: js.Runtime) {
     if !rest_due(rt.host) { return }
-    let .Some(r) = rt.host.events.input.rest else { return }
-    let .Some(n) = under_rest(mut rt.host) else { return }
+    let arrives = arrival_due(rt.host)
+    let .Some(n) = under_rest(mut rt.host, arrives) else { return }
     let at = rt.host.events.input.point
-    pointer_target(mut rt, n, at, r.arrival is .Due)
+    pointer_target(mut rt, n, at, arrives)
 }
 
 /// Before the mouse moves on from a corner where nobody heard it arrive.
 priv fn rest_quietly(mut h: Host) {
-    let .Some(r) = h.events.input.rest else { return }
-    if r.doc != h.at || r.arrival is .No { return }
-    if under_rest(mut h) is .Some(n) { let _ = hover_change(mut h, n) }
+    let .Some(a) = h.tools.arrival else { return }
+    if a.doc != h.at { return }
+    if under_rest(mut h, true) is .Some(n) { let _ = hover_change(mut h, n) }
 }
 
 /// Hovers what's under the mouse, for a picture of the page.
 pub fn Page.rest_mouse(mut p: Page) {
+    let back = p.host.at
+    let doc = p.top
+    let at = base.Point { x: 0.0, y: 0.0 }
+    let arrives = false
+    if p.host.tools.arrival is .Some(a) { doc = a.doc; arrives = true }
     for _i in 0..8 {
-        let .Some(r) = p.host.events.input.rest else { return }
-        if r.doc >= p.host.documents() || p.host.events.input.dragging { return }
-        let back = p.host.at
-        p.host.enter(r.doc)
-        let found = under_rest(mut p.host)
-        let quiet = r.arrival is .Unseen || p.host.view.scripts.realm == NO_SLOT
-        if quiet && found is .Some(n) { let _ = hover_change(mut p.host, n) }
-        let inner: Option<(u32, base.Point)> = if r.arrival is .No { .None } else if found is .Some(n) { rest_inside(mut p.host, n) } else { .None }
-        p.host.enter(back)
-        if !quiet && found is .Some(n) && p.open_heap(r.doc) is .Some(h) {
-            let at = p.runtimes[h.ix].host.events.input.point
-            pointer_target(mut p.runtimes[h.ix], n, at, r.arrival is .Due)
+        if doc >= p.host.documents() { break }
+        p.host.enter(doc)
+        let ix = p.host.view.scripts.realm
+        let inner: Option<(u32, base.Point)> = .None
+        if ix == NO_SLOT {
+            if arrives && p.host.view.phase is .Complete { inner = rest_bare(mut p.host, at) }
+        } else {
+            let due = arrives && p.host.view.phase is .Complete
+            if !arrives && p.runtimes[ix].host.events.input.rest is .Some(r) { due = r.doc == doc && (r.version != p.host.doc.version || r.moves != p.host.cssom.moves || p.host.view.layout_dirty) }
+            p.host.enter(back)
+            if !due { break }
+            let .Some(h) = p.open_heap(doc) else { break }
+            inner = rest_shown(mut p.runtimes[h.ix], arrives, at)
             p.close_heap(h)
         }
-        // At first the mouse is in no frame yet.
-        let .Some(next) = inner else { return }
-        p.host.events.input.over = base.NO_NODE
-        p.host.events.input.point = next.1
-        p.host.events.input.rest = .Some(Rest { doc: next.0, arrival: .Unseen })
+        let .Some(next) = inner else { break }
+        doc = next.0
+        at = next.1
     }
+    p.host.enter(back)
 }
 
-priv fn rest_inside(mut h: Host, n: base.NodeId) -> Option<(u32, base.Point)> {
+/// A page without scripts has no heap to keep what's hovered: `hover_change` finds it in `early`.
+priv fn rest_bare(mut h: Host, at: base.Point) -> Option<(u32, base.Point)> {
+    h.tools.arrival = .None
+    h.ensure_layout()
+    let n = hit_or_root(mut h, at)
+    for x in state_chain(h, n) {
+        chain_flag(mut h, x, dom.F_HOVER, true)
+        h.tools.early.push((h.at, x))
+    }
+    rest_inside(mut h, n, at)
+}
+
+priv fn rest_shown(mut rt: js.Runtime, arrives: bool, at: base.Point) -> Option<(u32, base.Point)> {
+    if !arrives { rest_step(mut rt); return .None }
+    let first = rt.host.tools.arrival.is_some()
+    let quiet = !hears_mouse(rt.host)
+    if rt.host.tools.arrival is .Some(a) && a.unseen { quiet = true }
+    rt.host.events.input.point = at
+    let n = under_rest(mut rt.host, true)?
+    if quiet { let _ = hover_change(mut rt.host, n) } else { pointer_target(mut rt, n, at, first) }
+    rest_inside(mut rt.host, n, at)
+}
+
+/// The frame under the mouse, and where in it. At first the mouse is in none.
+priv fn rest_inside(mut h: Host, n: base.NodeId, at: base.Point) -> Option<(u32, base.Point)> {
     let doc = h.view.frames.lookup(n.ix)?
-    let at = h.events.input.point
     .Some((doc, into_frame(mut h, n, at)?))
 }
 
@@ -106,6 +141,11 @@ priv fn hover_change(mut h: Host, n: base.NodeId) -> (Vec<base.NodeId>, Vec<base
     h.events.input.over = n
     // What's left of the chain when the element itself is gone.
     let leave = if previous.is_none() || connected(h.doc, previous) { state_chain(h, previous) } else { h.events.input.chain.clone() }
+    if !h.tools.early.is_empty() {
+        for x in h.tools.early { if x.0 == h.at { leave.push(x.1) } }
+        let here = h.at
+        h.tools.early.retain { x => x.0 != here }
+    }
     leave.retain { x => connected(h.doc, x) }
     let enter = state_chain(h, n)
     h.events.input.chain = enter.clone()
