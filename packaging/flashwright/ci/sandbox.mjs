@@ -109,8 +109,10 @@ async function round(sandbox) {
   }
   await assert.rejects(kept.evaluate(`new Promise((ok, bad) => { const s = document.createElement('script'); s.src = 'file://${home}/beside.js'; s.onload = ok; s.onerror = () => bad(new Error('refused')); document.head.append(s); })`), 'a site gets no file by its address');
 
-  // A process ends with its page and serves nobody else.
+  // A process ends with its context, or with its page in a profile, and serves nobody else.
   if (sandbox) {
+    await local.send('Page.close');
+    await wait('the end of a process of the profile', () => !fs.existsSync(`/proc/${local.pid}`));
     await browser.send('Target.disposeBrowserContext', { browserContextId });
     await wait('the end of the process', () => !fs.existsSync(`/proc/${other.pid}`));
     assert.ok(!fs.existsSync(caches.other), 'nothing stays of the context');

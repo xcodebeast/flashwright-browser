@@ -3,7 +3,7 @@
 namespace app
 
 /// What every page process may read: fonts, certificates, time zones, how names are looked up, libraries, and itself.
-priv const PAGE_READS: [str; 40] = [
+priv const PAGE_READS: [str; 41] = [
     "/usr/share", "/usr/local/share", "/etc/fonts", "/nix/store", "/gnu/store"
     "/etc/ssl", "/etc/pki", "/etc/ca-certificates", "/var/lib/ca-certificates"
     "/etc/localtime", "/etc/timezone"
@@ -11,7 +11,7 @@ priv const PAGE_READS: [str; 40] = [
     "/run/systemd/resolve", "/run/NetworkManager", "/run/resolvconf", "/mnt/wsl"
     "/usr/lib", "/usr/lib64", "/lib", "/lib64", "/etc/ld.so.cache"
     "/sys/devices/system/cpu", "/sys/fs/cgroup", "/proc/cpuinfo", "/proc/meminfo", "/proc/net", "/proc/self/net"
-    "/proc/self/statm", "/proc/self/status", "/proc/self/cgroup", "/proc/self/mountinfo", "/proc/self/maps"
+    "/proc/self/fd", "/proc/self/statm", "/proc/self/status", "/proc/self/cgroup", "/proc/self/mountinfo", "/proc/self/maps"
     "/dev/null", "/dev/urandom"
 ]
 
@@ -100,9 +100,10 @@ priv fn start_sandboxed(mut f: Front, mode: str, places: [str]) -> (i32, i32, i3
 priv fn sandboxed_page(mut f: Front, t: u64) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { std.os.Errno } {
     let tag = f.targets[t].tag
     let token = std.sys.Token { raw: tag }
-    let c = find_context(f, f.targets[t].ctx)
-    if c is .Some(x) && f.contexts[x].keep.dir == "" && !f.cfg.page.window.on { f.warm_at = std.perf.now_ns() + WARM_NS }
-    let (pid, fd, door) = match take_warm(mut f, t) {
+    let used = take_used(mut f, t)
+    if used.is_none() && !f.cfg.process_per_page && !is_kept(f, t) { f.warm_at = std.perf.now_ns() + warm_ns() }
+    let ready = if used.is_some() { move used } else { take_warm(mut f, t) }
+    let (pid, fd, door) = match move ready {
         .Some(s) => { std.sys.Poll.modify(mut f.poller, s.fd, token, std.sys.Interest.of(.Readable)) ?? (); (s.pid, s.fd, s.door) }
         .None => {
             let places = context_places(mut f, t)
@@ -118,13 +119,46 @@ priv fn sandboxed_page(mut f: Front, t: u64) needs { std.sys.Host, std.os.Libc, 
 }
 
 /// How long after a page the next process starts ahead of its own.
-priv const WARM_NS: u64 = 0
+priv fn warm_ns() -> u64 needs { std.sys.Env } { 1000 * (std.num.parse_u64(std.sys.Env.var("BLOOD_BROWSER_WARM_US") ?? "") ?? 0) }
+
+priv fn is_kept(f: Front, t: u64) -> bool { if find_context(f, f.targets[t].ctx) is .Some(c) { f.contexts[c].keep.dir != "" } else { true } }
+
+/// Whether the process of `t` may take another page of its context, as processes do without the sandbox. Not with a kept profile:
+/// there, the next page may be one that the last shouldn't see.
+priv fn may_return(f: Front, t: u64) -> bool {
+    let used: u64 = 0
+    for s in f.spares { if s.ctx == f.targets[t].ctx { return false }; if s.ctx != "" { used += 1 } }
+    used < MAX_SPARES && !is_kept(f, t)
+}
+
+/// Whether a process of the same context is about to be free.
+priv fn cleaning(f: Front, t: u64) -> bool { f.spares.any({ s => !s.ready && s.ctx == f.targets[t].ctx }) }
+
+/// The door goes along with its process. What a client has chosen was for the page that's gone.
+priv fn take_door(mut f: Front, t: u64) -> i32 needs { std.sys.Poll } {
+    let door = f.targets[t].door
+    if door >= 0 { std.sys.Poll.deregister(mut f.poller, door) ?? () }
+    f.targets[t].door = -1
+    f.targets[t].files = []
+    f.targets[t].any_file = false
+    f.targets[t].had_file = false
+    door
+}
+
+/// The process that had a page of the same context, if it's free.
+priv fn take_used(mut f: Front, t: u64) -> Option<Spare> needs { std.sys.Fs, std.sys.Poll, std.sys.ProcSys, Sys } {
+    let ctx = f.targets[t].ctx.clone()
+    let i = f.spares.find_index({ s => s.ready && s.ctx == ctx }) ?? return .None
+    if std.perf.now_ns() >= f.spares[i].until { discard_spare(mut f, i); return .None }
+    let s = f.spares.swap_remove(i) ?? return .None
+    .Some(move s)
+}
 
 /// Start a process ahead of its page. It has all its rules from the start, and may write one folder, which is empty and nobody's yet.
 /// Nothing else of a context is known to it, so there's nothing that a page could find.
 priv fn warm_page(mut f: Front) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
     f.warm_at = 0
-    if f.quit || !f.spares.is_empty() { return }
+    if f.quit || f.spares.any({ s => s.ctx == "" }) { return }
     f.serial += 1
     let ticket = TAG_TARGET | ((f.serial & 0xFFFF_FFFF) << 24)
     let folder = ""
@@ -137,7 +171,7 @@ priv fn warm_page(mut f: Front) needs { std.sys.Host, std.os.Libc, std.sys.ProcS
     let (pid, fd, door) = start_sandboxed(mut f, POOL_PAGE_ARG, places) ?? return
     f.spares.push(Spare { pid, fd, ticket, until: std.perf.now_ns() + PARK_NS, ready: true, door, folder })
     std.sys.Poll.register(mut f.poller, fd, std.sys.Token { raw: ticket | TAG_SPARE }, std.sys.Interest.of(.Readable)) catch {
-        std.sys.IoError { .. } => discard_spare(mut f, 0)
+        std.sys.IoError { .. } => discard_spare(mut f, f.spares.len() - 1)
     }
 }
 
@@ -146,10 +180,11 @@ priv fn warm_page(mut f: Front) needs { std.sys.Host, std.os.Libc, std.sys.ProcS
 priv fn take_warm(mut f: Front, t: u64) -> Option<Spare> needs { std.sys.Host, std.sys.ProcSys, Sys } {
     let ctx = f.targets[t].ctx.clone()
     let c = find_context(f, ctx) ?? return .None
-    if f.spares.is_empty() || f.contexts[c].keep.dir != "" || f.targets.any({ x => x.fd >= 0 && x.ctx == ctx }) { return .None }
-    let folder = f.spares[0].folder.clone()
-    if folder != "" && (try become_folder(folder, "${share_folder(f)}/$ctx")).is_err() { discard_spare(mut f, 0); return .None }
-    let s = f.spares.swap_remove(0) ?? return .None
+    let i = f.spares.find_index({ s => s.ctx == "" }) ?? return .None
+    if f.contexts[c].keep.dir != "" || f.targets.any({ x => x.fd >= 0 && x.ctx == ctx }) || f.spares.any({ s => s.ctx == ctx }) { return .None }
+    let folder = f.spares[i].folder.clone()
+    if folder != "" && (try become_folder(folder, "${share_folder(f)}/$ctx")).is_err() { discard_spare(mut f, i); return .None }
+    let s = f.spares.swap_remove(i) ?? return .None
     .Some(move s)
 }
 
