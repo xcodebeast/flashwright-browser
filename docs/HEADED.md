@@ -22,6 +22,6 @@ Any X11 client can read all keys and screens, and type into other programs. So p
 - A page gets the clipboard once for each time a person presses Ctrl+V in its window, never because it asks.
 - If the window process ends, or the desktop does, every window counts as closed.
 
-A page process needs these system calls for it: `socketpair`, `sendmsg`, `recvmsg`, `memfd_create`, `ftruncate`, `fcntl` (seals), `mmap`, `munmap`, `epoll_*`, `eventfd2`.
+With [`--page-sandbox`](SANDBOX.md) a page process gets one connection before the sandbox closes, and the door is gone. Without it, a page that takes over its process can read your files and reach the desktop on its own, like any other program.
 
 `tests/window/run.sh` checks all this on a virtual display, with a page that breaks each rule.
