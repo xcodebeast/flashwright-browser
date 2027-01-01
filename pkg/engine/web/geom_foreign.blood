@@ -1,0 +1,118 @@
+/// Flashwright: where the HTML inside an SVG `<foreignObject>` is. The page's layout has one box for all of an `<svg>`, so
+/// such content is laid out by itself when a script or the pointer asks for it. Its boxes then take the place of
+/// the page's for the length of one question, and `outer` says where they are in the viewport.
+namespace web
+
+/// The last content that was asked about, good for as long as nothing changes.
+priv struct ForeignRoom {
+    of: base.NodeId = base.NO_NODE
+    version: u64 = 0
+    pass: u64 = 0
+    fonts: u64 = 0
+    size: base.Size = base.Size { w: 0.0, h: 0.0 }
+    /// One tree, or none yet: this content's, and the page's while this one is being asked.
+    trees: Vec<layout.Tree> = []
+    reads: InlineReads = InlineReads {}
+    scroll: base.Point = base.Point { x: 0.0, y: 0.0 }
+    entered: bool = false
+    outer: base.Affine = base.IDENTITY
+}
+
+/// The outermost `<foreignObject>` around a node.
+priv fn foreign_around(d: dom.Document, n: base.NodeId) -> base.NodeId {
+    let best = base.NO_NODE
+    if n.is_none() || n.ix >= d.nodes.len() { return best }
+    let at = flat_parent(d, n)
+    while at.is_some() {
+        if d.at(at).ns is .Svg && d.at(at).kind is .Element && svg_name(d, at) == "foreignObject" { best = at }
+        at = flat_parent(d, at)
+    }
+    best
+}
+
+/// Whether nothing between an element of a drawing and its outermost `<svg>` keeps it from being shown.
+priv fn svg_drawn_in(h: Host, n: base.NodeId, top: base.NodeId) -> bool {
+    let at = n
+    while at.is_some() && at != top {
+        if svg_apart(svg_name(h.doc, at)) { return false }
+        let id = style_of(h, at)
+        if id != css.NO_STYLE && h.view.styles.pool[id].display is .None { return false }
+        at = h.doc.at(at).parent
+    }
+    at.is_some()
+}
+
+/// Ask about the content of the `<foreignObject>` around `n` until `leave_foreign`. False if there is none: nothing changed then.
+priv fn enter_foreign(mut h: Host, n: base.NodeId) -> bool {
+    if h.view.foreign.entered { return false }
+    let f = foreign_around(h.doc, n)
+    if f.is_none() { return false }
+    let top = svg_top(h.doc, f)
+    if top.is_none() { return false }
+    let b = fresh_box(mut h, top)
+    if b == layout.NONE || !svg_drawn_in(h, f, top) { return false }
+    let (m, r) = paint.foreign_place(h.doc, h.view.styles, top, f, svg_area(h, b))
+    let outer = box_matrix(h, b, layout.NONE).mul(m).mul(moved(r.x, r.y))
+    let size = base.Size { w: r.w, h: r.h }
+    if !foreign_fresh(h, f, size) { solve_foreign(mut h, f, size) }
+    h.view.foreign.outer = outer
+    h.view.foreign.entered = true
+    swap_foreign(mut h)
+    true
+}
+priv fn leave_foreign(mut h: Host) {
+    swap_foreign(mut h)
+    h.view.foreign.entered = false
+}
+
+/// Whether `n` is in such content and has a place there.
+priv fn in_foreign(mut h: Host, n: base.NodeId) -> bool {
+    if !enter_foreign(mut h, n) { return false }
+    let there = fresh_box(mut h, n) != layout.NONE || inside_rect(mut h, n).is_some()
+    leave_foreign(mut h)
+    there
+}
+
+/// Elements of a `<foreignObject>` at a point of the viewport, topmost first.
+priv fn foreign_at(mut h: Host, f: base.NodeId, x: f32, y: f32, first: bool) -> Vec<base.NodeId> {
+    let inside = h.doc.at(f).first
+    if !enter_foreign(mut h, inside) { return [] }
+    let out = elements_at(mut h, x, y, first)
+    leave_foreign(mut h)
+    out
+}
+
+priv fn swap_foreign(mut h: Host) {
+    let trees = std.mem.take(mut h.view.foreign.trees)
+    std.mem.swap(mut h.view.tree, mut trees[0])
+    h.view.foreign.trees = move trees
+    let reads = std.mem.replace(mut h.view.inline_reads, InlineReads {})
+    h.view.inline_reads = std.mem.replace(mut h.view.foreign.reads, InlineReads {})
+    h.view.foreign.reads = move reads
+    // The page's scrolling is in `outer`.
+    let scroll = h.view.scroll
+    h.view.scroll = h.view.foreign.scroll
+    h.view.foreign.scroll = scroll
+}
+
+priv fn foreign_fresh(h: Host, f: base.NodeId, size: base.Size) -> bool {
+    let x: view ForeignRoom = h.view.foreign
+    x.of == f && x.version == h.doc.version && x.pass == h.view.style_pass && x.fonts == h.db.version && x.size == size && h.cssom.anims.is_empty()
+}
+
+priv fn solve_foreign(mut h: Host, f: base.NodeId, size: base.Size) {
+    let tree = empty_tree(size)
+    let replaced = natural_sizes(h)
+    // Each round loads the fonts the last one found missing, as the page's layout does.
+    for _round in 0..5 {
+        let opts = layout_options(h)
+        opts.viewport = size
+        opts.seen = size
+        opts.retain = false
+        tree = layout.run_inside(h.doc, f, h.view.styles, mut h.db, replaced.clone(), opts)
+        // Paint and hit tests index the style of every box, the viewport's included.
+        if !tree.boxes.is_empty() && tree.boxes[0].style == layout.NONE && !h.view.styles.pool.is_empty() { tree.boxes[0].style = 0 }
+        if !h.load_missing_fonts() { break }
+    }
+    h.view.foreign = ForeignRoom { of: if h.db.has_pending_fonts() { base.NO_NODE } else { f }, version: h.doc.version, pass: h.view.style_pass, fonts: h.db.version, size, trees: [move tree] }
+}

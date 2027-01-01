@@ -17,8 +17,12 @@ priv struct HitWalk {
     inlines: Vec<Vec<(u32, u32)>>
     /// For every box which of those paints it, if one does. Empty without such layers.
     within: Vec<u32>
+    /// Name drawings too that may have something at the point though their box ends before it.
+    drawn: bool
 }
 priv const NO_BOX: u32 = layout.NONE
+/// In place of a fragment: the point isn't in the box, only its drawing may be there.
+priv const DRAWN_OUTSIDE: u32 = layout.NONE - 1
 
 priv fn box_style(h: Host, b: u32) -> u32 { h.view.tree.boxes[b].style }
 priv fn hit_inert(h: Host, b: u32) -> bool {
@@ -203,6 +207,7 @@ priv fn hit_box(h: Host, b: u32, mut w: HitWalk) {
     let dx = w.x - w.at[b].x
     let dy = w.y - w.at[b].y
     if dx >= 0.0 && dy >= 0.0 && dx < x.w && dy < x.h && in_corners(h, b, x.w, x.h, dx, dy) { w.out.push(Hit { box: b, frag: NO_BOX }) }
+    else if w.drawn && draws_outside(h, b) { w.out.push(Hit { box: b, frag: DRAWN_OUTSIDE }) }
 }
 priv fn blocked_here(h: Host, b: u32, w: HitWalk) -> bool { b != 0 && clips(h, b) && !in_clip(h, b, w.x - w.at[b].x, w.y - w.at[b].y) }
 priv fn floats(h: Host, b: u32) -> bool {
@@ -332,7 +337,7 @@ priv fn walk_frag(h: Host, b: u32, k: u32, from: u64, mut w: HitWalk, depth: u32
     }
 }
 /// Everything at a point of the viewport, the topmost last.
-priv fn hits_at(mut h: Host, x: f32, y: f32) -> Vec<Hit> {
+priv fn hits_at(mut h: Host, x: f32, y: f32, drawn: bool = false) -> Vec<Hit> {
     h.layout_for("hit")
     if h.view.tree.boxes.is_empty() { return [] }
     let n = h.view.tree.boxes.len().to_u32()
@@ -349,7 +354,7 @@ priv fn hits_at(mut h: Host, x: f32, y: f32) -> Vec<Hit> {
             at[c] = p
         }
     }
-    let w = HitWalk { x, y, at, out: [], inlines: [], within: [] }
+    let w = HitWalk { x, y, at, out: [], inlines: [], within: [], drawn }
     sort_inlines(h, mut w)
     walk_layer(h, 0, x, y, mut w, 0)
     // Match paint's top layer. The most recent modal makes lower
@@ -397,20 +402,28 @@ priv fn around_slot(h: Host, b: u32, n: base.NodeId) -> base.NodeId {
 /// Elements at a point, topmost first. The root is always there.
 pub fn elements_at(mut h: Host, x: f32, y: f32, first: bool) -> Vec<base.NodeId> {
     if !inside_viewport(h, x.to_f64(), y.to_f64()) { return [] }
-    let list = hits_at(mut h, x, y)
+    let list = hits_at(mut h, x, y, true)
     let out: Vec<base.NodeId> = []
     let i = list.len()
     while i > 0 {
         i -= 1
-        if !hit_visible(h, list[i].box) { continue }
         let n = element_of(h, list[i].box)
+        // The shapes of a drawing can take the pointer when the drawing itself doesn't.
+        let itself = list[i].frag != DRAWN_OUTSIDE && hit_visible(h, list[i].box)
+        if !itself && !(n.is_some() && h.doc.at(n).ns is .Svg && !hit_inert(h, list[i].box)) { continue }
         // In a list, text in a slot stands for what is around the slot; its own parent comes when its box does.
         if !first && h.doc.shadows > 0 { n = around_slot(h, list[i].box, n) }
         if n.is_none() || out.contains(n) { continue }
         if h.doc.at(n).ns is .Svg {
             // Layout has one box for all of an `<svg>`.
             let shape = svg_hit(mut h, n, x, y)
-            if shape != n { out.push(shape); if first { return out } }
+            if shape != n {
+                if svg_name(h.doc, shape) == "foreignObject" { out.append_move(foreign_at(mut h, shape, x, y, first)) }
+                if first && !out.is_empty() { return out }
+                out.push(shape)
+                if first { return out }
+            }
+            if !itself { continue }
         } else if is_list_box(h.doc, n) {
             // Nor for the rows of a list.
             let row = row_at(mut h, n, x, y)
@@ -420,7 +433,7 @@ pub fn elements_at(mut h: Host, x: f32, y: f32, first: bool) -> Vec<base.NodeId>
         if first { return out }
     }
     let root = root_element(h.doc)
-    if root.is_some() && !out.contains(root) { out.push(root) }
+    if root.is_some() && !out.contains(root) && !h.view.foreign.entered { out.push(root) }
     out
 }
 /// A result as `tree` may see it: what is inside a shadow tree is its host from outside.
@@ -590,13 +603,15 @@ priv fn frag_rtl(h: Host, f: layout.Frag) -> bool { f.run != layout.NONE && f.ru
 pub fn text_rects(mut h: Host, n: base.NodeId, from: u32, to: u32) -> Vec<base.Rect> {
     let b = fresh_box(mut h, n)
     if b == NO_BOX {
-        // SVG text has a shaped run instead of inline boxes. When this
-        // range covers the whole run, use its transformed client bounds.
-        if from == 0 && to > 0 && n.is_some() && n.ix < h.doc.nodes.len() {
-            let up = h.doc.at(n).parent
-            if up.is_some() && h.doc.at(up).ns is .Svg && h.doc.atoms.text(h.doc.at(up).name) == "text"
-                && h.doc.at(up).first == n && h.doc.at(n).next.is_none() && to >= units(h.doc.at(n).text) {
-                if inside_rect(mut h, up) is .Some(r) { return [r] }
+        if enter_foreign(mut h, n) { let out = text_rects(mut h, n, from, to); leave_foreign(mut h); return out }
+        // SVG text has shaped runs instead of inline boxes. When this
+        // range covers all of a node, use their transformed client bounds.
+        if from == 0 && to > 0 && n.is_some() && n.ix < h.doc.nodes.len() && to >= units(h.doc.at(n).text) {
+            let top = svg_top(h.doc, h.doc.at(n).parent)
+            if top.is_some() && svg_shapes(mut h, top) is .Some(m) {
+                let out: Vec<base.Rect> = []
+                for s in h.view.svg_reads.list { if s.text == n { out.push(s.path.transformed(m).bounds()) } }
+                return out
             }
         }
         return []
