@@ -48,6 +48,7 @@ typedef struct Win {
     int left, top, w, h, state;        // what shows the page, on the screen
     int edge_l, edge_t, edge_r, edge_b; // the desktop's frame around it
     bool framed;                       // whether the desktop has told of it
+    bool asked;                        // whether the page waits to hear what became of a size
     int outer_w, outer_h;              // the size with the frame that was asked for before that, or 0
     bool mapped, focused;
     // The picture, which the page's process writes.
@@ -250,9 +251,14 @@ static void set_state(Port *p, Win *w, int state) {
 // X11 has 16 bits for each.
 static int on_desk(int v) { return v == ANYWHERE ? v : v < -32000 ? -32000 : v > 32000 ? 32000 : v; }
 static int size_of(int v) { return v < 1 ? 1 : v > LARGEST ? LARGEST : v; }
-static void set_outer(Port *p, Win *w, int width, int height) {
-    XResizeWindow(p->d, w->x, size_of(width - w->edge_l - w->edge_r), size_of(height - w->edge_t - w->edge_b));
+// The desktop may refuse or change a size, and says nothing where there's nothing to do.
+static void set_size(Port *p, Win *w, int width, int height) {
+    width = size_of(width); height = size_of(height);
+    if (!w->asked && width == w->w && height == w->h) { say_place(p, w, OUT_PLACED); return; }
+    w->asked = true;
+    XResizeWindow(p->d, w->x, width, height);
 }
+static void set_outer(Port *p, Win *w, int width, int height) { set_size(p, w, width - w->edge_l - w->edge_r, height - w->edge_t - w->edge_b); }
 static void place(Port *p, Win *w, int x, int y, int width, int height, int state) {
     set_state(p, w, state);
     if (state != NORMAL) return;
@@ -494,7 +500,8 @@ static void on_event(Port *p, XEvent *e) {
         XTranslateCoordinates(p->d, w->x, p->root, 0, 0, &x, &y, &child);
         bool changed = x != w->left || y != w->top || e->conf.w != w->w || e->conf.h != w->h;
         w->left = x; w->top = y; w->w = e->conf.w; w->h = e->conf.h;
-        if (changed) say_place(p, w, OUT_PLACED);
+        if (changed || w->asked) say_place(p, w, OUT_PLACED);
+        w->asked = false;
         break;
     }
     case PropertyNotify:
@@ -613,7 +620,7 @@ static void on_message(Port *p, Page *from, Msg *m) {
     case IN_CLOSE: close_window(p, w); break;
     case IN_ASK: ask(p, w, m); break;
     case IN_PLACE: { int x = get_i32(m), y = get_i32(m), width = get_i32(m), height = get_i32(m); place(p, w, x, y, width, height, get_u8(m) & 3); break; }
-    case IN_SIZE: { int width = get_i32(m), height = get_i32(m); w->outer_w = 0; XResizeWindow(p->d, w->x, size_of(width), size_of(height)); break; }
+    case IN_SIZE: { int width = get_i32(m), height = get_i32(m); w->outer_w = 0; set_size(p, w, width, height); break; }
     case IN_TITLE: name_window(p, w, m); break;
     case IN_CURSOR: { char *s = get_text(m, 32, NULL); set_cursor(p, w, s); free(s); break; }
     case IN_RAISE: XMapRaised(p->d, w->x); if (p->managed) tell_root(p, w, atoms[NET_ACTIVE], 1, p->last, 0); else XSetInputFocus(p->d, w->x, 1, 0); break;
