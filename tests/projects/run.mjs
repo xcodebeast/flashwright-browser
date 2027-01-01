@@ -89,7 +89,7 @@ function failsOnlyIn(browser, runs) {
 function repeat(playwright, ids, runs, label) {
   const places = [...new Set(ids.map(id => runs.find(run => run.tests[id]).tests[id].at))].slice(0, MOST_REPEATED);
   if (!places.length) return [];
-  const filters = places.map(place => place.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$');
+  const filters = places.map(place => place.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
   return ['chromium', 'ours'].map(browser => runSuite(playwright, browser, `${label}-${browser}`, [...filters, `--repeat-each=${REPEATS}`]));
 }
 
@@ -101,6 +101,8 @@ function report({ version }, runs, onlyOurs, onlyChromium, again) {
     lines.push('', `### ${title}: ${ids.length}`, '');
     for (const id of ids) {
       const error = runs.find(run => run.browser === browser && run.tests[id]?.failed).tests[id].error;
+      // Flashwright runs these in Chromium anyway: the test, or its project, names it.
+      if (error.includes("Executable doesn't exist")) { lines.push(`- ${id}: asks for the full Chromium by name`); continue; }
       lines.push(`- ${id}: fails ${score(id, 'ours')} here, ${score(id, 'chromium')} in Chromium`, ...error.split('\n').filter(line => line.trim()).slice(0, 8).map(line => '      ' + line.slice(0, 220)));
     }
   }
