@@ -10,8 +10,11 @@ static struct { char *at; size_t n; int runs; } known[65536];
 static unsigned slots, changes, refused; static size_t now, most;
 static __typeof__(mmap) *map_; static __typeof__(munmap) *unmap_; static __typeof__(mprotect) *protect_;
 static void find(void) { if (!protect_) { map_ = dlsym(RTLD_NEXT, "mmap"); unmap_ = dlsym(RTLD_NEXT, "munmap"); protect_ = dlsym(RTLD_NEXT, "mprotect"); } }
+/* What the system gives anew was given back, maybe as part of more than that. */
+static void forget(const char *p, size_t n) { for (unsigned i = 0; i < slots; i++) if (known[i].at && p < known[i].at + known[i].n && known[i].at < p + n) { if (known[i].runs) now -= known[i].n; known[i].at = NULL; } }
 void *mmap(void *at, size_t n, int prot, int flags, int fd, off_t from) {
     find(); char *p = map_(at, n, prot, flags, fd, from);
+    if (p != MAP_FAILED) forget(p, n);
     if (p != MAP_FAILED && fd < 0 && prot == (PROT_READ | PROT_WRITE)) {
         unsigned i = 0; while (i < slots && known[i].at) i++;
         if (i < 65536) { known[i].at = p; known[i].n = n; known[i].runs = 0; if (i == slots) slots++; }
