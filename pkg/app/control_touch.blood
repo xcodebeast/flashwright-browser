@@ -18,20 +18,31 @@ priv struct Contact {
     active: bool = false
     primary: bool = false
     tap: bool = false
+    /// Flashwright: `node` has the touch events. Without one, as when the page took the element away at the press, there are none.
+    touches: bool = false
+    /// Flashwright: what the finger's pointer events went to last, and how far it may go and still be a tap.
+    over: base.NodeId = base.NO_NODE
+    still: bool = true
+    /// Flashwright: nobody prevented the scrolling, so touch events can't any more. Where it pans, the pointer is gone.
+    scrolling: bool = false
+    panning: bool = false
+    pans_x: bool = true
+    pans_y: bool = true
     /// A cancelled start disables the whole native scroll gesture.
     scroll_blocked: bool = false
     /// The last client position that contributed to scrolling.
     scroll_at: base.Point = base.Point { x: 0.0, y: 0.0 }
     /// The press position, retained until the drag threshold is crossed.
     scroll_origin: base.Point = base.Point { x: 0.0, y: 0.0 }
-    /// Movement stays a tap until it exceeds this squared CSS-pixel distance.
-    scroll_started: bool = false
     /// The page prevented the press.
     quiet: bool = false
     width: f64 = 1.0
     height: f64 = 1.0
     pressure: f32 = 0.5
 }
+
+/// How far a finger may move, in CSS pixels, and still tap.
+priv const SLOP: f32 = 15.0
 
 priv fn contact_slot(mut input: ActionState, source: str) -> u64 fails { DriverError } {
     if input.contacts.find_index({ finger => finger.source == source }) is .Some(i) { return i }
@@ -53,19 +64,19 @@ priv fn contact_value(mut rt: js.Runtime, finger: Contact) -> js.Value {
     web.wrap_touch(mut rt,h)
 }
 
-priv fn contact_events(mut rt: js.Runtime, input: ActionState, finger: Contact, kind: str) -> bool {
+priv fn contact_events(mut rt: js.Runtime, input: ActionState, finger: Contact, kind: str, cancelable: bool) -> bool {
     let target = web.node_target(rt.host.doc,finger.node)
     let changed = contact_value(mut rt,finger)
     let all = rt.new_array([])
     let local = rt.new_array([])
     for other in input.contacts {
-        if !other.active || other.doc != finger.doc || other.loader != finger.loader || other.node.is_none() { continue }
+        if !other.active || !other.touches || other.doc != finger.doc || other.loader != finger.loader || other.node.is_none() { continue }
         if other.node.ix >= rt.host.doc.nodes.len() { continue }
         let item = if other.id == finger.id { changed } else { contact_value(mut rt,other) }
         rt.array_push(all,item)
         if other.node == finger.node { rt.array_push(local,item) }
     }
-    let flags = web.EventInit { bubbles: true, cancelable: kind != "touchcancel", composed: true }
+    let flags = web.EventInit { bubbles: true, cancelable, composed: true }
     let mods = input.modifiers
     let h = web.TouchEvent_new(mut rt,kind,web.TouchEventInit { base: web.EventModifierInit {
         base: web.UIEventInit { base: move flags, r#view: web.WINDOW }
@@ -79,9 +90,10 @@ priv fn contact_events(mut rt: js.Runtime, input: ActionState, finger: Contact, 
     web.dispatch_event(mut rt,target,h,true)
 }
 
-priv fn contact_pointer(mut rt: js.Runtime, finger: Contact, kind: str, a: std.json.Value, mods: u64) -> bool {
+priv fn contact_pointer(mut rt: js.Runtime, finger: Contact, on: base.NodeId, kind: str, a: std.json.Value, mods: u64) -> bool {
+    if on.is_none() { return true }
     let enter = kind is "pointerenter" | "pointerleave"
-    let flags = web.EventInit { bubbles: !enter, cancelable: !enter && kind != "pointercancel", composed: !enter }
+    let flags = web.EventInit { bubbles: !enter, cancelable: !enter && !(kind is "pointercancel" | "gotpointercapture" | "lostpointercapture"), composed: !enter }
     let down = kind is "pointerdown" | "pointermove"
     let mouse = web.MouseEventInit {
         base: web.EventModifierInit {
@@ -92,7 +104,7 @@ priv fn contact_pointer(mut rt: js.Runtime, finger: Contact, kind: str, a: std.j
         screen_x: finger.x, screen_y: finger.y, client_x: finger.at.x.to_f64(), client_y: finger.at.y.to_f64()
         button: if kind is "pointerdown" | "pointerup" | "click" { 0 } else { -1 }, buttons: if down { 1 } else { 0 }
     }
-    let target = web.node_target(rt.host.doc,finger.node)
+    let target = web.node_target(rt.host.doc,on)
     let h = web.PointerEvent_new(mut rt,kind,web.PointerEventInit {
         base: move mouse, pointer_id: finger.id, pointer_type: "touch", is_primary: finger.primary
         pressure: if down { finger.pressure } else { 0.0 }
@@ -104,18 +116,51 @@ priv fn contact_pointer(mut rt: js.Runtime, finger: Contact, kind: str, a: std.j
     web.dispatch_event(mut rt,target,h,true)
 }
 
+/// Flashwright: who captures the finger now and who doesn't any more, and then what the event itself is for: that element, or
+/// what is under the finger.
+priv fn contact_target(mut rt: js.Runtime, mut finger: Contact, under: base.NodeId, a: std.json.Value, mods: u64) -> base.NodeId {
+    let (lost,got) = web.change_capture(mut rt.host,finger.id)
+    let _ = contact_pointer(mut rt,finger,lost,"lostpointercapture",a,mods)
+    let _ = contact_pointer(mut rt,finger,got,"gotpointercapture",a,mods)
+    let cap = web.captured_by(rt.host,finger.id)
+    let on = if cap.is_some() { cap } else { under }
+    if on != finger.over {
+        let _ = contact_pointer(mut rt,finger,finger.over,"pointerout",a,mods)
+        let _ = contact_pointer(mut rt,finger,finger.over,"pointerleave",a,mods)
+        finger.over = on
+        let _ = contact_pointer(mut rt,finger,on,"pointerover",a,mods)
+        let _ = contact_pointer(mut rt,finger,on,"pointerenter",a,mods)
+    }
+    on
+}
+
+/// The pointer is gone, its finger may stay.
+priv fn contact_leaves(mut rt: js.Runtime, mut finger: Contact, a: std.json.Value, mods: u64) {
+    web.ask_capture(mut rt.host,finger.id,base.NO_NODE)
+    let (lost,_) = web.change_capture(mut rt.host,finger.id)
+    web.forget_pointer(mut rt.host,finger.id)
+    let _ = contact_pointer(mut rt,finger,lost,"lostpointercapture",a,mods)
+    let _ = contact_pointer(mut rt,finger,finger.over,"pointerout",a,mods)
+    let _ = contact_pointer(mut rt,finger,finger.over,"pointerleave",a,mods)
+    finger.over = base.NO_NODE
+}
 
 /// Snapshot the gesture policy through composed ancestors, ending at the nearest
 /// inclusive scroll container as native touch panning does.
-priv fn touch_scroll_allowed(mut h: web.Host, n: base.NodeId) -> bool {
+priv fn touch_axes(mut h: web.Host, n: base.NodeId) -> (bool,bool) {
     h.ensure_layout()
+    let (x,y) = (true,true)
     let at = n
     while at.is_some() {
-        if css.computed_text(h.view.styles,at,.None,"touch-action") == "none" { return false }
+        let how = css.computed_text(h.view.styles,at,.None,"touch-action")
+        if how != "" && !(how is "auto" | "manipulation") {
+            if !(how.contains("pan-x") || how.contains("pan-left") || how.contains("pan-right")) { x = false }
+            if !(how.contains("pan-y") || how.contains("pan-up") || how.contains("pan-down")) { y = false }
+        }
         if web.scroll_container(h,at) { break }
         at = web.flat_parent(h.doc,at)
     }
-    true
+    (x,y)
 }
 
 priv fn contact_action(mut c: Cdp, mut p: web.Page, i: u64, kind: str, a: std.json.Value) fails { DriverError } {
@@ -123,6 +168,7 @@ priv fn contact_action(mut c: Cdp, mut p: web.Page, i: u64, kind: str, a: std.js
     let start = kind == "pointerDown"
     let moving = kind == "pointerMove"
     if start == finger.active { return }
+    let under = base.NO_NODE
     if !moving { c.driver.input.undo.retain { item => item != Inverse.Touch(i) } }
     if start {
         let (hit,at) = hit_at(mut p,finger.x.to_f32(),finger.y.to_f32())
@@ -135,7 +181,12 @@ priv fn contact_action(mut c: Cdp, mut p: web.Page, i: u64, kind: str, a: std.js
         finger.raw_at = base.Point { x: finger.x.to_f32(), y: finger.y.to_f32() }
         finger.scroll_at = finger.raw_at
         finger.scroll_origin = finger.raw_at
-        finger.scroll_started = false
+        finger.touches = true
+        finger.over = base.NO_NODE
+        finger.still = true
+        finger.scrolling = false
+        finger.panning = false
+        under = hit.node
         // Snapshot before page event handlers can reparent the target or restyle it.
         c.driver.input.undo.push(.Touch(i))
         finger.primary = !c.driver.input.contacts.any({ other => other.active })
@@ -154,6 +205,8 @@ priv fn contact_action(mut c: Cdp, mut p: web.Page, i: u64, kind: str, a: std.js
             finger.at = base.Point { x: finger.x.to_f32()-off.x, y: finger.y.to_f32()-off.y }
             finger.raw_at = base.Point { x: finger.x.to_f32(), y: finger.y.to_f32() }
         }
+        let (now,_) = hit_at(mut p,finger.raw_at.x,finger.raw_at.y)
+        under = if now.doc == finger.doc { now.node } else { frame_element(mut p,finger.doc,now.doc) }
     }
     finger.active = start || moving
     if finger.active {
@@ -169,57 +222,72 @@ priv fn contact_action(mut c: Cdp, mut p: web.Page, i: u64, kind: str, a: std.js
         return
     }
     let mods = c.driver.input.modifiers
-    // The hit-test policy is captured before page handlers may mutate the tree/styles.
-    let policy_blocked = if start { !touch_scroll_allowed(mut p.runtimes[h.ix].host,finger.node) } else { false }
+    let slot = h.ix
     if start {
+        // The hit-test policy is captured before page handlers may mutate the tree/styles.
+        let (x,y) = touch_axes(mut p.runtimes[slot].host,finger.node)
+        finger.pans_x = x
+        finger.pans_y = y
         // Keep the implicit capture target rooted while JS can detach it.
         let frame = c.frame_of_doc(finger.doc)
         if frame >= c.frames.len() { p.close_heap(h); fail no_frame() }
-        let _ = hold_node(mut c,mut p.runtimes[h.ix],frame,finger.node) catch { e => {
+        let _ = hold_node(mut c,mut p.runtimes[slot],frame,finger.node) catch { e => {
             p.close_heap(h)
             c.driver.input.contacts[i].active = false
             fail e
         } }
-        let _ = contact_pointer(mut p.runtimes[h.ix],finger,"pointerover",a,mods)
-        let _ = contact_pointer(mut p.runtimes[h.ix],finger,"pointerenter",a,mods)
     }
-    let pointer = match kind { "pointerDown" => "pointerdown", "pointerMove" => "pointermove", "pointerUp" => "pointerup", _ => "pointercancel" }
-    let touch = match kind { "pointerDown" => "touchstart", "pointerMove" => "touchmove", "pointerUp" => "touchend", _ => "touchcancel" }
-    let allowed = contact_pointer(mut p.runtimes[h.ix],finger,pointer,a,mods)
-    if !finger.active {
-        let _ = contact_pointer(mut p.runtimes[h.ix],finger,"pointerout",a,mods)
-        let _ = contact_pointer(mut p.runtimes[h.ix],finger,"pointerleave",a,mods)
+    let ending = !finger.active
+    let allowed = true
+    if !finger.panning {
+        let on = contact_target(mut p.runtimes[slot],mut finger,under,a,mods)
+        if start { web.ask_capture(mut p.runtimes[slot].host,finger.id,finger.node) }
+        let name = match kind { "pointerDown" => "pointerdown", "pointerMove" => "pointermove", "pointerUp" => "pointerup", _ => "pointercancel" }
+        allowed = contact_pointer(mut p.runtimes[slot],finger,on,name,a,mods)
+        if ending { contact_leaves(mut p.runtimes[slot],mut finger,a,mods) }
     }
-    let ok = contact_events(mut p.runtimes[h.ix],c.driver.input,finger,touch)
-    // A page that takes the touches wants no click. One that takes the press wants no mouse events.
-    if !ok { c.driver.input.contacts[i].tap = false }
-    if start && (!ok || policy_blocked) {
-        finger.scroll_blocked = true
-        c.driver.input.contacts[i].scroll_blocked = true
+    if start {
+        finger.quiet = !allowed
+        finger.touches = p.runtimes[slot].host.doc.is_connected(finger.node)
     }
-    if moving && finger.primary {
-        // Every move advances the gesture origin, including a cancelled one: a later
-        // uncancelled move must not replay the cancelled distance.
-        let delta = base.Point { x: finger.scroll_at.x - finger.raw_at.x, y: finger.scroll_at.y - finger.raw_at.y }
-        finger.scroll_at = finger.raw_at
-        c.driver.input.contacts[i].scroll_at = finger.raw_at
-        if !finger.scroll_started {
-            let moved_x = finger.raw_at.x - finger.scroll_origin.x
-            let moved_y = finger.raw_at.y - finger.scroll_origin.y
-            if moved_x * moved_x + moved_y * moved_y >= 9.0 {
-                finger.scroll_started = true
-                finger.tap = false
-                c.driver.input.contacts[i].scroll_started = true
-                c.driver.input.contacts[i].tap = false
+    if moving && finger.still {
+        let moved_x = finger.raw_at.x - finger.scroll_origin.x
+        let moved_y = finger.raw_at.y - finger.scroll_origin.y
+        if moved_x * moved_x + moved_y * moved_y > SLOP * SLOP { finger.still = false; finger.tap = false }
+    }
+    c.driver.input.contacts[i] = finger.clone()
+    // The page hears of a touch that moves only once it's more than a tap.
+    if finger.touches && !(moving && finger.still) {
+        let name = match kind { "pointerDown" => "touchstart", "pointerMove" => "touchmove", "pointerUp" => "touchend", _ => "touchcancel" }
+        let ok = contact_events(mut p.runtimes[slot],c.driver.input,finger,name,name != "touchcancel" && !finger.scrolling)
+        // A page that takes the touches wants no click. One that takes the press wants no mouse events.
+        if !ok { finger.tap = false }
+        if start && !ok { finger.scroll_blocked = true }
+        if moving && ok && finger.primary && !finger.scroll_blocked {
+            if !finger.scrolling {
+                finger.scrolling = true
+                let sideways = (finger.raw_at.x - finger.scroll_origin.x).abs() > (finger.raw_at.y - finger.scroll_origin.y).abs()
+                finger.panning = if sideways { finger.pans_x } else { finger.pans_y }
+                if finger.panning {
+                    let _ = contact_pointer(mut p.runtimes[slot],finger,finger.over,"pointercancel",a,mods)
+                    contact_leaves(mut p.runtimes[slot],mut finger,a,mods)
+                }
+            }
+            if finger.panning {
+                let dx = if finger.pans_x { finger.scroll_at.x - finger.raw_at.x } else { 0.0 }
+                let dy = if finger.pans_y { finger.scroll_at.y - finger.raw_at.y } else { 0.0 }
+                let _ = web.touch_scroll(mut p.runtimes[slot],finger.node,dx,dy)
             }
         }
-        if finger.scroll_started && ok && !finger.scroll_blocked { let _ = web.touch_scroll(mut p.runtimes[h.ix],finger.node,delta.x,delta.y) }
     }
-    if !allowed && start { c.driver.input.contacts[i].quiet = true }
-    if kind == "pointerUp" && c.driver.input.contacts[i].tap && p.runtimes[h.ix].host.doc.is_connected(finger.node) {
-        web.user_tap(mut p.runtimes[h.ix],finger.node,web.Pointer {
+    // Every move advances the gesture origin, including a cancelled one: a later
+    // uncancelled move must not replay the cancelled distance.
+    finger.scroll_at = finger.raw_at
+    c.driver.input.contacts[i] = finger.clone()
+    if kind == "pointerUp" && finger.tap && p.runtimes[slot].host.doc.is_connected(finger.node) {
+        web.user_tap(mut p.runtimes[slot],finger.node,web.Pointer {
             at: finger.at, shift: mods & MOD_SHIFT != 0, ctrl: mods & MOD_CTRL != 0, alt: mods & MOD_ALT != 0, meta: mods & MOD_META != 0
-        },finger.id,c.driver.input.contacts[i].quiet)
+        },finger.id,finger.quiet)
     }
     p.close_heap(h)
 }

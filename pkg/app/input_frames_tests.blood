@@ -1,0 +1,75 @@
+namespace app
+
+priv const HEARD: str = """
+  const V=top.V??=[];const who=window===top?'A':'F';
+  for(const t of ['pointerover','pointermove','pointerdown','pointerup','pointercancel','mousedown','mouseup','click','gotpointercapture','lostpointercapture','touchstart','touchmove','touchend'])
+    addEventListener(t,e=>V.push(who+':'+t+'@'+(e.target.id||e.target.localName)+(e.clientX===undefined?'':' '+e.clientX+','+e.clientY+' '+e.buttons)+(t.startsWith('touch')&&!e.cancelable?' nc':'')),true);
+  """
+
+priv fn heard_page(body: str) -> web.Page fails { std.sys.IoError } {
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+    let _ = p.set_content("<!doctype html><style>body{margin:0}div{width:90px;height:60px}iframe{position:absolute;left:100px;top:0;width:200px;height:200px;border:0}</style>$body<script>$HEARD</script>", "about:blank")
+    move p
+}
+priv fn mouse(mut c: Cdp, mut p: web.Page, kind: str, x: u32, y: u32, held: u32) fails { CdpError } {
+    let button = if kind == "Moved" && held == 0 { "none" } else { "left" }
+    let _ = input_command(mut c, mut p, 1, "Input.dispatchMouseEvent", std.json.Value.parse("{\"type\":\"mouse$kind\",\"x\":$x,\"y\":$y,\"button\":\"$button\",\"buttons\":$held,\"clickCount\":1}") ?? .Null)?
+}
+priv fn finger(mut c: Cdp, mut p: web.Page, kind: str, x: u32, y: u32) fails { CdpError } {
+    let points = if kind == "End" { "" } else { "{\"x\":$x,\"y\":$y}" }
+    let _ = input_command(mut c, mut p, 1, "Input.dispatchTouchEvent", std.json.Value.parse("{\"type\":\"touch$kind\",\"touchPoints\":[$points]}") ?? .Null)?
+}
+
+// What Chromium 151 does, here and below.
+test "the mouse goes into a frame and out of it, and a press in one keeps it there" {
+    let c = runtime_test_cdp()
+    let frame = "<style>body{margin:0}div{width:180px;height:60px}</style><div id=b></div><script>$HEARD</script>".replace("'", "&#39;")
+    let p = heard_page("<div id=a></div><iframe id=f srcdoc='$frame'></iframe>")?
+    defer p.close()
+    p.wait_for_function("f.contentDocument.querySelector('#b')", 3000)?
+    mouse(mut c, mut p, "Moved", 20, 20, 0)?
+    mouse(mut c, mut p, "Pressed", 20, 20, 1)?
+    let _ = p.evaluate("V.length=0")?
+    mouse(mut c, mut p, "Moved", 140, 30, 1)?
+    mouse(mut c, mut p, "Released", 140, 30, 0)?
+    assert p.evaluate("V.splice(0).join()")? == "\"A:pointerover@f 140,30 1,F:pointerover@b 40,30 1,F:pointermove@b 40,30 1,F:pointerup@b 40,30 0,F:mouseup@b 40,30 0\""
+    mouse(mut c, mut p, "Pressed", 140, 30, 1)?
+    mouse(mut c, mut p, "Moved", 40, 30, 1)?
+    mouse(mut c, mut p, "Released", 40, 30, 0)?
+    assert p.evaluate("V.splice(0).join()")? == "\"F:pointerdown@b 40,30 1,F:mousedown@b 40,30 1,F:pointerover@html -60,30 1,F:pointermove@html -60,30 1,F:pointerup@html -60,30 0,F:mouseup@html -60,30 0,F:click@html -60,30 0\""
+    mouse(mut c, mut p, "Moved", 42, 32, 0)?
+    assert p.evaluate("V.splice(0).join()")? == "\"A:pointerover@a 42,32 0,A:pointermove@a 42,32 0\""
+}
+
+test "a captured mouse tells its element at its next event, and lets go before the click" {
+    let c = runtime_test_cdp()
+    let p = heard_page("<div id=a onpointerdown='setPointerCapture(event.pointerId)'></div><div id=b></div>")?
+    defer p.close()
+    mouse(mut c, mut p, "Moved", 20, 20, 0)?
+    mouse(mut c, mut p, "Pressed", 20, 20, 1)?
+    let _ = p.evaluate("V.length=0")?
+    mouse(mut c, mut p, "Moved", 30, 80, 1)?
+    mouse(mut c, mut p, "Released", 30, 80, 0)?
+    assert p.evaluate("V.splice(0).join()")? == "\"A:gotpointercapture@a 30,80 1,A:pointermove@a 30,80 1,A:pointerup@a 30,80 0,A:mouseup@a 30,80 0,A:lostpointercapture@a 30,80 0,A:click@a 30,80 0,A:pointerover@b 30,80 0\""
+}
+
+test "a finger captures, taps within 15 pixels, and is gone once it scrolls" {
+    let c = runtime_test_cdp()
+    let p = heard_page("<div id=a></div><div id=b style='touch-action:pan-y'></div>")?
+    defer p.close()
+    finger(mut c, mut p, "Start", 20, 20)?
+    finger(mut c, mut p, "Move", 30, 25)?
+    finger(mut c, mut p, "End", 0, 0)?
+    assert p.evaluate("V.splice(0).map(x=>x.replace('A:','').split(' ')[0]).join()")? == "\"pointerover@a,pointerdown@a,touchstart@a,gotpointercapture@a,pointermove@a,pointerup@a,lostpointercapture@a,touchend@a,mousedown@a,mouseup@a,click@a\""
+    let rows: Vec<(u32, str)> = [
+        (20, "pointermove@a,touchmove@a,pointercancel@a,lostpointercapture@a,touchmove@a nc,touchend@a nc"),
+        (80, "pointermove@b,touchmove@b,pointermove@b,touchmove@b nc,pointerup@b,lostpointercapture@b,touchend@b nc")
+    ]
+    for (y, told) in rows {
+        finger(mut c, mut p, "Start", 10, y)?
+        finger(mut c, mut p, "Move", 40, y)?
+        finger(mut c, mut p, "Move", 60, y)?
+        finger(mut c, mut p, "End", 0, 0)?
+        assert p.evaluate("V.splice(0).slice(4).map(x=>x.replace(/ .*[0-9]/,'').slice(2)).join()")? == "\"$told\""
+    }
+}
