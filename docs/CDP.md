@@ -240,6 +240,7 @@ These switches of Chrome do here what they do there:
 | `--disable-blink-features=AutomationControlled` | `navigator.webdriver` is `false` |
 | `--blink-settings=imagesEnabled=false` | Images aren't asked for. As in Chrome only the last `--blink-settings` counts, and one without `primaryPointerType=4` leaves pages without a mouse for media queries |
 | `--js-flags=--expose-gc` | `gc()` |
+| `--js-flags=--jitless` | Scripts run without machine code, in pages and workers, and in the loop that checks every access. That's several times slower. A wrong result that goes away with it comes from `pkg/loops` |
 | `--disable-3d-apis`, `--disable-webgl`, `--disable-software-rasterizer` | No WebGL |
 | `--disable-notifications` | No `Notification` |
 | `--disable-http2` | HTTP/1.1 only |
