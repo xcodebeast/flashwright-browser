@@ -3,22 +3,16 @@
 /// a few lines, so the coverage along a curve isn't the exact one. Points are whole 256ths of a pixel, positions 16.16.
 namespace raster
 
-/// Adds the edges of `p` under `m`. False when a point isn't finite. Shapes too large for 16.16 get exact edges.
-fn Scan.snapped(mut s: Scan, p: Path, m: base.Affine, rule: FillRule) -> bool {
+/// Adds the edges of `p` under `m`, whose points are in `all`. False when a point isn't finite. Shapes too large for 16.16 get exact edges.
+fn Scan.snapped(mut s: Scan, p: Path, m: base.Affine, rule: FillRule, all: Box) -> bool {
     let o = base.Point { x: s.x.to_f32(), y: s.y.to_f32() }
-    for q in p.pts {
-        let t = m.apply(q.x, q.y)
-        if !((t.x - o.x).abs() < 1.0e6 && (t.y - o.y).abs() < 1.0e6) { return s.path(p, m, FLAT) }
-    }
-    let box = Box { x0: 1.0e9, y0: 1.0e9, x1: -1.0e9, y1: -1.0e9 }
-    for q in p.pts {
-        let t = m.apply(q.x, q.y)
-        box = Box { x0: min32(box.x0, t.x - o.x), y0: min32(box.y0, t.y - o.y), x1: max32(box.x1, t.x - o.x), y1: max32(box.y1, t.y - o.y) }
-    }
+    let box = Box { x0: all.x0 - o.x, y0: all.y0 - o.y, x1: all.x1 - o.x, y1: all.y1 - o.y }
+    if !(box.x0 > -1.0e6 && box.y0 > -1.0e6 && box.x1 < 1.0e6 && box.y1 < 1.0e6) { return s.path(p, m, FLAT) }
     s.rimmed = box.x1 - box.x0 < 16384.0 && box.y1 - box.y0 < 16384.0
     if s.rimmed {
         s.convex = bulges(p)
         s.rims.clear()
+        s.edges.clear()
         s.cells.clear()
         s.cell = 0
         if !s.edges_of(p, m, o) { return false }
@@ -42,12 +36,12 @@ priv fn points_of(p: Path) -> u64 {
     n
 }
 
-priv fn Scan.edges_of(mut s: Scan, p: Path, m: base.Affine, o: base.Point) -> bool {
+fn Scan.edges_of(mut s: Scan, p: Path, m: base.Affine, o: base.Point) -> bool {
     let at: u64 = 0
     let start = base.Point { x: 0.0, y: 0.0 }
     let pen = start
     for v in p.verbs {
-        if s.segs.len() > 1000000 || s.rims.len() > 1000000 { return false }
+        if s.segs.len() > 1000000 || s.rims.len() + s.edges.len() > 1000000 { return false }
         let n: u64 = match v { .Close => 0, .Move | .Line => 1, .Quad => 2, .Cubic => 3 }
         if at + n > p.pts.len() { return false }
         let q: [base.Point; 3] = [start, start, start]
@@ -68,11 +62,13 @@ priv fn Scan.edges_of(mut s: Scan, p: Path, m: base.Affine, o: base.Point) -> bo
     true
 }
 
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn units(v: f32) -> i64 { (v * 256.0).floor().to_i64() }
 
 /// The nearest quarter of a row, later ones for ties.
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn quarter(y: i64) -> i64 { (y + 8192) >> 14 << 14 }
 
 /// An edge between two 16.16 points. `up` when the outline runs the other way.
@@ -91,6 +87,7 @@ priv fn Scan.straight(mut s: Scan, a: base.Point, b: base.Point) {
 }
 
 /// The power of two of how many lines a curve needs, from how far its middle is from its chord.
+@overflow(wrap)
 priv fn halvings(dx: i64, dy: i64) -> i64 {
     let a = i64_abs(dx)
     let b = i64_abs(dy)
@@ -98,13 +95,16 @@ priv fn halvings(dx: i64, dy: i64) -> i64 {
     (64 - far.to_u64().leading_zeros().to_i64()) >> 1
 }
 
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn i64_min(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
 
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn i64_max(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
 
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn i64_abs(v: i64) -> i64 { if v < 0 { 0 - v } else { v } }
 
 /// Where a quarter turn's cubic has its corner: Skia has a curve of its own for those, and cuts it into parabolas.
@@ -154,6 +154,7 @@ priv fn Scan.bend(mut s: Scan, a: base.Point, b: base.Point, c: base.Point) {
 }
 
 /// A parabola that only goes one way. Its lines are found by adding up differences, as Skia does.
+@overflow(wrap)
 priv fn Scan.bend_down(mut s: Scan, a: base.Point, b: base.Point, c: base.Point) {
     let up = a.y > c.y
     let first = if up { c } else { a }

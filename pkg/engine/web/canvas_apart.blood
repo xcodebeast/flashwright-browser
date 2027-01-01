@@ -1,0 +1,199 @@
+/// Flashwright: while a script draws many shapes and words in a row on a canvas, a thread beside the page's draws them (raster/apart.blood).
+/// The canvas is then without its pixels until something looks at them: `rt.at_home` gets them back, as it does the page of a worker.
+namespace web
+
+/// So much must have been drawn in the task before, by number or by area in `APART_AREA` pixels. Sending pixels there and back takes as
+/// long.
+priv const APART_FROM: u32 = 64
+priv const APART_AREA: f32 = 8192.0
+
+pub struct CvApart {
+    priv of: Ref = NO_REF
+    priv batch: raster.Batch = raster.Batch.new()
+    priv sent: paint.Sent = paint.Sent.new()
+    priv ready: bool = false
+    /// The task it counts in, what was drawn in that since the pixels last came back, and when they go.
+    priv turn: u64 = 0
+    priv drawn: u32 = 0
+    priv from: u32 = APART_FROM
+    /// The same by area.
+    priv area: u32 = 0
+    priv from_area: u32 = APART_FROM
+    /// When the pixels went, how long the script waited since, and whether the shapes until then were big ones.
+    priv since: u64 = 0
+    priv waited: u64 = 0
+    /// How long both worked at once before the page cut that short.
+    priv both: u64 = 0
+    /// When the task first drew, or last got its pixels back.
+    priv began: u64 = 0
+    priv big: bool = false
+}
+
+/// Whether a native of the page never looks at the pixels of a canvas, or calls `cv_apart` or `at_home` before. The numbers are
+/// those of `gen_table.blood`, checked by a test.
+pub fn leaves_pixels(h: Host, module: u32, id: u32) -> bool {
+    h.bindings.modules.len() > 5 && module == h.bindings.modules[5] && leaves_canvas(id)
+}
+priv fn leaves_canvas(id: u32) -> bool {
+    // An `OffscreenCanvas` has the same members in the same order, but for one.
+    let i = if id >= 0x90 && id < 0xc3 { id - 0x8e } else if id >= 0xc3 && id < 0xf6 { id - 0x8d } else { id }
+    // Colours of a gradient, `canvas`, `save` and `restore`.
+    if i is 0x00 | 0x02 | 0x07 | 0x08 { return true }
+    // Transforms and styles, but not `createPattern` and `filter`.
+    if i >= 0x0b && i < 0x2a && i != 0x21 { return true }
+    // Shapes, clips, text, lines, fonts and paths, but not `drawFocusIfNeeded` and what copies pixels.
+    if i >= 0x2c && i < 0x69 && i != 0x35 && !(i >= 0x39 && i < 0x3d) { return true }
+    // The sizes of a canvas, `Path2D`, `TextMetrics`.
+    i is 0x69 | 0x6b | 0x72 | 0x74 || i >= 0xf6 && i < 0x120
+}
+
+/// The count begins again when a script does something in between, so that pixels don't go back and forth all the time.
+priv fn cv_stay(mut rt: js.Runtime) {
+    rt.at_home()
+    rt.host.canvases.apart.drawn = 0
+    rt.host.canvases.apart.area = 0
+}
+
+/// Whether what is drawn next on `r` goes to the other thread, whose list is then ready for it. If not, the pixels are here.
+priv fn cv_parts(mut rt: js.Runtime, r: Ref, area: f32) -> bool {
+    if rt.loan & js.LOAN_APART != 0 {
+        let of = rt.host.canvases.apart.of
+        if of.cls == r.cls && of.ix == r.ix { return true }
+        cv_stay(mut rt)
+        return false
+    }
+    let turn = rt.host.canvases.turn
+    if rt.host.canvases.apart.turn != turn {
+        rt.host.canvases.apart.turn = turn
+        rt.host.canvases.apart.began = std.perf.now_ns()
+        rt.host.canvases.apart.both = 0
+        rt.host.canvases.apart.drawn = 0
+        rt.host.canvases.apart.area = 0
+        let from = rt.host.canvases.apart.from
+        if from > APART_FROM { rt.host.canvases.apart.from = from / 2 }
+    }
+    rt.host.canvases.apart.drawn = rt.host.canvases.apart.drawn.saturating_add(1)
+    rt.host.canvases.apart.area = rt.host.canvases.apart.area.saturating_add(std.num.min(area / APART_AREA, 1000.0).to_u32())
+    // Each kind has a threshold of its own, as a frame may have both.
+    let big = rt.host.canvases.apart.area >= rt.host.canvases.apart.drawn
+    let enough = if big { rt.host.canvases.apart.area >= rt.host.canvases.apart.from_area } else { rt.host.canvases.apart.drawn >= rt.host.canvases.apart.from }
+    if !enough || !rt.may_part() { return false }
+    rt.host.canvases.apart.big = big
+    cv_part_from(mut rt, r)
+}
+
+@inline(never)
+priv fn cv_part_from(mut rt: js.Runtime, r: Ref) -> bool {
+    let .Some(pool) = rt.host.gl_pool else { return false }
+    if !pool.native { return false }
+    if pool.asks() { rt.host.io.send(.Drawing) }
+    // The first frame doesn't wait until the thread runs.
+    if !rt.host.canvases.apart.ready {
+        if !pool.apart.is_ready() { return false }
+        rt.host.canvases.apart.ready = true
+    }
+    if !cv(rt,r).surface.is_plain() { return false }
+    let bm = raster.Bitmap { w: 0, h: 0, px: [] }
+    edit_cv(mut rt.host.slots,r) { mut c => c.surface.swap_pixels(mut bm) }
+    let gone = if rt.host.gl_pool is .Some(p) { p.apart.take(mut bm) } else { false }
+    if !gone {
+        edit_cv(mut rt.host.slots,r) { mut c => c.surface.swap_pixels(mut bm) }
+        return false
+    }
+    rt.host.canvases.apart.of = r
+    rt.host.canvases.apart.drawn = 0
+    rt.host.canvases.apart.area = 0
+    rt.host.canvases.apart.since = std.perf.now_ns()
+    rt.host.canvases.apart.waited = 0
+    rt.host.canvases.apart.sent.clear()
+    rt.set_apart()
+    true
+}
+
+/// Sends what is listed, once it's enough.
+priv fn cv_pass_on(mut h: Host) {
+    h.canvases.apart.drawn = h.canvases.apart.drawn.saturating_add(1)
+    if !h.canvases.apart.batch.is_full() { return }
+    // The thread may have too much to do already.
+    let from = std.perf.now_ns()
+    if h.gl_pool is .Some(p) { p.apart.draw(mut h.canvases.apart.batch) }
+    h.canvases.apart.waited += std.perf.now_ns().saturating_sub(from)
+}
+
+priv fn much_more(from: u32) -> u32 { std.num.min(from * 64, 1 << 20) }
+
+/// The pixels are back, with everything drawn on them. For `Runtime.at_home`. If the page `cut` it short, the script goes on, and
+/// what it was worth shows at the end.
+pub fn canvas_home(mut h: Host, cut: bool) {
+    let r = h.canvases.apart.of
+    let bm = raster.Bitmap { w: 0, h: 0, px: [] }
+    let asked = std.perf.now_ns()
+    if h.gl_pool is .Some(p) {
+        if !h.canvases.apart.batch.is_empty() { p.apart.draw(mut h.canvases.apart.batch) }
+        bm = p.apart.give()
+    }
+    // It was worthwhile if script and thread worked at once for a good part of the task. Otherwise it even takes longer: processors lower
+    // their clock when threads wait for each other, and then all the rest is slower. So much more has to be drawn first the next time.
+    let back = std.perf.now_ns()
+    let both = h.canvases.apart.both + asked.saturating_sub(h.canvases.apart.since + h.canvases.apart.waited)
+    let good = both >= back.saturating_sub(h.canvases.apart.began) / 4
+    if cut { h.canvases.apart.both = both } else {
+        h.canvases.apart.both = 0
+        h.canvases.apart.began = back
+        if h.canvases.apart.big { h.canvases.apart.from_area = if good { APART_FROM } else { much_more(h.canvases.apart.from_area) } }
+        else if !good { h.canvases.apart.from = much_more(h.canvases.apart.from) }
+        else if h.canvases.apart.drawn >= APART_FROM { h.canvases.apart.from = APART_FROM / 4 }
+    }
+    h.canvases.apart.drawn = 0
+    h.canvases.apart.area = 0
+    h.canvases.apart.of = NO_REF
+    edit_cv(mut h.slots,r) { mut c =>
+        // The browser is closing.
+        if bm.px.is_empty() { bm = raster.Bitmap.new(c.surface.w,c.surface.h) }
+        c.surface.swap_pixels(mut bm)
+    }
+}
+
+/// About how many pixels a shape lies in, without the lines and curves between its points.
+priv fn cv_area(p: raster.Path, m: base.Affine) -> f32 {
+    if p.pts.is_empty() { return 0.0 }
+    let a = p.pts[0]
+    let b = a
+    for q in p.pts {
+        a.x = std.num.min(a.x, q.x)
+        a.y = std.num.min(a.y, q.y)
+        b.x = std.num.max(b.x, q.x)
+        b.y = std.num.max(b.y, q.y)
+    }
+    let area = (b.x - a.x) * (b.y - a.y) * (m.a * m.d - m.b * m.c).abs()
+    if area > 0.0 { std.num.min(area, 1.0e7) } else { 0.0 }
+}
+/// Draws a shape in one colour on the other thread. False when it has to be drawn here.
+priv fn cv_apart(mut rt: js.Runtime, r: Ref, path: raster.Path, rule: raster.FillRule, stroke: bool, color: base.Color, blend: raster.Blend) -> bool {
+    if !cv_parts(mut rt,r,if rt.loan & js.LOAN_APART != 0 { 0.0 } else { cv_area(path,cv(rt,r).surface.transform()) }) { return false }
+    let batch = std.mem.replace(mut rt.host.canvases.apart.batch,raster.Batch.new())
+    let from: view Drawing = cv(rt,r)
+    batch.path(from.surface,path,rule,if stroke { .Some(from.state.line) } else { .None },color,blend)
+    rt.host.canvases.apart.batch = move batch
+    cv_pass_on(mut rt.host)
+    true
+}
+/// The same for letters.
+priv fn cv_letters_apart(mut rt: js.Runtime, r: Ref, runs: [(fonts.Run,f32)], mut found: paint.Found, x: f32, y: f32, color: base.Color) -> bool {
+    if !cv(rt,r).layers.is_empty() || cv(rt,r).surface.is_masked() { cv_stay(mut rt); return false }
+    if !cv_parts(mut rt,r,0.0) { return false }
+    let batch = std.mem.replace(mut rt.host.canvases.apart.batch,raster.Batch.new())
+    let known = if r.cls == CLS_CANVAS_RENDERING_CONTEXT2_D {
+        paint.list_letters(mut batch,mut rt.host.canvases.apart.sent,rt.host.slots.canvas_rendering_context2_d.at[r.ix].ctx.surface,mut rt.host.paint_cache,mut rt.host.db,runs,mut found,x,y,color)
+    } else { paint.list_letters(mut batch,mut rt.host.canvases.apart.sent,rt.host.slots.offscreen_canvas_rendering_context2_d.at[r.ix].ctx.surface,mut rt.host.paint_cache,mut rt.host.db,runs,mut found,x,y,color) }
+    rt.host.canvases.apart.batch = move batch
+    // Pictures and turned letters are drawn here.
+    if known { cv_pass_on(mut rt.host) } else { rt.at_home() }
+    known
+}
+
+/// Whether one colour goes on the canvas as it is, without a layer, a shadow or a mask.
+priv fn cv_flat(c: Drawing) -> bool {
+    c.layers.is_empty() && c.gl.is_empty() && cv_passes(c.state) == 1 && c.state.filters.is_empty() && !c.surface.is_masked()
+        && !(c.state.blend is .Copy | .SrcIn | .SrcOut | .DstIn | .DstAtop) && (c.settings.alpha || !(c.state.blend is .DstOut | .Xor))
+}

@@ -52,6 +52,18 @@ static const int whole_cc[] = {C_L, C_LE, C_G, C_GE, C_E, C_NE};
 
 static void compare_d(Buf *b, int rel, P A, P B) { if (rel == LT || rel == LE) { P t = A; A = B; B = t; } in(b, 0x66, 0, 1, 0x2e, holdd(b, A, X15), B); }
 
+/* The sum or difference of whole numbers, whatever the flags say. */
+static void sum(Buf *b, bool minus, P D, P A, P B) {
+    int d = D.k == REG ? D.r : RAX;
+    if (!minus && ((B.k == REG && B.r == d) || A.k == IMM)) { P t = A; A = B; B = t; }
+    if (minus && B.k == REG && B.r == d && !(A.k == REG && A.r == d)) d = RAX;
+    if (A.k == REG && A.r != d && (B.k == IMM || (B.k == REG && !minus))) { /* lea */
+        if (B.k == REG) { el(b, 0, 0, 0, 0x8d, d, A.r, B.r, 0); put(b, D, d); return; }
+        head(b, 0, 0, 0, 0x8d, d, 0, A.r); byte(b, (uint32_t)(0x84 | (d & 7) << 3)); byte(b, (uint32_t)(0x20 | (A.r & 7))); word(b, minus ? 0u - B.v : B.v);
+    } else { get(b, d, A); alu(b, minus ? 5 : 0, d, B); }
+    put(b, D, d);
+}
+
 static void one(J *j, int k) {
     Buf *b = &j->b; const Ins *i = &j->i[k]; int u = uses[i->op];
     P D = u & 1 ? place(j, i->d) : r_(RAX), A = u & 2 ? place(j, i->a) : D, B = u & 4 ? place(j, i->b) : D;
@@ -79,12 +91,13 @@ static void one(J *j, int k) {
             jcc(j, C_A, NO(i->x)); size_t whole_ = hop(b, C_E); in(b, 0x66, 1, 1, 0x6e, d, r_(RCX)); byte(b, 0xeb); byte(b, 0); size_t done = b->n;
             land(b, whole_); in(b, 0, 0, 1, 0x57, d, r_(d)); in(b, 0xf2, 0, 1, 0x2a, d, r_(RCX)); land(b, done); putd(b, D, d); break;
         }
-        case ADD_I: case SUB_I: get(b, RAX, A); alu(b, i->op == ADD_I ? 0 : 5, RAX, B); jcc(j, C_O, NO(i->x)); put(b, D, RAX); break;
+        case ADD_I: case SUB_I: if (i->sure) { sum(b, i->op == SUB_I, D, A, B); break; } get(b, RAX, A); alu(b, i->op == ADD_I ? 0 : 5, RAX, B); jcc(j, C_O, NO(i->x)); put(b, D, RAX); break;
         case NEG_I: get(b, RAX, A); byte(b, 0xa9); word(b, 0x7fffffff); jcc(j, C_E, NO(i->x)); in(b, 0, 0, 0, 0xf7, 3, r_(RAX)); put(b, D, RAX); break;
         case MUL_I: case IMUL_I: {
             if (A.k == IMM) { P t = A; A = B; B = t; }
+            if (i->sure && B.k == IMM && A.k != IMM) { in(b, 0, 0, 0, 0x69, d, A); word(b, B.v); put(b, D, d); break; }
             if (B.k == IMM) { if (A.k == IMM) { get(b, RCX, A); A = r_(RCX); } in(b, 0, 0, 0, 0x69, RAX, A); word(b, B.v); } else { get(b, RAX, A); in(b, 0, 0, 1, 0xaf, RAX, B); }
-            if (i->op == MUL_I) {
+            if (i->op == MUL_I && !i->sure) {
                 jcc(j, C_O, NO(i->x));
                 if (B.k != IMM || (int32_t)B.v <= 0) { /* -0 */
                     in(b, 0, 0, 0, 0x85, RAX, r_(RAX)); size_t some = hop(b, C_NE); get(b, RCX, A); alu(b, 1, RCX, B); jcc(j, C_S, NO(i->x)); land(b, some);
@@ -141,7 +154,7 @@ static void one(J *j, int k) {
         }
         case LOAD: case STORE: {
             static const uint8_t shifts[] = {0, 0, 0, 1, 1, 2, 2, 3, 3, 1, 2, 3, 3}; int kind = i->kind & 15, sh = shifts[kind];
-            int x = hold(b, B, RCX), base; alu(b, 7, x, place(j, i->a + 1)); jcc(j, C_AE, NO(i->x)); base = hold(b, A, RDX);
+            int x = hold(b, B, RCX), base; if (!i->sure) { alu(b, 7, x, place(j, i->a + 1)); jcc(j, C_AE, NO(i->x)); } base = hold(b, A, RDX);
             if (i->op == LOAD) {
                 if (kind == FLOAT32) { in(b, 0, 0, 1, 0x57, d, r_(d)); el(b, 0xf3, 0, 1, 0x5a, d, base, x, sh); putd(b, D, d); break; }
                 if (kind == FLOAT64) { el(b, 0xf2, 0, 1, 0x10, d, base, x, sh); putd(b, D, d); break; }

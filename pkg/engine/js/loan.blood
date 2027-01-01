@@ -9,6 +9,9 @@ pub const LOAN_NONE: u8 = 0
 pub const LOAN_HELD: u8 = 1
 /// The heap's own thread runs it, and `host` holds next to nothing. Whatever needs more calls `at_home` first.
 pub const LOAN_AWAY: u8 = 2
+/// Whoever runs it has the page's state, but another thread draws on a canvas and has its pixels (web/canvas_apart.blood). `at_home` gets
+/// them back. With `LOAN_HELD` for a worker: the page waits, so its thread for drawings is free.
+pub const LOAN_APART: u8 = 4
 
 /// How long the page waits for a script that needs nothing of it.
 const LOAN_NS: u64 = 1_000_000
@@ -29,10 +32,11 @@ pub fn Runtime.end_loan(mut rt: Runtime) {
 
 /// Have the page's state in `host`. It stays until a script has run for a while.
 @inline
-pub fn Runtime.at_home(mut rt: Runtime) { if rt.loan == LOAN_AWAY { come_home(mut rt) } }
+pub fn Runtime.at_home(mut rt: Runtime) { if rt.loan >= LOAN_AWAY { come_home(mut rt) } }
 
 @inline(never)
 priv fn come_home(mut rt: Runtime) {
+    if rt.loan & LOAN_APART != 0 { bring_pixels(mut rt, false); return }
     // If it wasn't gone for long, it stays longer this time.
     rt.loan_ns = if std.perf.now_ns() - rt.loan_until < rt.loan_ns { std.num.min(rt.loan_ns * 2, LONG_LOAN_NS) } else { LOAN_NS }
     web.borrow_page(mut rt.host)
@@ -40,22 +44,29 @@ priv fn come_home(mut rt: Runtime) {
     rt.begin_loan(0)
 }
 
+/// `cut`: the script didn't need them, but the page wants its state.
+priv fn bring_pixels(mut rt: Runtime, cut: bool) {
+    exchange_mods(mut rt)
+    rt.loan &= LOAN_HELD
+    web.canvas_home(mut rt.host, cut)
+}
+
 /// `poll` between two steps of a script. Nowhere else may the page's state go: a native that waits for a script finds
 /// it back when that returns (`run_frames`), but not in the middle of its own work.
 @inline(never)
 pub fn Runtime.step_poll(mut rt: Runtime) fails { Throw } {
     rt.poll()?
-    if rt.loan != LOAN_NONE { look_up(mut rt)? }
+    if rt.loan & 3 != 0 { look_up(mut rt)? }
 }
 
 /// `refuel` for places where the page's state can't go. A script on its own thread stays without fuel, so that its next
 /// step gets to `step_poll`: one that calls natives all the time would never.
 @inline
-fn Runtime.refill(mut rt: Runtime) { if rt.loan == LOAN_NONE { rt.refuel() } }
+fn Runtime.refill(mut rt: Runtime) { if rt.loan & 3 == 0 { rt.refuel() } }
 
 /// A native took long. The next step sees whether the page has waited enough.
 @inline
-pub fn Runtime.took_long(mut rt: Runtime) { if rt.loan != LOAN_NONE { rt.fuel = 0 } }
+pub fn Runtime.took_long(mut rt: Runtime) { if rt.loan & 3 != 0 { rt.fuel = 0 } }
 
 priv fn look_up(mut rt: Runtime) fails { Throw } {
     if web.desk_stopped(rt.host) {
@@ -68,15 +79,33 @@ priv fn look_up(mut rt: Runtime) fails { Throw } {
 /// Give the page its state back now.
 fn leave_home(mut rt: Runtime) {
     // Worlds are told apart with what the page has.
-    if rt.loan != LOAN_HELD || rt.worlds { return }
-    if rt.away_mods.len() != rt.mods.len() {
-        rt.away_mods = rt.mods.clone()
-        for i in rt.core_mods.to_u64()..rt.away_mods.len() { rt.away_mods[i].f = native_from_away }
-    }
+    if rt.loan & LOAN_HELD == 0 || rt.worlds { return }
+    if rt.loan & LOAN_APART != 0 { bring_pixels(mut rt, true) }
+    list_away_mods(mut rt)
     exchange_mods(mut rt)
     rt.loan = LOAN_AWAY
     rt.loan_until = std.perf.now_ns()
     web.return_page(mut rt.host)
+}
+
+priv fn list_away_mods(mut rt: Runtime) {
+    if rt.away_mods.len() == rt.mods.len() { return }
+    rt.away_mods = rt.mods.clone()
+    for i in rt.core_mods.to_u64()..rt.away_mods.len() { rt.away_mods[i].f = native_from_away }
+}
+
+/// Whether a canvas's pixels may go to another thread until something needs them. `set_apart` says that they did.
+/// Only pixels are away then, so worlds, which are told apart with what the page has, are no reason against it.
+pub fn Runtime.may_part(rt: Runtime) -> bool { rt.loan <= LOAN_HELD && !rt.gc_stress && !rt.frames.is_empty() }
+pub fn Runtime.set_apart(mut rt: Runtime) {
+    list_away_mods(mut rt)
+    exchange_mods(mut rt)
+    // A worker gets all the time at once: to bring the pixels back and take them again costs more than its first share.
+    if rt.loan == LOAN_HELD && rt.loan_ns < LONG_LOAN_NS {
+        rt.loan_until += LONG_LOAN_NS - rt.loan_ns
+        rt.loan_ns = LONG_LOAN_NS
+    }
+    rt.loan |= LOAN_APART
 }
 
 /// Natives of the page are found through these, so while its state is there a call costs nothing more.
@@ -87,8 +116,13 @@ priv fn exchange_mods(mut rt: Runtime) {
 
 priv fn native_from_away(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool {
     let f = rt.stack[base - 2]
+    let at = rt.heap[f.ix() + 2] & 4095
+    if rt.loan & LOAN_APART != 0 && web.leaves_pixels(rt.host, at.to_u32(), id) {
+        let known = rt.away_mods[at].f
+        return known(mut rt, id, base, argc)
+    }
     come_home(mut rt)
-    let dispatch = rt.mods[rt.heap[f.ix() + 2] & 4095].f
+    let dispatch = rt.mods[at].f
     dispatch(mut rt, id, base, argc)
 }
 

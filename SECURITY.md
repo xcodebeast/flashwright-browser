@@ -20,6 +20,13 @@ Be clear about what this program is and isn't:
   not a security boundary between users. Don't run pages for tenants you don't
   trust in the same service, and don't run it on a machine with secrets you
   can't afford to lose.
+- **There is a sandbox on Linux, but it's weaker than Chromium's.** With
+  `--page-sandbox` a page that takes over its process can't read your files or
+  environment secrets, write to disk outside its cache, start programs, or reach
+  other programs through local sockets. It can still use the network, including
+  `localhost` and private addresses, and read all cookies and storage of its
+  browser context. Sites aren't separated from each other. It's off by default:
+  see [Page sandbox](docs/SANDBOX.md).
 - **The control ports are trusted.** Anyone who can reach the CDP, WebDriver,
   HTTP or MCP port can drive the browser, read its pages and cookies, and make
   it fetch any address it can reach. Keep them on `127.0.0.1`, set a token

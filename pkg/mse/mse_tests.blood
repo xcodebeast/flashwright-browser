@@ -1,5 +1,17 @@
 namespace mse
 
+test "a type fails for a missing codec only where Chromium plays it" {
+    let cases: Vec<(str, Use, str)> = [
+        ("video/mp4; codecs=\"avc1.42E01E, mp4a.40.2\"", .Play, "H.264"), ("video/mp4; codecs=\"av01.0.04M.08, mp4a.40.2\"", .Append, "AAC")
+        ("video/mp4; codecs=\"avc1\"", .Play, "H.264"), ("video/mp4; codecs=\"avc1\"", .Append, ""), ("audio/mp4; codecs=\"avc1.42E01E\"", .Play, "")
+        ("video/mp4", .Play, ""), ("video/mp4; codecs=\"vp09.00.10.08, opus\"", .Play, ""), ("video/mp4; codecs=\"hvc1.1.6.L93.B0, mp4a.40.2\"", .Play, "")
+        ("video/mp2t; codecs=\"avc1.42E01E\"", .Append, "H.264"), ("video/mp2t", .Play, ""), ("audio/aac", .Append, "AAC"), ("video/x-m4v", .Play, "H.264")
+        ("application/vnd.apple.mpegurl", .Play, "HLS"), ("application/x-mpegURL; codecs=\"mp4a.40.2\"", .Play, "AAC"), ("application/x-mpegurl", .Append, "")
+        ("video/webm; codecs=h264", .Record, "H.264"), ("video/webm; codecs=\"avc1.42E01E\"", .Play, ""), ("video/mp4; codecs=\"avc1.42E01E, mp4a.40.2\"", .Record, ""), ("audio/mp4; codecs=\"mp4a.40.2\"", .Record, "")
+    ]
+    for (t, how, want) in cases { assert (if missing(t, how) is .Some(m) { m.name() } else { "" }) == want }
+}
+
 priv fn box(kind: u32, body: [u8]) -> Vec<u8> {
     let b = std.bytes.Bytes.new()
     b.push_u32_be(8 + body.len().to_u32())
@@ -11,18 +23,19 @@ priv fn joined(move list: Vec<Vec<u8>>) -> Vec<u8> { let out: Vec<u8> = []; for 
 priv fn words(list: [u32]) -> Vec<u8> { let b = std.bytes.Bytes.new(); for v in list { b.push_u32_be(v) }; b.into_vec() }
 priv fn zeros(n: u64) -> Vec<u8> { Vec.filled(n, 0) }
 
-/// An initialization segment with one VP9 track of 1000 ticks a second.
-priv fn vp9_start() -> Vec<u8> {
+/// An initialization segment with one track of pictures, of 1000 ticks a second.
+priv fn film_start(codec: u32) -> Vec<u8> {
     let entry = zeros(78)
     entry[25] = 64
     entry[27] = 36
-    let table = joined([words([0, 1]), box(VP09, entry)])
+    let table = joined([words([0, 1]), box(codec, entry)])
     let media = joined([box(MDHD, words([0, 0, 0, 1000, 0])), box(HDLR, words([0, 0, VIDE, 0, 0, 0])), box(MINF, box(STBL, box(STSD, table)))])
     let head = words([0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0x1_0000, 0, 0, 0, 0x1_0000, 0, 0, 0, 0x4000_0000, 64 << 16, 36 << 16])
     let track = joined([box(TKHD, head), box(MDIA, media)])
     let extends = box(TREX, words([0, 7, 1, 40, 5, 0x1_0000]))
     box(MOOV, joined([box(MVHD, words([0, 0, 0, 1000, 0])), box(TRAK, track), box(MVEX, extends)]))
 }
+priv fn vp9_start() -> Vec<u8> { film_start(VP09) }
 /// `count` pictures of 40 ms from `at` ms on, the first of which stands alone.
 priv fn vp9_part(at: u32, count: u32) -> Vec<u8> {
     let run = box(TRUN, words([5, count, 8 + 8 + 16 + 16 + 20 + 8, 0]))
@@ -125,11 +138,19 @@ test "what comes before something bad stays, and a stream may begin a little lat
 
 test "types as Chromium answers" {
     for t in [
-        "audio/mpeg", "audio/aac", "video/mp2t", "VIDEO/MP4; codecs=\"avc1.42E01E\"", "video/mp4;codecs=avc1.42E01E", "video/mp4; codecs=\"avc1.42E01E, mp4a.40.2\"", "video/mp4; codecs=\"avc1.58001E\""
-        "video/webm; codecs=\"vp9,opus,vorbis\"", "video/mp4; codecs=\"vp09.02.10.10.01.09.16.09.01\"", "video/webm; codecs=\"av01.0.31M.08\"", "audio/mp4; codecs=\"fLaC\"", "audio/mp4; codecs=\"Opus\"", "audio/mpeg; codecs=\"\"", "video/mp2t; codecs=\"mp3\""
+        "audio/mpeg", "audio/mpeg; codecs=\"\"", "VIDEO/MP4; codecs=\"av01.0.04M.08\"", "video/mp4;codecs=av01.0.04M.08", "video/mp4; codecs=\"vp09.00.10.08, opus\"", "video/mp4; codecs=\"vp09.02.10.10.01.09.16.09.01\""
+        "video/webm; codecs=\"vp9,opus,vorbis\"", "video/webm; codecs=\"av01.0.31M.08\"", "audio/mp4; codecs=\"fLaC\"", "audio/mp4; codecs=\"Opus\""
     ] { assert parse_type(t) is .Some(_) }
     for t in [
-        "", "video/mp4", "video/webm", "audio/ogg", "video/quicktime", "video/mp4; codecs='avc1.42E01E'", "video/mp4; codecs=\"avc1.42E01E,\"", "video/mp4; codecs=\"avc1\"", "video/mp4; codecs=\"avc1.000000\"", "video/mp4; codecs=\"AVC1.42E01E\"", "video/webm; codecs=\"avc1.42E01E\""
-        "video/mp4; codecs=\"vp8\"", "video/webm; codecs=\"vp09.00.99.08\"", "video/mp4; codecs=\"av01.3.05M.08\"", "video/mp4; codecs=\"hvc1.1.6.L93.B0\"", "audio/mp4; codecs=\"mp3\"", "audio/mp4; codecs=\"ac-3\"", "audio/webm; codecs=\"OPUS\"", "audio/mp4; codecs=\"avc1.42E01E\"", "audio/aac; codecs=\"mp4a.40.2\""
+        "", "video/mp4", "video/webm", "audio/ogg", "video/quicktime", "video/mp4; codecs='av01.0.04M.08'", "video/mp4; codecs=\"av01.0.04M.08,\"", "video/mp4; codecs=\"AV01.0.04M.08\"", "video/mp4; codecs=\"vp8\"", "video/webm; codecs=\"vp09.00.99.08\"", "video/mp4; codecs=\"av01.3.05M.08\""
+        "audio/mp4; codecs=\"mp3\"", "audio/mp4; codecs=\"ac-3\"", "audio/webm; codecs=\"OPUS\"", "audio/mp4; codecs=\"av01.0.04M.08\"", "audio/mpeg; codecs=\"mp3\"", "audio/webm; codecs=\"flac\"", "audio/mp4; codecs=\"vorbis\""
+        "video/mp4; codecs=\"avc1.42E01E\"", "video/mp4; codecs=\"avc3.64001f, opus\"", "video/mp4; codecs=\"hvc1.1.6.L93.B0\"", "audio/mp4; codecs=\"mp4a.40.2\"", "audio/aac", "video/mp2t", "video/mp2t; codecs=\"mp3\""
     ] { assert parse_type(t) is .None }
+}
+
+test "MP4 with H.264 or AAC says what Chromium says" {
+    let b = vp9()
+    let ids: u32 = 0
+    let e = try b.append(film_start(0x6176_6331), mut ids)
+    assert e is .Err(bad) && bad.why == "Unsupported VisualSampleEntry type avc1"
 }

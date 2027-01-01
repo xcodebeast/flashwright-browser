@@ -6,8 +6,10 @@ namespace webgl
 
 /// Storage that a page replaced while waiting draws still read it.
 priv struct Retired { ref_id: u32, data: Vec<u8> }
-/// Drawing on one target. `clears`: it begins by clearing all of it.
-priv struct Pass { target: [u32;33], from: u64, reads: Vec<u32> = [], clears: bool = false, asks: bool = false, gone: bool = false }
+/// Drawing on one target.
+priv struct Pass { target: [u32;33], from: u64, reads: Vec<u32> = [], gone: bool = false }
+/// Which planes of a target something later still looks at: 1 for colours, 2 depth, 4 stencil.
+priv struct Need { target: [u32;33], planes: u32 }
 priv struct Batch {
     words: Vec<u32> = []
     passes: Vec<Pass> = []
@@ -122,6 +124,7 @@ priv fn disturbs(mut g: Context, name: str, a: Args) -> bool {
         "deleteTexture" => a.id[0] < g.tex.textures.len() && g.tex.textures[a.id[0]].used
         "deleteRenderbuffer" => a.id[0] < g.frames.rb.len() && g.frames.rb[a.id[0]].used
         "texImage2D" | "texSubImage2D" | "texImage3D" | "texSubImage3D" | "texStorage2D" | "texStorage3D" | "generateMipmap" |
+            "compressedTexImage2D" | "compressedTexSubImage2D" | "compressedTexImage3D" | "compressedTexSubImage3D" |
             "texParameteri" | "texParameterf" | "bindTexture" => {
             // Binding a cube measures it anew, which changes nothing.
             let slot = tex_slot(a.u[0])
@@ -213,12 +216,10 @@ priv fn target_words(g: Context) -> [u32;33] {
     t[12] = 4*on(f.draws[0] == 0)
     t
 }
-priv fn aim(mut g: Context, clears: bool) {
+priv fn aim(mut g: Context) {
     let t = target_words(g)
-    let same = !g.batch.passes.is_empty() && t == g.batch.target
-    if same && !clears { return }
-    g.batch.passes.push(Pass { target:t,from:g.batch.words.len(),clears })
-    if same { return }
+    if !g.batch.passes.is_empty() && t == g.batch.target { return }
+    g.batch.passes.push(Pass { target:t,from:g.batch.words.len() })
     let _ = command(mut g.batch,TARGET,t)
     g.batch.target = t
     for at in PLACES { if t[at] == 2 { use_texture(mut g,t[at+1]) } else if t[at] == 1 { use_plain(mut g,t[at+1]) } }
@@ -226,11 +227,8 @@ priv fn aim(mut g: Context, clears: bool) {
 /// `which`: a bit for each colour it is for.
 priv fn record_clear(mut g: Context, mask: u32, s: State, which: u32 = 63) {
     let planes = on((mask & 16384) != 0)+2*on((mask & 256) != 0 && s.write_z)+4*on((mask & 1024) != 0)
-    let t = target_words(g)
-    let more = t[13]+t[17]+t[21]+t[25]+t[29]
-    let has = on(t[0]+more != 0)+2*on(t[4] != 0)+4*on(t[8] != 0)
     let rgba = on(s.rgba[0])+2*on(s.rgba[1])+4*on(s.rgba[2])+8*on(s.rgba[3])
-    aim(mut g,!s.clip && t[12] < 4 && (which == 63 || more == 0 && which == 1) && (planes & has) == has && rgba == 15 && (s.front.write & 255) == 255)
+    aim(mut g)
     let a = s.scissor
     let box = if s.clip { [std.num.max(a[0],0),std.num.max(a[1],0),
         std.num.min(16384i64,a[0].to_i64()+a[2].to_i64()).to_i32(),std.num.min(16384i64,a[1].to_i64()+a[3].to_i64()).to_i32()] } else { [0i32,0,16384,16384] }
@@ -390,7 +388,7 @@ priv fn record_draw(mut g: Context, name: str, a: Args, pool: Pool) -> Option<Re
         if mode != stream.mode || words == 0 || !holds_results(g,n) { return .Some(error(mut g,1282)) }
         if n*words > 33554432 { return .Some(error(mut g,1285)) }
         flush(mut g,pool)
-        aim(mut g,false)
+        aim(mut g)
         write_draw(mut g,mode,first,count,size,index,instances)
         g.batch.counts = Vec.filled(n*words,0)
         let went = hop(mut g,pool,.Capture)
@@ -400,7 +398,7 @@ priv fn record_draw(mut g: Context, name: str, a: Args, pool: Pool) -> Option<Re
         if !finish_feedback(mut g,data,count*instances) { return .Some(error(mut g,1282)) }
     }
     if g.state.discard { return .Some(.Void) }
-    aim(mut g,false)
+    aim(mut g)
     if !record_units(mut g) { return .Some(error(mut g,1282)) }
     write_draw(mut g,mode,first,count,size,index,instances)
     if g.frames.draw == 0 { g.target.dirty = true }
@@ -424,7 +422,6 @@ priv fn write_draw(mut g: Context, mode: u32, first: u32, count: u32, size: u32,
     let query: u32 = 0
     let asked = g.counters.occlusion
     if asked != 0 {
-        g.batch.passes[g.batch.passes.len()-1].asks = true
         while query < g.batch.queries.len().to_u32() && g.batch.queries[query] != asked { query += 1 }
         if query == g.batch.queries.len().to_u32() { g.batch.queries.push(asked) }
         query += 1
@@ -434,18 +431,63 @@ priv fn write_draw(mut g: Context, mode: u32, first: u32, count: u32, size: u32,
         mode,first,count,size,elements,instances,on(g.settings.two),query])
 }
 
-/// Passes that a later one clears away before anything reads what they drew.
+/// Leaves out what a later clear wipes away before anything looks at it. From the last command to the first, with the planes of each
+/// target that are still needed then: what only writes others isn't.
 priv fn sweep(mut b: Batch) {
-    let n = b.passes.len()
-    for back in 0..n {
-        let i = n-1-back
-        if b.passes[i].asks || b.passes[i].gone { continue }
-        for j in i+1..n {
-            if b.passes[j].clears && b.passes[j].target == b.passes[i].target { drop_pass(mut b,i); break }
-            if !b.passes[j].gone && meets(b.passes[j],b.passes[i].target) { break }
+    let needs: Vec<Need> = []
+    let commands: Vec<u64> = []
+    let end = b.words.len()
+    for back in 0..b.passes.len() {
+        let i = b.passes.len()-1-back
+        let from = b.passes[i].from
+        if !b.passes[i].gone {
+            commands.clear()
+            let at = from
+            while at+1 < end {
+                if b.words[at] == CLEAR || b.words[at] == DRAW { commands.push(at) }
+                at += 2+b.words[at+1].to_u64()
+            }
+            let target = b.passes[i].target
+            let k = 0u64
+            while k < needs.len() && needs[k].target != target { k += 1 }
+            if k == needs.len() { needs.push(Need { target,planes:7 }) }
+            let planes = needs[k].planes
+            let live = false
+            for c in 0..commands.len() { if !still_needed(mut b.words,commands[commands.len()-1-c],target,mut planes) { b.words[commands[commands.len()-1-c]] = DATA } else { live = true } }
+            needs[k].planes = planes
+            b.passes[i].gone = !live
+            // What it reads, or draws on through another framebuffer, has to be there.
+            if live { for q in 0..needs.len() { if q != k && meets(b.passes[i],needs[q].target) { needs[q].planes = 7 } } }
         }
+        end = from
     }
 }
+/// Whether the clear or draw at `at` writes one of the `planes` needed after it, which become those needed before it.
+priv fn still_needed(mut w: Vec<u32>, at: u64, target: [u32;33], mut planes: u32) -> bool {
+    let a = at+2
+    if w[at] == CLEAR {
+        if w[a+4] & planes == 0 { return false }
+        if w[a] == 0 && w[a+1] == 0 && w[a+2] == 16384 && w[a+3] == 16384 {
+            let one = target[13]+target[17]+target[21]+target[25]+target[29] == 0
+            let wiped = w[a+4] & 2
+            if w[a+5] == 15 && target[12] < 4 && (w[a+13] == 63 || one && w[a+13] == 1) { wiped |= w[a+4] & 1 }
+            if w[a+12] & 255 == 255 { wiped |= w[a+4] & 4 }
+            planes &= 7 ^ wiped
+        }
+        return true
+    }
+    let s = w[a+1].to_u64()
+    let flags = w[s]
+    let depth = flags & 2 != 0
+    let stencil = flags & 64 != 0
+    let writes = on(flags & 7680 != 0)+2*on(depth && flags & 4 != 0)+4*on(stencil && (marks(w,s+28) || marks(w,s+35)))
+    // A query counts what passes.
+    if writes & planes == 0 && w[a+13] == 0 { return false }
+    planes |= 2*on(depth)+4*on(stencil)
+    true
+}
+/// Whether one side of a stencil test, from its write mask on, can change the stencil.
+priv fn marks(w: Vec<u32>, at: u64) -> bool { w[at] & 255 != 0 && (w[at+1] != 7680 || w[at+2] != 7680 || w[at+3] != 7680) }
 priv fn meets(p: Pass, target: [u32;33]) -> bool {
     for k in PLACES {
         if target[k] == 0 { continue }

@@ -70,9 +70,14 @@ priv fn cv_read(bytes: [u8], i: u64, half: bool) -> f32 {
 @overflow(wrap)
 priv fn cv_straight_row(mut out: [u8], px: [u8]) {
     let _ = std.slice.copy_bytes(mut out, px)
+    cv_straighten(mut out)
+}
+@overflow(wrap)
+priv fn cv_straighten(mut out: [u8]) {
     let n = out.len()
     let i: u64 = 0
     while i + 4 <= n {
+        if i + 128 <= n && raster.solid_run(out, i) { i += 128; continue }
         if i + 32 <= n {
             let v = std.simd.u8x32.load(out, i)
             if (v == 255u8).bitmask() & 0x88888888 == 0x88888888 || (v == 0u8).bitmask() == 0xFFFFFFFF { i += 32; continue }
@@ -86,11 +91,30 @@ priv fn cv_straight_row(mut out: [u8], px: [u8]) {
     }
 }
 
+/// Flashwright: a part that is inside of a canvas of bytes, straight. The memory isn't cleared first.
+priv fn cv_part(surface: raster.Canvas, x: i64, y: i64, w: u32, h: u32) -> Option<Vec<u8>> {
+    let b: view raster.Bitmap = surface.pixels()
+    if !surface.half_pixels().is_empty() || x < 0 || y < 0 || x + w.to_i64() > b.w.to_i64() || y + h.to_i64() > b.h.to_i64() { return .None }
+    let row = w.to_u64() * 4
+    let out: Vec<u8> = Vec.with_capacity(row * h.to_u64())
+    for j in 0..h.to_u64() {
+        let at = ((j + y.to_u64()) * b.w.to_u64() + x.to_u64()) * 4
+        out.push_bytes(b.px[at..at + row])
+        cv_straighten(mut out[j * row..])
+    }
+    .Some(move out)
+}
+
 /// Straight bytes to premultiplied ones. The alpha of an opaque canvas stays 255.
 @overflow(wrap)
 priv fn cv_premultiplied_row(mut out: [u8], bytes: [u8], opaque: bool) {
     let _ = std.slice.copy_bytes(mut out, bytes)
-    if !opaque { paint.premultiply(mut out); return }
+    if !opaque {
+        let i: u64 = 0
+        while i + 128 <= out.len() && raster.solid_run(out, i) { i += 128 }
+        paint.premultiply(mut out[i..])
+        return
+    }
     let i: u64 = 3
     while i < out.len() { out[i] = 255; i += 4 }
 }
@@ -131,14 +155,18 @@ pub fn CanvasImageData_get_image_data(mut rt: js.Runtime, this: Ref, sx: i32, sy
     if !cv(rt,this).layers.is_empty() { fail cv_error(mut rt,"InvalidStateError") }
     if cv(rt,this).tainted { fail dom_error(mut rt, "SecurityError", "The canvas has been tainted by cross-origin data.") }
     if sw == 0 || sh == 0 { fail dom_error(mut rt, "IndexSizeError", "The source ${if sw == 0 { "width" } else { "height" }} is 0.") }
-    let data = CanvasImageData_create_image_data(mut rt, this, sw, sh, options)?
-    let .Some(s) = js.pixel_span(rt, ImageData_data(rt, data)) else { fail cv_error(mut rt, "InvalidStateError") }
     let x = sx.to_i64() + std.num.min(sw.to_i64(), 0)
     let y = sy.to_i64() + std.num.min(sh.to_i64(), 0)
     let from = cv(rt,this).settings.color_space
-    let to = ImageData_color_space(rt,data)
     let w = cv_abs(sw)
     let h = cv_abs(sh)
+    if options.pixel_format is .RgbaUnorm8 && (options.color_space ?? from) == from && cv_part(cv(rt,this).surface,x,y,w,h) is .Some(px) {
+        let bytes = js.pixels_of(mut rt, move px)?
+        return add_image_data(mut rt, ImageData { w, h, format: .RgbaUnorm8, space: from, bytes })
+    }
+    let data = CanvasImageData_create_image_data(mut rt, this, sw, sh, options)?
+    let .Some(s) = js.pixel_span(rt, ImageData_data(rt, data)) else { fail cv_error(mut rt, "InvalidStateError") }
+    let to = ImageData_color_space(rt,data)
     if this.cls == CLS_CANVAS_RENDERING_CONTEXT2_D {
         cv_readback(rt.host.slots.canvas_rendering_context2_d.at[this.ix].ctx.surface, x, y, w, h, mut rt.buffers[s.index][s.off..s.off + s.bytes], s.half,from,to)
     } else {

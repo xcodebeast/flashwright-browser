@@ -48,6 +48,7 @@ static const uint8_t uses[OPS] = {
     [ADD_D] = 7, [SUB_D] = 7, [MUL_D] = 7, [DIV_D] = 7, [MIN_D] = 7, [MAX_D] = 7, [MOD_D] = 7, [NEG_D] = 3, [ABS_D] = 3, [SQRT_D] = 3, [FLOOR_D] = 3, [CEIL_D] = 3, [TRUNC_D] = 3, [ROUND_D] = 3,
     [J_I] = 6, [J_D] = 6, [SET_I] = 7, [SET_D] = 7, [LOAD] = 15, [STORE] = 15};
 
+#include "tidy.h"
 #if defined(__x86_64__)
 #include "x64.h"
 #elif defined(__aarch64__)
@@ -109,9 +110,9 @@ static uint32_t compile(uint64_t session, const uint32_t *w, uint64_t n) {
     j.kind = malloc((size_t)j.slots + 1); j.value = malloc(((size_t)j.slots + 1) * 4); j.reg = malloc((size_t)j.slots + 1); j.i = malloc(((size_t)j.n + 1) * sizeof *j.i); j.at = calloc((size_t)j.n + 1, sizeof *j.at);
     if (!j.kind || !j.value || !j.reg || !j.i || !j.at) abort();
     for (int k = 0; k < j.slots; k++, p += 3) { j.kind[k] = (uint8_t)p[0]; j.value[k] = p[1]; }
-    for (int k = 0; k < j.n; k++, p += 5) j.i[k] = (Ins){(uint8_t)p[0], (uint8_t)(p[0] >> 8), (int32_t)p[1], (int32_t)p[2], (int32_t)p[3], p[4]};
+    for (int k = 0; k < j.n; k++, p += 5) j.i[k] = (Ins){(uint8_t)p[0], (uint8_t)(p[0] >> 8), (int32_t)p[1], (int32_t)p[2], (int32_t)p[3], p[4], false};
     Code *c = NULL;
-    if (valid(&j)) { choose(&j); emit(&j); if (!j.failed) c = finish(&j.b); }
+    if (valid(&j)) { tidy(&j); choose(&j); emit(&j); if (!j.failed) c = finish(&j.b); }
     free(j.kind); free(j.value); free(j.reg); free(j.i); free(j.at); free(j.fix); free(j.slow); free(j.b.p);
     if (!c) return 0;
     c->id = ++s->last; c->next = s->codes; s->codes = c;

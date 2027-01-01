@@ -24,15 +24,11 @@ priv const TFDT: u32 = 0x74666474
 priv const TRUN: u32 = 0x7472756e
 priv const VIDE: u32 = 0x76696465
 priv const SOUN: u32 = 0x736f756e
-priv const AVC1: u32 = 0x61766331
-priv const AVC3: u32 = 0x61766333
-priv const AVCC: u32 = 0x61766343
 priv const VP09: u32 = 0x76703039
 priv const AV01: u32 = 0x61763031
 priv const AV1C: u32 = 0x61763143
 priv const PASP: u32 = 0x70617370
 priv const MP4A: u32 = 0x6d703461
-priv const ESDS: u32 = 0x65736473
 priv const OPUS: u32 = 0x4f707573
 priv const DOPS: u32 = 0x644f7073
 priv const FLAC: u32 = 0x664c6143
@@ -43,8 +39,6 @@ struct Mp4Track {
     scale: u64
     /// What the edit list moves its times by.
     shift: i64 = 0
-    /// How many bytes tell the length of a unit of H.264.
-    unit: u64 = 0
     /// Where the next fragment goes on when it doesn't say.
     next: i64 = 0
     dur: u32 = 0
@@ -109,31 +103,11 @@ fn Mp4.step(mut m: Mp4, b: [u8], expect: [Codec], mut out: Vec<Found>) -> u64 fa
         for s in list {
             let info: view Track = m.tracks[s.track].info
             let data = b[s.from..s.from + s.size]
-            let key = s.key
-            if info.codec is .H264 {
-                let .Some(found) = h264_key(data, m.tracks[s.track].unit) else { fail Bad { why: "Failed to prepare video sample for decode" } }
-                key = found ?? key
-            }
-            packets.push(Packet { track: info.id, pts: s.pts, dts: s.dts, dur: s.dur, key: key || !info.codec.is_video(), data: data.to_vec() })
+            packets.push(Packet { track: info.id, pts: s.pts, dts: s.dts, dur: s.dur, key: s.key || !info.codec.is_video(), data: data.to_vec() })
         }
         if !packets.is_empty() { out.push(.Packets(move packets)) }
     }
     size
-}
-
-/// Whether a picture stands alone, with nothing inside for a sample without one. The outer `.None`: it isn't H.264.
-priv fn h264_key(b: [u8], unit: u64) -> Option<Option<bool>> {
-    let at: u64 = 0
-    let key: Option<bool> = .None
-    while at < b.len() {
-        let c = Cut { b, at }
-        let n = c.num(unit)
-        if c.bad || n == 0 || n > b.len() - c.at || b[c.at] & 0x80 != 0 { return .None }
-        let kind = b[c.at] & 31
-        if key is .None && kind >= 1 && kind <= 5 { key = .Some(kind == 5) }
-        at = c.at + n
-    }
-    .Some(key)
 }
 
 /// The initialization segment.
@@ -223,12 +197,12 @@ priv fn mp4_track(b: [u8], expect: [Codec]) -> Option<Mp4Track> fails { Bad } {
     if list.is_empty() { fail Bad {} }
     let e = entries[list[0].from..list[0].to]
     let made = if handler == VIDE { video_entry(e, list[0].kind)? } else { sound_entry(e, list[0].kind, expect)? }
-    made.0.id = id
-    made.0.turns = turns
-    .Some(Mp4Track { info: move made.0, scale, shift, unit: made.1 })
+    made.id = id
+    made.turns = turns
+    .Some(Mp4Track { info: move made, scale, shift })
 }
 
-priv fn video_entry(e: [u8], kind: u32) -> (Track, u64) fails { Bad } {
+priv fn video_entry(e: [u8], kind: u32) -> Track fails { Bad } {
     if e.len() < 78 { fail Bad {} }
     let c = Cut { b: e, at: 24 }
     let width = c.num(2)
@@ -240,19 +214,13 @@ priv fn video_entry(e: [u8], kind: u32) -> (Track, u64) fails { Bad } {
         let down = shape.num(4)
         if across > down && down > 0 { width = width * across / down } else if down > across && across > 0 { height = height * down / across }
     }
-    let t = Track { codec: .H264, width: width.to_u32(), height: height.to_u32() }
-    if kind == AVC1 || kind == AVC3 {
-        let config = part(e, inside, AVCC)
-        if config.len() < 7 { fail Bad {} }
-        t.extra = config.to_vec()
-        return (move t, (config[4] & 3).to_u64() + 1)
-    }
-    if kind == VP09 { t.codec = .Vp9 } else if kind == AV01 { t.codec = .Av1; t.extra = part(e, inside, AV1C).to_vec() }
-    else { fail Bad { why: "Unsupported video format 0x${hex(kind)} in stsd box." } }
-    (move t, 0)
+    let t = Track { codec: .Vp9, width: width.to_u32(), height: height.to_u32() }
+    if kind == AV01 { t.codec = .Av1; t.extra = part(e, inside, AV1C).to_vec() }
+    else if kind != VP09 { fail Bad { why: "Unsupported VisualSampleEntry type ${letters(kind)}" } }
+    move t
 }
 
-priv fn sound_entry(e: [u8], kind: u32, expect: [Codec]) -> (Track, u64) fails { Bad } {
+priv fn sound_entry(e: [u8], kind: u32, expect: [Codec]) -> Track fails { Bad } {
     if e.len() < 28 { fail Bad {} }
     let c = Cut { b: e, at: 8 }
     let version = c.num(2)
@@ -261,18 +229,10 @@ priv fn sound_entry(e: [u8], kind: u32, expect: [Codec]) -> (Track, u64) fails {
     c.skip(6)
     let hz = c.num(4) >> 16
     let inside = parts(e, if version == 1 { 44 } else { 28 })?
-    let t = Track { codec: .Aac, hz: hz.to_u32(), channels: channels.to_u32() }
-    if kind == MP4A {
-        let (object, config) = esds(part(e, inside, ESDS))?
-        if object != 0x40 && object != 0x67 || !wants(expect, .Aac) {
-            fail Bad { why: "audio object type 0x${hex(object)} does not match what is specified in the mimetype." }
-        }
-        if aac_config(config) is .Some(found) { t.hz = found.0; if found.1 > 0 { t.channels = found.1 } }
-        t.extra = move config
-    } else if kind == OPUS {
+    let t = Track { codec: .Opus, hz: hz.to_u32(), channels: channels.to_u32() }
+    if kind == OPUS {
         let d = part(e, inside, DOPS)
         if d.len() < 11 { fail Bad {} }
-        t.codec = .Opus
         t.channels = d[1].to_u32()
         t.hz = 48000
         t.extra = opus_head(d)
@@ -282,9 +242,10 @@ priv fn sound_entry(e: [u8], kind: u32, expect: [Codec]) -> (Track, u64) fails {
         if d.len() < 42 { fail Bad {} }
         t.codec = .Flac
         t.extra = d[8..42].to_vec()
-    } else { fail Bad { why: "Unsupported audio format 0x${hex(kind)} in stsd box." } }
-    (move t, 0)
+    } else { fail Bad { why: if kind == MP4A { "" } else { "Unsupported audio format 0x${hex(kind)} in stsd box." } } } // Chromium has no words for AAC
+    move t
 }
+priv fn letters(v: u32) -> str { std.text.from_utf8_lossy([(v >> 24).to_u8(), (v >> 16 & 255).to_u8(), (v >> 8 & 255).to_u8(), (v & 255).to_u8()]) }
 priv fn hex(v: u32) -> str {
     let out = ""
     let at: u32 = 32
@@ -305,36 +266,6 @@ priv fn opus_head(d: [u8]) -> Vec<u8> {
     out.append_move(d[11..].to_vec())
     move out
 }
-/// The type of what an `esds` describes and its configuration.
-priv fn esds(b: [u8]) -> (u32, Vec<u8>) fails { Bad } {
-    let c = Cut { b, at: 4 }
-    if b.len() < 4 || c.num(1) != 3 { fail Bad {} }
-    let _ = descriptor_size(mut c)
-    c.skip(2)
-    let flags = c.num(1)
-    if flags & 0x80 != 0 { c.skip(2) }
-    if flags & 0x40 != 0 { let n = c.num(1); c.skip(n) }
-    if flags & 0x20 != 0 { c.skip(2) }
-    if c.num(1) != 4 { fail Bad {} }
-    let _ = descriptor_size(mut c)
-    let object = c.num(1).to_u32()
-    c.skip(12)
-    if c.left() == 0 { return (object, []) }
-    if c.num(1) != 5 { fail Bad {} }
-    let n = descriptor_size(mut c)
-    if c.bad || c.left() < n { fail Bad {} }
-    (object, b[c.at..c.at + n].to_vec())
-}
-priv fn descriptor_size(mut c: Cut) -> u64 {
-    let n: u64 = 0
-    for _ in 0..4 {
-        let v = c.num(1)
-        n = n << 7 | v & 127
-        if v < 128 { break }
-    }
-    n
-}
-
 /// The samples a `moof` announces, with places counted from its start, in the order in which they lie there.
 fn Mp4.samples(mut m: Mp4, b: [u8]) -> Vec<Sample> fails { Bad } {
     let runs: Vec<(u64, Vec<Sample>)> = []
