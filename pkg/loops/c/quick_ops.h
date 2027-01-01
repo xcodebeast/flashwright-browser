@@ -41,14 +41,15 @@ BRANCH(JMP, 1) BRANCH(JF, !holds(H, v)) BRANCH(JT, holds(H, v)) BRANCH(JNULL, NU
 L(GET): {
     const Site *s = sites + C; u64 o = S[B];
     if (LIKELY((place = read_place(H, s, o, epoch, q[Q_LENGTH])) != 0)) S[A] = H[place];
-    else { if ((v = read_named(q, s, o)) == EMPTY) END; S[A] = v; }
+    else if ((s->slot < ACCESS_SLOT || !IS_OBJ(o) || s->inherited != (u32)H[(u32)o]) && (v = read_named(q, s, o)) != EMPTY) S[A] = v;
+    else { if (!IS_OBJ(o) || !(fn = accessor(q, s, o, 1))) END; on = o; to = A; v = EMPTY; place = SIZE; goto access; }
     STEP;
 }
 L(PUT): {
     const Site *s = sites + C; u64 o = S[B];
     if (!IS_OBJ(o)) END;
     if (LIKELY(s->shapes[0] == (u32)H[(u32)o] && s->inline_offset && !(s->watched & 16))) place = (u32)o + s->inline_offset;
-    else if (!(place = write_more(H, s, o, epoch, (const Shape *)q[Q_SHAPES])) && !(place = write_new(q, s, o)) && !(place = write_named(q, s, o))) END;
+    else if (!(place = write_more(H, s, o, epoch, (const Shape *)q[Q_SHAPES])) && !(place = write_new(q, s, o)) && !(place = write_named(q, s, o))) { if (!(fn = accessor(q, s, o, 2)) || S[A] == EMPTY) END; on = o; v = S[A]; place = SIZE; goto access; }
     H[place] = S[A]; STEP;
 }
 L(INDEX): {

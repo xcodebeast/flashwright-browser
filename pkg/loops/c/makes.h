@@ -13,10 +13,12 @@ typedef struct { u32 from, to; u64 key; u32 flags; } Transition;
 typedef struct { u32 frame, pc; u64 env; u32 dst; uint8_t cleanup; } Handler;
 _Static_assert(sizeof(Prop) == 16 && sizeof(Transition) == 24 && sizeof(Handler) == 24, "layouts");
 enum { PF_WRITABLE = 1, PF_ENUMERABLE = 2, PF_ACCESSOR = 8, SF_DICT = 1, SF_NO_EXTEND = 2, SF_INDEXES = 4, C_NATIVE = 19, C_STATE = 41, K_LIST = 1, CHARS = 4, STATE_ARRAY_ITERATOR = 1 };
-enum { C_MAP = 31, C_SET, C_PROXY = 39, PLAIN = 7, NATIVE_CALL = 14, NATIVE_HAS_INSTANCE, NATIVE_MAP_GET = 19, NATIVE_MAP_SET, NATIVE_MAP_HAS, NATIVE_SET_HAS, NATIVE_SET_ADD, NATIVE_APPLY, NATIVE_MAP_DELETE, NATIVE_SET_DELETE, NATIVE_SLICE, NATIVE_SUBSTRING, NATIVE_INDEX_OF, NATIVE_INCLUDES, NATIVE_STARTS_WITH,
-    NATIVE_ENDS_WITH, NATIVE_LOWER, NATIVE_UPPER, NATIVE_TRIM, NATIVE_POP, NATIVE_FIND, NATIVE_HAS, NATIVE_AT, NATIVE_CLZ32, NATIVE_NOT_A_NUMBER, NATIVE_FINITE, C_ARGUMENTS = 27, C_PLAIN_ARGUMENTS, HIDDEN = 5, I_ARRAY_VALUES = 66, I_ARRAY_ITERATOR = 20 };
-enum { I_GLOBAL, I_OBJECT, I_FUNCTION, I_ARRAY, I_STRING = 13 };
+enum { C_HOST = 43, C_MAP = 31, C_SET, C_PROXY = 39, PLAIN = 7, NATIVE_CALL = 14, NATIVE_HAS_INSTANCE, NATIVE_MAP_GET = 19, NATIVE_MAP_SET, NATIVE_MAP_HAS, NATIVE_SET_HAS, NATIVE_SET_ADD, NATIVE_APPLY, NATIVE_MAP_DELETE, NATIVE_SET_DELETE, NATIVE_SLICE, NATIVE_SUBSTRING, NATIVE_INDEX_OF, NATIVE_INCLUDES, NATIVE_STARTS_WITH,
+    NATIVE_ENDS_WITH, NATIVE_LOWER, NATIVE_UPPER, NATIVE_TRIM, NATIVE_POP, NATIVE_FIND, NATIVE_HAS, NATIVE_AT, NATIVE_CLZ32, NATIVE_NOT_A_NUMBER, NATIVE_FINITE, NATIVE_CODE_POINT_AT, NATIVE_LAST_INDEX_OF, NATIVE_IS, NATIVE_OWN, NATIVE_KEYS, NATIVE_VALUES, C_ARGUMENTS = 27, C_PLAIN_ARGUMENTS, HIDDEN = 5, I_ARRAY_VALUES = 66, I_ARRAY_ITERATOR = 20 };
+enum { I_GLOBAL, I_OBJECT, I_FUNCTION, I_ARRAY, I_STRING = 13, I_NUMBER };
 #define NAME_KEY (BITS(T_STRING) | 518)
+#define CALLER_KEY (BITS(T_STRING) | 576)
+#define ARGUMENTS_KEY (BITS(T_STRING) | 578)
 #define RETURN_KEY (BITS(T_STRING) | 544)
 #define ITERATOR_KEY (BITS(T_SYMBOL) | 748)
 #define HF_WIDE 0x010000000000ull
@@ -150,6 +152,8 @@ INLINE int ordinary(const u64 *q, u32 cls, u64 h, u64 key) {
     if (cls < C_OBJECT || (cls > 38 && cls != 40 && cls != 43) || cls == C_TYPED) return 0;
     return !((cls == C_ARRAY || cls == 24 || h & HF_LAZY) && (key == q[Q_LENGTH] || (h & HF_LAZY && (key == NAME_KEY || key == q[Q_PROTOTYPE]))));
 }
+/* Whether such objects get new properties here: the usual ones, functions, and those of the page. */
+INLINE int grows(u32 cls) { return cls == C_OBJECT || cls == C_FUNCTION || cls == C_HOST; }
 /* `fill_site` for a property that `o` has itself. */
 INLINE void fill(const u64 *q, const Site *site, u32 shape, const Prop *x) {
     Site *s = (Site *)site; const Shape *k = SHAPES + shape; u32 i = s->next & 3;
@@ -160,24 +164,36 @@ INLINE void fill(const u64 *q, const Site *site, u32 shape, const Prop *x) {
 /* The property of `v` that `s` is for, which it doesn't know there. Where it's inherited, `fill_site` remembers that as long as it has room for more. EMPTY: not here. */
 ALSO u64 read_named(u64 *q, const Site *s, u64 v) {
     const u64 *H = HEAP; u64 key = s->key; u32 at = (u32)v; if (TAG(key) != T_STRING || !named(q, key)) return EMPTY;
-    if (IS_STR(v)) { if (key == q[Q_LENGTH]) return uintv((u32)H[at]); if (!s->shapes[3]) return EMPTY; at = (u32)((const u64 *)q[Q_INTRINSICS])[I_STRING]; } else if (!IS_OBJ(v)) return EMPTY;
+    if (IS_STR(v)) { if (key == q[Q_LENGTH]) return uintv((u32)H[at]); if (!s->shapes[3]) return EMPTY; at = (u32)((const u64 *)q[Q_INTRINSICS])[I_STRING]; } else if (IS_NUM(v)) at = (u32)((const u64 *)q[Q_INTRINSICS])[I_NUMBER]; else if (!IS_OBJ(v)) return EMPTY;
     for (int n = 0; n < 12; n++) {
         u64 h = H[at]; u32 shape = (u32)h, p; if (!ordinary(q, CLASS(h), h, key)) return EMPTY;
         if ((p = find_prop(q, shape, key)) != NIL) {
             const Prop *x = props_of(q, shape) + p; if (x->flags & PF_ACCESSOR) return EMPTY;
-            if (at == (u32)v && IS_OBJ(v) && !(SHAPES[shape].flags & SF_DICT)) fill(q, s, shape, x); else if (!s->shapes[3]) return EMPTY;
+            if (at == (u32)v && IS_OBJ(v) && !(SHAPES[shape].flags & SF_DICT)) fill(q, s, shape, x); else if (!s->shapes[3] && !IS_NUM(v)) return EMPTY;
             return H[slot_at(q, at, shape, x->slot)];
         }
         if (!(at = SHAPES[shape].proto)) return UNDEFINED;
     }
     return EMPTY;
 }
+/* The getter (`which` 1) or setter (2) of the property of object `v` that `s` is for. 0: not here. */
+ALSO u64 accessor(const u64 *q, const Site *s, u64 v, u32 which) {
+    const u64 *H = HEAP; u64 key = s->key, h, fn; u32 at = (u32)v, shape = (u32)H[at], pair = 0, p;
+    if (s->slot == ACCESS_SLOT && s->inherited == shape && s->epoch == (u32)q[Q_EPOCH]) pair = (u32)H[s->holder];
+    else if (TAG(key) != T_STRING || !named(q, key) || key == CALLER_KEY || key == ARGUMENTS_KEY) return 0;
+    for (int n = 0; !pair; n++) {
+        h = H[at]; shape = (u32)h; if (n > 12 || !ordinary(q, CLASS(h), h, key)) return 0;
+        if ((p = find_prop(q, shape, key)) != NIL) { const Prop *x = props_of(q, shape) + p; if (!(x->flags & PF_ACCESSOR)) return 0; pair = (u32)H[slot_at(q, at, shape, x->slot)]; }
+        else if (!(at = SHAPES[shape].proto)) return 0;
+    }
+    fn = H[pair + which]; return IS_OBJ(fn) ? fn : 0;
+}
 /* Where to write it, of an object where `s` doesn't know it. 0: not here. A new property that `s` could still remember is for `dispatch`, which remembers
  * none that the prototypes have, too. */
 ALSO u32 write_named(u64 *q, const Site *s, u64 v) {
     const u64 *H = HEAP; u64 key = s->key, h = H[(u32)v]; u32 o = (u32)v, shape = (u32)h, p; if (TAG(key) != T_STRING || !named(q, key) || !ordinary(q, CLASS(h), h, key)) return 0;
     if ((p = find_prop(q, shape, key)) != NIL) { const Prop *x = props_of(q, shape) + p; if ((x->flags & (PF_ACCESSOR | PF_WRITABLE)) != PF_WRITABLE) return 0; if (!(SHAPES[shape].flags & SF_DICT)) fill(q, s, shape, x); else if (!s->shapes[3]) return 0; return slot_at(q, o, shape, x->slot); }
-    if (CLASS(h) != C_OBJECT) return 0;
+    if (!grows(CLASS(h))) return 0;
     int kept = s->inherited && s->inherited != shape;
     for (u32 up = SHAPES[shape].proto, n = 0; up; up = SHAPES[(u32)H[up]].proto) {
         u64 k = H[up]; if (++n > 12 || !ordinary(q, CLASS(k), k, key)) return 0;
@@ -202,9 +218,9 @@ ALSO u64 index_more(u64 *q, u64 o, u64 key) {
         if (i < (u32)H[list] && H[list + 1 + i] != EMPTY) return H[list + 1 + i];
         return cls == C_ARRAY && !q[Q_INDEX_PROTOS] && !(SHAPES[(u32)H[at]].flags & SF_INDEXES) ? UNDEFINED : EMPTY;
     }
-    if (!IS_OBJ(o) || !IS_STR(key) || !(H[i] & HF_ATOM)) return EMPTY;
+    if (!IS_OBJ(o) || !IS_STR(key) || !(H[i] & HF_ATOM) || key == CALLER_KEY || key == ARGUMENTS_KEY) return EMPTY;
     for (int n = 0; n < 8; n++) {
-        if (CLASS(H[at]) != C_OBJECT || H[at] & HF_LAZY) return EMPTY;
+        if (!ordinary(q, CLASS(H[at]), H[at], key)) return EMPTY;
         u32 shape = (u32)H[at], p = find_prop(q, shape, key);
         if (p != NIL) { const Prop *x = props_of(q, shape) + p; return x->flags & PF_ACCESSOR ? EMPTY : H[slot_at(q, at, shape, x->slot)]; }
         if (!(at = SHAPES[shape].proto)) return UNDEFINED;
@@ -215,11 +231,11 @@ ALSO u64 index_more(u64 *q, u64 o, u64 key) {
 ALSO int set_index_more(u64 *q, u64 o, u64 key, u64 v) {
     u64 *H = HEAP; u32 at = (u32)o; if (!IS_OBJ(o)) return 0;
     if (IS_INT(key)) { if ((int32_t)key < 0) return 0; u32 cls = CLASS(H[at]); return cls == C_TYPED ? typed_set(q, H, at, (u32)key, v) : cls == C_ARRAY && append(q, at, (u32)key, v); }
-    if (!IS_STR(key) || CLASS(H[at]) != C_OBJECT || !(H[(u32)key] & HF_ATOM)) return 0;
+    if (!IS_STR(key) || !(H[(u32)key] & HF_ATOM) || !ordinary(q, CLASS(H[at]), H[at], key)) return 0;
     u32 shape = (u32)H[at], p = find_prop(q, shape, key);
     if (p == NIL) {
-        if (!named(q, key)) return 0;
-        for (u32 up = SHAPES[shape].proto, n = 0; up; up = SHAPES[(u32)H[up]].proto) if (++n > 4 || CLASS(H[up]) != C_OBJECT || H[up] & HF_LAZY || find_prop(q, (u32)H[up], key) != NIL) return 0;
+        if (!named(q, key) || !grows(CLASS(H[at]))) return 0;
+        for (u32 up = SHAPES[shape].proto, n = 0; up; up = SHAPES[(u32)H[up]].proto) if (++n > 12 || !ordinary(q, CLASS(H[up]), H[up], key) || find_prop(q, (u32)H[up], key) != NIL) return 0;
         if (!(p = grown(q, at, key))) return 0;
         H[p] = v; return 1;
     }
@@ -308,7 +324,7 @@ ALSO u64 of_text(u64 *q, u32 which, u64 on, u64 x, u64 y) {
     }
     if (h & HF_WIDE) return EMPTY;
     const uint8_t *t = LATIN + (u32)H[(u32)on + 1];
-    if (which >= NATIVE_LOWER) {
+    if (which >= NATIVE_LOWER && which <= NATIVE_TRIM) {
         if (which == NATIVE_TRIM) {
 #define BLANK(c) ((c) == 32 || ((c) >= 9 && (c) <= 13) || (c) == 160)
             a = 0; b = n; while (a < b && BLANK(t[a])) a++; while (b > a && BLANK(t[b - 1])) b--; return part(q, on, (u32)a, (u32)b);
@@ -322,6 +338,7 @@ ALSO u64 of_text(u64 *q, u32 which, u64 on, u64 x, u64 y) {
     }
     if (!IS_STR(x) || H[(u32)x] & (HF_ROPE | HF_WIDE) || !(IS_INT(y) || (y == UNDEFINED))) return EMPTY;
     const uint8_t *w = LATIN + (u32)H[(u32)x + 1]; int64_t m = (u32)H[(u32)x]; a = IS_INT(y) ? (int32_t)y : 0; a = a < 0 ? 0 : a > n ? n : a;
+    if (which == NATIVE_LAST_INDEX_OF) { b = IS_INT(y) && a < n - m ? a : n - m; while (b >= 0 && memcmp(t + b, w, m)) b--; return INTV(b < 0 ? -1 : b); }
     if (which == NATIVE_ENDS_WITH) { b = IS_INT(y) ? a : n; return BOOLV(m <= b && !memcmp(t + b - m, w, m)); }
     if (which == NATIVE_STARTS_WITH) return BOOLV(m <= n - a && !memcmp(t + a, w, m));
     if (!m) b = a;
@@ -348,6 +365,23 @@ ALSO u64 of_array(u64 *q, u32 which, u64 on, u64 x, u32 argc) {
     }
     return which == NATIVE_FIND ? INTV(-1) : FALSEV;
 }
+/* `Object.is`, other than for the same bits. EMPTY: not here. */
+ALSO u64 same_value(const u64 *q, u64 x, u64 y) {
+    if (IS_NUM(x) && IS_NUM(y)) { double d = num(x), e = num(y); return BOOLV((d == e && !signbit(d) == !signbit(e)) || (d != d && e != e)); }
+    if (IS_STR(x) && IS_STR(y)) return same_text(q, 14, x, y);
+    return TAG(x) == T_BIGINT ? EMPTY : FALSEV;
+}
+/* `Object.keys` and `Object.values` of an object like most. EMPTY: not here. */
+ALSO u64 listing(u64 *q, u64 v, int values) {
+    u64 *H = HEAP, before = q[Q_BUMP]; u32 from = (u32)v, shape, n = 0, o, list; if (!IS_OBJ(v) || CLASS(H[from]) != C_OBJECT || H[from] & HF_LAZY || (u32)H[from + 1] || SHAPES[shape = (u32)H[from]].flags & SF_INDEXES) return EMPTY;
+    u32 count = SHAPES[shape].count; const Prop *p = count ? props_of(q, shape) : NULL;
+#define LISTED(i) (TAG(p[i].key) == T_STRING && p[i].flags & PF_ENUMERABLE)
+    for (u32 i = 0; i < count; i++) if (LISTED(i)) { if (values && p[i].flags & PF_ACCESSOR) return EMPTY; n++; }
+    if (!(o = new_array(q, n))) { q[Q_BUMP] = before; return EMPTY; }
+    list = (u32)H[o + 1] + 1; for (u32 i = 0; i < count; i++) if (LISTED(i)) H[list++] = values ? H[slot_at(q, from, shape, p[i].slot)] : p[i].key;
+#undef LISTED
+    return OBJ(o);
+}
 /* `quick_native`: the built-in function `fn` of `on` with `argc` arguments at `args`. EMPTY: not here. */
 ALSO u64 native(u64 *q, u64 fn, u64 on, const u64 *args, u32 argc) {
     const u64 *H = HEAP; u64 x = argc ? args[0] : UNDEFINED, y = argc > 1 ? args[1] : UNDEFINED; u32 which = native_kind(q, fn), l, r; double d, e;
@@ -358,6 +392,13 @@ ALSO u64 native(u64 *q, u64 fn, u64 on, const u64 *args, u32 argc) {
             i += (u32)H[(u32)on + 1]; u32 u = h & HF_WIDE ? ((const uint16_t *)q[Q_WIDE])[i] : ((const uint8_t *)q[Q_LATIN])[i];
             return which == 1 ? INTV(u) : u < 256 ? BITS(T_STRING) | (CHARS + u * 2) : EMPTY;
         }
+        case NATIVE_CODE_POINT_AT: {
+            if (!IS_STR(on) || !(IS_INT(x) || !argc)) return EMPTY;
+            u64 h = H[(u32)on]; u32 i = argc ? (u32)x : 0, n = (u32)h, from = (u32)H[(u32)on + 1] + i, u, w; if (h & HF_ROPE) return EMPTY; if (i >= n) return UNDEFINED;
+            if (!(h & HF_WIDE)) return INTV(LATIN[from]);
+            u = ((const uint16_t *)q[Q_WIDE])[from]; w = (u & 0xFC00) == 0xD800 && i + 1 < n ? ((const uint16_t *)q[Q_WIDE])[from + 1] : 0;
+            return INTV((w & 0xFC00) == 0xDC00 ? 0x10000 + ((u & 0x3FF) << 10) + (w & 0x3FF) : u);
+        }
         case 3: return IS_NUM(x) && IS_NUM(y) && bits_of(x, &l) && bits_of(y, &r) ? INTV(l * r) : EMPTY;
         case 4: return IS_NUM(x) ? numv(sqrt(num(x))) : EMPTY;
         case 5: return IS_INT(x) ? x : IS_NUM(x) ? numv(floor(num(x))) : EMPTY;
@@ -367,11 +408,14 @@ ALSO u64 native(u64 *q, u64 fn, u64 on, const u64 *args, u32 argc) {
         case 10: if (argc != 1 || !IS_OBJ(on) || CLASS(H[(u32)on]) != C_ARRAY || !IS_INT(H[(u32)on + 2])) return EMPTY; l = (u32)H[(u32)on + 2]; return append(q, (u32)on, l, x) ? INTV(l + 1) : EMPTY;
         case 11: return !IS_OBJ(x) ? FALSEV : CLASS(H[(u32)x]) == C_ARRAY ? TRUEV : CLASS(H[(u32)x]) == C_OBJECT ? FALSEV : EMPTY;
         case 12: return !IS_OBJ(on) || !IS_STR(x) || !(H[(u32)x] & HF_ATOM) || CLASS(H[(u32)on]) != C_OBJECT || H[(u32)on] & HF_LAZY ? EMPTY : BOOLV(find_prop(q, (u32)H[(u32)on], x) != NIL);
+        case NATIVE_OWN: return !IS_OBJ(x) || !IS_STR(y) || !(H[(u32)y] & HF_ATOM) || CLASS(H[(u32)x]) != C_OBJECT || H[(u32)x] & HF_LAZY ? EMPTY : BOOLV(find_prop(q, (u32)H[(u32)x], y) != NIL);
+        case NATIVE_IS: return x == y ? TRUEV : same_value(q, x, y);
+        case NATIVE_KEYS: case NATIVE_VALUES: return listing(q, x, which == NATIVE_VALUES);
         case 13: return argc == 1 && IS_INT(x) && ((u32)x & 0xFFFF) < 256 ? BITS(T_STRING) | (CHARS + ((u32)x & 0xFFFF) * 2) : EMPTY;
         case 17: if (IS_INT(x)) return x; if (!IS_NUM(x)) return EMPTY; d = num(x); e = floor(d); if (d - e >= 0.5) e += 1; return numv(copysign(e, d));
         case 18: return IS_INT(x) ? x : IS_NUM(x) ? numv(trunc(num(x))) : EMPTY;
         case NATIVE_MAP_GET: case NATIVE_MAP_SET: case NATIVE_MAP_HAS: case NATIVE_SET_HAS: case NATIVE_SET_ADD: case NATIVE_MAP_DELETE: case NATIVE_SET_DELETE: return collection(q, which, on, x, y);
-        case NATIVE_SLICE: case NATIVE_SUBSTRING: case NATIVE_INDEX_OF: case NATIVE_INCLUDES: case NATIVE_STARTS_WITH: case NATIVE_ENDS_WITH: case NATIVE_LOWER: case NATIVE_UPPER: case NATIVE_TRIM: return of_text(q, which, on, x, y);
+        case NATIVE_SLICE: case NATIVE_SUBSTRING: case NATIVE_INDEX_OF: case NATIVE_INCLUDES: case NATIVE_STARTS_WITH: case NATIVE_ENDS_WITH: case NATIVE_LOWER: case NATIVE_UPPER: case NATIVE_TRIM: case NATIVE_LAST_INDEX_OF: return of_text(q, which, on, x, y);
         case NATIVE_POP: case NATIVE_FIND: case NATIVE_HAS: case NATIVE_AT: return of_array(q, which, on, x, argc);
         case NATIVE_CLZ32: return IS_NUM(x) && bits_of(x, &l) ? INTV(l ? __builtin_clz(l) : 32) : EMPTY;
         case NATIVE_NOT_A_NUMBER: return IS_NUM(x) ? BOOLV(num(x) != num(x)) : EMPTY;

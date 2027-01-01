@@ -81,7 +81,8 @@ INLINE u64 same(const u64 *H, u32 k, u64 x, u64 y) {
     if (IS_STR(x) && IS_STR(y)) { u64 a = H[(u32)x], b = H[(u32)y]; return (u32)a != (u32)b || a & b & HF_ATOM ? BOOLV(!yes) : EMPTY; }
     if (TAG(x) == T_BIGINT || TAG(y) == T_BIGINT) return EMPTY;
     if (k >= 14) return BOOLV(!yes);
-    if (NULLISH(x) && NULLISH(y)) return BOOLV(yes);
+    if (NULLISH(x) || NULLISH(y)) { u64 o = NULLISH(x) ? y : x; return BOOLV((NULLISH(o) || (IS_OBJ(o) && CLASS(H[(u32)o]) == C_HOST_ALL)) == yes); }
+    if ((x == TRUEV || x == FALSEV) && (y == TRUEV || y == FALSEV)) return BOOLV(!yes);
     return IS_OBJ(x) && IS_OBJ(y) ? BOOLV(!yes) : EMPTY;
 }
 /* `numeric` and `binary` for two numbers. EMPTY: not here. */

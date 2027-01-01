@@ -141,6 +141,14 @@ outside: { /* A built-in function that isn't here, called with `new` unless `v` 
     fuel--; ip += place; f->pc = (u32)(ip - code);
     q[Q_OUTSIDE] = fn; q[Q_ARGS] = (u64)(W - stack) + 2; q[Q_ARGC] = argc; q[Q_TO] = (u64)(S - stack) + to; q[Q_TARGET] = v; END;
 }
+access: { /* `fn` is the getter of `on`, for register `to`, or the setter, which gets `v`. A getter's `v` is EMPTY. Its window goes to the top of the stack, where nobody needs what a setter gives. */
+    u32 n = v != EMPTY, top = (u32)q[Q_TOP], is; u64 *W = stack + top; const Func *g; if (fuel <= 1) END;
+    if (CLASS(H[(u32)fn]) == C_FUNCTION && (g = FUNC((u32)H[(u32)fn + 2]), is = g->quick, is & F_READY) && g->unit == q[Q_UNIT] && q[Q_FRAMES_N] < q[Q_FRAMES_MAX] && top + n + 2 + g->regs <= q[Q_ROOM]) {
+        under = top; args = (u32)(W - S); if (n) { W[2] = v; to = args; } argc = n; param = 0; q[Q_TOP] = top + n + 2; goto call;
+    }
+    /* quick_loop.blood calls it, like the one at `outside`. */
+    fuel--; ip += place; f->pc = (u32)(ip - code); q[Q_OUTSIDE] = fn; q[Q_ARGS] = on; q[Q_ARGC] = v; q[Q_TO] = n ? NIL : (u64)(S - stack) + to; q[Q_TARGET] = EMPTY; END;
+}
 listed: { /* `fn` on `on` with the arguments that `v` lists. They go to the top of the stack, and then nothing in `call` may end this any more. */
     const u64 *from = NULL; u32 n, top = (u32)q[Q_TOP], is; u64 *W = stack + top; const Func *g;
     if (!IS_OBJ(fn) || CLASS(H[(u32)fn]) != C_FUNCTION || (n = spread(q, v, &from)) == NIL) END;
