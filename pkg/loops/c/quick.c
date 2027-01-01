@@ -23,16 +23,22 @@ uint64_t fwlp_quick(uint64_t *q, uint64_t words) {
     /* Machine code of the function that runs, or NULL, and how many turns are left until somebody looks whether it should have some. */
     Entry *mine; const u32 *pos; int32_t heat = (int32_t)q[Q_HEAT]; const u64 *const marks = (const u64 *)q[Q_MARKS];
 #define KNOWN(n) do { mine = (n) < q[Q_ENTRIES_N] ? (Entry *)q[Q_ENTRIES] + (n) : NULL; pos = mine && mine->code ? mine->pos : NULL; } while (0)
-    static const void *const go[256] = { [0 ... 255] = &&out,
-#define BOTH(op, name) [op] = &&n_##name, [op | 128] = &&w_##name
-        BOTH(O_MOV, MOV), BOTH(O_LOAD, LOAD), BOTH(2, ADD), BOTH(3, SUB), BOTH(4, MUL), BOTH(5, DIV), BOTH(6, MOD), BOTH(8, SHL), BOTH(9, SAR), BOTH(10, SHR), BOTH(11, AND), BOTH(12, OR), BOTH(13, XOR),
-        BOTH(14, EQ), BOTH(15, NE), BOTH(16, SEQ), BOTH(17, SNE), BOTH(18, LT), BOTH(19, LE), BOTH(20, GT), BOTH(21, GE), BOTH(O_UN, UN), BOTH(O_JMP, JMP), BOTH(O_JF, JF), BOTH(O_JT, JT), BOTH(O_JNULL, JNULL),
-        BOTH(O_JDEF, JDEF), BOTH(O_JEMPTY, JEMPTY), BOTH(O_GET, GET), BOTH(O_PUT, PUT), BOTH(O_INDEX, INDEX), BOTH(O_SETINDEX, SETINDEX), BOTH(O_CALL, CALL), BOTH(O_BARE_CALL, BARE_CALL), BOTH(O_INVOKE, INVOKE),
-        BOTH(O_RET, RET), BOTH(O_ARG, ARG), BOTH(O_LEAVE, LEAVE), BOTH(O_TO_KEY, TO_KEY), BOTH(O_AS_NUM, AS_NUM), BOTH(O_UPDATE, UPDATE), BOTH(O_CLEAR, CLEAR), BOTH(O_TOP, TOP), BOTH(O_SET_TOP, SET_TOP),
-        BOTH(O_SCOPED, SCOPED), BOTH(O_SET_SCOPED, SET_SCOPED), BOTH(O_COERCIBLE, COERCIBLE), BOTH(O_LOOP_LT, LOOP_LT), BOTH(O_STEP_LOCAL, STEP_LOCAL), BOTH(O_JFCMP, JFCMP), BOTH(O_NEW, NEW),
-        BOTH(O_ENV, MAKE), BOTH(O_OBJECT, MAKE), BOTH(O_RECORD, MAKE), BOTH(O_ARRAY, MAKE), BOTH(O_APPEND, MAKE), BOTH(O_CLOSURE, MAKE), BOTH(O_NEXT, MAKE), BOTH(O_ITER, MAKE), BOTH(O_CLOSE_ITER, MAKE), BOTH(O_RESUME, MAKE), BOTH(O_REENV, MAKE), BOTH(O_FOR_KEYS, MAKE),
-        BOTH(O_TRY, MAKE), BOTH(O_FINALLY, MAKE), BOTH(O_END_TRY, MAKE), BOTH(O_TO_TEXT, MAKE), BOTH(O_ENUM_NEXT, ENUM), BOTH(O_INSTANCEOF, MAKE), BOTH(O_IN, MAKE), BOTH(O_DEFINE, MAKE), BOTH(O_COPY, MAKE), BOTH(O_INIT_INSTANCE, MAKE), BOTH(O_REST, MAKE), BOTH(O_SPREAD, MAKE), BOTH(O_CALL_LIST, CALL_LIST), BOTH(O_TO_ARGS, MAKE), BOTH(O_EXIT, EXIT), [O_RARE | 128] = &&w_RARE };
-#define NEXT do { ins = *ip; goto *go[ins & 255]; } while (0)
+#define ALL_OF_THEM(X) \
+    X(O_MOV, MOV) X(O_LOAD, LOAD) X(2, ADD) X(3, SUB) X(4, MUL) X(5, DIV) X(6, MOD) X(8, SHL) X(9, SAR) X(10, SHR) X(11, AND) X(12, OR) X(13, XOR) X(14, EQ) X(15, NE) X(16, SEQ) X(17, SNE) \
+    X(18, LT) X(19, LE) X(20, GT) X(21, GE) X(O_UN, UN) X(O_JMP, JMP) X(O_JF, JF) X(O_JT, JT) X(O_JNULL, JNULL) X(O_JDEF, JDEF) X(O_JEMPTY, JEMPTY) X(O_GET, GET) X(O_PUT, PUT) \
+    X(O_INDEX, INDEX) X(O_SETINDEX, SETINDEX) X(O_CALL, CALL) X(O_BARE_CALL, BARE_CALL) X(O_INVOKE, INVOKE) X(O_RET, RET) X(O_ARG, ARG) X(O_LEAVE, LEAVE) X(O_TO_KEY, TO_KEY) \
+    X(O_AS_NUM, AS_NUM) X(O_UPDATE, UPDATE) X(O_CLEAR, CLEAR) X(O_TOP, TOP) X(O_SET_TOP, SET_TOP) X(O_SCOPED, SCOPED) X(O_SET_SCOPED, SET_SCOPED) X(O_COERCIBLE, COERCIBLE) \
+    X(O_LOOP_LT, LOOP_LT) X(O_STEP_LOCAL, STEP_LOCAL) X(O_JFCMP, JFCMP) X(O_NEW, NEW) X(O_ENV, MAKE) X(O_OBJECT, MAKE) X(O_RECORD, MAKE) X(O_ARRAY, MAKE) X(O_APPEND, MAKE) X(O_CLOSURE, MAKE) \
+    X(O_NEXT, MAKE) X(O_ITER, MAKE) X(O_CLOSE_ITER, MAKE) X(O_RESUME, MAKE) X(O_REENV, MAKE) X(O_FOR_KEYS, MAKE) X(O_TRY, MAKE) X(O_FINALLY, MAKE) X(O_END_TRY, MAKE) X(O_TO_TEXT, MAKE) \
+    X(O_ENUM_NEXT, ENUM) X(O_INSTANCEOF, MAKE) X(O_IN, MAKE) X(O_DEFINE, MAKE) X(O_COPY, MAKE) X(O_INIT_INSTANCE, MAKE) X(O_REST, MAKE) X(O_SPREAD, MAKE) X(O_CALL_LIST, CALL_LIST) \
+    X(O_TO_ARGS, MAKE) X(O_EXIT, EXIT)
+#define BOTH(op, name) [op] = &&n_##name, [op | 128] = &&w_##name,
+#define ONCE(op, name) [op] = &&mn_##name, [op | 128] = &&mw_##name,
+    static const void *const go[256] = { [0 ... 255] = &&out, ALL_OF_THEM(BOTH) [O_RARE | 128] = &&w_RARE };
+    /* For the instruction that machine code left at, which goes on behind it. */
+    static const void *const once[256] = { [0 ... 255] = &&out, ALL_OF_THEM(ONCE) [O_RARE | 128] = &&w_RARE };
+#define FETCH do { ins = *ip; goto *go[ins & 255]; } while (0)
+#define NEXT FETCH
 #define GO(to) do { ip = code + (to); NEXT; } while (0)
 #define END goto out
 /* A jump back of a loop that has code of its own. */
@@ -64,7 +70,33 @@ uint64_t fwlp_quick(uint64_t *q, uint64_t words) {
 #define C ip[3]
 #define SIZE 4
 #include "quick_ops.h"
+#undef L
+#undef A
+#undef B
+#undef C
 #undef SIZE
+#undef NEXT
+#define NEXT goto machine
+#define L(name) mn_##name
+#define A (ins >> 8 & 255)
+#define B (ins >> 16 & 255)
+#define C (ins >> 24)
+#define SIZE 1
+#include "quick_ops.h"
+#undef L
+#undef A
+#undef B
+#undef C
+#undef SIZE
+#define L(name) mw_##name
+#define A ip[1]
+#define B ip[2]
+#define C ip[3]
+#define SIZE 4
+#include "quick_ops.h"
+#undef SIZE
+#undef NEXT
+#define NEXT FETCH
 w_RARE:
     switch (ins >> 8 & 255) {
         case O_LOOP_ENV: {
@@ -183,7 +215,7 @@ machine: /* On from `ip` in machine code, and after it here with an instruction 
     q[Q_LAST_FRAME] = (u64)((Frame *)q[Q_FRAMES] + q[Q_FRAMES_MAX] - 1); q[Q_FIRST_FRAME] = (u64)((Frame *)q[Q_FRAMES] + q[Q_ENTRY]);
     machine_run(q);
     ip = code + q[Q_PC]; S = (u64 *)q[Q_BASE]; f = (Frame *)q[Q_FRAME]; fuel = (int32_t)q[Q_FUEL]; q[Q_FRAMES_N] = (u64)(f - (Frame *)q[Q_FRAMES]) + 1;
-    sites = (const Site *)q[Q_SITES] + f->first_site; KNOWN(f->func); NEXT;
+    sites = (const Site *)q[Q_SITES] + f->first_site; KNOWN(f->func); ins = *ip; goto *(pos ? once : go)[ins & 255];
 hot:
     heat = HEAT_TURNS; mine = machine_entry(q, f->func);
     if (!mine || mine->heat >= NO_CODE || (mine->heat += HEAT_TURNS) < machine_heat) NEXT;

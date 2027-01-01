@@ -121,8 +121,8 @@ static int instruction(Draft *d, const u64 *q, const u32 *code, const u64 *K, u3
         case O_INDEX: piece(d, P_index); return 1;
         case O_SETINDEX: piece(d, P_set_index); return 1;
         case O_SCOPED: case O_SET_SCOPED: {
-            u32 up = op == O_SCOPED ? b : b >> 1; if (c >= ENV_INLINE) return 0;
-            V(n, (ENV_FIRST + c) * 8); V(m, up); piece(d, P_get_scope0 + 3 * (int)(up < 4 ? up : 4) + (op == O_SCOPED ? 0 : b & 1 ? 2 : 1)); return 1;
+            u32 up = op == O_SCOPED ? b : b >> 1, far = c >= ENV_INLINE;
+            V(n, (far ? 1 + c - ENV_INLINE : ENV_FIRST + c) * 8); V(m, up); piece(d, (far ? P_get_far0 : P_get_scope0) + 3 * (int)(up < 4 ? up : 4) + (op == O_SCOPED ? 0 : b & 1 ? 2 : 1)); return 1;
         }
         case O_TOP: case O_SET_TOP: V(n, b * sizeof(NameIC)); V(m, c); piece(d, op == O_TOP ? P_top : P_set_top); return 1;
         case O_ARG: V(n, b); piece(d, P_arg); return 1;

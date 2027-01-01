@@ -1,4 +1,4 @@
-/* Flashwright: the instructions of quick.c, once for their short form and once for the long one. A, B and C are its operands, SIZE its words. */
+/* Flashwright: the instructions of quick.c, once for their short form and once for the long one, and both once more for what machine code leaves to it. A, B and C are its operands, SIZE its words. */
 #define STEP do { ip += SIZE; NEXT; } while (0)
 #if SIZE == 1
 #define RIGHT(c) ((c) < 128 ? S[c] : INTV((c) - 128))
@@ -88,7 +88,7 @@ L(RET): {
     if ( q[Q_FRAMES_N] - 1 <= q[Q_ENTRY] || f->handler != q[Q_HANDLERS] || f[-1].realm != q[Q_REALM]) END;
     if (FUNC(f[-1].func)->unit != q[Q_UNIT]) END;
     stack[f->dst] = v; q[Q_TOP] = f->window == NIL ? f->base : f->window; f--; q[Q_FRAMES_N]--;
-    S = stack + f->base; sites = (const Site *)q[Q_SITES] + f->first_site; ip = code + f->pc; KNOWN(f->func); if (pos) goto machine; NEXT;
+    S = stack + f->base; sites = (const Site *)q[Q_SITES] + f->first_site; ip = code + f->pc; KNOWN(f->func); if (pos) goto machine; FETCH;
 }
 L(LOOP_LT): {
     u32 c = C; u64 r; v = S[A];

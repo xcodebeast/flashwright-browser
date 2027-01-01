@@ -107,6 +107,11 @@ PIECE(switch) { WITH(((Code)HELP(Q_SWITCH, R(a), NUM(n), f)), 0, 0, 0); }
 #define SCOPED(name, way) PIECE(get_##name) { u32 e = (u32)S[1]; way u64 v = WORD_AT(e); if (UNLIKELY(v == EMPTY)) END; R(a) = v; STEP; } \
     PIECE(set_##name) { u32 e = (u32)S[1]; way if (WORD_AT(e) == EMPTY) END; WORD_AT(e) = R(a); STEP; } PIECE(init_##name) { u32 e = (u32)S[1]; way WORD_AT(e) = R(a); STEP; }
 SCOPED(scope0, ) SCOPED(scope1, OUT1) SCOPED(scope2, OUT2) SCOPED(scope3, OUT3) SCOPED(scope, OUTM)
+/* The variables behind the first ENV_INLINE of a scope, which are in a list. A bundle's whole program is in such a scope. */
+#define FAR_AT(e) (*(u64 *)((char *)(H + (u32)(H[(e) + 1] >> 32)) + HOLE(n)))
+#define FAR(name, way) PIECE(get_##name) { u32 e = (u32)S[1]; way u64 v = FAR_AT(e); if (UNLIKELY(v == EMPTY)) END; R(a) = v; STEP; } \
+    PIECE(set_##name) { u32 e = (u32)S[1]; way u64 *at = &FAR_AT(e); if (*at == EMPTY) END; *at = R(a); STEP; } PIECE(init_##name) { u32 e = (u32)S[1]; way FAR_AT(e) = R(a); STEP; }
+FAR(far0, ) FAR(far1, OUT1) FAR(far2, OUT2) FAR(far3, OUT3) FAR(far, OUTM)
 #define LOOP_ENV(name, way) PIECE(loop_##name) { u64 v = R(a); if (UNLIKELY(fuel <= 1 || !IS_INT(v) || (int32_t)v == INT32_MAX)) STEP; u32 e = (u32)S[1]; way u64 r = WORD_AT(e); if (UNLIKELY(!IS_INT(r))) STEP; \
     int32_t n = (int32_t)v + 1; R(a) = INTV(n); R(b) = r; fuel--; if (LIKELY(n < (int32_t)r)) GO; JUMP(other); }
 LOOP_ENV(scope0, ) LOOP_ENV(scope1, OUT1) LOOP_ENV(scope2, OUT2) LOOP_ENV(scope, OUTM)
