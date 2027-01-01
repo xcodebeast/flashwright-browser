@@ -6,7 +6,8 @@ namespace web
 @derive(Copy)
 priv struct StreamTicket { read: u32 = NO_SLOT, write: u32 = NO_SLOT }
 @derive(Copy)
-priv struct StreamLink { doc: u32, root: js.Root, readable: bool }
+/// Flashwright: `name` is for one that left this process, and `far` for one whose owner is in another: ports_apart.blood. Then `doc` is who reads or writes here.
+priv struct StreamLink { doc: u32, root: js.Root, readable: bool, name: u64 = 0, far: bool = false }
 @derive(Copy)
 priv struct StreamFlight { id: u32, op: u32, sender: u32, reply: u32 }
 
@@ -112,6 +113,7 @@ priv fn stream_request(mut rt: js.Runtime, op: u32, key: js.Value, target: js.Va
     let pair = rt.new_state_object(js.NULL,0x535452,[p,target])
     let reply = rt.root(pair).ix
     let sender = rt.host.at
+    if link.far { link_send(mut rt.host,link.name,op,op,reply,mut graph); return p }
     let flight = StreamFlight { id,op,sender,reply }
     post_worker(mut rt.host,link.doc,WorkerMail { kind:.Stream(flight),worker:NO_SLOT,graph:move graph })
     p
@@ -122,9 +124,13 @@ priv fn stream_reply(mut rt: js.Runtime, f: StreamFlight, v: js.Value, failed: b
     let op:u32 = if failed { 87 } else { 86 }
     if (try wire_encode(mut rt,mut graph,v,0)).is_err() { graph = WireGraph {}; op = 88 }
     let closed = if f.op == 80 && !failed && op == 86 { (rt.get(v,js.sym.DONE) ?? js.FALSE) == js.TRUE } else { true }
+    let name: u64 = if rt.host.network.links.lookup(f.id) is .Some(link) { link.name } else { 0 }
+    if f.sender == AWAY && name != 0 { link_send(mut rt.host,name,op,f.op,f.reply,mut graph) }
     if closed && (op != 86 || f.op != 82) {
         if rt.host.network.links.remove(f.id) is .Some(link) && link.doc == rt.host.at { rt.unroot(link.root) }
+        if name != 0 { drop_link(mut rt.host,f.id,name) }
     }
+    if f.sender == AWAY { return }
     let flight = StreamFlight { id:f.id,op,sender:f.op,reply:f.reply }
     post_worker(mut rt.host,f.sender,WorkerMail { kind:.Stream(flight),worker:NO_SLOT,graph:move graph })
 }
@@ -139,7 +145,7 @@ priv fn stream_perform(mut rt: js.Runtime, f: StreamFlight, arg: js.Value) -> js
         if f.op == 81 || f.op == 84 { return fetch_ok(mut rt,js.UNDEFINED) }
         fail rt.type_error("Peer closed")
     }
-    if link.doc != rt.host.at || link.readable != (f.op <= 81) { fail transfer_error(mut rt) }
+    if link.far || link.doc != rt.host.at || link.readable != (f.op <= 81) { fail transfer_error(mut rt) }
     let h = value_handle(rt,rt.rooted(link.root))
     match f.op {
         80 => ReadableStreamDefaultReader_read(mut rt,h)?

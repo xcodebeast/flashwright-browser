@@ -40,6 +40,7 @@ priv const JOB_PHASE: u32 = 31
 priv const JOB_FOUND: u32 = 32
 priv const JOB_CONTROL: u32 = 33
 priv const JOB_LOST: u32 = 34
+priv const JOB_MOVED: u32 = 35
 
 /// From now on workers are asked through the front process.
 pub fn Host.services_apart(mut h: Host) { h.services.apart = true }
@@ -62,6 +63,9 @@ pub fn Host.service_frame(mut h: Host, body: [u8]) {
             service_post(mut h, doc, ServiceJob { reg: mirror_of(h, c.home), op: JOB_ANSWERED, request: c.call, text })
         }
         SW_POST => page_mail(mut h, c)
+        SW_NAVIGATE => send_client(mut h, c)
+        SW_PORT | SW_PORT_SHUT | SW_PORT_LEFT => port_frame(mut h, c)
+        SW_CAST => cast_frame(mut h, c.rest)
         _ => handed_answer(mut h, c)
     }
 }
@@ -154,6 +158,7 @@ priv fn has_wrapper(rt: js.Runtime, id: u32, worker: bool) -> bool { rt.host.ser
 priv fn mirror_run(mut rt: js.Runtime, task: ServiceJob) {
     let reg = task.reg
     if task.op == JOB_ANSWERED { question_answered(mut rt, task); return }
+    if task.op == JOB_MOVED { client_moved(mut rt, task); return }
     if reg >= rt.host.services.registrations.len() { return }
     match task.op {
         JOB_PHASE => {
@@ -258,7 +263,65 @@ priv fn preload_apart(mut h: Host, reg: u32) {
 
 /// Say which documents a worker may see, if that changed: those of origins with a registration, and of one that is about to
 /// have one.
-pub fn Host.tell_service_clients(mut h: Host) { if h.services.apart && !h.services.home { tell_clients(mut h, "") } }
+pub fn Host.tell_service_clients(mut h: Host) {
+    if !h.services.apart || h.services.home { return }
+    tell_clients(mut h, "")
+    if !h.services.sent.is_empty() { clients_arrived(mut h) }
+}
+
+/// A document that a worker sent to `url`, and what the front process calls that.
+priv struct SentClient { number: u64, home: u64, doc: u32, was: u64, url: str, stays: bool }
+
+priv fn send_client(mut h: Host, c: ServiceCall) {
+    if c.rest.len() < 8 { return }
+    let number = std.bytes.load_u64_le(c.rest, 0)
+    let url = std.text.from_utf8_lossy(c.rest[8..])
+    for doc in 0u32..h.documents() {
+        if frame_view(h, doc).client != c.call || frame_view(h, doc).retired { continue }
+        let back = h.at
+        h.enter(doc)
+        let source = navigation_source(h)
+        h.services.sent.push(SentClient { number, home: c.home, doc, was: c.call, url: url.clone(), stays: fragment_only(h.doc.url, url) })
+        h.view.script_urls.clear()
+        h.view.refresh = .Some((0.0, url.clone(), source.clone()))
+        h.view.arrival = .Auto
+        h.view.initiator = source.doc
+        h.enter(back)
+        return
+    }
+    h.services.out.push(service_call(SW_NAVIGATED, c.home, number, std.bytes.of_str("{}")))
+}
+
+/// Tell workers of the documents that came where they sent one.
+priv fn clients_arrived(mut h: Host) {
+    let left: Vec<SentClient> = []
+    for x in std.mem.take(mut h.services.sent) {
+        let doc = if x.doc < h.documents() { frame_current(h, x.doc) } else { NO_SLOT }
+        let gone = doc == NO_SLOT || frame_view(h, doc).retired || frame_view(h, doc).phase is .Failed
+        let there = !gone && !(frame_view(h, doc).phase is .Empty | .Requested) && (if x.stays { frame_tree(h, doc).url == x.url } else { frame_view(h, doc).client != x.was })
+        if !gone && !there { left.push(x.clone()); continue }
+        let text = "{}"
+        if there && fetch_origin(frame_tree(h, doc).url) == fetch_origin(home_scope(h, x.home)) { text = "{\"n\":${client_number(mut h, doc)},\"url\":${quoted(frame_tree(h, doc).url)}}" }
+        h.services.out.push(service_call(SW_NAVIGATED, x.home, x.number, std.bytes.of_str(text)))
+    }
+    h.services.sent = move left
+}
+priv fn home_scope(h: Host, home: u64) -> str { let i = mirror_of(h, home); if i == NO_SLOT { "" } else { h.services.registrations[i].scope.clone() } }
+
+/// The document that came, for the worker that wanted it.
+priv fn client_moved(mut rt: js.Runtime, task: ServiceJob) {
+    let .Some(asked) = rt.host.services.questions.remove(task.request) else { return }
+    let p = rt.rooted(asked.root)
+    rt.unroot(asked.root)
+    let v = std.json.decode_value_bytes(std.bytes.of_str(task.text), 4) ?? std.json.Value.Null
+    let n = if v.get_view("n") is .Some(x) { (x.as_f64() ?? 0.0).to_u64() } else { 0 }
+    if n == 0 { rt.resolve(p, js.NULL); return }
+    let at = rt.host.services.visitors.find_index({ x => x.n == n })
+    let x = if at is .Some(i) { rt.host.services.visitors[i].clone() } else { HomeVisitor { n, url: if v.get_view("url") is .Some(u) { base.own(u.as_str() ?? "") } else { "" } } }
+    let reg = service_current(rt.host)
+    let client = visitor_client(mut rt, reg, x)
+    rt.resolve(p, client)
+}
 
 priv fn tell_clients(mut h: Host, soon: str) {
     if h.services.registrations.is_empty() && soon.is_empty() && h.services.told.is_empty() { return }
@@ -273,8 +336,9 @@ priv fn tell_clients(mut h: Host, soon: str) {
         if !(h.doc.url.starts_with("http")) || origin != soon && !h.services.registrations.any({ r => r.origin == origin && r.phase != "redundant" }) { continue }
         let n = client_number(mut h, doc)
         let by = h.services.control.lookup(doc) ?? NO_SLOT
+        let (top, hidden, focus) = seen_as(h, doc)
         let home: u64 = if by == NO_SLOT { 0 } else { h.services.registrations[by].remote }
-        all.push("{\"n\":$n,\"url\":${quoted(h.doc.url)},\"origin\":${quoted(origin)},\"home\":\"$home\",\"top\":${h.view.parent == NO_SLOT}}")
+        all.push("{\"n\":$n,\"url\":${quoted(h.doc.url)},\"origin\":${quoted(origin)},\"home\":\"$home\",\"top\":$top,\"hidden\":$hidden,\"focus\":$focus}")
     }
     h.enter(back)
     let text = if all.is_empty() { "" } else { "[${std.text.join(all, ",")}]" }
@@ -419,35 +483,35 @@ priv fn service_read(mut h: Host, raw: u64, unread: u64) {
     h.services.out.push(service_call(SW_CREDIT, home, call, b))
 }
 
-/// The bytes of a message to another process, after which version of a worker it's for, or from.
-priv fn mail_bytes(mut rt: js.Runtime, stamp: str, value: js.Value, transfer: js.Value) -> Vec<u8> fails { js.Throw } {
+/// A message to another process: the version of the worker that it's for, or from, and what there is to send.
+priv fn service_mail(mut rt: js.Runtime, op: u8, home: u64, client: u64, stamp: str, value: js.Value, transfer: js.Value) fails { js.Throw } {
+    let list = transfer_list(mut rt, transfer)?
+    let head = std.bytes.Bytes.new()
+    head.push_u64_le(std.num.parse_u64(stamp) ?? 0)
+    let body = sealed_message(mut rt, head, value, list)?
+    rt.host.services.out.push(service_call(op, home, client, body))
+    settle_moves(mut rt)
+}
+/// What goes along, from a list or from options.
+priv fn transfer_list(mut rt: js.Runtime, transfer: js.Value) -> Vec<js.Value> fails { js.Throw } {
     let items = if !transfer.is_object() || rt.class_of(transfer) == js.CLASS_ARRAY { transfer } else { rt.get_str(transfer, "transfer")? }
-    let list = if items.is_object() { rt.iterate_to_vec(items)? } else { Vec.new<js.Value>() }
-    let graph = prepare_graph(mut rt, value, list)?
-    if stays_here(graph) is .Some(name) { fail dom_error(mut rt, "DataCloneError", "$name can't be sent to another process") }
-    if !graph.ports.is_empty() || !graph.transfers.is_empty() { fail dom_error(mut rt, "DataCloneError", "Ports can't be sent to another process yet") }
-    commit_graph(mut rt, NO_SLOT, list, mut graph)?
-    let b = std.bytes.Bytes.new()
-    b.push_u64_le(std.num.parse_u64(stamp) ?? 0)
-    b.push_bytes(message_bytes(graph))
-    std.bytes.Bytes.into_vec(move b)
+    if items.is_object() { rt.iterate_to_vec(items)? } else { [] }
 }
 
-/// The message in what came, and the stamp of its worker.
-priv fn opened_mail(rest: [u8]) -> Option<(str, WireGraph)> {
-    if rest.len() <= 8 { return .None }
-    let graph = message_graph(std.slice.to_vec(rest[8..]), 0) ?? return .None
-    .Some(("${std.bytes.load_u64_le(rest, 0)}", move graph))
+/// The stamp of the worker that a message is for, or from.
+priv fn mail_stamp(rest: [u8]) -> str {
+    let .Some(read) = read_list(rest) else { return "" }
+    if rest.len() < read.1 + 8 { "" } else { "${std.bytes.load_u64_le(rest, read.1)}" }
 }
 
 /// A worker writes to one of the documents here.
 priv fn page_mail(mut h: Host, c: ServiceCall) {
-    let .Some(mail) = opened_mail(c.rest) else { return }
-    let reg = mirror_version(h, c.home, mail.0)
-    if reg == NO_SLOT { return }
+    let reg = mirror_version(h, c.home, mail_stamp(c.rest))
     for doc in 0u32..h.documents() {
-        if (if doc == h.at { h.view.client } else { h.parked[doc].view.client }) != c.call { continue }
+        if reg == NO_SLOT || (if doc == h.at { h.view.client } else { h.parked[doc].view.client }) != c.call { continue }
+        let .Some(mail) = opened(mut h, doc, c.rest, 8) else { return }
         service_post(mut h, doc, ServiceJob { reg, op: 10, graph: mail.1.clone() })
         return
     }
+    turn_away(mut h, c.rest)
 }

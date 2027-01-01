@@ -157,3 +157,124 @@ test "an origin that is cleared while its worker installs leaves the page withou
     carry(mut h, mut a, mut b, mut home, 2)
     assert a.evaluate("n")? == "0"
 }
+
+/// Page `a` with the worker `source`, active and in control.
+priv fn worker_page(mut h: Homes, mut a: web.Page, mut b: web.Page, mut home: web.Page, source: str) fails { std.sys.IoError } {
+    let listen = "var got = [], ports = [], on = false, sw = navigator.serviceWorker; sw.oncontrollerchange = () => on = true; sw.onmessage = e => { got.push(e.data); ports.push(...e.ports); }; sw.onmessageerror = e => got.push('error ' + e.data); void 0"
+    let _ = a.evaluate(listen) ?? ""
+    let _ = b.evaluate(listen) ?? ""
+    let _ = a.evaluate("sw.register('/sw.js'); void 0") ?? ""
+    carry(mut h, mut a, mut b, mut home, 2)
+    script_comes(mut home, "self.onactivate = e => e.waitUntil(clients.claim()); $source")
+    carry(mut h, mut a, mut b, mut home)
+    assert (a.evaluate("on") ?? "") == "true" && (b.evaluate("on") ?? "") == "true"
+}
+
+test "ports go to the worker and on to another page, and no message is lost or comes early" {
+    let h = Homes {}
+    let a = apart_page()?
+    defer a.close()
+    let b = apart_page()?
+    defer b.close()
+    let home = home_page()?
+    defer home.close()
+    worker_page(mut h, mut a, mut b, mut home, """
+        let kept;
+        self.onmessage = async e => {
+          const port = e.ports[0];
+          if (e.data === 'answer') port.onmessage = m => port.postMessage('re ' + m.data);
+          if (e.data === 'pass') for (const c of await clients.matchAll()) if (c.id !== e.source.id) c.postMessage('here', [port]);
+          if (e.data === 'keep') kept = port;
+          if (e.data === 'start') kept.onmessage = m => e.source.postMessage(m.data);
+        };
+        """)?
+    let _ = a.evaluate("""
+        var heard = [], one = new MessageChannel(), two = new MessageChannel();
+        one.port1.onmessage = e => heard.push(e.data);
+        one.port1.postMessage('early');
+        sw.controller.postMessage('answer', [one.port2]);
+        one.port1.postMessage('late');
+        two.port1.onmessage = e => heard.push(e.data);
+        for (let i = 0; i < 3; i++) two.port1.postMessage(i);
+        sw.controller.postMessage('pass', [two.port2]);
+        for (let i = 3; i < 6; i++) two.port1.postMessage(i);
+        void 0;
+        """)?
+    carry(mut h, mut a, mut b, mut home)
+    assert a.evaluate("heard.join()")? == "\"re early,re late\""
+    let _ = a.evaluate("two.port1.postMessage(6); void 0")?
+    carry(mut h, mut a, mut b, mut home)
+    let _ = b.evaluate("var heard = []; ports[0].onmessage = e => heard.push(e.data); ports[0].postMessage('back'); void 0")?
+    carry(mut h, mut a, mut b, mut home)
+    assert b.evaluate("heard.join()")? == "\"0,1,2,3,4,5,6\""
+    assert a.evaluate("heard.at(-1)")? == "\"back\""
+    // Both ends in the worker, and what came before it listened.
+    let _ = a.evaluate("var c = new MessageChannel(); c.port1.postMessage('first'); sw.controller.postMessage('keep', [c.port2]); sw.controller.postMessage('answer', [c.port1]); sw.controller.postMessage('start'); void 0")?
+    carry(mut h, mut a, mut b, mut home)
+    assert a.evaluate("got.join()")? == "\"first\""
+    let _ = a.evaluate("one.port1.close(); two.port1.close(); void 0")?
+    let _ = b.evaluate("ports[0].close(); void 0")?
+    carry(mut h, mut a, mut b, mut home)
+    assert h.ports.ends.len() == 2 && h.ports.waiting == 0
+}
+
+test "streams, buffers and what can't be read go between a page and the worker" {
+    let h = Homes {}
+    let a = apart_page()?
+    defer a.close()
+    let b = apart_page()?
+    defer b.close()
+    let home = home_page()?
+    defer home.close()
+    worker_page(mut h, mut a, mut b, mut home, """
+        self.onmessage = async e => {
+          if (e.data.read) { const r = e.data.read.getReader(); let all = ''; for (let x; !(x = await r.read()).done;) all += x.value; e.source.postMessage(all); }
+          if (e.data.write) { const w = e.data.write.getWriter(); await w.write('one'); await w.close(); }
+          if (e.data.give) { let i = 0; const s = new ReadableStream({ pull(c) { c.enqueue('s' + i++); }, cancel(why) { e.source.postMessage('canceled ' + why); } }); e.source.postMessage({ s }, [s]); }
+          if (e.data.buffer) { new Uint8Array(e.data.buffer)[0]++; e.source.postMessage(e.data.buffer, [e.data.buffer]); }
+        };
+        self.onmessageerror = e => e.source.postMessage('no ' + e.data);
+        """)?
+    let _ = a.evaluate("""
+        var i = 0, wrote = [], tell = (v, t) => sw.controller.postMessage(v, t);
+        var s = new ReadableStream({ pull(c) { i < 3 ? c.enqueue('p' + i++) : c.close(); } }), w = new WritableStream({ write(x) { wrote.push(x); }, close() { wrote.push('closed'); } });
+        tell({ read: s }, [s]);
+        void 0;
+        """)?
+    carry(mut h, mut a, mut b, mut home, 30)
+    assert a.evaluate("got.join()")? == "\"p0p1p2\""
+    let _ = a.evaluate("tell({ write: w }, [w]); tell({ give: 1 }, []); void 0")?
+    carry(mut h, mut a, mut b, mut home, 30)
+    assert a.evaluate("wrote.join()")? == "\"one,closed\""
+    let _ = a.evaluate("var r = got.at(-1).s.getReader(), part; r.read().then(x => { part = x.value; r.cancel('enough'); }); void 0")?
+    carry(mut h, mut a, mut b, mut home, 30)
+    assert a.evaluate("part + ' ' + got.at(-1)")? == "\"s0 canceled enough\""
+    let _ = a.evaluate("var u = new Uint8Array([1, 2]).buffer; tell({ buffer: u }, [u]); void 0")?
+    carry(mut h, mut a, mut b, mut home)
+    assert a.evaluate("[u.byteLength, ...new Uint8Array(got.at(-1))].join()")? == "\"0,2,2\""
+    let _ = a.evaluate("tell(new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]))); void 0")?
+    carry(mut h, mut a, mut b, mut home)
+    assert a.evaluate("got.at(-1)")? == "\"no null\""
+    assert h.ports.ends.is_empty() && h.ports.names.is_empty()
+}
+
+test "a channel has pages and workers of all processes, and a page that leaves takes its ports along" {
+    let h = Homes {}
+    let a = apart_page()?
+    defer a.close()
+    let b = apart_page()?
+    defer b.close()
+    let home = home_page()?
+    defer home.close()
+    worker_page(mut h, mut a, mut b, mut home, "let kept; self.onmessage = e => { kept = e.ports[0]; const c = self.c = new BroadcastChannel('news'); c.onmessage = m => c.postMessage('worker heard ' + m.data); };")?
+    let _ = a.evaluate("var m = new MessageChannel(), heard = [], c = new BroadcastChannel('news'); c.onmessage = e => heard.push(e.data); sw.controller.postMessage('', [m.port2]); void 0")?
+    let _ = b.evaluate("var heard = [], c = new BroadcastChannel('news'), other = new BroadcastChannel('else'); c.onmessage = other.onmessage = e => heard.push(e.data); void 0")?
+    carry(mut h, mut a, mut b, mut home)
+    let _ = b.evaluate("c.postMessage('hi'); void 0")?
+    carry(mut h, mut a, mut b, mut home)
+    assert a.evaluate("heard.join()")? == "\"hi,worker heard hi\"" && b.evaluate("heard.join()")? == "\"worker heard hi\""
+    assert h.ports.ends.len() == 2
+    let _ = a.set_content("<p>next", PLACE)
+    carry(mut h, mut a, mut b, mut home)
+    assert h.ports.ends.is_empty()
+}
