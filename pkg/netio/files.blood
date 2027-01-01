@@ -232,24 +232,28 @@ pub fn system_resources() -> (u64, u64) needs { std.sys.Env, std.sys.Fs, std.sys
 }
 
 /// A file by itself, or every regular file below a folder: at most 10,000 of them and 256 MiB.
-priv fn read_upload(path: str) -> Option<Vec<net.UploadFile>> needs { std.sys.Fs, Door } {
+/// Flashwright: a link to a file counts as that file. With folders it's as in Chrome, so that none gives away what's outside it:
+/// links in one are left out, and a link to one gives no files.
+priv fn read_upload(path: str, folder: bool) -> Option<Vec<net.UploadFile>> needs { std.sys.Fs, Door } {
     let end = path.len()
     while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
     let trimmed = base.own(path[..end])
     let name = base.leaf(trimmed)
     let out: Vec<net.UploadFile> = []
     let room: u64 = 268435456
-    let work: Vec<(str, str)> = [(base.own(path), name)]
-    let single = true
+    let work: Vec<(str, str)> = [(trimmed, name)]
     let first = true
     while (try work.pop()).ok() is .Some(at) {
-        let f = local_file(at.0, room) catch { _ => { if first { return .None }; continue } }
-        if first { single = !f.folder; first = false }
+        let f = local_file(at.0, room, first) catch { _ => { if first { return .None }; continue } }
+        if first && (if folder { !f.folder } else { !f.file }) { return .None }
+        if folder && f.link { continue }
+        first = false
         for name in f.names { if work.len() + out.len() < 10000 { work.push((std.path.join(at.0, name), "${at.1}/$name")) } }
         if !f.file { continue }
-        let .Some(data) = move f.data else { return .None }
-        room -= data.len()
-        out.push(net.UploadFile { path: at.1.clone(), single, modified_ms: f.modified.ns / 1_000_000, data: std.bytes.Bytes.into_vec(move data) })
+        let gone = f.data.is_none()
+        let bytes: Vec<u8> = match move f.data { .Some(d) => std.bytes.Bytes.into_vec(move d), .None => [] }
+        room -= bytes.len()
+        out.push(net.UploadFile { path: at.1.clone(), single: !folder, modified_ms: f.modified.ns / 1_000_000, data: move bytes, gone })
     }
     .Some(move out)
 }

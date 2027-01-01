@@ -28,7 +28,7 @@ A page process applies the rules in [`pkg/app/c/sandbox.c`](../pkg/app/c/sandbox
 
 - **Files:** it may read fonts, certificates, time zones, libraries and how names are looked up. The list is in [`page_sandbox.blood`](../pkg/app/page_sandbox.blood). Fontconfig's files can add folders, but never one that contains the home folder.
 - **Its context's files:** it may read the sites of a kept profile, not its `Cookies` file, and write its own HTTP cache.
-- **Uploads and `file:` pages:** the front process opens them and hands them over. It does so only for what a client has named with `DOM.setFileInputFiles`, `input.setFiles` or by opening a `file:` address, never for what a page asks. Links are followed first. A page opened from a file may read others, and so may what it embeds, until it goes to a site.
+- **Uploads and `file:` pages:** the front process opens them and hands them over. It does so only for what a client has named with `DOM.setFileInputFiles`, `input.setFiles` or by opening a `file:` address, never for what a page asks. The path of a link counts as the place it leads to, and links inside a chosen folder are left out. A page opened from a file may read others, and so may what it embeds, until it goes to a site.
 - **System calls:** those in the list, and all others fail with `EPERM`. The process doesn't die, so a new version of the C library shows as an error.
 
 **One process, one context.** The folders of a context stay open to a process until it ends, so with the sandbox a process is never used again: when its pages are closed, it ends. Popups that their opener can reach share its process and context. A second page of the context gets a new process with the same folders. `--page-sandbox` implies `--process-per-page`.
