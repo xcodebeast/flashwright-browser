@@ -245,6 +245,16 @@ These switches of Chrome do here what they do there:
 
 Other switches are accepted and do nothing.
 
+## Codecs only Chromium has
+
+`Flashwright.codecMissing { sign, codec, used }` goes to the page's sessions with `Page` enabled when a page needed `H.264`, `AAC` or `HLS`, each once per document, so that a test can run in Chromium instead. Pages without such media send nothing.
+
+- **`used: true`:** a file has such a track and no other of its kind, no `<source>` was left after one was passed over for its type, or the codec was given to `addSourceBuffer`, `changeType`, `decodeAudioData`, `MediaRecorder` or `configure`.
+- **`used: false`:** the page only asked. `canPlayType`, `isTypeSupported` and `decodingInfo` count once the same document has a connected `<video>` or `<audio>`, as libraries ask on pages without any film. `isConfigSupported` counts by itself.
+- **`Flashwright.codecFound { sign }`** takes such a question back: one of the document's players has loaded something else.
+
+What Chromium doesn't play either never counts. `pkg/engine/web/codec_sign.blood` has the rule.
+
 ## Restrict network origins
 
 Pass `--allow-origin=https://shop.example` at launch or with `serve --cdp`.
