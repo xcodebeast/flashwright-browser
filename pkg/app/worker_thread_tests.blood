@@ -15,8 +15,8 @@ priv fn with_worker(source: str, body: (mut web.Page) -> bool) -> bool needs { s
     let none = std.mem.replace(mut io.waker, .Some(waker.share()))
     if move none is .Some(w) { w.release() }
     let out: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
-    let seats: std.sync.Channel<web.Post> = std.sync.Channel.unbounded()
-    let p = web.Page.open(move io, web.PageOptions { scripts: true, visuals: false })
+    let seats: std.sync.Channel<web.Seat> = std.sync.Channel.unbounded()
+    let p = web.Page.open(move io, web.PageOptions { scripts: true, visuals: false, quick_at: loops.Native.quick_at() })
     p.offices.push_linear(web.ThreadOffice.new(seats.sink(), out.sink(), net.Bell.new(move waker)))
     let ok = false
     scope {
@@ -27,16 +27,16 @@ priv fn with_worker(source: str, body: (mut web.Page) -> bool) -> bool needs { s
         p.close()
         std.tasks.Task.join_ok(move threads)
     }
-    std.sync.Channel.close_drain(move seats, { move s => web.close_post(move s) })
+    std.sync.Channel.close_drain(move seats, { move s => s.close() })
     out.release()
     let _ = try std.sys.Poll.close(mut poller)
     ok
 }
 
-priv fn start_workers(out: std.sync.Channel<Vec<u8>>, seats: std.sync.Channel<web.Post>) needs { std.tasks.Tasks, loops.Native } {
+priv fn start_workers(out: std.sync.Channel<Vec<u8>>, seats: std.sync.Channel<web.Seat>) needs { std.tasks.Tasks } {
     scope {
         let threads = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        while (try out.recv()) is .Ok(_) { threads.push_linear(fork { web.take_post(seats, { move s => s.serve() }) }) }
+        while (try out.recv()) is .Ok(_) { threads.push_linear(fork { web.take_seat(seats) }) }
         threads.drain_with { move t => std.tasks.Task.join_ok(move t) }
     }
 }
@@ -114,7 +114,7 @@ test "a page can be left at once while its worker waits in importScripts" {
     }
 }
 
-test "a worker's loop over what its message says runs as machine code, on a thread of the worker's own" {
+test "a worker's loop over what its message says runs as machine code" {
     provide { std.sys.Host, std.tasks.PoolTasks, loops.Native } {
         // The second loop has a field that isn't a number, and an array.
         let source = "onmessage=e=>{ let x=0; for(let i=0;i<e.data;i++) x=(x+i*7)%1000003; const a=[1,2,3]; let y=0; for(let i=0;i<300000;i++) y+=a[i%3]+(e.origin===''?1:0); postMessage([x,y]) }"

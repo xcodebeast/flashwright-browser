@@ -93,6 +93,10 @@ priv const HOT_POLLS: u32 = 6
 priv const HOT_TURNS: u64 = 1048576
 priv const HOT_WORDS: u32 = 4096
 priv const HOT_KEPT: u64 = 256
+/// Fewer turns than this weren't worth the way.
+priv const HOT_WORTH: u64 = 60
+/// The code of a loop was dropped, or never made.
+priv const HOT_GONE: u64 = 0xffffffff
 
 @derive(Copy, Eq)
 priv struct Source { from: u8, a: u32, b: u32 }
@@ -121,6 +125,8 @@ priv struct HotLoop {
     /// Runs that weren't worth the way, less those that were.
     poor: u32 = 0
     off: bool = false
+    /// The last run was worth it.
+    good: bool = false
     /// Instructions whose result isn't an int32, and inputs that aren't always one.
     wide: Vec<u32> = []
     loose: Vec<Source> = []
@@ -130,8 +136,16 @@ pub struct HotLoops {
     list: Vec<HotLoop> = [], places: Map<u64, u32> = Map.new()
     /// What quick_loop.blood shares with its code, once that has run.
     quick: Vec<u64> = []
-    /// Another runtime may have the same lists as this one, as a snapshot was taken.
-    shared: bool = false
+    /// What the code of loops belongs to, or 0.
+    session: u64 = 0
+    /// A bit for each instruction that is the jump back of a loop that is worth it each time: it's entered there without waiting for a poll.
+    marks: Vec<u64> = []
+    /// The function, plus 1, whose marks have changed since quick_loop.blood was told.
+    fresh: u32 = 0
+    /// That code stopped at a mark.
+    asked: bool = false
+    /// For tests: every jump back is marked until it turns out that there can't be any code for it.
+    eager: bool = false
 }
 
 @derive(Copy)
@@ -176,21 +190,48 @@ pub fn Runtime.compiled_loops(rt: Runtime) -> u64 {
 /// Takes the number of the frame: `dispatch` runs once per level of a recursion, so it has no room for a copy.
 @inline(never)
 priv fn warm(mut rt: Runtime, fi: u64, at: u32, to: u32, compare: bool) -> u32 {
-    if web.no_loops(rt.host) || rt.gc_stress { return NIL }
+    if rt.host.o.quick_at == 0 || rt.gc_stress { return NIL }
     let key = (at.to_u64() << 1) | (if compare { 1u64 } else { 0u64 })
     if rt.loops.places.lookup(key) is .None {
-        if rt.loops.list.len() >= HOT_KEPT { rt.loops = HotLoops {} }
+        if rt.loops.list.len() >= HOT_KEPT { rt.loops.list = []; rt.loops.places = Map.new(); rt.loops.marks = [] }
         rt.loops.places.insert(key, rt.loops.list.len().to_u32())
         rt.loops.list.push(HotLoop {})
     }
     let i = rt.loops.places.lookup(key) ?? return NIL
     if rt.loops.list[i].off { return NIL }
-    if rt.loops.list[i].polls < HOT_POLLS { rt.loops.list[i].polls += 1; return NIL }
-    if !web.loops_ready(mut rt.host) { return NIL }
+    if rt.loops.list[i].polls < HOT_POLLS && !rt.loops.eager { rt.loops.list[i].polls += 1; return NIL }
     // Out of its place while it's used: running it needs the whole runtime.
     let h = std.mem.replace(mut rt.loops.list[i], HotLoop { off: true })
     let next = hot_run(mut rt, mut h, rt.frames[fi], at, to, compare)
+    if h.off || h.good { mark(mut rt, at, rt.frames[fi].func, !h.off) }
+    h.good = false
     rt.loops.list[i] = move h
+    next
+}
+
+priv fn mark(mut rt: Runtime, pc: u32, func: u32, on: bool) {
+    let i = pc.to_u64() >> 6
+    let bit = 1u64 << (pc & 63).to_u64()
+    if (i < rt.loops.marks.len() && rt.loops.marks[i] & bit != 0) == on { return }
+    while rt.loops.marks.len() <= i { rt.loops.marks.push(0) }
+    rt.loops.marks[i] ^= bit
+    rt.loops.fresh = func + 1
+}
+
+/// `warm` for the marked jump back at `at`, which hasn't been done yet. Changes nothing when it returns NIL.
+priv fn marked_loop(mut rt: Runtime, at: u32) -> u32 {
+    let to = jump_at(rt, at)
+    if to == NIL { return NIL }
+    let fi = rt.frames.len() - 1
+    let ins = rt.code[at]
+    let op = ins & 127
+    if op != LOOP_LT && op != RARE { return warm(mut rt, fi, at, to, false) }
+    let slot = rt.frames[fi].base + (if ins & 128 != 0 { rt.code[at + 1] } else { (ins >> 8) & 255 })
+    let v = rt.stack[slot]
+    if !v.is_int() || v.as_int() is 2147483647 | -2147483648 { return NIL }
+    rt.stack[slot] = Value.int(if op == LOOP_LT { v.as_int() + 1 } else { v.as_int() - 1 })
+    let next = warm(mut rt, fi, at, to, true)
+    if next == NIL { rt.stack[slot] = v }
     next
 }
 
@@ -208,57 +249,50 @@ priv fn hot_run(mut rt: Runtime, mut h: HotLoop, frame: Frame, at: u32, to: u32,
         values.clear()
         if !hot_fits(mut rt, h, frame, mut values) { return NIL }
     }
-    let job = loops.Job { words: std.mem.take(mut h.plan.words), code: h.plan.code, frame: h.plan.frame.clone() }
-    let turns = job.frame.len() - 1
-    job.frame[turns] = HOT_TURNS
-    // Two views may have one buffer.
-    let taken: Vec<u32> = []
-    let heap = false
+    let words = std.mem.take(mut h.plan.words)
+    let slots = h.plan.frame.clone()
+    let turns = slots.len() - 1
+    slots[turns] = HOT_TURNS
     for j in 0..values.len() {
         let x = h.plan.inputs[j]
         let v = values[j]
-        if x.raw != NIL { job.frame[x.raw] = v.bits }
+        if x.raw != NIL { slots[x.raw] = v.bits }
         if x.slot == NIL { continue }
-        if x.kind == K_DBL { job.frame[x.slot] = v.as_num().to_bits() }
-        else if x.kind == K_INT { job.frame[x.slot] = v.ix().to_u64() }
-        else if x.kind == K_BOOL { job.frame[x.slot] = if v == TRUE { 1 } else { 0 } }
+        if x.kind == K_DBL { slots[x.slot] = v.as_num().to_bits() }
+        else if x.kind == K_INT { slots[x.slot] = v.ix().to_u64() }
+        else if x.kind == K_BOOL { slots[x.slot] = if v == TRUE { 1 } else { 0 } }
         else if x.kind == K_ARRAY || x.kind == K_FROZEN {
             let list = rt.heap[v.ix() + 1].to_u32()
-            job.frame[x.slot + 1] = rt.heap[list].to_u32().to_u64()
-            job.places.push((x.slot, list.to_u64() + 1))
-            heap = true
+            slots[x.slot] = std.mem.place_of(rt.heap) + (list.to_u64() + 1) * 8
+            slots[x.slot + 1] = rt.heap[list].to_u32().to_u64()
         } else {
             let o = v.ix()
-            let place = rt.hidden(rt.val(o + 2), 0).ix()
-            let from = rt.val(o + 3).ix().to_u64()
-            let bytes = rt.val(o + 4).ix().to_u64()
-            let of = NIL
-            for t in 0..taken.len() { if taken[t] == place { of = t.to_u32() } }
-            if of == NIL { of = taken.len().to_u32(); taken.push(place) }
-            job.frame[x.slot + 1] = bytes >> TYPED_SHIFTS[(x.kind - K_TYPED).to_u32()]
-            job.lent.push(loops.Lent { slot: x.slot, from, to: from + bytes, of })
+            slots[x.slot] = std.mem.place_of(rt.buffers[rt.hidden(rt.val(o + 2), 0).ix()]) + rt.val(o + 3).ix().to_u64()
+            slots[x.slot + 1] = rt.val(o + 4).ix().to_u64() >> TYPED_SHIFTS[(x.kind - K_TYPED).to_u32()]
         }
     }
-    for t in taken { job.buffers.push(std.mem.take(mut rt.buffers[t])) }
-    if heap { job.heap = std.mem.take(mut rt.heap) }
-    job = web.run_loop(mut rt.host, move job)
-    if heap { rt.heap = std.mem.take(mut job.heap) }
-    for t in 0..taken.len() { rt.buffers[taken[t]] = std.mem.take(mut job.buffers[t]) }
-    h.plan.code = job.code
-    if job.exit == loops.GONE {
-        // The thread drops what wasn't used for long.
-        if job.code == 0 { h.off = true }
+    // As in pkg/loops/c/loops.h. Nothing here gets memory elsewhere until it's done.
+    let job = [rt.loops.session, h.plan.code.to_u64(), if words.is_empty() { 0 } else { std.mem.place_of(words) }, words.len(), std.mem.place_of(slots), slots.len()]
+    let way = std.mem.enter_code(rt.host.o.quick_at, mut job)
+    rt.loops.session = job[0]
+    h.plan.code = job[1].to_u32()
+    if way == HOT_GONE {
+        // What wasn't used for long is dropped.
+        if h.plan.code == 0 { h.off = true }
         h.plan = LoopPlan {}
         return NIL
     }
-    let exit = h.plan.exits[job.exit]
+    let exit = h.plan.exits[way]
     if exit.widen && !h.wide.contains(exit.pc) { h.wide.push(exit.pc); h.plan.text = [] }
-    let used = HOT_TURNS - job.frame[turns]
-    if used >= 1000 { h.poor = h.poor.saturating_sub(4) } else { h.poor += 1; if h.poor > 40 { h.off = true } }
+    let used = HOT_TURNS - slots[turns]
+    h.good = used >= HOT_WORTH || rt.loops.eager
+    if h.good { h.poor = h.poor.saturating_sub(4) } else { h.poor += 1; if h.poor > 40 { h.off = true } }
+    // So that a poll still comes, which is where somebody may stop it.
+    rt.fuel -= 1 + (used / 4096).to_i32()
     for s in exit.first..exit.first + exit.count {
         let save = h.plan.saves[s]
         let v = if save.kind >= H_INPUT { values[save.kind - H_INPUT] } else {
-            let bits = job.frame[save.slot]
+            let bits = slots[save.slot]
             match save.kind {
                 H_INT => Value.int(bits.to_i32())
                 H_DBL => Value.num(std.f64.from_bits(bits))

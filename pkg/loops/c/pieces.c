@@ -60,7 +60,7 @@ BINARIES(sub, 1) BINARIES(mul, 2) BINARIES(div, 3) BINARIES(shl, 6) BINARIES(sar
 #define REMAINDER(kind, right) PIECE(mod_##kind) { u64 x = R(b), y = right; u64 v = arith(4, x, y); if (UNLIKELY(v == EMPTY)) { if (!IS_NUM(x) || !IS_NUM(y)) END; v = HELP(Q_MOD, x, y, 0); } R(a) = v; STEP; }
 REMAINDER(r, REGISTER) REMAINDER(i, INTEGER) REMAINDER(d, DOUBLE)
 /* Comparing. Two numbers are done here, the rest of `==` to `!==` by a function. */
-INLINE u64 compare(const u64 *H, u64 *q, u32 k, u64 x, u64 y) { (void)H; u64 v = arith(k, x, y); return LIKELY(v != EMPTY) || k > 15 || (IS_NUM(x) && IS_NUM(y)) ? v : HELP(Q_SAME, k, x, y); }
+INLINE u64 compare(const u64 *H, u64 *q, u32 k, u64 x, u64 y) { (void)H; u64 v = arith(k, x, y); return LIKELY(v != EMPTY) || (IS_NUM(x) && IS_NUM(y)) ? v : HELP(Q_SAME, k, x, y); }
 #define COMPARE(name, k, kind, right) PIECE(name##_##kind) { u64 v = compare(H, q, k, R(b), right); if (UNLIKELY(v == EMPTY)) END; R(a) = v; STEP; } \
     PIECE(j##name##_##kind) { u64 v = compare(H, q, k, R(a), right); if (UNLIKELY(v == EMPTY)) END; if (v == FALSEV) GO; STEP; }
 #define COMPARES(name, k) COMPARE(name, k, r, REGISTER) COMPARE(name, k, i, INTEGER) COMPARE(name, k, d, DOUBLE)

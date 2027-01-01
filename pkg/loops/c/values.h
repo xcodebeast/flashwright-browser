@@ -21,6 +21,8 @@ enum { T_INT = 0xFFF9, T_SPECIAL, T_OBJECT, T_STRING, T_SYMBOL, T_BIGINT };
 #define BOOLV(b) ((b) ? TRUEV : FALSEV)
 #define INTV(i) (BITS(T_INT) | (u32)(i))
 #define IS_INT(v) (TAG(v) == T_INT)
+/* Both at once: an int is its tag and 32 bits, with nothing in between. */
+#define TWO_INTS(x, y) (!((((x) ^ BITS(T_INT)) | ((y) ^ BITS(T_INT))) >> 32))
 #define IS_NUM(v) ((v) < BITS(T_SPECIAL))
 #define IS_OBJ(v) (TAG(v) == T_OBJECT)
 #define IS_STR(v) (TAG(v) == T_STRING)
@@ -39,7 +41,7 @@ enum { C_OBJECT = 16, C_ARRAY = 17, C_FUNCTION = 18, C_TYPED = 36, C_HOST_ALL = 
 enum { ENV_INLINE = 121, ENV_FIRST = 5 };
 enum { O_MOV = 0, O_LOAD = 1, O_BIN = 2, O_UN = 24, O_JMP, O_JF, O_JT, O_JNULL, O_JDEF, O_GET, O_PUT, O_INDEX, O_SETINDEX, O_CALL = 41, O_RET = 43, O_ARG = 45, O_LEAVE = 48, O_TO_KEY = 61,
     O_AS_NUM = 66, O_UPDATE, O_CLEAR = 74, O_TOP, O_JEMPTY = 77, O_SCOPED = 82, O_SET_SCOPED, O_SET_TOP = 85, O_COERCIBLE = 112, O_INVOKE = 114, O_BARE_CALL, O_LOOP_LT = 117, O_STEP_LOCAL,
-    O_OBJECT = 35, O_ARRAY, O_APPEND, O_CLOSURE = 40, O_NEW = 42, O_NEXT = 57, O_ENV = 84, O_RECORD = 116, O_TRY = 54, O_END_TRY, O_TO_TEXT = 60, O_FINALLY = 79, O_EXIT = 81, O_ENUM_NEXT = 113, O_RARE = 126, O_JFCMP, O_SWITCH = 133, O_LOOP_GT, O_LOOP_ENV };
+    O_OBJECT = 35, O_ARRAY, O_APPEND, O_CLOSURE = 40, O_NEW = 42, O_NEXT = 57, O_ENV = 84, O_RECORD = 116, O_TRY = 54, O_END_TRY, O_TO_TEXT = 60, O_FINALLY = 79, O_EXIT = 81, O_ENUM_NEXT = 113, O_INSTANCEOF = 23, O_IN = 22, O_DEFINE = 39, O_COPY = 58, O_TO_ARGS = 68, O_RARE = 126, O_JFCMP, O_SWITCH = 133, O_LOOP_GT, O_LOOP_ENV };
 #define LIKELY(x) __builtin_expect(!!(x), 1)
 #define UNLIKELY(x) __builtin_expect(!!(x), 0)
 #define INLINE static inline __attribute__((always_inline))
@@ -82,7 +84,7 @@ INLINE u64 same(const u64 *H, u32 k, u64 x, u64 y) {
 }
 /* `numeric` and `binary` for two numbers. EMPTY: not here. */
 INLINE u64 arith(u32 k, u64 x, u64 y) {
-    if (LIKELY(IS_INT(x) && IS_INT(y))) {
+    if (LIKELY(TWO_INTS(x, y))) {
         int32_t l = (int32_t)x, r = (int32_t)y, z;
         switch (k) {
             case 0: return LIKELY(!__builtin_add_overflow(l, r, &z)) ? INTV(z) : dblv((double)l + r);

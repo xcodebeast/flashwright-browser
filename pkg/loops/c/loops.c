@@ -92,9 +92,9 @@ static bool valid(const J *j) {
 }
 
 typedef struct { Code *codes; uint32_t last; } Session;
-uint64_t fwlp_open(void) { return fits() ? (uint64_t)(uintptr_t)calloc(1, sizeof(Session)) : 0; }
+static uint64_t session_open(void) { return fits() ? (uint64_t)(uintptr_t)calloc(1, sizeof(Session)) : 0; }
 static void drop(Code *c) { code_free(c->mem, c->len); free(c); }
-void fwlp_close(uint64_t session) { Session *s = (Session *)(uintptr_t)session; if (!s) return; for (Code *c = s->codes; c;) { Code *next = c->next; drop(c); c = next; } free(s); }
+static void session_close(uint64_t session) { Session *s = (Session *)(uintptr_t)session; if (!s) return; for (Code *c = s->codes; c;) { Code *next = c->next; drop(c); c = next; } free(s); }
 
 static Code *finish(const Buf *b) {
     size_t len; uint8_t *p = code_new(b->p, b->n, &len); if (!p) return NULL;
@@ -103,7 +103,7 @@ static Code *finish(const Buf *b) {
 }
 
 /* The number of the code, or 0. */
-uint32_t fwlp_compile(uint64_t session, const uint32_t *w, uint64_t n) {
+static uint32_t compile(uint64_t session, const uint32_t *w, uint64_t n) {
     Session *s = (Session *)(uintptr_t)session; if (n < 2 || w[0] > 4000 || w[1] > 20000 || n != 2 + 3ull * w[0] + 5ull * w[1]) return 0;
     J j = {.slots = (int)w[0], .n = (int)w[1]}; const uint32_t *p = w + 2;
     j.kind = malloc((size_t)j.slots + 1); j.value = malloc(((size_t)j.slots + 1) * 4); j.reg = malloc((size_t)j.slots + 1); j.i = malloc(((size_t)j.n + 1) * sizeof *j.i); j.at = calloc((size_t)j.n + 1, sizeof *j.at);
@@ -120,14 +120,17 @@ uint32_t fwlp_compile(uint64_t session, const uint32_t *w, uint64_t n) {
     return s->last;
 }
 /* The number of the exit; UINT32_MAX when the code is gone. */
-uint32_t fwlp_run(uint64_t session, uint32_t id, uint64_t *frame, uint64_t n) {
-    Session *s = (Session *)(uintptr_t)session; (void)n;
+static uint32_t run(uint64_t session, uint32_t id, uint64_t *frame) {
+    Session *s = (Session *)(uintptr_t)session;
     for (Code **at = &s->codes; *at; at = &(*at)->next) if ((*at)->id == id) {
         Code *c = *at; *at = c->next; c->next = s->codes; s->codes = c;
         return ((uint32_t(CODE_CALL *)(uint64_t *))(uintptr_t)c->mem)(frame);
     }
     return UINT32_MAX;
 }
-/* Shows a loop where bytes are. */
-void fwlp_lend(uint64_t *frame, uint64_t n, uint32_t at, uint8_t *data, uint64_t len) { (void)len; if (at < n) frame[at] = (uint64_t)(uintptr_t)data; }
-void fwlp_lend_words(uint64_t *frame, uint64_t n, uint32_t at, uint64_t *data, uint64_t len) { (void)len; if (at < n) frame[at] = (uint64_t)(uintptr_t)data; }
+uint64_t fwlp_job(uint64_t *j) {
+    if (!j[JOB_FRAME_N]) { session_close(j[JOB_SESSION]); return 0; }
+    if (!j[JOB_SESSION] && !(j[JOB_SESSION] = session_open())) return UINT32_MAX;
+    if (j[JOB_PROGRAM_N]) j[JOB_CODE] = compile(j[JOB_SESSION], (const uint32_t *)(uintptr_t)j[JOB_PROGRAM], j[JOB_PROGRAM_N]);
+    return j[JOB_CODE] ? run(j[JOB_SESSION], (uint32_t)j[JOB_CODE], (uint64_t *)(uintptr_t)j[JOB_FRAME]) : UINT32_MAX;
+}

@@ -8,14 +8,16 @@
 #include <stddef.h>
 #include "machine.h"
 #include "makes.h"
+#include "loops.h"
 
 uint64_t fwlp_quick(uint64_t *q, uint64_t words) {
     if (words == 1) { machine_free((Machine *)q[0]); return 0; }
+    if (words == JOB_WORDS) return fwlp_job(q);
     u64 *const H = (u64 *)q[Q_HEAP], *const stack = (u64 *)q[Q_STACK]; const u32 *const code = (const u32 *)q[Q_CODE]; const u64 *const K = (const u64 *)q[Q_CONSTS];
     Frame *f = (Frame *)q[Q_FRAMES] + q[Q_FRAMES_N] - 1; const u32 *ip = code + q[Q_PC]; u64 *S = stack + f->base; const Site *sites = (const Site *)q[Q_SITES] + f->first_site;
     int32_t fuel = (int32_t)q[Q_FUEL]; const u32 epoch = (u32)q[Q_EPOCH]; u32 ins, place; u64 v;
     /* Machine code of the function that runs, or NULL, and how many turns are left until somebody looks whether it should have some. */
-    Entry *mine; const u32 *pos; int32_t heat = (int32_t)q[Q_HEAT];
+    Entry *mine; const u32 *pos; int32_t heat = (int32_t)q[Q_HEAT]; const u64 *const marks = (const u64 *)q[Q_MARKS];
 #define KNOWN(n) do { mine = (n) < q[Q_ENTRIES_N] ? (Entry *)q[Q_ENTRIES] + (n) : NULL; pos = mine && mine->code ? mine->pos : NULL; } while (0)
     static const void *const go[256] = { [0 ... 255] = &&out,
 #define BOTH(op, name) [op] = &&n_##name, [op | 128] = &&w_##name
@@ -25,15 +27,19 @@ uint64_t fwlp_quick(uint64_t *q, uint64_t words) {
         BOTH(O_RET, RET), BOTH(O_ARG, ARG), BOTH(O_LEAVE, LEAVE), BOTH(O_TO_KEY, TO_KEY), BOTH(O_AS_NUM, AS_NUM), BOTH(O_UPDATE, UPDATE), BOTH(O_CLEAR, CLEAR), BOTH(O_TOP, TOP), BOTH(O_SET_TOP, SET_TOP),
         BOTH(O_SCOPED, SCOPED), BOTH(O_SET_SCOPED, SET_SCOPED), BOTH(O_COERCIBLE, COERCIBLE), BOTH(O_LOOP_LT, LOOP_LT), BOTH(O_STEP_LOCAL, STEP_LOCAL), BOTH(O_JFCMP, JFCMP), BOTH(O_NEW, NEW),
         BOTH(O_ENV, MAKE), BOTH(O_OBJECT, MAKE), BOTH(O_RECORD, MAKE), BOTH(O_ARRAY, MAKE), BOTH(O_APPEND, MAKE), BOTH(O_CLOSURE, MAKE), BOTH(O_NEXT, MAKE),
-        BOTH(O_TRY, MAKE), BOTH(O_FINALLY, MAKE), BOTH(O_END_TRY, MAKE), BOTH(O_TO_TEXT, MAKE), BOTH(O_ENUM_NEXT, MAKE), BOTH(O_EXIT, EXIT), [O_RARE | 128] = &&w_RARE };
+        BOTH(O_TRY, MAKE), BOTH(O_FINALLY, MAKE), BOTH(O_END_TRY, MAKE), BOTH(O_TO_TEXT, MAKE), BOTH(O_ENUM_NEXT, MAKE), BOTH(O_INSTANCEOF, MAKE), BOTH(O_IN, MAKE), BOTH(O_DEFINE, MAKE), BOTH(O_COPY, MAKE), BOTH(O_TO_ARGS, MAKE), BOTH(O_EXIT, EXIT), [O_RARE | 128] = &&w_RARE };
 #define NEXT do { ins = *ip; goto *go[ins & 255]; } while (0)
 #define GO(to) do { ip = code + (to); NEXT; } while (0)
 #define END goto out
+/* A jump back of a loop that has code of its own. */
+#define MARKED(at) (UNLIKELY(marks != NULL) && marked(marks, (u32)((at) - code)))
 /* A loop's next turn. */
 #define BACK(to) do { fuel--; ip = code + (to); if (pos) goto machine; if (UNLIKELY(--heat < 0)) goto hot; NEXT; } while (0)
 #define FUNC(n) ((const Func *)(q[Q_FUNCS] + (n) * q[Q_FUNC_BYTES]))
     /* What a call needs; then `call`. */
-    u32 args, argc, to, param; u64 fn, on;
+    u32 args, argc, to, param, under = NIL; u64 fn, on;
+    q[Q_LOOP] = machine_heat ? 0 : 2;
+    if (UNLIKELY(q[Q_FRESH])) { if (q[Q_FRESH] <= q[Q_ENTRIES_N]) machine_drop(q, (u32)q[Q_FRESH] - 1); q[Q_FRESH] = 0; }
     KNOWN(f->func); if (pos) goto machine;
     if (UNLIKELY((heat -= 4) < 0)) goto hot;
     NEXT;
@@ -67,7 +73,7 @@ w_RARE:
             ip += 4; NEXT;
         }
         case O_LOOP_GT: {
-            u32 c = C; u64 r; v = S[A];
+            u32 c = C; u64 r; v = S[A]; if (MARKED(ip) && fuel > 1) goto loop;
             if (fuel <= 1 || !IS_INT(v) || (int32_t)v == INT32_MIN || (c < 128 ? c : c >= 0x80000000u ? c & 0x7FFFFFFF : NIL) == A) END;
             r = c < 128 ? S[c] : c < RHS_CONST ? INTV(c - 128) : c < 0x80000000u ? K[c & ~RHS_CONST] : S[c & 0x7FFFFFFF];
             if (!IS_INT(r)) END;
@@ -81,14 +87,28 @@ w_RARE:
 call: { /* `fn` on `on`, with its window at register `args` and `argc` arguments, the only one in register `param` - 1 unless that's 0. Its value goes to register `to` of
            * this frame. `ip` is still at the call, and `place` says how long that is. */
     if (!IS_OBJ(fn)) END;
-    if (UNLIKELY(CLASS(H[(u32)fn]) != C_FUNCTION)) { if (CLASS(H[(u32)fn]) != C_NATIVE || (v = native(q, fn, on, param ? S + param - 1 : S + args + 2, argc)) == EMPTY) END; S[to] = v; ip += place; NEXT; }
+    if (UNLIKELY(CLASS(H[(u32)fn]) != C_FUNCTION)) {
+        if (CLASS(H[(u32)fn]) != C_NATIVE) END;
+        /* `f.call(on, ...)`: its window is that of `f`, one place further. */
+        if (argc && !param && native_kind(q, fn) == NATIVE_CALL) { fn = on; on = S[++args + 1]; argc--; goto call; }
+        if (argc && argc <= 2 && !param && native_kind(q, fn) == NATIVE_APPLY && IS_OBJ(on) && CLASS(H[(u32)on]) == C_FUNCTION) {
+            /* Its arguments go to the top of the stack, and nothing below may end this any more. */
+            const u64 *from = NULL; u32 n = argc == 2 ? spread(q, S[args + 3], &from) : 0, top = (u32)q[Q_TOP], is; const Func *g = FUNC((u32)H[(u32)on + 2]); u64 self = S[args + 2], *W = stack + top; is = g->quick;
+            if (n == NIL || !(is & F_READY) || g->unit != q[Q_UNIT] || fuel <= 1 || q[Q_FRAMES_N] >= q[Q_FRAMES_MAX] || top + n + 2 + g->regs > q[Q_ROOM] || !(is & (F_ARROW | F_STRICT) || IS_OBJ(self) || NULLISH(self))) END;
+            for (u32 i = 0; i < n; i++) W[2 + i] = from[i];
+            under = top; args = (u32)(W - S); argc = n; fn = on; on = self; q[Q_TOP] = top + n + 2; goto call;
+        }
+        if ((v = native(q, fn, on, param ? S + param - 1 : S + args + 2, argc)) == EMPTY) END;
+        S[to] = v; ip += place; NEXT;
+    }
     u32 n = (u32)H[(u32)fn + 2], is; const Func *g = FUNC(n); u64 self = on;
     is = g->quick; if (!(is & F_READY) || g->unit != q[Q_UNIT] || fuel <= 1) END;
     if (is & F_ARROW) self = is & F_MODULE ? UNDEFINED : BITS(T_OBJECT) | q[Q_GLOBAL];
     else if (!(is & F_STRICT) && !IS_OBJ(on)) { if (!NULLISH(on)) END; self = BITS(T_OBJECT) | q[Q_GLOBAL]; }
     u32 window = NIL, top = (u32)q[Q_TOP], dst = (u32)(S - stack) + to; u64 *W = S + args;
     if (q[Q_FRAMES_N] >= q[Q_FRAMES_MAX]) END;
-    if (FUNC(f->func)->quick & F_STRICT && !f->flags && f->handler == q[Q_HANDLERS] && tail(code, ip + place, to)) {
+    if (under != NIL) ;
+    else if (FUNC(f->func)->quick & F_STRICT && !f->flags && f->handler == q[Q_HANDLERS] && tail(code, ip + place, to)) {
         window = f->window == NIL ? f->base : f->window; top = window + argc + 2; dst = f->dst;
     }
     if (top + g->regs > q[Q_ROOM]) END;
@@ -100,6 +120,7 @@ call: { /* `fn` on `on`, with its window at register `args` and `argc` arguments
     u32 copied = is & 255; if (copied > argc) copied = argc;
     for (u32 i = 0; i < copied; i++) S[5 + i] = W[2 + i];
     q[Q_TOP] = top + g->regs;
+    if (under != NIL) { window = under; under = NIL; }
     *f = (Frame){window, (u32)(W - stack) + 2, (u32)q[Q_HANDLERS], g->start + copied, top, n, dst, argc, 0, (u32)q[Q_REALM], UNDEFINED, 0, g->first_site};
     sites = (const Site *)q[Q_SITES] + g->first_site; ip = code + g->start + copied;
     mine = machine_entry(q, n); pos = NULL; if (UNLIKELY(!mine)) NEXT;
@@ -136,6 +157,8 @@ hot:
     heat = HEAT_TURNS; mine = machine_entry(q, f->func);
     if (!mine || mine->heat >= NO_CODE || (mine->heat += HEAT_TURNS) < machine_heat) NEXT;
     goto make;
+loop:
+    q[Q_LOOP] |= 1;
 out:
     q[Q_PC] = (u64)(ip - code); q[Q_FUEL] = (u64)(int64_t)fuel; q[Q_HEAT] = (u64)(int64_t)heat;
     return 0;

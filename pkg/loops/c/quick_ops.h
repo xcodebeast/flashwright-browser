@@ -8,7 +8,7 @@
 #define REG_OF(c) ((c) < 128 ? (c) : (c) >= 0x80000000u ? (c) & 0x7FFFFFFF : NIL)
 #endif
 #define BINARY(name, k) L(name): { u32 c = C; u64 x = S[B], y = RIGHT(c); v = arith(k, x, y); if (UNLIKELY(v == EMPTY) && (v = other(q, H, k, x, y)) == EMPTY) END; S[A] = v; STEP; }
-#define BRANCH(name, test) L(name): { v = S[A]; if (test) { u32 b = B; if (b <= (u32)(ip - code)) { if (fuel <= 1) END; BACK(b); } GO(b); } STEP; }
+#define BRANCH(name, test) L(name): { v = S[A]; if (test) { u32 b = B; if (b <= (u32)(ip - code)) { if (fuel <= 1) END; if (MARKED(ip)) goto loop; BACK(b); } GO(b); } STEP; }
 L(MOV): S[A] = S[B]; STEP;
 L(LOAD): S[A] = K[B | C << 8]; STEP;
 BINARY(ADD, 0) BINARY(SUB, 1) BINARY(MUL, 2) BINARY(DIV, 3) BINARY(MOD, 4) BINARY(SHL, 6) BINARY(SAR, 7) BINARY(SHR, 8) BINARY(AND, 9) BINARY(OR, 10) BINARY(XOR, 11)
@@ -89,6 +89,7 @@ L(RET): {
 L(LOOP_LT): {
     u32 c = C; u64 r; v = S[A];
     if (fuel <= 1 || !IS_INT(v) || (int32_t)v == INT32_MAX || REG_OF(c) == A) END;
+    if (MARKED(ip)) goto loop;
     r = RIGHT(c); if (!IS_INT(r)) END;
     int32_t n = (int32_t)v + 1; S[A] = INTV(n); if (LIKELY(n < (int32_t)r)) BACK(B); fuel--; STEP;
 }

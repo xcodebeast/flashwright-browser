@@ -96,6 +96,8 @@ static int instruction(Draft *d, const u64 *q, const u32 *code, const u64 *K, u3
     d->pc = pc; V(a, a * 8); V(b, b * 8); V(c, c * 8); V(n, 0); V(m, 0); back = b <= pc; d->target = b;
     static const uint8_t binary[] = {P_add_r, P_sub_r, P_mul_r, P_div_r, P_mod_r, 0, P_shl_r, P_sar_r, P_shr_r, P_and_r, P_or_r, P_xor_r};
     static const uint8_t compares[] = {P_eq_r, P_ne_r, P_seq_r, P_sne_r, P_lt_r, P_le_r, P_gt_r, P_ge_r};
+    /* quick.c knows what to do with these. */
+    if (q[Q_MARKS] && marked((const u64 *)q[Q_MARKS], pc)) return 0;
 #define JUMPS(name) piece(d, back ? P_##name##_back : P_##name); return 1
     switch (op) {
         case O_MOV: if (a != b) piece(d, P_mov); return 1;
@@ -131,7 +133,7 @@ static int instruction(Draft *d, const u64 *q, const u32 *code, const u64 *K, u3
         }
         case O_EXIT: if (back) return 0; V(m, c); piece(d, P_exit); return 1;
         case O_NEW: V(n, pc); V(m, c); V(a, a * 8 | (size == 4)); piece(d, P_new); return 1;
-        case O_ENV: case O_OBJECT: case O_RECORD: case O_ARRAY: case O_APPEND: case O_CLOSURE: case O_NEXT: case O_TRY: case O_FINALLY: case O_END_TRY: case O_TO_TEXT: case O_ENUM_NEXT: V(n, pc); piece(d, P_make); return 1;
+        case O_ENV: case O_OBJECT: case O_RECORD: case O_ARRAY: case O_APPEND: case O_CLOSURE: case O_NEXT: case O_TRY: case O_FINALLY: case O_END_TRY: case O_TO_TEXT: case O_ENUM_NEXT: case O_INSTANCEOF: case O_IN: case O_DEFINE: case O_COPY: case O_TO_ARGS: V(n, pc); piece(d, P_make); return 1;
         case O_RET: V(n, pc); piece(d, P_ret); return 1;
         case O_LOOP_LT: if ((c < 128 ? c : c >= 0x80000000u ? c & 0x7FFFFFFF : NIL) == a) return 0; r = right(d, K, c); if (r > 1) return 0; piece(d, P_loop_lt_r + r); return 1;
         case O_STEP_LOCAL: V(b, a * 8); piece(d, c == 0 ? P_more : P_less); return 1;
@@ -197,6 +199,7 @@ int machine_make(u64 *q, u32 n) {
     free(d.p); free(d.jumps); return ok;
 }
 
+void machine_drop(u64 *q, u32 n) { Entry *e = (Entry *)q[Q_ENTRIES] + n; if (!e->code) return; free(e->pos); *e = (Entry){.heat = machine_heat}; }
 Entry *machine_entry(u64 *q, u32 n) {
     if (n < q[Q_ENTRIES_N]) return (Entry *)q[Q_ENTRIES] + n;
     Machine *m = (Machine *)q[Q_MACHINE];
@@ -218,6 +221,7 @@ void machine_free(Machine *m) {
 #else
 Entry *machine_entry(u64 *q, u32 n) { (void)q; (void)n; return NULL; }
 int machine_make(u64 *q, u32 n) { (void)q; (void)n; return 0; }
+void machine_drop(u64 *q, u32 n) { (void)q; (void)n; }
 void machine_run(u64 *q) { (void)q; }
 void machine_free(Machine *m) { (void)m; }
 #endif

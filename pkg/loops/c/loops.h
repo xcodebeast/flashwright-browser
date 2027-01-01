@@ -24,8 +24,8 @@ enum { INT8, UINT8, CLAMPED, INT16, UINT16, INT32, UINT32, FLOAT32 = 10, FLOAT64
 typedef struct { uint8_t op, kind; int32_t d, a, b; uint32_t x; } Ins;
 typedef struct Code { struct Code *next; uint32_t id; uint8_t *mem; size_t len; } Code;
 
-uint64_t fwlp_open(void);
-void fwlp_close(uint64_t session);
-uint32_t fwlp_compile(uint64_t session, const uint32_t *words, uint64_t n);
-uint32_t fwlp_run(uint64_t session, uint32_t id, uint64_t *frame, uint64_t n);
+/* Words of a job: the session, or 0 to get one; the number of its code, or 0; then where a program is that is to be compiled first, and how long, or 0; then
+ * the frame, and how long, or 0 to close the session. Gives the exit it took, or UINT32_MAX. */
+enum { JOB_SESSION, JOB_CODE, JOB_PROGRAM, JOB_PROGRAM_N, JOB_FRAME, JOB_FRAME_N, JOB_WORDS };
+uint64_t fwlp_job(uint64_t *job);
 double CODE_CALL fwlp_help(uint32_t what, double a, double b);
