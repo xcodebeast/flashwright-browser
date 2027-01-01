@@ -187,7 +187,10 @@ priv fn chunk_walk(mut plan: LayerPlan, mut db: fonts.FontDb, mut c: Chunking, v
                 if phase is .Floats { chunk_atomic(mut plan,mut db,mut c,v,k,state,depth) }
             } else if !v.tree.boxes[k].inline_level {
                 if phase is .Blocks { chunk_ground(mut plan,mut c,v,k,state) }
-                if !(phase is .Floats) && plan.of[k] != c.at.to_u32() && plan.ports.contains(k) { cut_chunk(mut plan,mut c,v) }
+                if !(phase is .Floats) && plan.of[k] != c.at.to_u32() && plan.ports.contains(k) {
+                    cut_chunk(mut plan,mut c,v)
+                    if phase is .Blocks { plan.begun.insert(k,plan.chunk) } else if !c.probe { sink_letters(mut plan,v,c.at,k) }
+                }
                 let inside = if clips(v,k) { k * 2 + 1 } else { state }
                 if phase is .Foreground { chunk_lines(mut plan,mut db,mut c,v,k,inside,depth) }
                 if v.tree.boxes[k].first != NONE { chunk_walk(mut plan,mut db,mut c,v,k,phase,inside,depth + 1) }
@@ -230,6 +233,37 @@ priv fn cut_chunk(mut plan: LayerPlan, mut c: Chunking, v: View) {
     c.done = c.probe
 }
 
+/// The colour of a scrolled box is painted with the blocks, its letters with all others. When something painted in between, in a
+/// layer of the item's, reaches over the box, as text before it and a block after it do together, the letters come above that, where
+/// nothing is known to be under them.
+priv fn sink_letters(mut plan: LayerPlan, v: View, at: u64, k: u32) {
+    let .Some(since) = plan.begun.lookup(k) else { return }
+    if plan.dense || plan.sunk.contains(k) { return }
+    let home = plan.of[k].to_u64()
+    let area = plan.layers[home].area
+    for i in 1..plan.layers.len() {
+        if i != at && plan.layers[i].touched > since && plan.layers[i].group == plan.layers[at].group && overlaps(plan.layers[i].area,area) { lift_letters(mut plan,v,k); return }
+    }
+}
+
+priv fn lift_letters(mut plan: LayerPlan, v: View, k: u32) {
+    let home = plan.of[k]
+    let new = plan.layers.len().to_u32()
+    let above = atop(plan.layers[home],plan.layers[home].area)
+    above.text = true
+    above.grey = true
+    plan.layers.push(above)
+    plan.sunk.push(k)
+    plan.of[k] = new
+    let b = v.tree.boxes[k].first
+    while b != NONE {
+        if plan.of[b] == home { plan.of[b] = new }
+        if v.tree.boxes[b].first != NONE { b = v.tree.boxes[b].first; continue }
+        while b != k && v.tree.boxes[b].next == NONE { b = v.tree.boxes[b].parent }
+        b = if b == k { NONE } else { v.tree.boxes[b].next }
+    }
+}
+
 /// Joins the chunk to a layer: the item's, one above that it's near, or a new one.
 priv fn end_chunk(mut plan: LayerPlan, mut c: Chunking, v: View) {
     plan.last.any = false
@@ -253,6 +287,8 @@ priv fn end_chunk(mut plan: LayerPlan, mut c: Chunking, v: View) {
             plan.layers.push(atop(plan.layers[c.at],own.area))
         }
         join_layer(mut plan.layers[into],own)
+        plan.chunk += 1
+        plan.layers[into].touched = plan.chunk
         if into != c.at { for k in c.boxes { plan.of[k] = into.to_u32(); plan.late.push(k) } }
     }
     c.first = false
