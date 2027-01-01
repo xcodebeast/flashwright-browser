@@ -1,0 +1,151 @@
+/// Flashwright: what Chrome shows of local files that say nothing about their type, and of folders. Without these, `file:///some/folder/`
+/// failed, and a page without an ending ran as HTML here but not in Chrome.
+namespace net
+
+/// The type of a file whose name doesn't tell. Chrome never takes one for HTML, XML or SVG then, and anything without control characters
+/// at its start is text, in whatever encoding.
+priv fn file_type(bytes: [u8]) -> str {
+    if bytes.starts_with(b"%!PS-Adobe-") { return "application/postscript" }
+    let kind = std.mime.sniff_with(bytes, std.mime.SniffOptions { scriptable: false })
+    if !(kind is "text/plain" | "application/octet-stream") { return kind }
+    if bytes.starts_with(b"\xFF\xFE") || bytes.starts_with(b"\xFE\xFF") || bytes.starts_with(b"\xEF\xBB\xBF") { return "text/plain" }
+    for c in bytes[..std.num.min(bytes.len(), 1024)] {
+        if c < 9 || c == 11 || (c > 13 && c < 32 && c != 27) { return "application/octet-stream" }
+    }
+    "text/plain"
+}
+
+/// The address of a folder ends with a slash, so that what's in it can be named from there. `None` if it does already.
+priv fn folder_address(text: str) -> Option<str> {
+    let end = std.num.min(text.find("?") ?? text.len(), text.find("#") ?? text.len())
+    if text[..end].ends_with("/") { .None } else { .Some("${text[..end]}/${text[end..]}") }
+}
+
+/// Chrome redirects to the address with the slash, which clients see as a second request.
+fn Io.folder_url(io: Io, id: net.ReqId, req: net.Request, url: str, path: str, folder: LocalFile) needs { std.sys.Fs } {
+    let address = base.own(url)
+    if folder_address(url) is .Some(to) {
+        if req.redirect == .Manual || req.inspect {
+            let head = net.Head { status: 307, status_text: "", url: base.own(url), redirected: false, headers: [net.Header { name: "location", value: to.clone() }], protocol: "file" }
+            if req.redirect != .Manual {
+                let next = req.clone()
+                next.url = to
+                head.hop.push(move next)
+            }
+            io.emit(.Head { id, head: move head })
+            if req.redirect == .Manual { io.emit(.Done { id, bytes: [] }) }
+            return
+        }
+        address = to
+    }
+    let page = folder_page(path, folder)
+    io.answer_locally(id, address, "text/html;charset=utf-8", std.slice.to_vec(page), "file", req.stream, .None)
+}
+
+/// The page is filled by its script, as Chrome's is, so the order of the names and the dates are those of its language and time zone.
+priv fn folder_page(path: str, folder: LocalFile) -> str needs { std.sys.Fs } {
+    let rows = ""
+    for name in folder.names {
+        let at = std.path.join(folder.place, name)
+        let st = (try std.sys.Fs.stat(at)).ok() ?? continue
+        // A link is listed as what it leads to, and left out if that's nothing.
+        if st.kind is .Symlink { st = (try std.sys.Fs.stat((try std.sys.Fs.resolve(at)).ok() ?? continue)).ok() ?? continue }
+        let dir: u64 = if st.kind is .Dir { 1 } else { 0 }
+        let size: u64 = if dir == 1 { 0 } else { st.len }
+        rows.push("[${script_text(name)},$dir,$size,${st.modified.ns / 1_000_000_000}],\n")
+    }
+    let shown = base.own(path)
+    if std.os.target() is .Windows { shown = shown.replace("/", "\\") }
+    if !shown.ends_with("/") && !shown.ends_with("\\") { shown.push(if std.os.target() is .Windows { "\\" } else { "/" }) }
+    let top = shown == "/" || (std.os.target() is .Windows && shown.len() == 3)
+    "$FOLDER_PAGE<script>\n{\nconst path = ${script_text(shown)}, top = $top, rows = [\n$rows];\n$FOLDER_SCRIPT}\n</script>\n</html>\n"
+}
+
+/// Nothing in a name can end the script.
+priv fn script_text(s: str) -> str { std.json.encode<str>(s).replace("<", "\\u003c") }
+
+const FOLDER_PAGE: str = r#"<!DOCTYPE html>
+<html dir="ltr" lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="light dark">
+<style>
+h1 { border-bottom: 1px solid #c0c0c0; margin-bottom: 10px; padding-bottom: 10px; white-space: nowrap; }
+table { border-collapse: collapse; }
+th { cursor: pointer; }
+td.detailsColumn { padding-inline-start: 2em; text-align: end; white-space: nowrap; }
+a.icon { background: left top / 16px no-repeat; padding-inline-start: 1.5em; text-decoration: none; }
+a.icon:hover { text-decoration: underline; }
+a.file { background-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16'><path d='M3.5 1.5h6l3 3v10h-9z' fill='white' stroke='gray'/></svg>"); }
+a.dir { background-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16'><path d='M1.5 3.5h5l1 2h7v8h-13z' fill='khaki' stroke='darkgoldenrod'/></svg>"); }
+a.up { background-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16'><path d='M8 14V3M3 8l5-5 5 5' fill='none' stroke='green' stroke-width='2'/></svg>"); }
+#parentDirLinkBox { margin-bottom: 10px; padding-bottom: 10px; }
+</style>
+<title id="title"></title>
+</head>
+<body>
+<h1 id="header"></h1>
+<div id="parentDirLinkBox" style="display:none">
+  <a id="parentDirLink" class="icon up">
+    <span id="parentDirText">[parent directory]</span>
+  </a>
+</div>
+<table>
+  <thead>
+    <tr class="header" id="theader">
+      <th id="nameColumnHeader" tabindex=0 role="button">Name</th>
+      <th id="sizeColumnHeader" class="detailsColumn" tabindex=0 role="button">Size</th>
+      <th id="dateColumnHeader" class="detailsColumn" tabindex=0 role="button">Date Modified</th>
+    </tr>
+  </thead>
+  <tbody id="tbody"></tbody>
+</table>
+</body>
+"#
+
+const FOLDER_SCRIPT: str = r#"const $ = (id) => document.getElementById(id), body = $('tbody'), here = location.pathname;
+$('title').innerText = $('header').innerText = 'Index of ' + path;
+if (!top) { $('parentDirLinkBox').style.display = 'block'; $('parentDirLink').href = here + '..'; }
+const escaped = (name) => name.replace(/[\0- #"%<>?[\\\]^`{|}\x7f-\u{10ffff}]/gu, encodeURIComponent);
+const amount = (n) => {
+  let unit = 0;
+  for (; n >= 1024 && unit < 5; unit++) n /= 1024;
+  return (unit && n < 100 ? n.toFixed(1) : Math.round(n)) + ' ' + ['B', 'kB', 'MB', 'GB', 'TB', 'PB'][unit];
+};
+const order = new Intl.Collator(), date = new Intl.DateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'medium' });
+rows.sort((a, b) => b[1] - a[1] || order.compare(a[0], b[0]));
+for (const [name, dir, size, time] of rows) {
+  const row = document.createElement('tr'), link = document.createElement('a'), end = dir ? '/' : '';
+  link.className = dir ? 'icon dir' : 'icon file';
+  link.innerText = name + end;
+  if (!dir) {
+    link.draggable = true;
+    link.addEventListener('dragstart', (e) => {
+      e.dataTransfer.setData('DownloadURL', 'application/octet-stream:' + name.replace(':', '') + ':' + link.href);
+      e.dataTransfer.effectAllowed = 'copy';
+    });
+  }
+  link.href = here + escaped(name) + end;
+  const cell = (value, content) => {
+    const td = document.createElement('td');
+    if (content !== link) td.className = 'detailsColumn';
+    td.dataset.value = value;
+    td.append(content);
+    row.append(td);
+  };
+  cell(name + end, link);
+  cell(size, dir ? '' : amount(size));
+  // Scripts get a plain space here, for old pages that look for one. Chrome itself writes the narrow one.
+  cell(time, date.format(time * 1000).replace(/ (?=[AP]M$)/, '\u202f'));
+  body.append(row);
+}
+['name', 'size', 'date'].forEach((column, i) => {
+  const head = $(column + 'ColumnHeader'), value = (row) => i ? +row.cells[i].dataset.value : row.cells[0].dataset.value;
+  const sort = () => {
+    const way = head.dataset.order = -(head.dataset.order || 1);
+    body.append(...[...body.rows].sort((a, b) => value(a) > value(b) ? way : value(a) < value(b) ? -way : 0));
+  };
+  head.onclick = sort;
+  head.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { sort(); e.preventDefault(); } };
+});
+"#
