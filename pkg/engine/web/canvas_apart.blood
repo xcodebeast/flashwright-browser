@@ -7,22 +7,22 @@ namespace web
 priv const APART_FROM: u32 = 64
 priv const APART_AREA: f32 = 8192.0
 
-/// Tasks that are drawn the other way to compare, and for how many at most a way is kept before that.
-priv const PACE_TRIES: u32 = 3
-priv const PACE_KEPT: u32 = 128
+/// How long the other way of drawing is tried to compare, and how long at most a way is kept before that.
+priv const PACE_TRY_NS: u64 = 60_000_000
+priv const PACE_KEPT_NS: u64 = 5_000_000_000
 
 /// Whether tasks with many shapes are faster with the other thread or without. That can't be told from how long both work at once:
-/// processors lower their clock when threads wait for each other, and then all the rest is slower. So now and then a few tasks are
-/// drawn the other way, as an animation draws about the same in each. Often at first, when scripts still get faster and a
-/// comparison can be wrong, and less often each time it ends the same.
+/// processors lower their clock when threads wait for each other, and then all the rest is slower. So now and then the other way is
+/// tried, as an animation draws about the same in each task. Soon at first, when scripts still get faster and a comparison can be
+/// wrong, and later each time it ends the same. It goes by time, not by tasks: a processor needs some until its clock is up.
 @derive(Copy)
 struct Pace {
-    /// The way that is kept, and whether the other one is being tried. For how many tasks so far, and how many it will be.
+    /// The way that is kept, whether the other one is being tried, and how long all that has been drawn since took.
     priv beside: bool = true
     priv trying: bool = false
-    priv tasks: u32 = 0
-    priv keep: u32 = PACE_TRIES
-    /// Picoseconds for each shape in the fastest of the last tasks of each.
+    priv time: u64 = 0
+    priv keep: u64 = PACE_TRY_NS
+    /// Picoseconds for each shape in the fastest task of each way, lately.
     priv kept: u64 = std.u64.MAX
     priv tried: u64 = std.u64.MAX
 }
@@ -31,21 +31,23 @@ fn Pace.note(mut p: Pace, there: bool, shapes: u64, ns: u64) {
     // Nothing to compare yet if the thread isn't ready, or can't draw what there is.
     if shapes < APART_FROM.to_u64() || there != p.wants() { return }
     let each = ns.saturating_mul(1000) / shapes
-    p.tasks += 1
+    p.time += ns
     if !p.trying {
-        if p.tasks + PACE_TRIES == p.keep + 1 { p.kept = std.u64.MAX }
-        p.kept = std.num.min(p.kept, each)
-        if p.tasks >= p.keep { p.trying = true; p.tasks = 0; p.tried = std.u64.MAX }
+        p.kept = std.num.min(p.kept.saturating_add(p.kept / 64), each)
+        if p.time >= p.keep { p.trying = true; p.time = 0; p.tried = std.u64.MAX }
         return
     }
     p.tried = std.num.min(p.tried, each)
-    if p.tasks < PACE_TRIES { return }
+    if p.time < PACE_TRY_NS { return }
     // It has to be clearly faster, as it keeps another processor busy.
     let beside = if p.beside { p.kept < p.tried / 8 * 7 } else { p.tried < p.kept / 8 * 7 }
-    p.keep = if beside == p.beside { std.num.min(p.keep * 2, PACE_KEPT) } else { PACE_TRIES * 2 }
+    if beside == p.beside { p.keep = std.num.min(p.keep * 4, PACE_KEPT_NS) } else {
+        p.keep = PACE_TRY_NS * 2
+        p.kept = p.tried
+    }
     p.beside = beside
     p.trying = false
-    p.tasks = 0
+    p.time = 0
 }
 
 pub struct CvApart {
@@ -271,7 +273,7 @@ priv fn cv_flat(c: Drawing) -> bool {
 }
 
 test "shapes go to the other thread if that is clearly faster, also when a script still gets faster itself" {
-    for (there, here, least, most) in [(900u64, 1300u64, 320u32, 380u32), (1250, 1300, 3, 40), (1300, 900, 3, 40)] {
+    for (there, here, least, most) in [(900u64, 1300u64, 320u32, 385u32), (1250, 1300, 10, 60), (1300, 900, 10, 60)] {
         let p = Pace {}
         // Not ready, and too little to tell.
         p.note(false, 500, 1)
@@ -281,7 +283,7 @@ test "shapes go to the other thread if that is clearly faster, also when a scrip
             let goes = p.wants()
             if goes { went += 1 }
             let each = if goes { there } else { here }
-            p.note(goes, 500, 500 * (each + each * 4 / (i + 1)))
+            p.note(goes, 5000, 5000 * (each + each * 4 / (i + 1)))
         }
         assert went >= least && went <= most
     }
