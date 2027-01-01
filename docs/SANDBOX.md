@@ -33,4 +33,6 @@ A page process applies the rules in [`pkg/app/c/sandbox.c`](../pkg/app/c/sandbox
 
 **One process, one context.** The folders of a context stay open to a process until it ends, so with the sandbox a process is never used again: when its pages are closed, it ends. Popups that their opener can reach share its process and context. A second page of the context gets a new process with the same folders. `--page-sandbox` implies `--process-per-page`.
 
+**One process waits for the next page**, so that a page needn't wait for a process. It has all its rules before it reads or opens anything, knows no context, and may write one folder, which is empty. When a context gets it, that folder becomes the context's: rules are for the folder itself, so the front process only gives it another name. A context that has another page open, or a kept profile, gets a process that starts then.
+
 `packaging/flashwright/ci/sandbox.mjs` tries about 50 ways out in the real program, on every Linux build. Each has to work without the sandbox and fail with it.

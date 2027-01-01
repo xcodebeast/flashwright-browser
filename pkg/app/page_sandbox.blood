@@ -79,12 +79,13 @@ pub layer NativeDoor: net.Door needs { Sys } {
     }
 }
 
-/// Start the process of `t` in the sandbox.
-priv fn sandboxed_page(mut f: Front, t: u64) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { std.os.Errno } {
+/// Starts a page process in the sandbox. Its number, its wire and our end of its door.
+priv fn start_sandboxed(mut f: Front, mode: str, places: [str]) -> (i32, i32, i32) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { std.os.Errno } {
     if !(std.os.target() is .Linux) { fail std.os.Errno { code: std.os.ENOSYS } }
-    let argv: Vec<str> = ["blood-browser", CDP_PAGE_ARG]
+    // A process that is told no places has no sandbox, so there's always one.
+    let argv: Vec<str> = ["blood-browser", base.own(mode), "r/dev/null"]
     for p in f.font_reads { argv.push(p.clone()) }
-    for p in context_places(mut f, t) { argv.push(p.clone()) }
+    for p in places { argv.push(base.own(p)) }
     let pair: [i32; 2] = [-1; 2]
     let bad = Sys.door(mut pair)
     if bad < 0 { fail std.os.Errno { code: 0 - bad } }
@@ -92,12 +93,73 @@ priv fn sandboxed_page(mut f: Front, t: u64) needs { std.sys.Host, std.os.Libc, 
         std.os.Errno { code } => { let _ = Sys.close(pair[0]); let _ = Sys.close(pair[1]); fail std.os.Errno { code } }
     }
     let _ = Sys.close(pair[1])
+    (pid, fd, pair[0])
+}
+
+/// Get `t` a process in the sandbox.
+priv fn sandboxed_page(mut f: Front, t: u64) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { std.os.Errno } {
+    let tag = f.targets[t].tag
+    let token = std.sys.Token { raw: tag }
+    let c = find_context(f, f.targets[t].ctx)
+    if c is .Some(x) && f.contexts[x].keep.dir == "" && !f.cfg.page.window.on { f.warm_at = std.perf.now_ns() + WARM_NS }
+    let (pid, fd, door) = match take_warm(mut f, t) {
+        .Some(s) => { std.sys.Poll.modify(mut f.poller, s.fd, token, std.sys.Interest.of(.Readable)) ?? (); (s.pid, s.fd, s.door) }
+        .None => {
+            let places = context_places(mut f, t)
+            let s = start_sandboxed(mut f, CDP_PAGE_ARG, places)?
+            std.sys.Poll.register(mut f.poller, s.1, token, std.sys.Interest.of(.Readable)) ?? ()
+            s
+        }
+    }
     f.targets[t].pid = pid
     f.targets[t].fd = fd
-    f.targets[t].door = pair[0]
-    let tag = f.targets[t].tag
-    std.sys.Poll.register(mut f.poller, fd, std.sys.Token { raw: tag }, std.sys.Interest.of(.Readable)) ?? ()
-    std.sys.Poll.register(mut f.poller, pair[0], std.sys.Token { raw: (tag & ~TAG_TARGET) | TAG_DOOR }, std.sys.Interest.of(.Readable)) ?? ()
+    f.targets[t].door = door
+    std.sys.Poll.register(mut f.poller, door, std.sys.Token { raw: (tag & ~TAG_TARGET) | TAG_DOOR }, std.sys.Interest.of(.Readable)) ?? ()
+}
+
+/// How long after a page the next process starts ahead of its own.
+priv const WARM_NS: u64 = 0
+
+/// Start a process ahead of its page. It has all its rules from the start, and may write one folder, which is empty and nobody's yet.
+/// Nothing else of a context is known to it, so there's nothing that a page could find.
+priv fn warm_page(mut f: Front) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+    f.warm_at = 0
+    if f.quit || !f.spares.is_empty() { return }
+    f.serial += 1
+    let ticket = TAG_TARGET | ((f.serial & 0xFFFF_FFFF) << 24)
+    let folder = ""
+    let places: Vec<str> = []
+    if f.cfg.user_data_dir != "" {
+        folder = "${http_root(mut f)}/next-${f.serial}"
+        if (try std.sys.Fs.make_dir_all(folder)).is_err() { return }
+        places.push("w$folder")
+    }
+    let (pid, fd, door) = start_sandboxed(mut f, POOL_PAGE_ARG, places) ?? return
+    f.spares.push(Spare { pid, fd, ticket, until: std.perf.now_ns() + PARK_NS, ready: true, door, folder })
+    std.sys.Poll.register(mut f.poller, fd, std.sys.Token { raw: ticket | TAG_SPARE }, std.sys.Interest.of(.Readable)) catch {
+        std.sys.IoError { .. } => discard_spare(mut f, 0)
+    }
+}
+
+/// The process that `warm_page` started, if `t` can have it. Rules are for a folder itself, whatever its name is, so giving it the
+/// name of the context's makes it that. While another process of the context lives, which may use the old one, this can't be done.
+priv fn take_warm(mut f: Front, t: u64) -> Option<Spare> needs { std.sys.Host, std.sys.ProcSys, Sys } {
+    let ctx = f.targets[t].ctx.clone()
+    let c = find_context(f, ctx) ?? return .None
+    if f.spares.is_empty() || f.contexts[c].keep.dir != "" || f.targets.any({ x => x.fd >= 0 && x.ctx == ctx }) { return .None }
+    let folder = f.spares[0].folder.clone()
+    if folder != "" && (try become_folder(folder, "${share_folder(f)}/$ctx")).is_err() { discard_spare(mut f, 0); return .None }
+    let s = f.spares.swap_remove(0) ?? return .None
+    .Some(move s)
+}
+
+/// `from` takes the place of `to`, with what's in that.
+priv fn become_folder(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(to)? {
+        for e in std.sys.Fs.list(to)? { std.sys.Fs.rename("$to/${e.name}", "$from/${e.name}")? }
+        std.sys.Fs.remove_tree(to)?
+    }
+    std.sys.Fs.rename(from, to)?
 }
 
 /// The page process has nothing more to ask, or is gone.

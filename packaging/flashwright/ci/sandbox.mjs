@@ -20,7 +20,9 @@ const wait = async (what, f) => { for (let i = 0; i < 1000; i++) { const r = awa
 // The system itself may refuse these to everybody, so without the sandbox they needn't work.
 const mayBeOff = /^(bpf|measure|page-faults|mount|raw-packets|keys|io-uring|user-namespace|enter-namespace|new-filter|take-descriptor|open-front-memory|own-hard-link)$/;
 const page = '<!doctype html><title>t</title><p>words<input type=file id=f webkitdirectory><script>localStorage.a = 1</script>';
-const server = http.createServer((q, r) => { r.setHeader('content-type', 'text/html'); r.setHeader('cache-control', 'max-age=600'); r.end(page); }).listen(0, '127.0.0.1');
+/** What waits to hear which port a page calls from, by name. */
+const calls = new Map();
+const server = http.createServer((q, r) => { calls.get(q.url)?.(q.socket.remotePort, r); r.setHeader('content-type', 'text/html'); r.setHeader('cache-control', 'max-age=600'); r.end(page); }).listen(0, '127.0.0.1');
 await new Promise((r) => server.on('listening', r));
 const url = `http://127.0.0.1:${server.address().port}/`;
 
@@ -35,16 +37,28 @@ async function round(sandbox) {
   await Promise.all(sockets.map((s) => new Promise((r) => s.on('listening', r))));
 
   const env = { PATH: process.env.PATH, HOME: home, LD_PRELOAD: `${dir}/escape.so`, ESCAPE_NOTES: notes, BLOOD_BROWSER_PAGE_ENV: 'ESCAPE_NOTES' };
-  const seen = new Set();
   const browser = await startBrowser(program, env, { args: [`--user-data-dir=${profile}`, '--no-startup-window', sandbox ? '--page-sandbox' : '--process-per-page'] });
-  /** Opens a page and finds out which file its process writes to. */
+  /** Opens a page and finds out which file its process writes to. Others may be waiting for pages to come, so it's the one that has
+   *  the page's connection. */
   const open = async (to, context) => {
-    fs.readdirSync(notes).forEach((n) => seen.add(n));
-    const p = await browser.open(to, context);
-    const pid = await wait('the page process', () => fs.readdirSync(notes).find((n) => !seen.has(n)));
+    const p = await browser.open(to, context), call = `/who-${calls.size}`;
+    const pid = await new Promise((found) => {
+      calls.set(call, (port) => {
+        const line = fs.readFileSync('/proc/net/tcp', 'utf8').split('\n').map((l) => l.trim().split(/\s+/)).find((l) => l[1]?.endsWith(`:${port.toString(16).toUpperCase().padStart(4, '0')}`));
+        found(fs.readdirSync(notes).find((n) => { try { return fs.readdirSync(`/proc/${n}/fd`).some((d) => { try { return fs.readlinkSync(`/proc/${n}/fd/${d}`) === `socket:[${line[9]}]`; } catch { return false; } }); } catch { return false; } }));
+      });
+      void p.evaluate(`void (new Image().src = '${url.slice(0, -1)}${call}')`);
+    });
+    assert.ok(pid, 'the page process');
     return { ...p, pid, note: `${notes}/${pid}` };
   };
-  const kept = await open(url), { browserContextId } = await browser.send('Target.createBrowserContext'), other = await open(url, { browserContextId });
+  const context = () => browser.send('Target.createBrowserContext');
+  const kept = await open(url), { browserContextId } = await context();
+  // In the sandbox, the page of the other context gets a process that was waiting for one.
+  if (sandbox) await open(url, await context());
+  const waiting = sandbox && await wait('a process that waits', () => fs.readdirSync(notes).find((n) => { try { return fs.readFileSync(`/proc/${n}/cmdline`, 'utf8').includes('__cdp-pool-page'); } catch { return false; } }));
+  const other = await open(url, { browserContextId });
+  if (sandbox) assert.equal(other.pid, waiting, 'the process that waited');
   const expires = Date.now() / 1000 + 9999;
   await browser.send('Storage.setCookies', { cookies: [{ name: 'login', value: 'secret-cookie', url, expires }] });
   const cookies = `${profile}/Flashwright/Cookies`;
@@ -100,8 +114,8 @@ async function round(sandbox) {
     await browser.send('Target.disposeBrowserContext', { browserContextId });
     await wait('the end of the process', () => !fs.existsSync(`/proc/${other.pid}`));
     assert.ok(!fs.existsSync(caches.other), 'nothing stays of the context');
-    const pids = new Set(fs.readdirSync(notes)), next = await open(url);
-    assert.ok(!pids.has(next.pid), 'a process of its own');
+    const next = await open(url, await context());
+    assert.ok(![kept, other, local].some((p) => p.pid === next.pid), 'a process of its own');
   }
   browser.stop(); await browser.ended;
   sockets.forEach((s) => s.close());

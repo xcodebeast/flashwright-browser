@@ -16,17 +16,22 @@ priv struct Spare {
     until: u64
     received: u64 = 0
     ready: bool = false
+    /// Flashwright: of one in the sandbox.
+    door: i32 = -1
+    folder: str = ""
 }
 
-priv fn discard_spare(mut f: Front, i: u64) needs { std.sys.Poll, std.sys.ProcSys, Sys } {
+priv fn discard_spare(mut f: Front, i: u64) needs { std.sys.Fs, std.sys.Poll, std.sys.ProcSys, Sys } {
     let old = f.spares.swap_remove(i) ?? return
     std.sys.Poll.deregister(mut f.poller, old.fd) ?? ()
     let _ = Sys.kill(old.pid, 9)
     let _ = Sys.close(old.fd)
+    if old.door >= 0 { let _ = Sys.close(old.door) }
+    if old.folder != "" { let _ = try std.sys.Fs.remove_tree(old.folder) }
     f.dead.push(old.pid)
 }
 
-priv fn expire_spares(mut f: Front) needs { std.sys.Poll, std.sys.ProcSys, Sys } {
+priv fn expire_spares(mut f: Front) needs { std.sys.Fs, std.sys.Poll, std.sys.ProcSys, Sys } {
     if f.spares.is_empty() { return }
     let now = std.perf.now_ns()
     // The last target may have closed after another worker was parked.
@@ -85,12 +90,12 @@ priv fn accept_clean(mut f: Front, i: u64) -> bool needs { Sys } {
     true
 }
 
-priv fn spare_event(mut f: Front, e: std.sys.PollEvent) needs { std.sys.Poll, std.sys.ProcSys, Sys } {
+priv fn spare_event(mut f: Front, e: std.sys.PollEvent) needs { std.sys.Fs, std.sys.Poll, std.sys.ProcSys, Sys } {
     let i = f.spares.find_index({ s => (s.ticket | TAG_SPARE) == e.token.raw }) ?? return
     if e.error || e.hangup || !accept_clean(mut f, i) { discard_spare(mut f, i) }
 }
 
-priv fn take_spare(mut f: Front, tag: u64) -> Option<(i32, i32)> needs { std.sys.Poll, std.sys.ProcSys, Sys } {
+priv fn take_spare(mut f: Front, tag: u64) -> Option<(i32, i32)> needs { std.sys.Fs, std.sys.Poll, std.sys.ProcSys, Sys } {
     let i = f.spares.len()
     while i != 0 {
         i -= 1
@@ -129,6 +134,8 @@ priv fn assign_waiters(mut f: Front) needs { std.sys.Host, std.os.Libc, std.sys.
 /// initializing, just like a fresh exec. There is no retiring owner.
 /// Only do this once, not on each checkout or idle expiry.
 priv fn prime_pool(mut f: Front) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+    // Flashwright: a kept profile has folders that no other context gets, so its first page has started already.
+    if f.cfg.sandbox { if f.contexts[0].keep.dir == "" { warm_page(mut f) }; return }
     if f.cfg.process_per_page || f.cfg.tool_policy.enabled || f.launcher.fd >= 0 { return }
     let (pid, fd) = spawn_page("", ["blood-browser", POOL_PAGE_ARG], f.env) ?? return
     let token = std.sys.Token { raw: TAG_SPARE | TAG_TARGET }
