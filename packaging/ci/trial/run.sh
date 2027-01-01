@@ -43,7 +43,7 @@ case $1 in
   slots-tests) tests
     for n in "" 4 "" 4; do fresh; export BLOOD_JOBSERVER_SLOTS=$n; test -n "$n" || unset BLOOD_JOBSERVER_SLOTS; WATCH=1 step "tests, slots: $n" blood test --all-reaching --exact "${names[@]}" --self-profile; done ;;
   objects) export BLOOD_JOBSERVER_SLOTS=4; at 9424bacb; at fa03af82; at 4df50af8; at 4df50af8 ;;
-  compare)
+  compare) export BLOOD_JOBSERVER_SLOTS=4
     tar -C made --zstd -xf made/made.tar.zst
     case $2 in
       linux) order=(ours pgo lto) ;; linux2) order=(pgo ours v3) ;; *) order=(ours pgo lto) ;;
