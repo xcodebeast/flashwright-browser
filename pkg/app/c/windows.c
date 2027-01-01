@@ -50,6 +50,8 @@ extern uint64_t fwb_socket(int32_t fd);
 extern int32_t fwb_release(int32_t fd);
 static int32_t wire = -1;
 int32_t fwb_wire(void) { return wire; }
+// Here page processes get only the handles they're given.
+void fwb_keep(int32_t fd) { (void)fd; }
 void fwb_set_wire(int32_t fd) { wire = fd; }
 static SOCKET behind(int32_t fd) { return (SOCKET)fwb_socket(fd ? fd : wire); }
 static int64_t result(int64_t n) {

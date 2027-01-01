@@ -240,6 +240,33 @@ test "respondWith exposes a byte chunk before EOF, reports handled, and forwards
     assert p.host.services.fetches.is_empty()
 }
 
+test "a service worker's answer that is all there comes in one turn of the page, and one still being written comes in its own time" {
+    let p = Page.open(net.Handle.offline()?,PageOptions {scripts:true,visuals:false})
+    defer p.close()
+    let _ = p.set_content("<p>x","https://a.test/p")
+    let _ = p.evaluate("""
+        var log='',sw=navigator.serviceWorker;
+        sw.register('/sw.js');sw.ready.then(()=>log+='ready');
+        void 0;
+        """)?
+    serve_script(mut p,"""
+        self.onactivate=e=>e.waitUntil(clients.claim());
+        self.onfetch=e=>{
+            const parts=late=>new ReadableStream({async start(c){c.enqueue(new Uint8Array([49,50]));if(late)await 0;c.enqueue(new Uint8Array([51]));c.close()}});
+            const p=new URL(e.request.url).pathname;
+            e.respondWith(new Response(p==='/text'?'whole':p==='/empty'?'':parts(p==='/late')));
+        }
+        """)
+    assert worker_wait(mut p,"log==='ready'")
+    let _ = p.evaluate("log='';fetch('/text').then(r=>{log+='head ';return r.text()}).then(t=>log+=t);void 0")?
+    let turns: u64 = 0
+    while p.evaluate("log")? == "\"\"" && turns < 50 { let _ = p.pump(now() + 1_000_000); turns += 1 }
+    assert p.evaluate("log")? == "\"head whole\""
+    let _ = p.evaluate("log='';(async()=>{for(const u of ['/empty','/parts','/late'])log+='['+await(await fetch(u)).text()+']'})();void 0")?
+    assert worker_wait(mut p,"log==='[][123][123]'")
+    assert p.host.services.fetches.is_empty()
+}
+
 test "worker scheme and path syntax errors are distinct from origin and response security errors" {
     let p = Page.open(net.Handle.offline()?,PageOptions {scripts:true,visuals:false})
     defer p.close()

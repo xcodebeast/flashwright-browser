@@ -81,6 +81,8 @@ priv struct Target {
     live: bool = true
     /// Its process ended by itself. It stays until somebody closes it, as in Chrome.
     crashed: bool = false
+    /// Flashwright: something may listen for its end, so it isn't closed without asking: cdp_close.blood.
+    hears: bool = false
     id: str
     tab: str
     ctx: str
@@ -93,6 +95,11 @@ priv struct Target {
     /// A popup lives in its opener's process: the target that started it, and its number there.
     host: Option<u64> = .None
     win: u32 = 0
+    /// Flashwright: where its process asks for files, what it gets, and whether a client has opened a file in it: page_sandbox.blood.
+    door: i32 = -1
+    files: Vec<str> = []
+    any_file: bool = false
+    had_file: bool = false
     rx: std.bytes.Bytes
     tx: std.bytes.Bytes
     sent: u64 = 0
@@ -104,6 +111,8 @@ priv struct Target {
 priv struct CdpConfig {
     auto_inspect: bool = false
     process_per_page: bool = false
+    /// Flashwright: page_sandbox.blood.
+    sandbox: bool = false
 
     addons: bool = false
     tool_policy: ToolPolicy = ToolPolicy {}
@@ -179,7 +188,13 @@ priv struct Front {
     starting: bool = false
     spares: Vec<Spare> = []
     queue: Vec<AwaitPage> = []
+    /// Flashwright: pages that a client closed and that have yet to finish.
+    leaving: Vec<Leaving> = []
     launcher: PageLauncher = PageLauncher {}
+
+    /// Flashwright: page_sandbox.blood.
+    font_reads: Vec<str> = []
+    fonts_indexed: bool = false
 
     /// Flashwright: the size of the desktop, once a window is on it.
     screen: Option<(u32, u32)> = .None
@@ -504,7 +519,7 @@ priv fn http_peer(mut f: Front, i: u64) needs { std.sys.Host, std.os.Libc, std.s
             if path.starts_with("/json/close/") {
                 let .Some(t) = find_target(f, path[12..]) else { http_answer(mut f, i, 404, "text/plain", "No such target id"); return }
                 http_answer(mut f, i, 200, "text/plain", "Target is closing")
-                close_target(mut f, t)
+                leave_target(mut f, t)
             } else if path.starts_with("/json/activate/") {
                 let ok = find_target(f, path[15..]).is_some()
                 http_answer(mut f, i, if ok { 200 } else { 404 }, "text/plain", if ok { "Target activated" } else { "No such target id" })
@@ -588,6 +603,7 @@ priv fn start_page(mut f: Front, t: u64) needs { std.sys.Host, std.os.Libc, std.
 }
 
 priv fn assign_page(mut f: Front, t: u64, may_wait: bool) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { std.os.Errno } {
+    if f.cfg.sandbox { sandboxed_page(mut f, t)?; return }
     let tag = f.targets[t].tag
     if take_spare(mut f, tag) is .Some(pair) {
         f.targets[t].pid = pair.0
@@ -749,6 +765,7 @@ priv fn stop_page(mut f: Front, t: u64) needs { std.sys.Poll, std.sys.ProcSys, S
         f.queue.retain { w => w.t != t }
         f.targets[t].waiting = false
     }
+    shut_door(mut f, t)
     let fd = f.targets[t].fd
     if fd >= 0 {
         if !f.targets[t].tx.is_empty() { flush_page(mut f, t) }
@@ -818,6 +835,7 @@ priv fn front_wait(f: Front) -> Option<u64> {
     for call in f.calls { end = std.num.min(end, call.deadline) }
     for s in f.spares { end = std.num.min(end, s.until) }
     for w in f.queue { end = std.num.min(end, w.until) }
+    for l in f.leaving { end = std.num.min(end, l.until) }
     let wait = std.u64.MAX
     if end != std.u64.MAX {
         let now = std.perf.now_ns()
@@ -833,6 +851,7 @@ priv fn front_loop(mut f: Front, listeners: Vec<std.os.Fd>, signals: std.sys.Sig
     let events: Vec<std.sys.PollEvent> = []
     while !f.quit {
         if !f.calls.is_empty() { driver_expire(mut f) }
+        if !f.leaving.is_empty() { expire_leaving(mut f) }
         expire_spares(mut f)
         assign_waiters(mut f)
         reap(mut f)
@@ -860,6 +879,10 @@ priv fn front_loop(mut f: Front, listeners: Vec<std.os.Fd>, signals: std.sys.Sig
                 continue
             }
             let low = tag & 0xFF_FFFF
+            if tag & TAG_DOOR != 0 {
+                if low < f.targets.len() && f.targets[low].door >= 0 && f.targets[low].tag == ((tag & ~TAG_DOOR) | TAG_TARGET) { door_event(mut f, low) }
+                continue
+            }
             if tag & TAG_TARGET != 0 {
                 if low < f.targets.len() && f.targets[low].tag == tag && f.targets[low].fd >= 0 { page_event(mut f, low, e) }
             } else if low >= 16 && low - 16 < f.peers.len() && f.peers[low - 16].tag == tag && f.peers[low - 16].fd >= 0 {
@@ -886,6 +909,8 @@ priv fn serve_kept(move cfg: CdpConfig, kept: str) -> u8 needs { std.sys.Host, s
         }
     }
     defer sigpipe.restore()
+    // Flashwright: a page process that has the client's pipe could answer in our name.
+    if cfg.pipe && !cfg.tool_policy.enabled { Sys.keep(3); Sys.keep(4) }
     let listeners: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
     defer Vec.drain_with(move listeners, { move l => std.sys.Net.close_quiet(move l) })
     let port: u16 = 0
@@ -899,12 +924,7 @@ priv fn serve_kept(move cfg: CdpConfig, kept: str) -> u8 needs { std.sys.Host, s
     }
     let signals = std.sys.Signals.open(stop_signals())?
     defer { std.sys.Signals.close(move signals) ?? () }
-    let env: Vec<str> = []
-    for e in std.sys.inherited_env() {
-        let hide = false
-        for h in HIDDEN_ENV { if e.starts_with(h) { hide = true } }
-        if !hide && !cfg.tool_policy.enabled { env.push(e.clone()) }
-    }
+    let env: Vec<str> = if cfg.tool_policy.enabled { [] } else { page_env(std.sys.inherited_env(), std.os.target() is .Windows) }
     let f = Front {
         cfg: move cfg, poller: std.sys.Poll.open()?, port, browser_id: uuid(), by_sid: Map.new(), env
         scratch: std.bytes.Bytes.zeroed(262_144)
@@ -923,6 +943,7 @@ priv fn serve_kept(move cfg: CdpConfig, kept: str) -> u8 needs { std.sys.Host, s
     // Session 0 is nobody, so 0 can mean "none".
     f.sessions.push(Sess { live: false, sid: "", kind: .Browser, peer: std.u64.MAX })
     f.contexts.push(Context { id: hex_id(), storage: Map.new(), names: Map.new() })
+    if f.cfg.sandbox { f.font_reads = font_reads(net.host_paths(net.Config {})) }
     if kept != "" && !keep_context(mut f.contexts[0], kept) {
         std.sys.Stdio.eprintln("Failed to create a ProcessSingleton for your profile directory. The profile is not writable: $kept")
         return 1
