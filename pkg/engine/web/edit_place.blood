@@ -1,0 +1,204 @@
+/// The place for a caret that belongs to a point on the screen, found as Chromium finds it: from a box to the one in it that the point
+/// is beside, down to a line. Text that is only near, but in another block, doesn't count.
+namespace web
+
+priv enum Place {
+    At(Bound)
+    /// Beside an editor, which a place outside can't be in.
+    Beside(Bound)
+    Nothing
+}
+
+/// The place in `n` for a point of the viewport. Above its first line that's the start, below its last one the end. None when all that is
+/// around is in editors `n` isn't part of.
+priv fn place_at(mut h: Host, n: base.NodeId, p: base.Point) -> Option<Bound> {
+    h.ensure_layout()
+    let editable = ElementContentEditable_is_content_editable(h.doc, n)
+    let b = css_box(h, n)
+    while b != layout.NONE && h.view.tree.boxes[b].kind is .Inline | .Text | .Break | .WordBreak | .Replaced { b = h.view.tree.boxes[b].parent }
+    if b != layout.NONE {
+        match place_in(h, b, p, editable) {
+            .At(at) => return .Some(at)
+            .Beside(at) => return leaf_beside(h, at)
+            .Nothing => {}
+        }
+    }
+    if nearest_text(h, n, p, editable) is .Some(at) { return .Some(at) }
+    if editable { return .None }
+    if leaf_beside(h, Bound { node: n }) is .Some(at) { return .Some(at) }
+    let island = n
+    while island.is_some() && !in_editor(h.doc, h.doc.at(island).parent) { island = h.doc.at(island).parent }
+    if island.is_some() { .Some(place_beside(h.doc, island, false)) } else { .None }
+}
+
+priv fn in_editor(d: dom.Document, n: base.NodeId) -> bool { n.is_some() && ElementContentEditable_is_content_editable(d, n) }
+priv fn place_beside(d: dom.Document, n: base.NodeId, after: bool) -> Bound { Bound { node: d.at(n).parent, at: d.index_of(n) + (if after { 1u32 } else { 0 }) } }
+
+priv fn place_in(h: Host, b: u32, p: base.Point, editable: bool) -> Place {
+    let box = h.view.tree.boxes[b]
+    let .Some(back) = turned_back(box_matrix(h, b, layout.NONE)) else { return .Nothing }
+    let q = back.apply(p.x, p.y)
+    q.x += box.scroll_x
+    q.y += box.scroll_y
+    if box.lines_from < box.lines_to { return place_in_lines(h, b, q, p, editable) }
+    let (child, r) = child_beside(h, b, q, back)
+    if child != layout.NONE { return place_in_child(h, child, p, q.x >= r.x + r.w * 0.5, editable) }
+    if editable && in_editor(h.doc, box.node) { .At(Bound { node: box.node }) } else { .Nothing }
+}
+
+priv fn place_in_child(h: Host, b: u32, p: base.Point, after: bool, editable: bool) -> Place {
+    let n = h.view.tree.boxes[b].node
+    if n.is_none() { return place_in(h, b, p, editable) }
+    if replaced(h.doc, n) { return if editable { .At(place_beside(h.doc, n, after)) } else { .Nothing } }
+    if in_editor(h.doc, n) == editable { return place_in(h, b, p, editable) }
+    let at = place_beside(h.doc, n, after)
+    if editable { .At(at) } else { .Beside(at) }
+}
+
+/// The child a point of `b` belongs to, and where it is: the first one that ends below the point, or the last. Of those side by side it's
+/// the nearest. `back` leads from the viewport to `b`.
+priv fn child_beside(h: Host, b: u32, q: base.Point, back: base.Affine) -> (u32, base.Rect) {
+    let box = h.view.tree.boxes[b]
+    let side_by_side = box.kind is .Flex | .Grid | .TableRow
+    let found = (layout.NONE, base.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
+    let least: f32 = 1.0e30
+    let at = box.first
+    while at != layout.NONE {
+        let k = at
+        let c = h.view.tree.boxes[k]
+        at = c.next
+        if c.h <= 0.0 || c.kind is .Marker | .TableColumn || !(c.pseudo is .None) || is_apart(h, k) { continue }
+        let own = base.Rect { x: 0.0, y: 0.0, w: c.w, h: c.h }
+        let r = if c.origin == b { map_bounds(box_matrix_step(h, k), own) } else { map_bounds(back.mul(box_matrix(h, k, layout.NONE)), own).offset(box.scroll_x, box.scroll_y) }
+        if side_by_side {
+            let dx = apart(q.x, r.x, r.right())
+            let dy = apart(q.y, r.y, r.bottom())
+            if dx * dx + dy * dy < least { least = dx * dx + dy * dy; found = (k, r) }
+            continue
+        }
+        found = (k, r)
+        if q.y < r.bottom() { break }
+    }
+    found
+}
+/// Not in the flow of the page.
+priv fn is_apart(h: Host, b: u32) -> bool {
+    let s = box_style(h, b)
+    s < h.view.styles.pool.len() && (floats(h, b) || h.view.styles.pool[s].position is .Absolute | .Fixed)
+}
+/// How far `x` is from what goes from `a` to `b`.
+priv fn apart(x: f32, a: f32, b: f32) -> f32 { if x < a { a - x } else if x > b { x - b } else { 0.0 } }
+
+/// The same in the lines of `b`. `q` is the point among them, `p` in the viewport.
+priv fn place_in_lines(h: Host, b: u32, q: base.Point, p: base.Point, editable: bool) -> Place {
+    let t: view layout.Tree = h.view.tree
+    let (from, to) = (t.boxes[b].lines_from, t.boxes[b].lines_to)
+    let none = t.frags.len().to_u32()
+    let (first, last, best) = (none, none, none)
+    let (top, bottom, least): (f32, f32, f32) = (1.0e30, -1.0e30, 1.0e30)
+    for l in from..to {
+        let line = t.lines[l]
+        let holds = false
+        for j in line.from..line.to { if takes_caret(h, t.frags[j].box, editable) { holds = true } }
+        for j in line.from..line.to {
+            let f = t.frags[j]
+            // A break is a place of its own only where nothing else is on its line.
+            let counts = if holds { takes_caret(h, f.box, editable) } else { editable && t.boxes[f.box].kind is .Break && in_editor(h.doc, t.boxes[f.box].node) }
+            if !counts { continue }
+            if first == none { first = j }
+            last = j
+            top = std.f32.min(top, line.y)
+            bottom = std.f32.max(bottom, line.y + line.h)
+            let score = (if q.y >= line.y + line.h { q.y - line.y - line.h + 0.01 } else { apart(q.y, line.y, line.y + line.h) }) * 4096.0 + apart(q.x, f.x, f.x + f.w)
+            if score < least { least = score; best = j }
+        }
+    }
+    if best == none { return .Nothing }
+    let j = if q.y < top { first } else if q.y >= bottom { last } else { best }
+    let f = t.frags[j]
+    let box = t.boxes[f.box]
+    if box.kind is .Text { return .At(text_place(h, f.box, if q.y < top { f.text_from } else if q.y >= bottom { f.text_to } else { byte_near(h, f, q.x - f.x) })) }
+    if box.kind is .Break { return .At(place_beside(h.doc, box.node, false)) }
+    place_in_child(h, f.box, p, q.y >= bottom || q.y >= top && q.x >= f.x + f.w * 0.5, editable)
+}
+
+/// Whether a caret can be in or beside this piece of a line.
+priv fn takes_caret(h: Host, b: u32, editable: bool) -> bool {
+    let x: view layout.LBox = h.view.tree.boxes[b]
+    if x.kind is .Inline | .Break | .WordBreak | .Marker || !(x.pseudo is .None) { return false }
+    if x.kind is .Text { return x.node.is_some() && in_editor(h.doc, x.node) == editable }
+    if x.node.is_none() { return true }
+    if replaced(h.doc, x.node) { return editable && in_editor(h.doc, h.doc.at(x.node).parent) }
+    !editable || ElementContentEditable_content_editable(h.doc, x.node) != "false" || island_mark(h, x.node) != MARK
+}
+
+priv fn text_place(h: Host, b: u32, shown: u32) -> Bound {
+    let node = h.view.tree.boxes[b].node
+    let at = written_at(text_steps(h, b), shown)
+    let text: view str = h.doc.at(node).text
+    Bound { node, at: units(text[..text.floor_char_boundary(at.to_u64())]) }
+}
+
+/// The byte of `Tree.text` between the two letters that are nearest to `x`, which starts at the left of `f`.
+priv fn byte_near(h: Host, f: layout.Frag, x: f32) -> u32 {
+    let rtl = frag_rtl(h, f)
+    let (left, right) = if rtl { (f.text_to, f.text_from) } else { (f.text_from, f.text_to) }
+    if x <= 0.0 { return left }
+    if x >= f.w || f.run >= h.view.tree.runs.len() { return right }
+    let run: view fonts.Run = h.view.tree.runs[f.run]
+    let at: f32 = 0.0
+    // In text from right to left what is left of a letter comes after it.
+    let after = left
+    for g in run.glyphs {
+        let here = f.text_from + g.cluster
+        if x < at + g.advance * 0.5 { return if rtl { after } else { here } }
+        after = here
+        at += g.advance
+    }
+    right
+}
+
+/// The text of `n` nearest to a point of the viewport, wherever it is.
+priv fn nearest_text(h: Host, n: base.NodeId, p: base.Point, editable: bool) -> Option<Bound> {
+    let t: view layout.Tree = h.view.tree
+    let best: f32 = 1.0e30
+    let found: Option<(u32, u64, base.Rect)> = .None
+    for i in 0u32..t.boxes.len().to_u32() {
+        if t.boxes[i].lines_from == t.boxes[i].lines_to { continue }
+        let m = fragment_matrix(h, i)
+        for l in t.boxes[i].lines_from..t.boxes[i].lines_to {
+            let line = t.lines[l]
+            let row = map_bounds(m, base.Rect { x: line.x, y: line.y, w: line.w, h: line.h })
+            for j in line.from..line.to {
+                let f = t.frags[j]
+                let node = t.boxes[f.box].node
+                if !(t.boxes[f.box].kind is .Text) || node.is_none() || !shadow_includes(h.doc, n, node) || in_editor(h.doc, node) != editable { continue }
+                let r = map_bounds(m, base.Rect { x: f.x, y: f.y, w: f.w, h: f.h })
+                let score = apart(p.y, row.y, row.bottom()) * 4096.0 + apart(p.x, r.x, r.right())
+                if score < best { best = score; found = .Some((f.box, j.to_u64(), r)) }
+            }
+        }
+    }
+    let .Some((b, j, r)) = found else { return .None }
+    .Some(text_place(h, b, byte_near(h, t.frags[j], p.x - r.x)))
+}
+
+/// The start of the text behind a place outside of editors, or the end of the one before it. None when both are in editors.
+priv fn leaf_beside(h: Host, b: Bound) -> Option<Bound> {
+    let next = leaf_after(h, b)
+    if next.is_some() && !in_editor(h.doc, next) { return .Some(leaf_place(h, next, false)) }
+    let prev = leaf_before(h, b)
+    if prev.is_some() && !in_editor(h.doc, prev) { return .Some(leaf_place(h, prev, true)) }
+    .None
+}
+priv fn leaf_place(h: Host, n: base.NodeId, end: bool) -> Bound {
+    if !text_node(h.doc, n) { return place_beside(h.doc, n, end) }
+    let text: view str = h.doc.at(n).text
+    let bytes: [u8] = text
+    let keep = keeps_space(h, n)
+    let (from, to) = (0u64, bytes.len())
+    while !keep && from < to && is_space(bytes[from]) { from += 1 }
+    while !keep && to > from && is_space(bytes[to - 1]) { to -= 1 }
+    let at = if end { to } else { from }
+    Bound { node: n, at: units(text[..at]) }
+}
