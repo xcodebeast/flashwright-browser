@@ -3,6 +3,7 @@
 // TRACE="FILE:LINE …" runs only these tests, with traces.
 import { spawn, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -109,7 +110,9 @@ function asFilter(place) { return place.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); 
 
 function traceTests(playwright, places) {
   for (const browser of ['chromium', 'ours']) {
-    runSuite(playwright, browser, `trace-${browser}`, [...places.map(asFilter), '--trace=on']);
+    env.EVENTS = path.join(out, `events-${browser}.txt`);
+    env.NODE_OPTIONS = `${process.env.NODE_OPTIONS ?? ''} --require=${fileURLToPath(new URL('events.cjs', import.meta.url))}`;
+    runSuite(playwright, browser, `trace-${browser}`, [...places.map(asFilter), '--trace=on', '--workers=1']);
     fs.cpSync(path.join(temp, `output-trace-${browser}`), path.join(out, `trace-${browser}`), { recursive: true });
   }
 }
