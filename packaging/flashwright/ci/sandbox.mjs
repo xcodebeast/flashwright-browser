@@ -40,7 +40,6 @@ async function round(sandbox) {
   const browser = await startBrowser(program, env, { args: [`--user-data-dir=${profile}`, '--no-startup-window', sandbox ? '--page-sandbox' : '--process-per-page', ...(headed ? ['--headed'] : [])] });
   const of = (pid, what) => { try { return fs.readFileSync(`/proc/${pid}/${what}`, 'utf8'); } catch { return ''; } };
   const windows = headed ? fs.readdirSync('/proc').find((n) => of(n, 'comm') === 'browser-windows\n' && of(n, 'status').includes(`\nPPid:\t${browser.pid}\n`)) : undefined;
-  if (headed) await wait('a picture in a window', () => of(windows, 'maps').includes('memfd:window'));
   /** Opens a page and finds out which file its process writes to. */
   const open = async (to, context) => {
     fs.readdirSync(notes).forEach((n) => seen.add(n));
@@ -49,6 +48,7 @@ async function round(sandbox) {
     return { ...p, pid, note: `${notes}/${pid}` };
   };
   const kept = await open(url), { browserContextId } = await browser.send('Target.createBrowserContext'), other = await open(url, { browserContextId });
+  if (headed) await wait('a picture in a window', () => of(windows, 'maps').includes('memfd:window'));
   const expires = Date.now() / 1000 + 9999;
   await browser.send('Storage.setCookies', { cookies: [{ name: 'login', value: 'secret-cookie', url, expires }] });
   const cookies = `${profile}/Flashwright/Cookies`;
