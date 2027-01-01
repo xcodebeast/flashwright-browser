@@ -19,7 +19,8 @@ def report(rows, **changes):
 
 
 TESTS = [row for i in range(30) for row in tests(f"pkg/engine/web/{i:02}_tests.blood", 11 + i * 3)]
-TESTS += tests("pkg/app/app_tests.blood", 40) + tests("pkg/layout/flex_tests.blood", 300) + tests("pkg/css/css_tests.blood", 5)
+TESTS += tests("pkg/app/app_tests.blood", 40) + tests("pkg/engine/js/gc_tests.blood", 20) + tests("tests/apps/main.blood", 2)
+TESTS += tests("pkg/layout/flex_tests.blood", 300) + tests("pkg/css/css_tests.blood", 5)
 
 
 class UnitTests(unittest.TestCase):
@@ -31,7 +32,7 @@ class UnitTests(unittest.TestCase):
         return "\n".join(unit_tests.count(TESTS, self.reports)[0])
 
     def test_groups_hold_every_test_once_in_whole_files(self):
-        self.assertEqual(list(self.groups), ["web-1", "web-2", "app", "rest"])
+        self.assertEqual(list(self.groups), ["web-1", "web-2", "scripts", "app", "probes", "rest"])
         names = [row["name"] for rows in self.groups.values() for row in rows]
         self.assertEqual(sorted(names), sorted(row["name"] for row in TESTS))
         files = [file for rows in self.groups.values() for file in {row["file"] for row in rows}]

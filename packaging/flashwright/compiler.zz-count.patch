@@ -1,0 +1,113 @@
+diff --git a/compiler/emit/direct/publish.blood b/compiler/emit/direct/publish.blood
+index 9a15b43..2ca53fd 100644
+--- a/compiler/emit/direct/publish.blood
++++ b/compiler/emit/direct/publish.blood
+@@ -146,11 +146,17 @@ priv fn emit_direct_run_fn_specs_take(
+     let empty = emit_empty_frozen_table(table)
+     let owned = std.mem.replace<EmitFrozenTable>(mut table, move empty)
+     let ctx = emit_direct_worker_ctx_from_table(move owned)?
++    mem_note("worker context made")
+     let leaves = emit_direct_wave_leaves(ctx, release_leaves, buckets, workers)?
++    mem_note("leaves made")
+     let (takes, decs_pool) = emit_direct_fn_spec_takes(specs, fn_idxs, mut fn_units, mut release_leaves, workers)?
+     fn_units = Map.new()
++    mem_note("units taken, rendering")
+     let common = DirectWaveSpecs { leaves, specs, fn_idxs, release_leaves, locate, sanitizer, optimized }
+     let built = emit_direct_run_wave(ctx, DirectWaveFeed.Owned { common, takes: move takes, decs_pool: move decs_pool }, wts, workers)?
++    let ir_n = 0u64; let gl_n = 0u64
++    for b in built { ir_n += b.ir.len(); for d in b.glue_defs { gl_n += d.body.len() } }
++    mem_note("rendered shards=${built.len()} ir=$ir_n glue=$gl_n")
+     release_leaves = Option.None
+     built
+ }
+diff --git a/compiler/emit/mem_count.blood b/compiler/emit/mem_count.blood
+new file mode 100644
+index 0000000..626ff29
+--- /dev/null
++++ b/compiler/emit/mem_count.blood
+@@ -0,0 +1,52 @@
++namespace blood.emit
++
++fn mem_note(text: str) { std.rt.diag_write(0u64, "MEMCOUNT $text") }
++
++fn mem_count_units(prog: blood.query.ClosedBundle) {
++    let types = 0u64; let refs = 0u64; let urefs = 0u64; let slots = 0u64; let args = 0u64; let evid = 0u64; let trees = 0u64
++    let body = 0u64; let strs = 0u64; let strb = 0u64; let noms = 0u64; let nomn = 0u64; let most = 0u64; let most_t = 0u64
++    for cu in prog.units {
++        let u = cu.unit.unit
++        types += u.types.len(); refs += cu.unit.refs.len(); urefs += u.refs.len(); body += u.body.len(); strs += u.strings.len()
++        for s in u.strings { strb += s.len() }
++        if u.types.len() > most_t { most_t = u.types.len() }
++        if u.refs.len() > most { most = u.refs.len() }
++        trees += u.type_args.len()
++        for r in u.refs {
++            match r {
++                .Slot { slot, type_args, evidence } => { slots += slot.slots.len(); evid += evidence.len(); for t in type_args { args += 1u64; trees += t.types.nodes.len() } }
++                .Member { type_args, evidence, .. } => { evid += evidence.len(); for t in type_args { args += 1u64; trees += t.types.nodes.len() } }
++                .Impl { slot, type_args, .. } => { slots += slot.slots.len(); for t in type_args { args += 1u64; trees += t.types.nodes.len() } }
++                _ => {}
++            }
++        }
++        noms += cu.unit.nominals.len()
++        for k in cu.unit.nominals { nomn += k.types.nodes.len() + k.defs.len() }
++    }
++    mem_note("units=${prog.units.len()} types=$types (most $most_t) refs=$refs unit_refs=$urefs (most $most) slots=$slots type_args=$args tree_nodes=$trees evidence=$evid body=$body strings=$strs string_bytes=$strb nominal_keys=$noms nominal_nodes=$nomn")
++    let lt = 0u64; let ld = 0u64
++    for n in prog.nominals.values_view() {
++        match n { .Struct { types, defs, .. } => { lt += types.len(); ld += defs.len() }, .Enum { types, defs, .. } => { lt += types.len(); ld += defs.len() } }
++    }
++    let gc = 0u64; let gt = 0u64; let gd = 0u64; let gl = 0u64
++    for e in prog.graph_nodes {
++        gc += e.summary.callees.len(); gl += e.summary.layouts.len() + e.summary.consts.len()
++        if e.summary.abi is .Some(a) { gt += a.types.len(); gd += a.defs.len() }
++        if e.summary.failure is .Some(f) { gt += f.types.len(); gd += f.defs.len() }
++    }
++    mem_note("layouts=${prog.nominals.len()} layout_types=$lt layout_defs=$ld graph_nodes=${prog.graph_nodes.len()} edges=$gc graph_types=$gt graph_defs=$gd graph_layouts=$gl consts=${prog.consts.len()} sigs=${prog.sigs.sigs.len()} tracked=${prog.tracked.len()}")
++}
++
++fn mem_count_table(t: EmitFrozenTable) {
++    let n = 0u64; let ct = 0u64; let cd = 0u64; let ft = 0u64; let fd = 0u64
++    for c in t.callees {
++        n += 1u64
++        ct += c.abi.types.len(); cd += c.abi.defs.len()
++        if c.failure is .Some(f) { ft += f.types.len(); fd += f.defs.len() }
++    }
++    let lt = 0u64; let ld = 0u64
++    for l in t.nominals {
++        match l { .Struct { types, defs, .. } => { lt += types.len(); ld += defs.len() }, .Enum { types, defs, .. } => { lt += types.len(); ld += defs.len() } }
++    }
++    mem_note("table callees=$n types=$ct defs=$cd failure_types=$ft failure_defs=$fd layouts=${t.nominals.len()} layout_types=$lt layout_defs=$ld")
++}
+diff --git a/compiler/emit/shard/plan.blood b/compiler/emit/shard/plan.blood
+index 7e9e1ea..f18f7b1 100644
+--- a/compiler/emit/shard/plan.blood
++++ b/compiler/emit/shard/plan.blood
+@@ -811,7 +811,12 @@ priv fn emit_finish_direct_input_with(move prog: blood.query.ClosedBundle, const
+ }
+ 
+ priv fn emit_finish_direct_input_core(move prog: blood.query.ClosedBundle, const_by_hash: Map<blood.Hash, blood.link.UnitId>, move all_refs: Vec<Vec<Option<blood.link.DefRef>>>, flags: EmitFlags, move leaf_cands: Vec<LeafCandSummary>, move rel_hints: ReleaseShardHints, target: compiler.LlvmTarget, purpose: blood.drive_core.EmitPurpose, cc_path: str, cc: CcIdentity, objs_dir: str, emitter: compiler.UnitEmitterId, workers: u64, host_cache: Option<str>, nominal_labels: Map<blood.link.LayoutId, str>, drain_cache: bool, keep_rows: bool, move cached_entry: Option<CachedEntryUnit>, move cached_stamps: Option<CachedPlanStamps>, want_save: bool, omit_blames: bool, mut cache: Map<blood.link.UnitId, ResolvedCallee>) -> (ShardPlan, DirectEmitInput, blood.Hash, Vec<CachedFnRow>, Option<CachedEntryUnit>, Option<CachedPlanStamps>) fails { EmitFault } {
++    mem_count_units(prog)
++    let all_n = 0u64; let all_cap = 0u64
++    for r in all_refs { all_n += r.len(); all_cap += 1u64 }
++    mem_note("all_refs units=$all_cap refs=$all_n")
+     let RtContext { table: rt_table, bindings: rt_bindings, callees: rt_callees, failures: rt_failures } = emit_rt_context(prog, const_by_hash, mut cache)?
++    mem_note("after rt context")
+     let simd_isa = compiler.simd_isa_for(target, cc.flags.view_of()); let target_attrs = emit_target_cpu_attrs(cc)
+     let apple_objc = emit_program_unwinds(prog)
+     let (const_rows, const_digests, consts) = if prog.consts.len() == 0 {
+@@ -854,6 +859,7 @@ priv fn emit_finish_direct_input_core(move prog: blood.query.ClosedBundle, const
+         }
+     }
+     let table = emit_build_frozen_table(prog, move consts, const_by_hash, simd_isa, move target_attrs, emitter.clone(), move rt_bindings, move rt_callees, move rt_failures, move nominals, move nom_label_rows, move labels, apple_objc, flags.step_cone, drain_cache, mut cache)?
++    mem_count_table(table)
+     let const_units = Map.new<u8, Vec<EmittedUnit>>()
+     if is_lib { const_units.insert(EMIT_LIBRARY_META_BUCKET, [entry_unit.clone()]) }
+     let plan_roots = prog.roots(); let plan_target = prog.target.clone()
+@@ -867,6 +873,7 @@ priv fn emit_finish_direct_input_core(move prog: blood.query.ClosedBundle, const
+     // Four-class partitioning isolates ThinLTO's per-module `computeLTOCacheKey` imports; Full LTO
+     // merges all bitcode into one module with no ThinLTO cache, so extra shards only add overhead.
+     let (fn_units, shards, shared_rt, fn_rows, dep_idx, save_stamps) = emit_build_fn_shards(move prog, move all_refs, move label_by_id, flags, table, rt_key, const_digests, entry_unit.key, purpose, shard_hints, workers, keep_rows, move cached_stamps, want_save, lto_mode is .Thin)?
++    mem_note("after fn shards")
+     let plan = ShardPlan { roots: plan_roots, target: plan_target, nodes: plan_nodes, shards }; let rt_unit = EmittedUnit { name: "rt", ir: "", key: rt_key, bytes_hex: "", shared: [] }
+     let inp = DirectEmitInput {
+         purpose, cc_path: cc_path.clone(), cc: cc.clone(), objs_dir: objs_dir.clone(), table, fn_units, const_units, rt_unit, entry_unit, workers,
