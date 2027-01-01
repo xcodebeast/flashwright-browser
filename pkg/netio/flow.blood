@@ -1,0 +1,113 @@
+/// Flashwright: answers of any size. A page says in steps what it has taken of a streamed answer, and when too much waits
+/// for it the network waits too: the socket isn't read, or the HTTP/2 stream gets no more room, and what is compressed
+/// stays compressed. So a page that streams a gigabyte holds a few megabytes, and so does one that never reads. Answers
+/// that are collected first share `Config.max_held`.
+namespace net
+
+/// What may wait for a page of one answer, and how often it has to say what it took. Small answers never ask.
+priv const AHEAD_MOST: u64 = 4_194_304
+priv const TAKE_STEP: u64 = 1_048_576
+/// The most that comes out of a decoder before somebody looks whether the page still keeps up.
+priv const DECODE_STEP: u64 = 1_048_576
+/// Brotli and Zstandard are decoded whole, so what they unpack to has an end.
+priv const WHOLE_MOST: u64 = 536_870_912
+
+pub fn Io.job_full(io: Io, ji: u64) -> bool { io.jobs[ji].req.stream && io.jobs[ji].ahead >= AHEAD_MOST }
+
+/// A piece of the body, decoded: on to the page, or to the rest of it. `false` when the job has ended.
+pub fn Io.job_pass(mut io: Io, j: u32, move bytes: Vec<u8>) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let n = bytes.len()
+    if n == 0 { return true }
+    let ji = j.to_u64()
+    if n > io.config.max_body || io.jobs[ji].total > io.config.max_body - n { io.job_fail(j, .TooLarge, "the answer is larger than allowed"); return false }
+    io.jobs[ji].total += n
+    io.cache_body(ji, bytes)
+    if !io.jobs[ji].req.stream {
+        if n > io.config.max_held || io.held > io.config.max_held - n { io.job_fail(j, .TooLarge, "the answer is larger than allowed"); return false }
+        io.held += n
+        if io.jobs[ji].body.is_empty() { io.jobs[ji].body = move bytes } else { io.jobs[ji].body.push_bytes(bytes) }
+        return true
+    }
+    io.jobs[ji].ahead += n
+    io.jobs[ji].unsaid += n
+    let due: u64 = 0
+    if io.jobs[ji].unsaid >= TAKE_STEP { due = io.jobs[ji].unsaid; io.jobs[ji].unsaid = 0 }
+    io.emit(.Data { id: io.jobs[ji].id, bytes: move bytes, due })
+    if io.job_full(ji) { io.job_wait(ji, true) }
+    true
+}
+
+/// Decode what came, and with `last` what the decoder kept for the end. `true` once all of it has gone on. Otherwise the
+/// job has ended, or it waits for the page with `more` to decode.
+pub fn Io.job_decode(mut io: Io, j: u32, bytes: [u8], last: bool) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let ji = j.to_u64()
+    let first = true
+    loop {
+        let out: Vec<u8> = []
+        let r: Result<(), DecodeError> = if last { try io.jobs[ji].decoding[0].finish(mut out, DECODE_STEP) }
+            else if first { try io.jobs[ji].decoding[0].feed(bytes, mut out, DECODE_STEP) }
+            else { let rest = io.jobs[ji].decoding[0].take_waiting(); try io.jobs[ji].decoding[0].feed(rest, mut out, DECODE_STEP) }
+        first = false
+        let more = io.jobs[ji].decoding[0].full || !last && io.jobs[ji].decoding[0].waits()
+        if r is .Ok(_) && !last && !more && io.jobs[ji].req.stream { io.jobs[ji].decoding[0].flush(mut out) }
+        if !io.job_pass(j, move out) { return false }
+        if r is .Err(e) {
+            io.job_fail(j, if e == .TooLarge { .TooLarge } else { .Protocol }, if e == .TooLarge { "the answer is larger than allowed" } else { "the answer could not be decompressed" })
+            return false
+        }
+        io.jobs[ji].more = more
+        if !more { return true }
+        if io.job_full(ji) { return false }
+    }
+}
+
+/// The page has used `n` bytes of a streamed answer.
+pub fn Io.job_took(mut io: Io, id: net.ReqId, n: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let .Some(j) = io.ids.get_cloned(id.raw) else { return }
+    let ji = j.to_u64()
+    io.jobs[ji].ahead = io.jobs[ji].ahead.saturating_sub(n)
+    if io.jobs[ji].ahead > AHEAD_MOST / 2 || io.jobs[ji].phase != .Body { return }
+    io.job_alive(ji)
+    if io.jobs[ji].more && !io.job_decode(j, [], false) { return }
+    if io.jobs[ji].over { io.jobs[ji].over = false; io.job_end(j); return }
+    if io.job_full(ji) { return }
+    io.job_wait(ji, false)
+    let ci = io.jobs[ji].conn
+    if ci != NONE { let _ = io.conn_flush(ci) }
+}
+
+/// Let the server wait, or go on.
+priv fn Io.job_wait(mut io: Io, ji: u64, wait: bool) needs { std.sys.Net, std.sys.Poll } {
+    let ci = io.jobs[ji].conn
+    if ci == NONE { return }
+    let c = ci.to_u64()
+    if !io.conns[c].h2.is_empty() {
+        let out = std.bytes.Bytes.new()
+        io.conns[c].h2[0].wait(io.jobs[ji].stream, wait, mut out)
+        io.conn_put(c, out)
+        return
+    }
+    // `conn_read` looks at it when it's done with what it has.
+    if io.conns[c].held == wait { return }
+    io.conns[c].held = wait
+    if !wait { let _ = io.conn_watch(c) }
+    // Others needn't wait for this page to read: a server gets another connection for them.
+    else if io.conns[c].group != NONE { io.touch(io.conns[c].group) }
+}
+
+/// Ask the poller for what is of interest now. `false` when the socket is dead.
+pub fn Io.conn_watch(mut io: Io, c: u64) -> bool needs { std.sys.Poll } {
+    let read = !io.conns[c].held
+    let write = io.conns[c].writing
+    let now: u8 = (if read { 1u8 } else { 0u8 }) | (if write { 2u8 } else { 0u8 })
+    let before = io.conns[c].watched
+    if io.conns[c].fd.is_empty_linear() || now == before { return true }
+    io.conns[c].watched = now
+    let token = conn_token(c.to_u32(), io.conns[c].gen, MAIN_ATTEMPT)
+    let want = if !read { std.sys.Interest.of(.Writable) } else if write { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+    let r = if now == 0 { try std.sys.Poll.deregister_fd(mut io.poller, io.conns[c].fd[0].borrow()) }
+        else if before == 0 { try std.sys.Poll.register_fd(mut io.poller, io.conns[c].fd[0].borrow(), token, want) }
+        else { try std.sys.Poll.modify_fd(mut io.poller, io.conns[c].fd[0].borrow(), token, want) }
+    if r is .Err(e) { io.conns[c].why = "$e"; return false }
+    true
+}

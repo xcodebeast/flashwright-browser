@@ -1,5 +1,5 @@
-/// `Content-Encoding`: gzip as the bytes arrive, everything else when the body is complete
-/// (Blood's zlib, Brotli and Zstandard decoders take whole streams).
+/// `Content-Encoding`: gzip and deflate as the bytes arrive, everything else when the body is complete
+/// (Blood's Brotli and Zstandard decoders take whole streams).
 namespace net
 
 @derive(Copy, Eq, Show)
@@ -18,11 +18,24 @@ pub struct Decoding {
     /// Undecoded bytes waiting for the end.
     priv held: Vec<u8>
     priv limit: u64
+    /// Flashwright: DEFLATE without gzip's head, which goes to the gzip decoder first once it's known whether zlib's is there.
+    priv bare: bool = false
+    /// Flashwright: zlib's checksum so far, and the last bytes that came, which are to have it. Zlib streams only.
+    priv sum: Option<u32> = .None
+    priv tail: Vec<u8> = []
+    /// Flashwright: a DEFLATE stream has ended. What still comes is junk.
+    priv over: bool = false
+    /// Flashwright: the last call gave as much as it was asked for, so there may be more.
+    pub full: bool = false
 }
+
+/// A gzip head that says nothing.
+priv const GZIP_HEAD: [u8; 10] = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff]
 
 /// `None` for a body that needs no decoding. An unknown coding is ignored, as browsers do, and
 /// the body is passed on as it came.
-pub fn Decoding.from_header(value: str, limit: u64) -> Option<Decoding> {
+/// `whole` is the limit for what can't be decoded in pieces.
+pub fn Decoding.from_header(value: str, limit: u64, whole: u64 = std.u64.MAX) -> Option<Decoding> {
     let codings: Vec<Coding> = []
     for part in value.split(",") {
         let p = net.lower(part.trim())
@@ -34,16 +47,43 @@ pub fn Decoding.from_header(value: str, limit: u64) -> Option<Decoding> {
     }
     if codings.is_empty() || codings.len() > 4 { return .None }
     let gzip: Vec<std.compress.gzip.Decoder> = []
-    if codings.len() == 1 && codings[0] == .Gzip {
+    let bare = codings.len() == 1 && codings[0] == .Deflate
+    if bare || codings.len() == 1 && codings[0] == .Gzip {
         gzip.push(std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: limit }))
     }
-    .Some(Decoding { codings: move codings, gzip: move gzip, ahead: 0, held: [], limit })
+    .Some(Decoding { codings: move codings, gzip: move gzip, ahead: 0, held: [], limit: std.num.min(limit, whole), bare })
 }
 
 /// Whether decoded bytes come out before the end.
 pub fn Decoding.streams(d: Decoding) -> bool { !d.gzip.is_empty() }
 
-pub fn Decoding.feed(mut d: Decoding, bytes: [u8], mut out: Vec<u8>) fails { DecodeError } {
+/// Flashwright: keep bytes for `take_waiting`, as what came before isn't decoded yet.
+pub fn Decoding.wait(mut d: Decoding, bytes: [u8]) { d.held.push_bytes(bytes) }
+pub fn Decoding.waits(d: Decoding) -> bool { d.streams() && !d.bare && !d.held.is_empty() }
+pub fn Decoding.take_waiting(mut d: Decoding) -> Vec<u8> { if d.waits() { std.mem.take(mut d.held) } else { [] } }
+
+/// With `most` it stops after about as many bytes and is `full`. Another call gives more.
+pub fn Decoding.feed(mut d: Decoding, bytes: [u8], mut out: Vec<u8>, most: u64 = 0) fails { DecodeError } {
+    let behind = d.full
+    d.full = false
+    if d.over { return }
+    if d.bare {
+        d.held.push_bytes(bytes)
+        if d.held.len() < 2 { return }
+        let all = std.mem.take(mut d.held)
+        d.bare = false
+        let _ = try d.gzip[0].push_bounded(GZIP_HEAD, 0, mut out)
+        // Some servers send a bare DEFLATE stream under this name.
+        let zlib = (all[0] & 15) == 8 && (all[0].to_u32() * 256 + all[1].to_u32()) % 31 == 0
+        if zlib { d.sum = .Some(1) }
+        d.feed(all[if zlib { 2u64 } else { 0u64 }..], mut out, most)?
+        return
+    }
+    if d.sum.is_some() && !bytes.is_empty() {
+        // The decoder keeps back up to 512 bytes, and more while it's behind, so the checksum may have come before these.
+        if !behind && d.tail.len() > 1024 { d.tail = std.slice.to_vec(d.tail[d.tail.len() - 1024..]) }
+        d.tail.push_bytes(bytes)
+    }
     if d.gzip.is_empty() {
         if d.held.len() + bytes.len() > d.limit { fail DecodeError.TooLarge }
         d.held.push_bytes(bytes)
@@ -52,13 +92,16 @@ pub fn Decoding.feed(mut d: Decoding, bytes: [u8], mut out: Vec<u8>) fails { Dec
     // A server may append junk to a finished gzip stream. Browsers ignore it.
     if d.gzip[0].is_finished() { return }
     let from = out.len()
-    let r = try d.gzip[0].push_bounded(bytes, 0, mut out)
+    let r = try d.gzip[0].push_bounded(bytes, most, mut out)
+    d.full = most != 0 && out.len() - from >= most
     d.skip_flushed(from, mut out)
+    d.add_up(out[from..])
     if r is .Err(e) {
         match e {
             .OutputTooLarge => fail DecodeError.TooLarge
             // Everything is there; Chrome doesn't look at the checksum either.
-            .ChecksumMismatch => {}
+            .ChecksumMismatch => if !d.zlib_right() { fail DecodeError.Corrupt }
+            .Truncated => {}
             _ => { if !d.gzip[0].is_finished() && d.gzip[0].members() == 0 { fail DecodeError.Corrupt } }
         }
     }
@@ -68,14 +111,27 @@ pub fn Decoding.feed(mut d: Decoding, bytes: [u8], mut out: Vec<u8>) fails { Dec
 /// doesn't start on a block before it has 512 bytes or the end, which keeps back the last words
 /// of a slow stream. A copy that is told this is the end gives them.
 pub fn Decoding.flush(mut d: Decoding, mut out: Vec<u8>) {
-    if d.gzip.is_empty() || d.gzip[0].is_finished() { return }
+    if d.gzip.is_empty() || d.over || d.gzip[0].is_finished() { return }
     let copy = d.gzip[0].clone()
     let rest: Vec<u8> = []
     // An error is for `feed` or `finish` to report, when no more bytes can mend it.
     while (try copy.finish_bounded(0, mut rest)) is .Ok(n) && n > 0 {}
     if rest.len() <= d.ahead { return }
     out.push_bytes(rest[d.ahead..])
+    d.add_up(rest[d.ahead..])
     d.ahead = rest.len()
+}
+
+priv fn Decoding.add_up(mut d: Decoding, bytes: [u8]) { if d.sum is .Some(s) { d.sum = .Some(std.compress.deflate.adler32_from(s, bytes)) } }
+
+/// Flashwright: a stream has ended, and the gzip decoder took zlib's checksum for the one of gzip, which it never is. Whether the right one came.
+/// It doesn't say where the stream ended, and a server may append junk, which browsers ignore.
+priv fn Decoding.zlib_right(mut d: Decoding) -> bool {
+    d.over = d.codings[0] == .Deflate
+    let .Some(s) = d.sum else { return true }
+    d.sum = .None
+    let tail = std.mem.take(mut d.tail)
+    std.bytes.find(tail, 0, tail.len(), [(s >> 24).to_u8(), (s >> 16 & 255).to_u8(), (s >> 8 & 255).to_u8(), (s & 255).to_u8()]) < tail.len()
 }
 
 /// Take out of `out`, from `from` on, what `flush` gave before.
@@ -88,18 +144,23 @@ priv fn Decoding.skip_flushed(mut d: Decoding, from: u64, mut out: Vec<u8>) {
 }
 
 /// The body is complete (or `cut`, when what can be decoded is wanted anyway).
-pub fn Decoding.finish(mut d: Decoding, mut out: Vec<u8>) fails { DecodeError } {
+pub fn Decoding.finish(mut d: Decoding, mut out: Vec<u8>, most: u64 = 0) fails { DecodeError } {
+    d.full = false
+    if d.over { return }
     if !d.gzip.is_empty() {
         // A stream cut short, or one without its trailer, still showed what it had.
         if d.gzip[0].is_finished() { return }
         // push_bounded may have emitted a prefix and deferred the error until finish.
         let from = out.len()
-        let r = try d.gzip[0].finish(mut out)
+        let r = if most == 0 { try d.gzip[0].finish(mut out) } else { try d.gzip[0].finish_bounded(most, mut out) }
+        d.full = r is .Ok(_) && !d.gzip[0].is_finished()
         d.skip_flushed(from, mut out)
+        d.add_up(out[from..])
         if r is .Err(e) {
             match e {
                 .OutputTooLarge => fail DecodeError.TooLarge
-                .Truncated | .ChecksumMismatch => return
+                .ChecksumMismatch => { if !d.zlib_right() { fail DecodeError.Corrupt }; return }
+                .Truncated => return
                 _ => { if d.gzip[0].members() == 0 { fail DecodeError.Corrupt } }
             }
         }

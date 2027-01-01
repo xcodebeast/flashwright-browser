@@ -55,6 +55,9 @@ pub struct Conn {
     target: Option<std.sys.IpAddr> = .None
     fd: Vec<std.os.Fd>
     writing: bool = false
+    /// Flashwright: flow.blood. Its page has enough to read, and what the poller looks for: 1 to read, 2 to write.
+    held: bool = false
+    watched: u8 = 1
     /// TLS to an HTTPS proxy.
     outer: Vec<Tls>
     /// TLS to the server.
@@ -594,11 +597,7 @@ pub fn Io.conn_send(mut io: Io, c: u64) -> bool needs { std.sys.Net, std.sys.Pol
     if !more { io.conns[c].tx.clear(); io.conns[c].tx_at = 0 }
     if more != io.conns[c].writing {
         io.conns[c].writing = more
-        let want = if more { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
-        if (try std.sys.Poll.modify_fd(mut io.poller, io.conns[c].fd[0].borrow(), conn_token(c.to_u32(), io.conns[c].gen, MAIN_ATTEMPT), want)) is .Err(e) {
-            io.conns[c].why = "$e"
-            return false
-        }
+        return io.conn_watch(c)
     }
     true
 }
@@ -623,7 +622,7 @@ priv fn Io.conn_read(mut io: Io, ci: u32)
     let c = ci.to_u64()
     let gen = io.conns[c].gen
     let total: u64 = 0
-    while io.conns[c].live && io.conns[c].gen == gen && !io.conns[c].fd.is_empty_linear() && total < 1_048_576 {
+    while io.conns[c].live && io.conns[c].gen == gen && !io.conns[c].fd.is_empty_linear() && !io.conns[c].held && total < 1_048_576 {
         let plain = io.conns[c].stage == .Ready && io.conns[c].inner.is_empty() && io.conns[c].outer.is_empty()
         io.net_in.clear()
         let got = read_packet(io.conns[c].fd, mut io.net_in, READ_SIZE)
@@ -651,6 +650,7 @@ priv fn Io.conn_read(mut io: Io, ci: u32)
         if n < 4096 { break }
     }
     if io.conns[c].live && io.conns[c].gen == gen && io.conns[c].tx_at < io.conns[c].tx.len() { let _ = io.conn_flush(ci) }
+    if io.conns[c].live && io.conns[c].gen == gen && io.conns[c].held { let _ = io.conn_watch(c) }
 }
 
 /// The peer will send nothing more.

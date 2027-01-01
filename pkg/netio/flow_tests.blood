@@ -1,0 +1,52 @@
+namespace net
+
+priv const SENT: u64 = 50_331_648
+
+/// Sends 48 MB, far more than what sockets take for a reader that waits.
+priv fn serve_much(port: std.sync.Sink<u16>) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer { std.sys.Net.close_quiet(move listener) }
+    let _ = port.send(std.sys.Net.local_port(listener)?)
+    let peer = std.sys.Net.accept(listener)?
+    defer { std.sys.Net.close_quiet(move peer) }
+    let got = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_upto(peer, mut got, 4096)?
+    let part: Vec<u8> = []
+    while part.len() < 65_536 { part.push(120) }
+    std.sys.Net.send(peer, b"HTTP/1.1 200 OK\r\nContent-Length: 50331648\r\n\r\n")?
+    for _i in 0..SENT / part.len() { std.sys.Net.send(peer, part)? }
+    true
+}
+
+test "a server waits for a page that doesn't read, and goes on when it does" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ports: std.sync.Channel<u16> = std.sync.Channel.unbounded()
+        let sink = ports.sink()
+        scope {
+            let server: std.tasks.Task<bool, std.tasks.NoError> = fork { serve_much(sink) ?? false }
+            let port = (try ports.recv()).ok() ?? 0
+            let (waited, got, whole) = with_io(net.Config {}, { move h =>
+                let id = h.start(net.Request { url: "http://127.0.0.1:$port/", stream: true })
+                let _ = h.slow.insert(id.raw)
+                let (got, due, whole): (u64, u64, bool) = (0, 0, false)
+                // Until nothing comes any more.
+                while h.next(500_000_000) is .Some(e) { if e is .Data { bytes, due: n, .. } { got += bytes.len(); due += n } }
+                let waited = got < 8_388_608
+                h.send(.Took { id, bytes: due })
+                h.slow.clear()
+                while h.next(5_000_000_000) is .Some(e) {
+                    if e is .Data { bytes, .. } { got += bytes.len() }
+                    if e is .Done { .. } { whole = true; break }
+                    if e is .Failed { .. } { break }
+                }
+                h.close()
+                (waited, got, whole)
+            })
+            assert waited
+            assert whole && got == SENT
+            assert std.tasks.Task.join_ok(move server)
+        }
+        sink.release()
+        ports.release()
+    }
+}

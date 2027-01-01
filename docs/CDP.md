@@ -55,7 +55,7 @@ client ── WebSocket or pipe ── front process ── socket pair ── p
 ## CDP page memory
 
 If Playwright reports `RangeError: Page memory limit exceeded`, you can
-give each CDP page a larger budget. For example, start the server with:
+give each CDP page another budget. For example, start the server with:
 
 ```sh
 blood-browser serve --cdp --port 9222 --page-memory-mb=1536
@@ -63,7 +63,8 @@ blood-browser serve --cdp --port 9222 --page-memory-mb=1536
 
 Connect with `chromium.connectOverCDP('http://127.0.0.1:9222')` instead
 of launching another browser. Only `serve --cdp` accepts this flag.
-The default is 768 MiB per page and the range is 768–1536 MiB. Allow
+The default is 4096 MiB per page, about what Chrome's pages may take, and
+the range is 768–4096 MiB. Allow
 for all the pages open at once. The render pool's `--memory-mb` setting
 does not change this limit.
 
@@ -187,6 +188,7 @@ Rules that keep it whole: a command's function answers `Some(json)`, or `None` w
   request is sent. A synchronous wait in the page can still force release
   of held requests after 500 ms. Rule-based shaping delays delivery rather
   than limiting bandwidth on the socket itself.
+- A download goes to its file in pieces (`GUID.crdownload` until it's whole), never through the page's memory. Bodies over 64 MB aren't kept for clients: `Network.getResponseBody` says "Request content was evicted from inspector cache", as in Chrome.
 - Navigating with `Page.navigate` to a download gives `net::ERR_ABORTED` and
   `isDownload:true`. Use `Browser.setDownloadBehavior` to accept, choose a
   directory and enable progress events. Only the front process creates
@@ -203,6 +205,7 @@ Rules that keep it whole: a command's function answers `Some(json)`, or `None` w
 - **Coverage** of scripts is by function. After setup, send `Profiler.enable` and `Profiler.startPreciseCoverage`. Call `Profiler.takePreciseCoverage` after each test on the same page. Each take starts a fresh interval for that session. A call to a previously compiled function counts again. Filter for ranges with `count: 1` and use the script URL and UTF-16 offsets to identify the source. Counts are boolean, even for repeated calls. Take the final result before `Profiler.stopPreciseCoverage`. Only scripts of live documents visible to the session are reported. `Profiler.getBestEffortCoverage` uses compilation over the script's lifetime and leaves intervals intact. Coverage of styles is by rule, with the conditions around used ones.
 - **A closed page** answers the commands that came before and its documents hear `pagehide` and `unload`, for at most 500 ms, as in Chrome. A page that owes nothing and has nobody listening goes at once. Closing a context doesn't wait.
 - **A page that crashes** stays a target until somebody closes it. Its commands fail with `Target crashed`. It can't be navigated back to life.
+- **Files as pages**: a folder is listed as in Chrome, with the same elements, and its address gets a slash through a redirect. Files with no known ending are text or a download, never HTML, as in Chrome. For endings Chrome asks the system's list of types, which isn't read here, so `.py` or `.log` are `text/plain`.
 - **Files, frames and policies**: every `file:` address is an origin of its own for style sheets. Natives given a node of another frame run in that frame, but a node can't be moved from one frame's document to another's: that throws. The Content Security Policy is enforced ([how](../pkg/engine/web/csp.blood)) unless `Page.setBypassCSP` is on; reports aren't sent, and Trusted Types and `upgrade-insecure-requests` do nothing.
 - **Virtual time** for a loaded page with mocked I/O: send `Emulation.setVirtualTimePolicy`
   with `{"policy":"pause"}`, then `{"policy":"advance","budget":299}` and

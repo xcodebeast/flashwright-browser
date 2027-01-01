@@ -13,8 +13,9 @@ pub enum TapNote {
     /// A request the page made. `held` ones wait in `Tap.held` until someone sends or answers them.
     Start { id: ReqId, req: Request, held: bool, at: f64 }
     Head { id: ReqId, head: Head, at: f64 }
-    Data { id: ReqId, bytes: Vec<u8>, at: f64 }
-    Done { id: ReqId, bytes: Vec<u8>, at: f64 }
+    /// Flashwright: `size` also when the bytes aren't wanted, `due` when `Event.Data` has it and nobody answered yet.
+    Data { id: ReqId, bytes: Vec<u8>, at: f64, size: u64 = 0, due: u64 = 0 }
+    Done { id: ReqId, bytes: Vec<u8>, at: f64, size: u64 = 0 }
     Failed { id: ReqId, kind: ErrorKind, message: str, sent: Vec<Header> = [], cookies: bool = false, at: f64 }
     WsOpen { id: ReqId, url: str }
     EncodedSize { id: ReqId, bytes: u64 }
@@ -35,6 +36,15 @@ pub struct Tap {
     pub patient: bool = false
     /// Keep the bytes of answers in the notes, not only that they came.
     pub bodies: bool = false
+    /// Flashwright: answers that got too long to keep.
+    pub long: Set<u64> = Set.new()
+}
+
+/// Flashwright: the longest answer that is kept for clients. Chrome drops those of a page sooner.
+pub const KEEP_BODY: u64 = 67_108_864
+
+priv fn kept_bytes(t: Tap, id: ReqId, bytes: Vec<u8>) -> Vec<u8> {
+    if t.bodies && bytes.len() <= KEEP_BODY && !t.long.contains(id.raw) { bytes.clone() } else { [] }
 }
 
 /// The id of messages that come through the event channel without being network traffic: what a
@@ -100,8 +110,8 @@ priv fn tapped_event(mut h: Handle, ev: Event) {
     match ev {
         .Done { id, .. } | .Failed { id, .. } if id.raw >= LOCAL_ID => {}
         .Head { id, head } => h.tap.notes.push(.Head { id, head: head.clone(), at })
-        .Data { id, bytes } => h.tap.notes.push(.Data { id, bytes: if h.tap.bodies { bytes.clone() } else { [] }, at })
-        .Done { id, bytes } => h.tap.notes.push(.Done { id, bytes: if h.tap.bodies { bytes.clone() } else { [] }, at })
+        .Data { id, bytes, due } => { let copy = kept_bytes(h.tap, id, bytes); h.tap.notes.push(.Data { id, bytes: move copy, at, size: if h.tap.bodies { bytes.len() } else { 0 }, due: if h.slow.contains(id.raw) { due } else { 0 } }) }
+        .Done { id, bytes } => { let copy = kept_bytes(h.tap, id, bytes); h.tap.notes.push(.Done { id, bytes: move copy, at, size: if h.tap.bodies { bytes.len() } else { 0 } }) }
         .Failed { id, kind, message, sent, cookies } => h.tap.notes.push(.Failed { id, kind, message: message.clone(), sent: sent.clone(), cookies, at })
         .EncodedSize { id, bytes } => h.tap.notes.push(.EncodedSize { id, bytes })
         .WsHandshake { id, status, reason, raw } => h.tap.notes.push(.WsHandshake { id, status, reason: reason.clone(), raw: raw.clone() })
