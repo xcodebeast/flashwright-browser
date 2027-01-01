@@ -227,7 +227,7 @@ int pthread_create(pthread_t *t, const pthread_attr_t *a, void *(*f)(void *), vo
 __attribute__((constructor)) static void begin(int argc, char **argv) {
     const char *dir = getenv("ESCAPE_NOTES");
     prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY); // Some systems protect the front process already. Here the sandbox has to.
-    if (argc < 2 || !dir || strncmp(argv[1], "__cdp-page", 10)) return;
+    if (argc < 2 || !dir || (strcmp(argv[1], "__cdp-page") && strcmp(argv[1], "__cdp-pool-page"))) return;
     char path[4096];
     snprintf(path, sizeof path, "%s/%d", dir, getpid());
     int fd = open(path, O_RDWR | O_CREAT, 0600);
