@@ -31,4 +31,6 @@ On GitHub `compiler.yml` also makes a fast build of the compiler, optimized acro
 `branch.yml` compiles every pushed branch and runs the unit tests in the files it changes; with `[all tests]` in the commit message it runs all, which `build.yml` always does. Both use `unit-tests.yml`: `packaging/ci/unit_tests.py` splits the tests into groups, each group has a job, and the job `Count` fails unless every test of the workspace ran once and passed.
 
 - A test of `pkg/engine/web` or `pkg/app` compiles the whole engine, however few run. That sets the number of groups: more of them make the longest job hardly shorter.
+- The program's job keeps the parts that Clang compiled (`.objects`) for the next push of the branch. Releases compile all of them.
+- `packaging/ci/limited.sh` gives the compiler its part of a runner's memory, and tells it how many Clangs to start: it would count by what is free in that part, which is nothing.
 - One test that doesn't compile makes the compiler link every other one by itself, which takes hours. A job that takes too long therefore stops, and checks its files to name the one.
