@@ -122,19 +122,28 @@ priv fn input_key(mut rt: js.Runtime, n: base.NodeId, text: str) -> bool {
     if k.key != "Escape" { dialog_gesture(mut rt.host) }
     if n.is_some() { input_focus(mut rt, n) }
     let target = key_node(rt.host)
+    rt.host.events.input.spaced = base.NO_NODE
     if key_notify(mut rt, target, "keydown", k) {
+        if k.key == " " { rt.host.events.input.spaced = target }
         let current = key_node(rt.host)
         if k.character == 0 || k.ctrl || k.meta || k.alt || key_notify(mut rt, current, "keypress", k) {
             key_default(mut rt, current, k)
         }
     }
     let up = key_node(rt.host)
-    let allowed = key_notify(mut rt, up, "keyup", k)
-    if allowed && k.key == " " && target == up && (html_tag(rt.host.doc, up) is "button" | "summary" ||
-        (html_tag(rt.host.doc, up) == "input" && input_type(rt.host.doc, up) is "checkbox" | "radio" | "button" | "submit")) {
-        synthetic_click(mut rt, up, true)
-    }
+    if key_notify(mut rt, up, "keyup", k) { space_up(mut rt, k) }
     true
+}
+
+/// Flashwright: Space presses a button when it goes down and clicks it when it goes up, unless the page kept either for itself
+/// or moved the focus meanwhile.
+priv fn space_up(mut rt: js.Runtime, k: KeyStroke) {
+    if k.key != " " { return }
+    let n = rt.host.events.input.spaced
+    rt.host.events.input.spaced = base.NO_NODE
+    if n.is_none() || n != key_node(rt.host) { return }
+    let tag: view str = html_tag(rt.host.doc, n)
+    if tag is "button" | "summary" || tag == "input" && input_type(rt.host.doc, n) is "checkbox" | "radio" | "button" | "submit" | "reset" { synthetic_click(mut rt, n, true) }
 }
 
 /// The newest modal dialog makes every other document subtree inert for focus.
@@ -415,12 +424,15 @@ priv fn step_input(mut rt: js.Runtime, n: base.NodeId, up: bool) {
     let old = HTMLInputElement_value(rt, n)
     if up { HTMLInputElement_step_up(mut rt, n, 1) catch { js.Throw { .. } => return } }
     else { HTMLInputElement_step_down(mut rt, n, 1) catch { js.Throw { .. } => return } }
-    if HTMLInputElement_value(rt, n) != old { input_changed(mut rt, n) }
+    if HTMLInputElement_value(rt, n) == old { return }
+    input_changed(mut rt, n)
+    // That told of what was typed before too.
+    if rt.host.events.input.edited == n { rt.host.events.input.edited = base.NO_NODE }
 }
 
 priv fn edit_value(rt: js.Runtime, n: base.NodeId) -> str {
     if rt.host.doc.is_element(n, base.atom.TEXTAREA) { return HTMLTextAreaElement_value(rt, n) }
-    if rt.host.doc.is_element(n, base.atom.INPUT) { return HTMLInputElement_value(rt, n) }
+    if rt.host.doc.is_element(n, base.atom.INPUT) { return field_text(rt.host, n) }
     rt.host.doc.text_content(n)
 }
 
@@ -534,7 +546,7 @@ priv fn field_edit(mut rt: js.Runtime, n: base.NodeId, kind: str, mut data: Opti
     }
     let insert = if kind is "insertLineBreak" | "insertParagraph" { "\n" } else { data.clone() ?? "" }
     // One line stays one: line breaks in what is pasted become spaces.
-    if tag == "input" { if insert == "\n" { return false }; insert = insert.replace("\r\n", " ").replace("\n", " ") }
+    if tag == "input" { if insert == "\n" { return false }; insert = insert.replace("\r\n", " ").replace("\n", " ").replace("\r", "") }
     let added = html_units(insert)
     let max = web.bind.integer(ha(rt.host.doc, n, "maxlength")) ?? -1
     if added > 0 && max >= 0 && !(tag == "input" && input_type(rt.host.doc, n) == "number") {
@@ -552,17 +564,21 @@ priv fn field_edit(mut rt: js.Runtime, n: base.NodeId, kind: str, mut data: Opti
     let l = rt.substring(text, 0, a)
     let r = rt.substring(text, b, units)
     let next = rt.to_utf8(l)
+    let rest = rt.to_utf8(r)
+    if added > 0 && tag == "input" && input_type(rt.host.doc, n) == "number" {
+        insert = number_text(next, rest, insert)
+        if insert.is_empty() && a == b { return false }
+        added = html_units(insert)
+        data = .Some(insert.clone())
+    }
     next.push(insert)
-    next.push(rt.to_utf8(r))
+    next.push(rest)
     // The same text over itself is an edit all the same: the caret goes behind it.
     if next == current && added == 0 { return false }
-    if tag == "textarea" { HTMLTextAreaElement_set_value(mut rt, n, next) }
-    else { HTMLInputElement_set_value(mut rt, n, next) catch { js.Throw { .. } => return false } }
+    begin_edit(mut rt, n)
+    field_typed(mut rt, n, move next)
     let caret = std.num.min(a.to_u64() + added.to_u64(), html_units(edit_value(rt, n)).to_u64()).to_u32()
     edit_set(mut rt.host, n, caret, caret)
-    rt.host.events.input.edited = n
-    rt.host.html_api.data[i].user_edited = true
-    rt.host.html_api.data[i].bad_input = tag == "input" && input_type(rt.host.doc, n) == "number" && next != "" && !input_num(next).is_finite()
     true
 }
 

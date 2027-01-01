@@ -1,0 +1,88 @@
+/// Flashwright: what somebody types into a field of one line stays as it was typed: "-" and "5." in a number field, or the
+/// space at the end of an address. The field's value is what can be made of it.
+namespace web
+
+priv fn dirty_value(d: dom.Document, n: base.NodeId, t: str, f: FieldState) -> str {
+    if t == "number" && f.user_edited { typed_number(f.value) } else { input_clean(d, n, t, f.value) }
+}
+
+/// "5." is 5 and "+5" too, which a script can't set.
+priv fn typed_number(s: str) -> str {
+    let v: view str = s
+    if !has_exponent(s) {
+        if v.starts_with("+") { v = v[1..] }
+        if v.ends_with(".") { v = v[..v.len() - 1] }
+    }
+    if input_num(v).is_finite() { base.own(v) } else { "" }
+}
+priv fn has_exponent(s: str) -> bool { s.contains("e") || s.contains("E") }
+priv fn ends_in_exponent(s: str) -> bool { s.ends_with("e") || s.ends_with("E") }
+priv fn starts_with_sign(s: str) -> bool { s.starts_with("-") || s.starts_with("+") }
+
+/// What a number field takes of `text` between `before` and `after`: Chromium drops what can't be part of a number there.
+priv fn number_text(before: str, after: str, text: str) -> str {
+    let left = base.own(before)
+    let out = ""
+    for c in text.chars() {
+        // Digits of full width are digits.
+        let x: u32 = if c >= 0xff10 && c <= 0xff19 { c - 0xff10 + 48 } else { c }
+        let sign = starts_with_sign(after)
+        let fits = match x {
+            46 => !left.contains(".") && !after.contains(".") && !has_exponent(left) && !(left == "" && sign)
+            69 | 101 => !has_exponent(left) && !has_exponent(after) && !after.contains(".")
+            43 | 45 => {
+                let signs: u32 = 0
+                for half in [left.view_of(), after] { for y in half.chars() { if y == 43 || y == 45 { signs += 1 } } }
+                signs < 2 && (left == "" || ends_in_exponent(left) || !has_exponent(left) && !has_exponent(after))
+            }
+            _ => x >= 48 && x <= 57 && !(sign && (left == "" || ends_in_exponent(left)))
+        }
+        if fits { left.push_scalar(x); out.push_scalar(x) }
+    }
+    out
+}
+
+/// What the field shows.
+priv fn field_text(h: Host, n: base.NodeId) -> str {
+    if h.doc.is_element(n, base.atom.TEXTAREA) { return history_textarea_value(h, n) }
+    if h.html_api.fields.get_view(html_key(h, n)) is .Some(i) {
+        let f = h.html_api.data[i.to_owned()]
+        if f.dirty && f.user_edited { return f.value.clone() }
+    }
+    history_input_value(h, n)
+}
+/// It can't be read as a number.
+priv fn typed_badly(d: dom.Document, n: base.NodeId, f: FieldState) -> bool {
+    f.user_edited && f.value != "" && input_type(d, n) == "number" && typed_number(f.value) == ""
+}
+
+/// A script sets the value a field has already: what was typed for it stays, and the caret with it.
+priv fn keeps_typed(mut h: Host, n: base.NodeId, v: str) -> bool {
+    let i = field_ix(mut h, n)
+    let f = h.html_api.data[i]
+    f.dirty && f.user_edited && v != "" && f.value != v
+}
+
+priv fn field_typed(mut rt: js.Runtime, n: base.NodeId, move text: str) {
+    if rt.host.doc.is_element(n, base.atom.TEXTAREA) { HTMLTextAreaElement_set_value(mut rt, n, text) }
+    else { field_set(mut rt.host, n, move text, true) }
+    let i = field_ix(mut rt.host, n)
+    rt.host.html_api.data[i].user_edited = true
+}
+
+/// Somebody is about to change what a control holds: `change` is for when it comes out different in the end.
+priv fn begin_edit(mut rt: js.Runtime, n: base.NodeId) {
+    if rt.host.events.input.edited == n { return }
+    rt.host.events.input.edited = n
+    rt.host.events.input.edited_from = if is_field(rt.host.doc, n) { .Some(control_text(rt, n)) } else { .None }
+}
+priv fn mark_used(mut h: Host, n: base.NodeId) {
+    let i = field_ix(mut h, n)
+    if h.html_api.data[i].used { return }
+    h.html_api.data[i].used = true
+    h.doc.note_state(n, true)
+}
+priv fn edit_made_a_change(rt: js.Runtime, n: base.NodeId) -> bool {
+    let was: view Option<str> = rt.host.events.input.edited_from
+    if was is .Some(text) { text != control_text(rt, n) } else { true }
+}
