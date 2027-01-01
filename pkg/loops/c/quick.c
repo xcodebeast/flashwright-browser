@@ -29,7 +29,7 @@ uint64_t fwlp_quick(uint64_t *q, uint64_t words) {
     X(O_INDEX, INDEX) X(O_SETINDEX, SETINDEX) X(O_CALL, CALL) X(O_BARE_CALL, BARE_CALL) X(O_INVOKE, INVOKE) X(O_RET, RET) X(O_ARG, ARG) X(O_LEAVE, LEAVE) X(O_TO_KEY, TO_KEY) \
     X(O_AS_NUM, AS_NUM) X(O_UPDATE, UPDATE) X(O_CLEAR, CLEAR) X(O_TOP, TOP) X(O_SET_TOP, SET_TOP) X(O_SCOPED, SCOPED) X(O_SET_SCOPED, SET_SCOPED) X(O_COERCIBLE, COERCIBLE) \
     X(O_LOOP_LT, LOOP_LT) X(O_STEP_LOCAL, STEP_LOCAL) X(O_JFCMP, JFCMP) X(O_NEW, NEW) X(O_ENV, MAKE) X(O_OBJECT, MAKE) X(O_RECORD, MAKE) X(O_ARRAY, MAKE) X(O_APPEND, MAKE) X(O_CLOSURE, MAKE) \
-    X(O_NEXT, MAKE) X(O_ITER, MAKE) X(O_CLOSE_ITER, MAKE) X(O_RESUME, MAKE) X(O_REENV, MAKE) X(O_FOR_KEYS, MAKE) X(O_TRY, MAKE) X(O_FINALLY, MAKE) X(O_END_TRY, MAKE) X(O_TO_TEXT, MAKE) \
+    X(O_NEXT, MAKE) X(O_ITER, MAKE) X(O_CLOSE_ITER, MAKE) X(O_RESUME, RESUME) X(O_REENV, MAKE) X(O_FOR_KEYS, MAKE) X(O_TRY, MAKE) X(O_FINALLY, MAKE) X(O_END_TRY, MAKE) X(O_TO_TEXT, MAKE) \
     X(O_ENUM_NEXT, ENUM) X(O_INSTANCEOF, MAKE) X(O_IN, MAKE) X(O_DEFINE, MAKE) X(O_COPY, MAKE) X(O_INIT_INSTANCE, MAKE) X(O_REST, MAKE) X(O_SPREAD, MAKE) X(O_CALL_LIST, CALL_LIST) \
     X(O_TO_ARGS, MAKE) X(O_EXIT, EXIT)
 #define BOTH(op, name) [op] = &&n_##name, [op | 128] = &&w_##name,
@@ -46,6 +46,14 @@ uint64_t fwlp_quick(uint64_t *q, uint64_t words) {
 /* A loop's next turn. */
 #define BACK(to) do { fuel--; ip = code + (to); if (pos) goto machine; if (UNLIKELY(--heat < 0)) goto hot; NEXT; } while (0)
 #define FUNC(n) ((const Func *)(q[Q_FUNCS] + (n) * q[Q_FUNC_BYTES]))
+/* `v` goes to the caller. */
+#define RETURN do { \
+    if (f->flags) { if (f->flags != FRAME_CONSTRUCT) END; if (!IS_OBJ(v)) { if (v != UNDEFINED || (v = S[2]) == EMPTY) END; } } \
+    if (q[Q_FRAMES_N] - 1 <= q[Q_ENTRY] || f[-1].realm != q[Q_REALM]) END; \
+    if (!in_unit(q, FUNC(f[-1].func)->unit)) END; \
+    stack[f->dst] = v; q[Q_TOP] = f->window == NIL ? f->base : f->window; f--; q[Q_FRAMES_N]--; \
+    S = stack + f->base; sites = (const Site *)q[Q_SITES] + f->first_site; ip = code + f->pc; KNOWN(f->func); if (pos) goto machine; FETCH; \
+} while (0)
     /* What a call needs; then `call`. */
     u32 args, argc, to, param, under = NIL; u64 fn, on;
     q[Q_LOOP] = machine_heat ? 0 : 2;
@@ -166,6 +174,12 @@ call: { /* `fn` on `on`, with its window at register `args` and `argc` arguments
     if ((mine->heat += HEAT_CALL) < machine_heat || mine->heat >= NO_CODE) NEXT;
     goto make;
 }
+leave: /* `v` is what the function returns, from inside of `try`. */
+    if ((place = divert(q, S, v, TRUEV, 0, 0, f->handler)) == NIL) RETURN;
+    ip = code + place; if (pos) goto machine; FETCH;
+leap: /* On at `args`, with `argc` handlers left and `v` for the scope there. `to` - 1 is the register of the `finally` that this comes from, unless it's 0. */
+    if ((place = divert(q, S, v, NULLV, args, argc, f->handler + argc)) == NIL) { place = args; if (to) S[0] = S[to + 3]; S[1] = v; }
+    ip = code + place; if (pos) goto machine; FETCH;
 outside: { /* A built-in function that isn't here, called with `new` unless `v` is undefined: everything is ready for it, so quick_loop.blood calls it and comes back behind the
             * call, and nobody looks it up twice. */
     u32 which = native_kind(q, fn); if (fuel <= 1 || which == NATIVE_CALL || which == NATIVE_APPLY) END;

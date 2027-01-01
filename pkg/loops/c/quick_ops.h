@@ -80,16 +80,10 @@ L(CALL): args = B; argc = C; to = A; fn = S[args]; on = S[args + 1]; param = 0; 
 L(BARE_CALL): args = B; argc = C; to = A; fn = S[args]; on = UNDEFINED; param = 0; place = SIZE; goto call;
 L(INVOKE): { const Site *s = sites + C; on = S[B]; if ((place = read_place(H, s, on, epoch, q[Q_LENGTH]))) fn = H[place]; else if ((fn = read_named(q, s, on)) == EMPTY) END; args = s->scratch; param = s->parameter; argc = param != 0; to = A; place = SIZE; goto call; }
 L(CALL_LIST): args = B; to = A; fn = S[args]; on = S[args + 1]; v = S[C]; place = SIZE; if (NULLISH(v)) END; goto listed;
-L(EXIT): if (q[Q_HANDLERS] > f->handler + C) END; S[1] = S[A]; GO(B);
+L(EXIT): v = S[A]; if (q[Q_HANDLERS] > f->handler + C) { args = B; argc = C; to = 0; goto leap; } S[1] = v; GO(B);
 L(NEW): args = B; fn = on = S[args]; argc = C; to = A; place = SIZE; goto construct;
-L(RET): {
-    v = S[A];
-    if (f->flags) { if (f->flags != FRAME_CONSTRUCT) END; if (!IS_OBJ(v)) { if (v != UNDEFINED || (v = S[2]) == EMPTY) END; } }
-    if ( q[Q_FRAMES_N] - 1 <= q[Q_ENTRY] || f->handler != q[Q_HANDLERS] || f[-1].realm != q[Q_REALM]) END;
-    if (!in_unit(q, FUNC(f[-1].func)->unit)) END;
-    stack[f->dst] = v; q[Q_TOP] = f->window == NIL ? f->base : f->window; f--; q[Q_FRAMES_N]--;
-    S = stack + f->base; sites = (const Site *)q[Q_SITES] + f->first_site; ip = code + f->pc; KNOWN(f->func); if (pos) goto machine; FETCH;
-}
+L(RET): v = S[A]; if (UNLIKELY(f->handler != q[Q_HANDLERS])) goto leave; RETURN;
+L(RESUME): { const u64 *r = S + A; v = r[0]; if (r[1] == UNDEFINED) { S[0] = v; STEP; } if (r[1] == TRUEV) goto leave; if (r[1] != NULLV) END; args = (u32)r[2]; argc = (u32)r[3]; to = A + 1; goto leap; }
 L(LOOP_LT): {
     u32 c = C; u64 r; v = S[A];
     if (fuel <= 1 || !IS_INT(v) || (int32_t)v == INT32_MAX || REG_OF(c) == A) END;

@@ -271,6 +271,15 @@ ALSO u64 collection(u64 *q, u32 which, u64 on, u64 k, u64 v) {
     p = n + 1 + 3 * len; H[list + 1 + h] = p; H[list + p] = k; H[list + p + 1] = v; H[list + p + 2] = t[4];
     t[2]++; t[3]++; t[4]++; return on;
 }
+/* `v` leaves the function with `mode` TRUEV, or the block with NULLV, for the instruction at `b`, past the handlers above `to`. The `finally` that comes first, which does
+ * this again at its end (RESUME), or NIL. As in `dispatch`. */
+INLINE u32 divert(u64 *q, u64 *S, u64 v, u64 mode, u32 b, u32 c, u64 to) {
+    while (q[Q_HANDLERS] > to) {
+        const Handler *h = (const Handler *)q[Q_HANDLERS_AT] + --q[Q_HANDLERS]; if (!h->cleanup) continue;
+        u64 *t = (u64 *)q[Q_STACK] + h->dst; t[0] = v; t[1] = mode; t[2] = b; t[3] = c; t[4] = S[0]; S[1] = h->env; return h->pc;
+    }
+    return NIL;
+}
 /* `x instanceof f` and `x in f`, when no script has a say in it. EMPTY: not here. */
 ALSO u64 relation(const u64 *q, u32 op, u64 x, u64 f) {
     const u64 *H = HEAP; if (!IS_OBJ(f)) return EMPTY;
