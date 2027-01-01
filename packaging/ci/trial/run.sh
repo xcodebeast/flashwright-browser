@@ -18,7 +18,7 @@ export ORDER_CLANG="$BLOOD_CC"
 linux() { env BLOOD_CC="$PWD/tools/order/clang" BLOOD_DIRECT_LD=0 blood build app.main -o program --self-profile; }
 export -f linux
 build=(bash -c linux)
-installed=$(dirname "$(readlink -f "$(command -v blood)")"); case $installed in */bin) installed=$(echo "$HOME"/.blood/toolchains/v*);; esac
+touch clean-start; installed=$(dirname "$(readlink -f "$(command -v blood)")"); case $installed in */bin) installed=$(echo "$HOME"/.blood/toolchains/v*);; esac
 use() { # use VARIANT: puts that compiler in place of ours
   test -d "$installed.ours" || cp -R "$installed" "$installed.ours"
   rm -rf "$installed/std-store"; local from=$installed.ours; test "$1" = ours || from=$PWD/made/$1
@@ -40,6 +40,10 @@ at() { git rm -rqf --cached pkg; rm -rf pkg.old; mv pkg pkg.old; git restore --s
 case $1 in
   keep-linux|keep-linux2)
     for k in $(test $1 = keep-linux && echo 1 0 1 || echo 0 1 0); do fresh; BLOOD_QUERY_KEEP=$k WATCH=1 step "keep $k" "${build[@]}"; sha256sum program; done ;;
+  diff) mkdir kept
+    for k in 1 0; do fresh; export LINK_MAP=$PWD/kept/map$k; BLOOD_QUERY_KEEP=$k step "keep $k" "${build[@]}"; sha256sum program; cp program kept/program$k; ls "$HOME/.cache/blood/objs" | sort >kept/objs$k.txt
+      mkdir kept/o$k; find .blood -name 'o*.o' -size +0 -exec cp -n {} kept/o$k/ \; ; done ;;
+  pair) at "$2~1"; at "$2" ;;
   keep-web-1) tests
     for k in 1 0 1 0; do fresh; BLOOD_QUERY_KEEP=$k WATCH=1 step "keep $k" blood test --all-reaching --exact "${names[@]}" --self-profile; done ;;
   keep-windows)
