@@ -191,3 +191,15 @@ SLOW int typed_set(const u64 *q, const u64 *H, u32 o, u32 i, u64 x) {
     if (!bits_of(x, &raw)) return 0;
     __builtin_memcpy(p, &raw, kind <= 1 ? 1 : kind <= 4 ? 2 : 4); return 1;
 }
+/* Whether the value of a call at register `a` is returned right after it: `tail_return`. */
+INLINE int tail(const u32 *code, const u32 *ip, u32 a) {
+    for (int i = 0; i < 16; i++) { u32 w = *ip, next; if ((w & 127) == O_RET) return (w & 128 ? ip[1] : w >> 8 & 255) == a; if ((w & 127) != O_JMP) return 0; next = w & 128 ? ip[2] : w >> 16 & 255; if (next <= (u32)(ip - code)) return 0; ip = code + next; }
+    return 0;
+}
+/* Where the switch at `ip` goes for `v`: to the code after its table when only comparing can tell. */
+INLINE u32 switch_place(const u32 *code, const u64 *K, const u64 *H, const u32 *ip, u64 v) {
+    u32 c = ip[3]; const u32 *table = ip + 4;
+    if (v < BITS(T_INT) || TAG(v) == T_BIGINT || (IS_STR(v) && !(H[(u32)v] & HF_ATOM))) return (u32)(table - code) + (c + 1) * 2;
+    u32 h = (u32)(v ^ v >> 32) * 0x9E3779B1u, i; h ^= h >> 15;
+    for (i = h & c;; i = (i + 1) & c) { if (table[i * 2] == NIL) return ip[2]; if (K[table[i * 2]] == v) return table[i * 2 + 1]; }
+}

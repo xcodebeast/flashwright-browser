@@ -5,19 +5,17 @@
  * Nothing here can move memory: it never makes an object, compiles or calls out. So every address stays in a register, and each instruction jumps straight
  * to the next one's code. There are no checks of bounds: registers and places come from the compiler and the inline caches. Tests and a page whose coverage
  * is recorded run in `dispatch` alone, which checks every access. */
-#include "values.h"
-
-/* Whether the value of a call at register `a` is returned right after it: `tail_return`. */
-static int tail(const u32 *code, const u32 *ip, u32 a) {
-    for (int i = 0; i < 16; i++) { u32 w = *ip, next; if ((w & 127) == O_RET) return (w & 128 ? ip[1] : w >> 8 & 255) == a; if ((w & 127) != O_JMP) return 0; next = w & 128 ? ip[2] : w >> 16 & 255; if (next <= (u32)(ip - code)) return 0; ip = code + next; }
-    return 0;
-}
+#include <stddef.h>
+#include "machine.h"
 
 uint64_t fwlp_quick(uint64_t *q, uint64_t words) {
-    if (words == 1) return 0;
+    if (words == 1) { machine_free((Machine *)q[0]); return 0; }
     u64 *const H = (u64 *)q[Q_HEAP], *const stack = (u64 *)q[Q_STACK]; const u32 *const code = (const u32 *)q[Q_CODE]; const u64 *const K = (const u64 *)q[Q_CONSTS];
     Frame *f = (Frame *)q[Q_FRAMES] + q[Q_FRAMES_N] - 1; const u32 *ip = code + q[Q_PC]; u64 *S = stack + f->base; const Site *sites = (const Site *)q[Q_SITES] + f->first_site;
     int32_t fuel = (int32_t)q[Q_FUEL]; const u32 epoch = (u32)q[Q_EPOCH]; u32 ins, place; u64 v;
+    /* Machine code of the function that runs, or NULL, and how many turns are left until somebody looks whether it should have some. */
+    Entry *mine; const u32 *pos; int32_t heat = (int32_t)q[Q_HEAT];
+#define KNOWN(n) do { mine = (n) < q[Q_ENTRIES_N] ? (Entry *)q[Q_ENTRIES] + (n) : NULL; pos = mine && mine->code ? mine->pos : NULL; } while (0)
     static const void *const go[256] = { [0 ... 255] = &&out,
 #define BOTH(op, name) [op] = &&n_##name, [op | 128] = &&w_##name
         BOTH(O_MOV, MOV), BOTH(O_LOAD, LOAD), BOTH(2, ADD), BOTH(3, SUB), BOTH(4, MUL), BOTH(5, DIV), BOTH(6, MOD), BOTH(8, SHL), BOTH(9, SAR), BOTH(10, SHR), BOTH(11, AND), BOTH(12, OR), BOTH(13, XOR),
@@ -28,9 +26,13 @@ uint64_t fwlp_quick(uint64_t *q, uint64_t words) {
 #define NEXT do { ins = *ip; goto *go[ins & 255]; } while (0)
 #define GO(to) do { ip = code + (to); NEXT; } while (0)
 #define END goto out
+/* A loop's next turn. */
+#define BACK(to) do { fuel--; ip = code + (to); if (pos) goto machine; if (UNLIKELY(--heat < 0)) goto hot; NEXT; } while (0)
 #define FUNC(n) ((const Func *)(q[Q_FUNCS] + (n) * q[Q_FUNC_BYTES]))
     /* What a call needs; then `call`. */
     u32 args, argc, to, param; u64 fn, on;
+    KNOWN(f->func); if (pos) goto machine;
+    if (UNLIKELY((heat -= 4) < 0)) goto hot;
     NEXT;
 #define L(name) n_##name
 #define A (ins >> 8 & 255)
@@ -57,7 +59,7 @@ w_RARE:
             if (fuel > 1 && IS_INT(v) && (int32_t)v != INT32_MAX) {
                 e = (u32)S[1]; for (u32 i = c >> 16 & 255; i; i--) e = (u32)H[e + 2];
                 u64 limit = H[env_slot(H, e, slot)];
-                if (IS_INT(limit)) { int32_t n = (int32_t)v + 1; S[A] = INTV(n); S[c >> 8 & 255] = limit; fuel--; if (n < (int32_t)limit) GO(B + 5); GO(code[B + 3]); }
+                if (IS_INT(limit)) { int32_t n = (int32_t)v + 1; S[A] = INTV(n); S[c >> 8 & 255] = limit; if (n < (int32_t)limit) BACK(B + 5); fuel--; GO(code[B + 3]); }
             }
             ip += 4; NEXT;
         }
@@ -66,13 +68,10 @@ w_RARE:
             if (fuel <= 1 || !IS_INT(v) || (int32_t)v == INT32_MIN || (c < 128 ? c : c >= 0x80000000u ? c & 0x7FFFFFFF : NIL) == A) END;
             r = c < 128 ? S[c] : c < RHS_CONST ? INTV(c - 128) : c < 0x80000000u ? K[c & ~RHS_CONST] : S[c & 0x7FFFFFFF];
             if (!IS_INT(r)) END;
-            int32_t n = (int32_t)v - 1; S[A] = INTV(n); fuel--; if (n > (int32_t)r) GO(B); ip += 4; NEXT;
+            int32_t n = (int32_t)v - 1; S[A] = INTV(n); if (n > (int32_t)r) BACK(B); fuel--; ip += 4; NEXT;
         }
         case O_SWITCH: {
-            u32 c = C; const u32 *table = ip + 4; v = S[A];
-            if (v < BITS(T_INT) || TAG(v) == T_BIGINT || (IS_STR(v) && !(H[(u32)v] & HF_ATOM))) { ip = table + (c + 1) * 2; NEXT; }
-            u32 h = (u32)(v ^ v >> 32) * 0x9E3779B1u, i; h ^= h >> 15;
-            for (i = h & c;; i = (i + 1) & c) { if (table[i * 2] == NIL) GO(B); if (K[table[i * 2]] == v) GO(table[i * 2 + 1]); }
+            GO(switch_place(code, K, H, ip, S[A]));
         }
     }
     END;
@@ -98,10 +97,26 @@ call: { /* `fn` on `on`, with its window at register `args` and `argc` arguments
     for (u32 i = 0; i < copied; i++) S[5 + i] = W[2 + i];
     q[Q_TOP] = top + g->regs;
     *f = (Frame){window, (u32)(W - stack) + 2, (u32)q[Q_HANDLERS], g->start + copied, top, n, dst, argc, 0, (u32)q[Q_REALM], UNDEFINED, 0, g->first_site};
-    sites = (const Site *)q[Q_SITES] + g->first_site; GO(g->start + copied);
+    sites = (const Site *)q[Q_SITES] + g->first_site; ip = code + g->start + copied;
+    mine = machine_entry(q, n); pos = NULL; if (UNLIKELY(!mine)) NEXT;
+    if (mine->code) { pos = mine->pos; goto machine; }
+    if ((mine->heat += HEAT_CALL) < machine_heat || mine->heat >= NO_CODE) NEXT;
 }
+make: /* The function has run enough. */
+    if (!machine_make(q, f->func)) { mine->heat = NO_CODE; NEXT; }
+    pos = mine->pos;
+machine: /* On from `ip` in machine code, and after it here with an instruction that isn't for it. */
+    q[Q_HERE] = mine->code + pos[(u32)(ip - code) - mine->pc]; q[Q_BASE] = (u64)S; q[Q_FRAME] = (u64)f; q[Q_FUEL] = (u64)(int64_t)fuel;
+    q[Q_LAST_FRAME] = (u64)((Frame *)q[Q_FRAMES] + q[Q_FRAMES_MAX] - 1); q[Q_FIRST_FRAME] = (u64)((Frame *)q[Q_FRAMES] + q[Q_ENTRY]);
+    machine_run(q);
+    ip = code + q[Q_PC]; S = (u64 *)q[Q_BASE]; f = (Frame *)q[Q_FRAME]; fuel = (int32_t)q[Q_FUEL]; q[Q_FRAMES_N] = (u64)(f - (Frame *)q[Q_FRAMES]) + 1;
+    sites = (const Site *)q[Q_SITES] + f->first_site; KNOWN(f->func); NEXT;
+hot:
+    heat = HEAT_TURNS; mine = machine_entry(q, f->func);
+    if (!mine || mine->heat >= NO_CODE || (mine->heat += HEAT_TURNS) < machine_heat) NEXT;
+    goto make;
 out:
-    q[Q_PC] = (u64)(ip - code); q[Q_FUEL] = (u64)(int64_t)fuel;
+    q[Q_PC] = (u64)(ip - code); q[Q_FUEL] = (u64)(int64_t)fuel; q[Q_HEAT] = (u64)(int64_t)heat;
     return 0;
 }
 uint64_t fwlp_quick_at(void) { return (uint64_t)(uintptr_t)fwlp_quick; }

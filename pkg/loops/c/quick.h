@@ -14,8 +14,14 @@ typedef struct { uint32_t unit, index, start, regs, end, first_site, scalar, qui
 /* F_ARROW: register 2 gets the global object, or nothing in a module. */
 enum { F_READY = 256, F_STRICT = 512, F_ARROW = 1024, F_MODULE = 2048 };
 _Static_assert(sizeof(Site) == 64 && sizeof(Frame) == 56 && sizeof(Shape) == 20 && sizeof(NameIC) == 20, "layouts");
+/* Words from Q_OWN on. HERE, FRAME, LAST_FRAME and FIRST_FRAME are addresses for the machine code of pieces.c, as Q_FRAMES_N and the like would take it a division. */
+enum { Q_HERE = Q_OWN, Q_FRAME, Q_LAST_FRAME, Q_FIRST_FRAME, Q_ENTRIES, Q_ENTRIES_N, Q_BASE, Q_READ, Q_WRITE, Q_TOP_PLACE, Q_TYPED_GET, Q_TYPED_SET, Q_SAME, Q_SWITCH, Q_MOD, Q_HEAT };
+/* What calls and returns need to know of a function that is machine code: CODE, or 0, and where in it each instruction is, from PC on. HEAT: how much others have run. */
+typedef struct { uint64_t code; uint32_t *pos; uint32_t regs, first_site, pc, flags, unit, heat; } Entry;
 /* Runs the top frame, and those it calls and returns to, up to the first instruction that isn't for here. Changes nothing for that one. With a single
  * word, which was MACHINE: gives that back. */
 uint64_t fwlp_quick(uint64_t *state, uint64_t words);
+/* How much a function has to run before it gets machine code (machine.h): 0 for at once. */
+void fwlp_heat(uint32_t n);
 /* Its address, for std.mem.enter_code: the interpreter may not call C by name. */
 uint64_t fwlp_quick_at(void);

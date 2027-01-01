@@ -8,14 +8,14 @@
 #define REG_OF(c) ((c) < 128 ? (c) : (c) >= 0x80000000u ? (c) & 0x7FFFFFFF : NIL)
 #endif
 #define BINARY(name, k) L(name): { u32 c = C; u64 x = S[B], y = RIGHT(c); v = arith(k, x, y); if (UNLIKELY(v == EMPTY)) { if (k < 12 || k > 15 || (IS_NUM(x) && IS_NUM(y)) || (v = same(H, k, x, y)) == EMPTY) END; } S[A] = v; STEP; }
-#define BRANCH(name, test) L(name): { v = S[A]; if (test) { u32 b = B; if (b <= (u32)(ip - code)) { if (fuel <= 1) END; fuel--; } GO(b); } STEP; }
+#define BRANCH(name, test) L(name): { v = S[A]; if (test) { u32 b = B; if (b <= (u32)(ip - code)) { if (fuel <= 1) END; BACK(b); } GO(b); } STEP; }
 L(MOV): S[A] = S[B]; STEP;
 L(LOAD): S[A] = K[B | C << 8]; STEP;
 BINARY(ADD, 0) BINARY(SUB, 1) BINARY(MUL, 2) BINARY(DIV, 3) BINARY(MOD, 4) BINARY(SHL, 6) BINARY(SAR, 7) BINARY(SHR, 8) BINARY(AND, 9) BINARY(OR, 10) BINARY(XOR, 11)
 BINARY(EQ, 12) BINARY(NE, 13) BINARY(SEQ, 14) BINARY(SNE, 15) BINARY(LT, 16) BINARY(LE, 17) BINARY(GT, 18) BINARY(GE, 19)
 L(JFCMP): {
     u32 c = C, k = ins >> 24; u64 x = S[A], y;
-    if (c == NIL) { int is = k >= 14 ? x == NULLV : NULLISH(x) || (IS_OBJ(x) && CLASS(H[(u32)x]) == C_HOST_ALL); if (is == (k & 1)) GO(B); STEP; }
+    if (c == NIL) { int is = k >= 14 ? x == NULLV : NULLISH(x) || (IS_OBJ(x) && CLASS(H[(u32)x]) == C_HOST_ALL); if ((u32)is == (k & 1)) GO(B); STEP; }
     y = RIGHT(c);
 #define CASE(k_) case k_: v = arith(k_, x, y); break;
     switch (k) { CASE(12) CASE(13) CASE(14) CASE(15) CASE(16) CASE(17) CASE(18) CASE(19) default: END; }
@@ -78,13 +78,13 @@ L(RET): {
     if (f->flags || q[Q_FRAMES_N] - 1 <= q[Q_ENTRY] || f->handler != q[Q_HANDLERS] || f[-1].realm != q[Q_REALM]) END;
     if (FUNC(f[-1].func)->unit != q[Q_UNIT]) END;
     stack[f->dst] = S[A]; q[Q_TOP] = f->window == NIL ? f->base : f->window; f--; q[Q_FRAMES_N]--;
-    S = stack + f->base; sites = (const Site *)q[Q_SITES] + f->first_site; GO(f->pc);
+    S = stack + f->base; sites = (const Site *)q[Q_SITES] + f->first_site; ip = code + f->pc; KNOWN(f->func); if (pos) goto machine; NEXT;
 }
 L(LOOP_LT): {
     u32 c = C; u64 r; v = S[A];
     if (fuel <= 1 || !IS_INT(v) || (int32_t)v == INT32_MAX || REG_OF(c) == A) END;
     r = RIGHT(c); if (!IS_INT(r)) END;
-    int32_t n = (int32_t)v + 1; S[A] = INTV(n); fuel--; if (LIKELY(n < (int32_t)r)) GO(B); STEP;
+    int32_t n = (int32_t)v + 1; S[A] = INTV(n); if (LIKELY(n < (int32_t)r)) BACK(B); fuel--; STEP;
 }
 L(STEP_LOCAL): { int32_t n; v = S[A]; if (!IS_INT(v) || __builtin_add_overflow((int32_t)v, C == 0 ? 1 : -1, &n)) END; S[A] = INTV(n); STEP; }
 L(UPDATE): { int32_t n; v = S[B]; if (!IS_INT(v) || __builtin_add_overflow((int32_t)v, C == 0 ? 1 : -1, &n)) END; S[A] = INTV(n); STEP; }
