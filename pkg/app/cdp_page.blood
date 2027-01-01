@@ -297,6 +297,7 @@ priv fn page_options_of(c: CdpPageConfig) -> web.PageOptions needs { loops.Nativ
     if c.switches.no_pointer { o.pointing = .None }
     if c.fast_frames { o.frame_ns = FAST_FRAME_NS }
     o.quick_at = loops.Native.quick_at()
+    if !c.task_limit { o.settle_ms = std.u64.MAX }
     o
 }
 
@@ -402,6 +403,7 @@ priv fn cdp_page(move io: net.Handle, move pool: webgl.Pool, open: std.json.Valu
     page.lend_sheet(mut window)
     page.host.tools.connect(out.share(), .Some(web.Relay.new(sinks.sink(), move events)))
     page.sync_hook = .Some(web.SyncHook { run: sync_network })
+    page.host.tools.look.on = !config.task_limit
     page.offices.push_linear(web.ThreadOffice.new(seats.sink(), out.share(), line.bell.share()))
     page.host.platform.pause_workers = true
     page.host.platform.model_context = config.model_context
@@ -499,6 +501,7 @@ priv fn cdp_page(move io: net.Handle, move pool: webgl.Pool, open: std.json.Valu
             })
         }
         if new_windows(mut tabs, mut page) { continue }
+        if page.host.tools.look.going && page.host.tools.wire.is_empty() && !tabs.any({ t => t.nav.is_some() }) { page.host.tools.look.going = false }
         if page.host.tools.wire.is_empty() {
             // What came up for a window already looked at can't wait for the next event.
             let idle = page.host.tools.events.is_empty() && page.host.tools.from_window.is_empty() && (page.host.tops.is_empty() || page.host.io.tap.notes.is_empty())
@@ -518,27 +521,32 @@ priv fn cdp_page(move io: net.Handle, move pool: webgl.Pool, open: std.json.Valu
         }
         // A script that just ran may have opened one, and commands for it wait here.
         if !page.host.tools.wire.is_empty() && new_windows(mut tabs, mut page) { continue }
-        let frames = std.mem.take(mut page.host.tools.wire)
-        for i in 0..frames.len() {
-            if frames[i].is_empty() { quit = true; break }
-            if frames[i][0] == FRAME_RETIRE {
-                if frames[i].len() == 13 && i + 1 == frames.len() { ticket = std.bytes.load_u64_le(frames[i], 5) }
+        // Flashwright: they stay with the page, as a script that one of them runs may have to end for the next.
+        page.host.tools.look.queued = std.mem.take(mut page.host.tools.wire)
+        let count = page.host.tools.look.queued.len()
+        for i in 0..count {
+            page.host.tools.look.at = i
+            let frame = std.mem.take(mut page.host.tools.look.queued[i])
+            if frame.is_empty() { quit = true; break }
+            if frame[0] == FRAME_RETIRE {
+                if frame.len() == 13 && i + 1 == count { ticket = std.bytes.load_u64_le(frame, 5) }
                 quit = true
                 break
             }
-            let t = tab_for(tabs, frames[i])
+            let t = tab_for(tabs, frame)
             if t >= tabs.len() { continue }
             // During this pass a popup may have started a navigation.
             // A command for its opener also drains the shared tap; don't
             // let it steal Start or Head using the previous pass's list.
             if t == 0 && tabs.len() > 1 { other_requests(mut tabs) }
             use_tab(mut tabs[t], mut page)
-            wire_frame(mut tabs[t], mut page, frames[i])
+            wire_frame(mut tabs[t], mut page, frame)
             if tabs[t].shown.is_some() { client_asked(mut tabs[t]) }
             // Clients send a row of settings at once. Answer them in one write.
-            if i + 1 < frames.len() && brief_command(frames[i + 1]) && tabs[t].tx.len() < 16384 { continue }
+            if i + 1 < count && brief_command(page.host.tools.look.queued[i + 1]) && tabs[t].tx.len() < 16384 { continue }
             send_reply(mut tabs[t], page.host.tools)
         }
+        page.host.tools.look.queued.clear()
     }
     // A close request is a barrier, not a navigation: no more script or
     // callbacks, including unload handlers, after this point.

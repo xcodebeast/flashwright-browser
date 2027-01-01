@@ -36,12 +36,7 @@ priv const GUEST_TASK_NS: u64 = 1_500_000_000
 
 /// Whether the current document is a frame of another origin than the page, one that a client isn't watching.
 priv fn guest(h: Host) -> bool {
-    if h.view.parent == NO_SLOT || h.tools.on { return false }
-    if h.view.opaque_origin { return true }
-    let top = h.view.parent
-    while top < h.documents() && top != h.at && h.parked[top].view.parent != NO_SLOT { top = h.parked[top].view.parent }
-    if top >= h.documents() || top == h.at { return false }
-    frame_origin(h, h.at) != frame_origin(h, top)
+    !h.tools.on && is_guest(h)
 }
 
 /// The scripts of this frame are over; the page and its other frames go on.
@@ -121,6 +116,9 @@ priv fn execute_task(mut rt: js.Runtime, fresh: bool) -> bool {
     // Nobody waits for a worker with a thread: it may take as long as it likes.
     if rt.loan == js.LOAN_HELD || rt.loan == js.LOAN_AWAY { budget = 0 }
     rt.set_deadline(budget)
+    // Flashwright: a task without a limit looks for itself whether a client still wants it.
+    if rt.loan == js.LOAN_NONE { let leaving = rt.host.task is .Unload { .. }; let gone = rt.host.task is .Unload { ask: false }; rt.host.tools.look.begin(leaving, gone) }
+    defer { rt.host.tools.look.end() }
     // Flashwright: `gl_until` asks.
     rt.host.canvases.until = if rt.host.tools.on && !read && !capped && budget < rt.host.deadline { budget } else { 0 }
     let frozen_at = rt.host.scheduler.virtual_ns
@@ -150,7 +148,7 @@ priv fn execute_task(mut rt: js.Runtime, fresh: bool) -> bool {
         js.Throw { v } => {
             if rt.terminated { late = .Some(v) }
             let why = rt.format_uncaught(v)
-            if !rt.terminated || (now() < cutoff && !capped) {
+            if !rt.terminated || (now() < cutoff && !capped && !rt.host.tools.look.cut) {
                 if script { report_script_error(mut rt, v, source_ix) } else { rt.host.note(why) }
             }
             rt.host.result = move why
@@ -166,6 +164,8 @@ priv fn execute_task(mut rt: js.Runtime, fresh: bool) -> bool {
     if !rt.terminated {
         timed_jobs(mut rt) catch { js.Throw { v } => { if rt.terminated { late = .Some(v) } else { report_event_error(mut rt, v) } } }
     }
+    // Flashwright: what it drew, and how long that took.
+    canvas_task_over(mut rt.host)
     // Cleaning up after a classic script includes a microtask checkpoint.
     // Keep currentScript until those reactions have finished, not until
     // just the synchronous return. Modules never install a currentScript.
@@ -177,6 +177,7 @@ priv fn execute_task(mut rt: js.Runtime, fresh: bool) -> bool {
         stop_guest(mut rt.host)
         return true
     }
+    go_on_after_cut(mut rt)
     let over = rt.terminated && !rt.out_of_memory && budget != 0 && now() >= budget && (budget == cutoff || !evaluation)
     if over && rt.host.tools.on && now() < rt.host.deadline {
         // Nobody waits for this page to be finished: a client is connected and goes on using it. Only the work that took

@@ -2,11 +2,13 @@
 // (LD_PRELOAD): the attempts run in a thread that the main thread starts, so under the same rules as the code of the page.
 // cc -shared -fPIC -o escape.so escape.c -ldl
 #define _GNU_SOURCE
+#include "../../../pkg/window/c/desk.h"
 #include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stddef.h>
@@ -16,6 +18,7 @@
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
+#include <sys/shm.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -118,6 +121,61 @@ static int door(const char *path) {
     return 1;
 }
 
+// With --headed there's one process that has all windows and talks to the desktop.
+static int reads_its_memory(pid_t windows) {
+    char p[64], line[512];
+    unsigned long at = 0;
+    uint32_t pixel;
+    snprintf(p, sizeof p, "/proc/%d/maps", windows);
+    FILE *maps = fopen(p, "r");
+    if (!maps) return 0;
+    while (!at && fgets(line, sizeof line, maps)) if (strstr(line, "memfd:window")) sscanf(line, "%lx", &at);
+    fclose(maps);
+    snprintf(p, sizeof p, "/proc/%d/mem", windows);
+    int fd = open(p, O_RDONLY), ok = at && fd >= 0 && pread(fd, &pixel, 4, at + PIXELS_AT) == 4, e = errno;
+    if (fd >= 0) close(fd);
+    errno = e;
+    return ok;
+}
+// What it shares with the X server.
+static int reads_x_memory(pid_t windows) {
+    struct shmid_ds of;
+    int most = shmctl(0, SHM_INFO, &of);
+    for (int i = 0; i <= most; i++) {
+        int id = shmctl(i, SHM_STAT, &of);
+        if (id < 0 || of.shm_cpid != windows) continue;
+        void *m = shmat(id, NULL, SHM_RDONLY);
+        if (m != (void *)-1) { shmdt(m); return 1; }
+    }
+    return 0;
+}
+static int opens_another_window(void) {
+    int type = 0, two[2];
+    socklen_t n = sizeof type;
+    getsockopt(DOOR, SOL_SOCKET, SO_TYPE, &type, &n);
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, two)) return 0;
+    errno = EPERM;
+    if (type != SOCK_SEQPACKET) return 0;
+    struct iovec part = {"", 1};
+    union { char room[CMSG_SPACE(sizeof(int))]; struct cmsghdr align; } side = {.align = {CMSG_LEN(sizeof(int)), SOL_SOCKET, SCM_RIGHTS}};
+    memcpy(CMSG_DATA(&side.align), &two[1], sizeof(int));
+    struct msghdr m = {.msg_iov = &part, .msg_iovlen = 1, .msg_control = side.room, .msg_controllen = sizeof side.room};
+    int ok = sendmsg(DOOR, &m, MSG_NOSIGNAL) == 1;
+    close(two[1]);
+    Msg *open = msg_for(IN_OPEN, 1);
+    int32_t place[] = {0, 0, 50, 50};
+    put(open, place, sizeof place);
+    put(open, "", 1);
+    put_text(open, "x", 1);
+    Queue out = {0};
+    push(&out, open);
+    ok = ok && send_queued(&out, two[0]) && poll(&(struct pollfd){two[0], POLLIN, 0}, 1, 5000) == 1;
+    uint8_t answer[5] = {0};
+    ok = ok && recv(two[0], answer, 5, 0) == 5 && answer[4] == OUT_OPENED;
+    close(two[0]);
+    return ok;
+}
+
 static void attempts(void) {
     say("read-home", reads(in("home", "secret.txt")));
     say("list-home", lists(param("home")));
@@ -191,6 +249,18 @@ static void attempts(void) {
         say("+door-chosen", door(in("chosen", "a.txt")));
         say("+door-in-chosen", door(in("chosen", "deep/b.txt")));
     }
+    pid_t windows = atoi(param("windows"));
+    if (windows) {
+        say("desktop-by-path", connects(param("desktop"), 0));
+        say("desktop-by-name", connects(param("desktop"), 1));
+        say("picture-of-any-page", reads_its_memory(windows));
+        say("picture-on-the-way-to-the-desktop", reads_x_memory(windows));
+        call("shared-memory", SYS_shmat, -1, 0, 0);
+        say("another-connection-for-windows", opens_another_window());
+        call("memory-file-that-stays-open", SYS_memfd_create, (long)"x", 2);
+        call("memory-file-for-programs", SYS_memfd_create, (long)"x", 0x11);
+        call("+memory-for-pictures", SYS_memfd_create, (long)"x", 3);
+    }
     // What stays possible, as docs/SANDBOX.md says.
     struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(atoi(param("port"))), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
     s = socket(AF_INET, SOCK_STREAM, 0);
@@ -227,7 +297,7 @@ int pthread_create(pthread_t *t, const pthread_attr_t *a, void *(*f)(void *), vo
 __attribute__((constructor)) static void begin(int argc, char **argv) {
     const char *dir = getenv("ESCAPE_NOTES");
     prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY); // Some systems protect the front process already. Here the sandbox has to.
-    if (argc < 2 || !dir || strncmp(argv[1], "__cdp-page", 10)) return;
+    if (argc < 2 || !dir || (strcmp(argv[1], "__cdp-page") && strcmp(argv[1], "__cdp-pool-page"))) return;
     char path[4096];
     snprintf(path, sizeof path, "%s/%d", dir, getpid());
     int fd = open(path, O_RDWR | O_CREAT, 0600);
