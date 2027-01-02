@@ -84,6 +84,17 @@ static void node_here(X *x, int i) {
         case N_LOAD: mem(x, LDR, d, cell_at(b, A, S2), n->x * 8); put(b, D, d); return;
         case N_LOW: case N_HIGH: mem(x, LDR_W, d, cell_at(b, A, S2), n->x * 8 + (n->op == N_HIGH ? 4 : 0)); put(b, D, d); return;
         case N_STORE: case N_GROW: { int c = boxed_in(x, n->c), to = cell_at(b, A, S2); if (n->op == N_GROW) { imm64(b, S0, (u32)n->k); mem(x, STR_W, S0, to, 0); } mem(x, STR, c, to, n->x * 8); return; }
+        case N_PICK: case N_PLACE: { /* The shape and then the list behind are in S0. */
+            int v = n->op == N_PLACE ? boxed_in(x, n->c) : d, c = cell_at(b, A, S2); u32 op = n->op == N_PLACE ? STR : LDR; size_t done[8]; mem(x, LDR_W, S0, c, 0);
+            for (int k = 0; k < n->kind; k++) {
+                const Way *w = m->ways + n->x + k; size_t no = 0; bool last = k == n->kind - 1; cmp_w(b, S0, w->shape, S3); if (last) to_exit(x, C_NE, s); else no = hop(b, C_NE);
+                if (w->fixed) mem(x, op, v, cell_at(b, (P){IMM, 0, w->off, 0}, S3), 0); else if (w->off & OVERFLOW_OFFSET) { mem(x, LDR_W, S0, c, 12); mem(x, op, v, cell_at(b, r_(S0), S3), (w->off & ~OVERFLOW_OFFSET) * 8); } else mem(x, op, v, c, w->off * 8);
+                if (!last) { done[k] = b->n; word(b, LEAP); land(b, no); }
+            }
+            for (int k = 0; k < n->kind - 1; k++) land(b, done[k]);
+            if (n->op == N_PICK) put(b, D, d);
+            return;
+        }
         case N_BOUND: op3(b, 0x6b00001f, 0, hold(b, A, S0), hold(b, place(j, n->b), S1)); to_exit(x, C_HS, s); return;
         case N_LIST: op2(b, 0x91002000, d, cell_at(b, A, S2)); put(b, D, d); return;
         case N_VIEW: { /* As `element` of values.h. */
@@ -104,7 +115,7 @@ static void node_here(X *x, int i) {
             op2(b, 0xf1000400, FUEL, FUEL); if (!n->kind) { jcc(j, C_LE, TO_EXIT(s)); return; }
             { int f = x->fn_; PUSH(x->fuel, x->fn_, x->fcap); x->fuel[f].from = hop(b, C_LE); x->fuel[f].back = b->n; x->fuel[f].exit = s; return; }
         case N_LEAVE: to_exit(x, -1, s); return;
-        case N_PIECE: go_out(x); piece_here(x, n->x, true, 0, s); return;
+        case N_PIECE: go_out(x); piece_here(x, n->x, true, (u32)n->k, s); return;
         case N_NATIVE: /* native_help(q, window, argc, 0) */
             get(b, 0, r_(THE_STATE)); word(b, 0x91000000u | (n->x * 8 & 4095) << 10 | FRAME << 5 | 1); imm64(b, 2, (u32)n->k); get(b, S0, q_(Q_NATIVE)); op2(b, 0xd63f0000, 0, S0);
             cmp_bits(b, 0, EMPTY, S1); to_exit(x, C_EQ, s); put(b, (P){MEM, (int)(n->k >> 32), 0, 0}, 0); return;

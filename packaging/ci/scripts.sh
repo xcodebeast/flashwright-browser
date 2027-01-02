@@ -6,7 +6,7 @@ mkdir -p out; test -x out/jsprobe || packaging/ci/limited.sh 45 blood build jspr
 failed=0; node tests/random/refuse.mjs out/jsprobe || failed=1
 node tests/random/modes.mjs out/jsprobe "${FROM:-1}" "${COUNT:-20000}" || failed=1
 python3 -c 'import sys; sys.path.insert(0, "tests/test262"); import run; run.prepare(False)'
-for mode in machine warm quick checked; do JSPROBE=$mode python3 tests/test262/run.py --no-build --full --jobs "$(nproc)" --report "out/test262-$mode.json" | tail -1 || true; done
+for mode in machine warm whole leave quick checked; do JSPROBE=$mode python3 tests/test262/run.py --no-build --full --jobs "$(nproc)" --report "out/test262-$mode.json" | tail -1 || true; done
 python3 - <<'P' || failed=1
 import json
 def read(m): r = json.load(open(f'out/test262-{m}.json')); return r['directories']['.'], {(f[0], f[1]): f[2].split('backtrace:')[0] for f in r['failures']}

@@ -11,7 +11,7 @@ enum { SEEN_INT = 1, SEEN_DOUBLE = 2, SEEN_NUMBER = 3, SEEN_BOOL = 4, SEEN_OBJEC
 enum { UNITS = 6, KIND_ARRAY = 1, KIND_TYPED = 2, KIND_SEVERAL = 255 };
 /* LEFT: how often its code may still leave before it's made anew. WHY: the instruction where it did so last. AT: the one where it's entered, whose template code starts with a jump here and was BYTES. PLACES: pairs of an
  * instruction and the offset from CODE where it goes on there. */
-typedef struct { int32_t left; u32 why, at, places_n; u64 code; u32 *places; uint8_t bytes[8], size; } Unit;
+typedef struct { int32_t left; u32 why, at, places_n, since; u64 code; u32 *places; uint8_t bytes[8], size; } Unit;
 /* CODE and POS: the template code. LEFT: instructions that are still watched, for code from AT on. STARTS: how often the function began meanwhile. NEAR: checks stay in loops. */
 typedef struct Opt {
     u64 code; u32 *pos; Note *notes; uint8_t *heads; u32 words, regs, from, begin, ticks, tries, left, at, starts, heads_n, last; u64 last_frame; Unit units[UNITS]; Unit *unit; u32 n; uint8_t off, near;

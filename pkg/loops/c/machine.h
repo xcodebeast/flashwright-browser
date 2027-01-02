@@ -31,4 +31,6 @@ int machine_aim(uint8_t *code, size_t at, const uint8_t *there, const uint8_t *t
 int machine_jump(uint8_t jump[8], const uint8_t *there, const uint8_t *to);
 /* How often code without calls may still fill up its fuel by itself. */
 int32_t *machine_rounds(u64 *q);
+/* How often code has used up its fuel. */
+u32 *machine_polls(u64 *q);
 struct Opt **machine_opt(u64 *q, u32 n);

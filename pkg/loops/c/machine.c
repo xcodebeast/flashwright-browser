@@ -30,7 +30,7 @@ void fwlp_most(uint32_t bytes) { machine_most = bytes; }
 /* `off`: memory can't be made to run, or not any more. */
 /* All of a heap's machine code is in one place, so that it can jump anywhere in it: `at`, with what all functions share at `ways`. Nothing of it costs memory before it's written.
  * `rounds`: how often code without calls may still fill up its fuel by itself. */
-struct Machine { uint8_t *at; size_t size, used; u32 ways[W_ALL]; u32 entries_n, opts_n; int off; int32_t rounds; Entry *entries; Opt **opts; HELPER void (*enter)(u64 *q); };
+struct Machine { uint8_t *at; size_t size, used; u32 ways[W_ALL]; u32 entries_n, opts_n; int off; int32_t rounds; u32 polls; Entry *entries; Opt **opts; HELPER void (*enter)(u64 *q); };
 typedef struct { uint8_t *p; size_t n, room; Jump *jumps; u32 jn, jroom; u32 from, v[W_next], target, other, pc; int failed; } Draft;
 
 HELPER static u64 read_help(u64 *q, u64 s, u64 o, u64 c) {
@@ -239,6 +239,7 @@ uint8_t *machine_way(u64 *q, uint8_t what) { const Machine *m = (const Machine *
 int machine_goes(uint8_t what) { return what == W_target ? GOES_TARGET : what == W_other ? GOES_OTHER : what == W_leave ? GOES_OUT : GOES_SHARED; }
 uint8_t machine_leave(void) { return W_leave; }
 int32_t *machine_rounds(u64 *q) { return &((Machine *)q[Q_MACHINE])->rounds; }
+u32 *machine_polls(u64 *q) { return &((Machine *)q[Q_MACHINE])->polls; }
 Opt **machine_opt(u64 *q, u32 n) {
     Machine *m = (Machine *)q[Q_MACHINE]; if (!m) return NULL;
     if (n >= m->opts_n) { u32 room = n * 2 + 64; Opt **o = realloc(m->opts, room * sizeof *o); if (!o) return NULL; memset(o + m->opts_n, 0, (room - m->opts_n) * sizeof *o); m->opts = o; m->opts_n = room; }
