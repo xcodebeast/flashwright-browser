@@ -57,7 +57,7 @@ pub fn Io.read_pieces(io: Io, pieces: [Piece]) -> std.bytes.Bytes needs { std.sy
             r?
         } else if p.own != 0 {
             if p.own > io.own_files.len_linear() || io.own_files[p.own - 1].fd.is_empty_linear() { fail std.sys.io(.NotFound, "") }
-            read_piece(io.own_files[p.own - 1].fd[0], p.from, p.len, mut data)?
+            read_from(io.own_files[p.own - 1].fd, p.from, p.len, mut data)?
         } else { data.push_bytes(p.bytes) }
     }
     move data
@@ -76,31 +76,51 @@ priv fn Io.own_file(mut io: Io) -> std.os.Fd needs { std.sys.Fs, std.sys.Random,
 
 /// Adds `bytes` to file `file`, or to a new one if that's large. The number of the one they are in, or 0 if that failed.
 pub fn Io.store(mut io: Io, file: u64, bytes: [u8]) -> u64 needs { std.sys.Fs, std.sys.Random, Door } {
-    let number = if file != 0 && file <= io.own_files.len_linear() && io.own_files[file - 1].size >= OWN_MOST { 0 } else { file }
+    let number = if io.is_long(file) { 0 } else { file }
     let fresh = number == 0
     if fresh {
-        match move (try io.own_file()) {
-            .Ok(fd) => { let one = Vec.new_linear<std.os.Fd>(); one.push_linear(move fd); io.own_files.push_linear(OwnFile { fd: move one, size: 0 }) }
-            .Err(_) => return 0
-        }
+        if !io.new_file() { return 0 }
         number = io.own_files.len_linear()
     }
     let i = number - 1
     if i >= io.own_files.len_linear() || io.own_files[i].fd.is_empty_linear() { return 0 }
-    let at: u64 = 0
-    while at < bytes.len() {
-        let n = match try std.sys.Fs.write_at(io.own_files[i].fd[0], io.own_files[i].size + at, bytes[at..std.num.min(bytes.len(), at + 16_777_216)]) { .Ok(n) => n, .Err(_) => 0 }
+    let size = io.own_files[i].size
+    if write_piece(io.own_files[i].fd, size, bytes) { io.own_files[i].size = size + bytes.len() }
+    else {
         // The disk is full.
-        if n == 0 {
-            if fresh { io.own_files[i].over = true; io.tidy_files() }
-            else { let _ = try std.sys.Fs.truncate(io.own_files[i].fd[0], io.own_files[i].size) }
-            return 0
-        }
-        at += n
+        cut_back(io.own_files[i].fd, size)
+        number = 0
+        if fresh { io.own_files[i].over = true; io.tidy_files() }
     }
-    io.own_files[i].size += at
     number
 }
+
+priv fn Io.is_long(io: Io, file: u64) -> bool {
+    if file == 0 || file > io.own_files.len_linear() { return false }
+    let f: view OwnFile = io.own_files[file - 1]
+    f.size >= OWN_MOST
+}
+priv fn Io.new_file(mut io: Io) -> bool needs { std.sys.Fs, std.sys.Random, Door } {
+    match move (try io.own_file()) { .Ok(fd) => { io.keep_file(move fd); true }, .Err(_) => false }
+}
+priv fn Io.keep_file(mut io: Io, move fd: std.os.Fd) {
+    let one = Vec.new_linear<std.os.Fd>()
+    one.push_linear(move fd)
+    io.own_files.push_linear(OwnFile { fd: move one, size: 0 })
+}
+
+/// These take the list, not its descriptor: see `read_packet`.
+priv fn write_piece(fd: Vec<std.os.Fd>, from: u64, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let n = std.sys.Fs.write_at(fd[0], from + at, bytes[at..std.num.min(bytes.len(), at + 16_777_216)]) ?? 0
+        if n == 0 { return false }
+        at += n
+    }
+    true
+}
+priv fn cut_back(fd: Vec<std.os.Fd>, size: u64) needs { std.sys.Fs } { let _ = try std.sys.Fs.truncate(fd[0], size) }
+priv fn read_from(fd: Vec<std.os.Fd>, at: u64, len: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } { read_piece(fd[0], at, len, mut into)? }
 
 pub fn Io.forget(mut io: Io, files: [u64]) needs { std.sys.Fs } {
     for f in files { if f != 0 && f <= io.own_files.len_linear() { io.own_files[f - 1].over = true } }
@@ -214,7 +234,7 @@ priv fn Io.body_part(mut io: Io, ji: u64) -> std.bytes.Bytes needs { std.sys.Fs,
                     io.open_pieces[slot].piece = k
                 }
             }
-            read_piece(io.open_pieces[slot].fd[0], p.from + at, n, mut data)?
+            read_from(io.open_pieces[slot].fd, p.from + at, n, mut data)?
         } else { data.push_bytes(io.jobs[ji].req.pieces[k].bytes[at..at + n]) }
         if at + n == p.len { io.jobs[ji].piece = k + 1; io.jobs[ji].piece_at = 0 } else { io.jobs[ji].piece_at = at + n }
     }
