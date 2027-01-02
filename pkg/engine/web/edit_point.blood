@@ -76,6 +76,27 @@ priv fn pressed_selection(mut rt: js.Runtime, n: base.NodeId) -> bool {
 
 /// What a press of the main button selects: a caret, a word for the second press in a row, everything
 /// or a paragraph for the third.
+/// Flashwright: a press in `user-select: all` takes all of it. True when it did.
+priv fn select_whole(mut rt: js.Runtime, n: base.NodeId, extend: bool) -> bool {
+    if !css.any_user_select(rt.host.view.styles) { return false }
+    let whole = base.NO_NODE
+    let at = n
+    while at.is_some() && rt.host.doc.at(at).kind is .Element {
+        let says = css.computed_text(rt.host.view.styles, at, .None, "user-select")
+        if says == "all" { whole = at } else if says != "auto" && !says.is_empty() { break }
+        at = rt.host.doc.at(at).parent
+    }
+    if whole.is_none() { return false }
+    let first = leaf_after(rt.host, Bound { node: whole })
+    let last = leaf_before(rt.host, Bound { node: whole, at: rt.host.doc.child_count(whole) })
+    if first.is_none() || last.is_none() || !rt.host.doc.is_inclusive_ancestor(whole, first) { return false }
+    let (a, b) = (leaf_place(rt.host, first, false), leaf_place(rt.host, last, true))
+    if !extend || selected(rt).is_none() { select_between(mut rt, a, b); return true }
+    let from = raw_anchor(rt)
+    select_between(mut rt, from, if compare_across(rt.host.doc, from, a) <= 0 { b } else { a })
+    true
+}
+
 priv fn press_select(mut rt: js.Runtime, n: base.NodeId, p: Pointer) {
     rt.host.events.input.press = .None
     rt.host.events.input.styles.clear()
@@ -102,13 +123,15 @@ priv fn press_select(mut rt: js.Runtime, n: base.NodeId, p: Pointer) {
         rt.host.events.input.press = .Some((Bound { node: n, at: from }, Bound { node: n, at: caret_place(c, b).at }))
         return
     }
-    if html_tag(rt.host.doc, n) is "select" | "img" | "video" | "canvas" | "iframe" || in_button(rt.host.doc, n) {
+    rt.host.ensure_style()
+    if html_tag(rt.host.doc, n) is "select" | "img" | "video" | "canvas" | "iframe" || in_button(rt.host.doc, n) || !can_select(rt.host, n) {
         // Flashwright: a press that selects nothing still gives the editor around it a caret, if it has none.
         let held = input_focused(rt.host)
         if held.is_some() && rt.host.doc.is_inclusive_ancestor(held, n) && selected(rt).is_none() { focus_selection(mut rt, held) }
         return
     }
     let top = editing_host(rt.host.doc, n)
+    if top.is_none() && select_whole(mut rt, n, p.shift) { return }
     let .Some(at) = place_at(mut rt.host, n, p.at) else {
         if p.shift { return }
         if top.is_none() { Selection_remove_all_ranges(mut rt, NO_HANDLE); return }
