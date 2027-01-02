@@ -64,36 +64,47 @@ pub fn FormData_set_2(mut rt: js.Runtime, this: Handle, name: str, b: Handle, fi
     form_put(mut rt.host.slots.form_data.at[this.ix],name,v,true)
 }
 
+/// Flashwright: what goes out as a body.
+priv struct RawBody { data: Vec<u8> = [], pieces: Vec<net.Piece> = [], mime: str = "" }
+
+/// Of a chosen file, in a form and in what XMLHttpRequest sends: as it is when it goes out, changed or not. Chrome does the same.
+priv fn whole_file(b: Blob) -> Vec<net.Piece> {
+    let parts = b.parts.clone()
+    if b.disk { for p in mut parts { p.modified = .None } }
+    parts
+}
+
 priv fn form_lines(s: str) -> str { s.replace("\r\n","\n").replace("\r","\n").replace("\n","\r\n") }
 priv fn form_escape(s: str) -> str { s.replace("\r","%0D").replace("\n","%0A").replace("\"","%22") }
-priv fn multipart(mut rt: js.Runtime, h: Handle) -> (Vec<u8>, str) fails { js.Throw } {
+priv fn multipart(mut rt: js.Runtime, h: Handle) -> RawBody fails { js.Throw } {
     let boundary = "----BloodForm${fetch_nonce(mut rt.host)}"
-    let out = std.bytes.Bytes.new()
-    let disk: Vec<(u64, u64)> = []
+    let out = new_maker()
     let files = false
     let fields = rt.host.slots.form_data.at[h.ix].fields.clone()
     for e in fields {
-        out.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"${form_escape(form_lines(e.0))}\"")
+        out.text.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"${form_escape(form_lines(e.0))}\"")
         if e.1.is_string() {
-            out.push_str("\r\n\r\n")
-            out.push_str(form_lines(rt.to_utf8(e.1)))
+            out.text.push_str("\r\n\r\n")
+            let text = form_lines(rt.to_utf8(e.1))
+            out.add(mut rt.host, std.bytes.of_str(text))
         } else {
             let r = unwrap(rt,e.1)
             if r.cls != CLS_FILE { continue }
-            let b: view Blob = rt.host.slots.blob.at[r.ix]
+            fresh_slot(mut rt, Handle { ix: r.ix })
+            let b = rt.host.slots.blob.at[r.ix].clone()
             let mime = if b.mime.is_empty() { "application/octet-stream" } else { b.mime.clone() }
             let shown = if b.place.is_empty() { b.name.clone() } else { b.place.clone() }
-            out.push_str("; filename=\"${form_escape(shown)}\"\r\nContent-Type: $mime\r\n\r\n")
+            out.text.push_str("; filename=\"${form_escape(shown)}\"\r\nContent-Type: $mime\r\n\r\n")
             files = true
-            if b.disk && !b.data.is_empty() { disk.push((out.len(), b.data.len())) }
-            out.push_bytes(b.data)
+            if b.parts.is_empty() { out.add(mut rt.host, b.data) } else { out.add_parts(whole_file(b)) }
         }
-        out.push_str("\r\n")
-        if out.len() > rt.heap_limit { fail rt.range_error("Form data too large") }
+        out.text.push_str("\r\n")
+        if out.text.len() > rt.heap_limit { fail rt.range_error("Form data too large") }
     }
-    out.push_str("--$boundary--\r\n")
-    rt.host.network.body_files = if files { .Some(move disk) } else { .None }
-    (out.into_vec(), "multipart/form-data; boundary=$boundary")
+    out.text.push_str("--$boundary--\r\n")
+    rt.host.network.body_files = files
+    let (data, pieces) = out.done()
+    RawBody { data: move data, pieces: move pieces, mime: "multipart/form-data; boundary=$boundary" }
 }
 
 /// Parse MIME parameters without splitting inside quoted strings.

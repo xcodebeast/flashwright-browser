@@ -13,6 +13,8 @@ pub struct Blob {
     pub place: str = ""
     /// Someone chose it from disk; no script made it.
     pub disk: bool = false
+    /// Flashwright: where its bytes are, if not in `data`: blob_disk.blood.
+    pub parts: Vec<net.Piece> = []
 }
 pub struct FileList { pub files: Vec<js.Value> = [] }
 pub fn FileList.trace(x: FileList, mut m: Trace) { for f in x.files { m.value(f) } }
@@ -25,22 +27,28 @@ priv fn blob_type(s: str) -> str {
 }
 
 priv fn blob_parts(mut rt: js.Runtime, parts: Vec<BlobPart>, options: BlobPropertyBag) -> Blob fails { js.Throw } {
-    let b = std.bytes.Bytes.new()
+    let b = new_maker()
     for part in parts {
         match part {
             .BufferSource(v) => {
-                if rt.buffer_span(v) is .Some(s) { b.push_bytes(rt.buffers[s.0].view_of()[s.1..s.1+s.2]) }
+                if rt.buffer_span(v) is .Some(s) { b.add(mut rt.host, rt.buffers[s.0].view_of()[s.1..s.1+s.2]) }
             }
-            .Blob(h) => b.push_bytes(rt.host.slots.blob.at[h.ix].data)
+            .Blob(h) => {
+                fresh_slot(mut rt, h)
+                let old: view Blob = rt.host.slots.blob.at[h.ix]
+                if old.parts.is_empty() { b.add(mut rt.host, old.data.clone()) } else { b.add_parts(net.cut_pieces(old.parts, 0, std.u64.MAX)) }
+            }
             .Usv(text) => {
-                if options.endings is .Native { b.push_str(text.replace("\r\n","\n").replace("\r","\n")) }
-                else { b.push_str(text) }
+                if options.endings is .Native { b.add(mut rt.host, std.bytes.of_str(text.replace("\r\n","\n").replace("\r","\n"))) }
+                else { b.add(mut rt.host, std.bytes.of_str(text)) }
             }
         }
-        if b.len() > rt.heap_limit { fail rt.range_error("Blob too large") }
+        if b.text.len() > rt.heap_limit { fail rt.range_error("Blob too large") }
     }
-    rt.charge(b.len())
-    Blob { data: b.into_vec(), mime: blob_type(options.r#type) }
+    let (data, pieces) = b.done()
+    let made = Blob { data: move data, parts: move pieces, mime: blob_type(options.r#type) }
+    rt.charge(if made.parts.is_empty() { made.data.len() } else { blob_len(made) / 8 })
+    made
 }
 
 pub fn Blob_new(mut rt: js.Runtime, parts: Option<Vec<BlobPart>>, options: BlobPropertyBag) -> Handle fails { js.Throw } {
@@ -53,11 +61,11 @@ pub fn File_new(mut rt: js.Runtime, parts: Vec<BlobPart>, move name: str, option
     b.modified = options.last_modified ?? rt.host.io.now_ms().to_i64()
     rt.host.slots.blob.add(move b, CLS_FILE)
 }
-pub fn Blob_size(rt: js.Runtime, this: Handle) -> u64 { rt.host.slots.blob.at[this.ix].data.len() }
+pub fn Blob_size(mut rt: js.Runtime, this: Handle) -> u64 { fresh_slot(mut rt, this); blob_len(rt.host.slots.blob.at[this.ix]) }
 pub fn Blob_type(rt: js.Runtime, this: Handle) -> str { rt.host.slots.blob.at[this.ix].mime.clone() }
 pub fn File_name(rt: js.Runtime, this: Handle) -> str { rt.host.slots.blob.at[this.ix].name.clone() }
 pub fn File_webkit_relative_path(rt: js.Runtime, this: Handle) -> str { rt.host.slots.blob.at[this.ix].place.clone() }
-pub fn File_last_modified(rt: js.Runtime, this: Handle) -> i64 { rt.host.slots.blob.at[this.ix].modified }
+pub fn File_last_modified(mut rt: js.Runtime, this: Handle) -> i64 { fresh_slot(mut rt, this); rt.host.slots.blob.at[this.ix].modified }
 pub fn FileList_length(rt: js.Runtime, this: Handle) -> u32 { rt.host.slots.file_list.at[this.ix].files.len().to_u32() }
 pub fn FileList_item(rt: js.Runtime, this: Handle, i: u32) -> Handle {
     let v = rt.host.slots.file_list.at[this.ix].files.get(i.to_u64()) ?? js.NULL
@@ -68,10 +76,12 @@ priv fn blob_offset(n: i64, size: u64) -> u64 {
     if n < 0 { std.num.max(size.to_i64() + n, 0).to_u64() } else { std.num.min(n.to_u64(), size) }
 }
 pub fn Blob_slice(mut rt: js.Runtime, this: Handle, start: Option<i64>, end: Option<i64>, mime: Option<str>) -> Handle {
-    let size = Blob_size(rt, this)
+    let size = Blob_size(mut rt, this)
     let a = blob_offset(start ?? 0, size)
     let b = std.num.max(a, blob_offset(end ?? size.to_i64(), size))
-    let data = rt.host.slots.blob.at[this.ix].data.slice(a, b)
+    let old: view Blob = rt.host.slots.blob.at[this.ix]
+    if !old.parts.is_empty() { let parts = net.cut_pieces(old.parts, a, b); return add_blob(mut rt, Blob { parts: move parts, mime: blob_type(mime ?? "") }) }
+    let data = old.data.slice(a, b)
     rt.charge(b - a)
     add_blob(mut rt, Blob { data: move data, mime: blob_type(mime ?? "") })
 }
@@ -90,21 +100,15 @@ priv fn fetch_utf8(data: [u8]) -> str {
     let i: u64 = if data.len() >= 3 && data[0] == 239 && data[1] == 187 && data[2] == 191 { 3 } else { 0 }
     std.text.from_utf8_lossy(data[i..])
 }
-/// A file that isn't there fails when it is read, not when it is chosen.
-priv fn blob_gone(mut rt: js.Runtime, h: Handle) -> Option<js.Value> {
-    if !rt.host.slots.blob.at[h.ix].gone { return .None }
-    let e = dom_error(mut rt, "NotFoundError", "A requested file or directory could not be found at the time an operation was processed.")
-    .Some(e.v)
-}
 pub fn Blob_text(mut rt: js.Runtime, this: Handle) -> js.Value {
-    if blob_gone(mut rt,this) is .Some(e) { return fetch_err(mut rt,e) }
-    let s = fetch_utf8(rt.host.slots.blob.at[this.ix].data)
+    // Flashwright: a file that isn't there, or isn't as it was, fails when it is read, not when it is chosen.
+    let b: view Blob = rt.host.slots.blob.at[this.ix]
+    let s = if b.parts.is_empty() && !b.gone { fetch_utf8(b.data) } else { fetch_utf8(blob_read(mut rt,this) catch { js.Throw { v } => return fetch_err(mut rt,v) }) }
     let x = rt.str(s)
     fetch_ok(mut rt,x)
 }
 priv fn blob_buffer(mut rt: js.Runtime, h: Handle, array: bool) -> js.Value {
-    if blob_gone(mut rt,h) is .Some(e) { return fetch_err(mut rt,e) }
-    let data = rt.host.slots.blob.at[h.ix].data.clone()
+    let data = blob_read(mut rt,h) catch { js.Throw { v } => return fetch_err(mut rt,v) }
     let x = rt.bytes_object(move data,array) catch { js.Throw { v } => return fetch_err(mut rt,v) }
     fetch_ok(mut rt,x)
 }

@@ -14,6 +14,8 @@ priv struct Download {
     url: str = ""
     total: u64 = 0
     announced: bool = false
+    /// Flashwright: what is left to send of an object that is on disk.
+    parts: Vec<net.Piece> = []
 }
 
 /// Split parameters outside quoted strings. filename* wins irrespective
@@ -90,7 +92,9 @@ priv fn link_downloads(mut c: Cdp, mut p: web.Page) {
         let guid = c.fresh_id()
         if l.2 is .Some(b) {
             c.begin_download(guid, l.0, if l.1 == "" { "download" } else { safe_name(l.1) })
-            c.end_download(guid, b)
+            if !b.any({ x => x.on_disk() }) { let all: Vec<u8> = if b.is_empty() { [] } else { b[0].bytes.clone() }; c.end_download(guid, all); continue }
+            c.downloads.push(Download { req: 0, guid: guid.clone(), announced: true, total: net.pieces_len(b), parts: b.clone() })
+            disk_download(mut c, mut p, guid)
             continue
         }
         p.host.io.tap.bodies = true
@@ -98,6 +102,26 @@ priv fn link_downloads(mut c: Cdp, mut p: web.Page) {
         let _ = p.host.io.slow.insert(id.raw)
         c.downloads.push(Download { req: id.raw, guid, name: l.1.clone(), url: l.0.clone() })
     }
+}
+
+/// Flashwright: the next part of an object from disk. The one after it follows when this one is in its file.
+priv fn disk_download(mut c: Cdp, mut p: web.Page, guid: str) {
+    let i = c.downloads.find_index({ d => d.guid == guid }) ?? return
+    let all = std.mem.take(mut c.downloads[i].parts)
+    let size = net.pieces_len(all)
+    let n = std.num.min(size, 4_194_304)
+    let data = p.host.piece_bytes(net.take_pieces(mut all, n))
+    if data is .Some(bytes) { send_pieces(mut c, guid, bytes) }
+    let total = c.downloads[i].total
+    if data.is_some() && n < size {
+        c.downloads[i].parts = move all
+        c.tell_front("{\"op\":\"progress\",\"guid\":\"$guid\",\"total\":$total,\"received\":${total - size + n}}")
+        c.tell_front("{\"op\":\"saved\",\"guid\":\"$guid\",\"bytes\":$n}")
+        return
+    }
+    let _ = try c.downloads.remove(i)
+    c.tell_front(if data.is_none() { "{\"op\":\"downloaded\",\"guid\":\"$guid\",\"failed\":true}" } else { "{\"op\":\"downloaded\",\"guid\":\"$guid\",\"size\":$total}" })
+    if c.downloads.is_empty() { net_modes(mut c, mut p) }
 }
 
 priv fn download_head(mut c: Cdp, id: u64, head: net.Head) {
