@@ -44,7 +44,10 @@ pub fn box_matrix(h: Host, b: u32, top: u32) -> base.Affine {
         if own_transform(h, at) is .Some(t) { m = t.mul(m) }
         m = moved(h.view.tree.boxes[at].x, h.view.tree.boxes[at].y).mul(m)
         let o = h.view.tree.boxes[at].origin
-        if o == layout.NONE { break }
+        if o == layout.NONE {
+            if top == layout.NONE && h.view.foreign.entered { m = h.view.foreign.outer.mul(m) }
+            break
+        }
         if o == 0 {
             // Fixed boxes already track the viewport in page coordinates.
             if top == layout.NONE { m = moved(0.0 - h.view.scroll.x, 0.0 - h.view.scroll.y).mul(m) }
@@ -99,7 +102,7 @@ priv fn frag_rects(h: Host, b: u32, owner: u32) -> Vec<base.Rect> {
 pub fn client_rects(mut h: Host, n: base.NodeId) -> Vec<base.Rect> {
     let b = geometry_box(mut h,n,"rects")
     if b == layout.NONE {
-        if foreign_rects(mut h, n) is .Some(rects) { return rects }
+        if enter_foreign(mut h, n) { let out = client_rects(mut h, n); leave_foreign(mut h); return out }
         // `display: contents` has none, and neither does what isn't shown.
         return match inside_rect(mut h, n) { .Some(r) => [r], .None => [] }
     }
@@ -141,7 +144,10 @@ pub fn bounds_of(rects: [base.Rect]) -> base.Rect {
 }
 pub fn bounding_rect(mut h: Host, n: base.NodeId) -> base.Rect {
     let b = geometry_box(mut h,n,"rect")
-    if b == layout.NONE { return inside_rect(mut h, n) ?? base.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+    if b == layout.NONE {
+        if enter_foreign(mut h, n) { let out = bounding_rect(mut h, n); leave_foreign(mut h); return out }
+        return inside_rect(mut h, n) ?? base.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    }
     rect_of_box(h, b)
 }
 /// The same for a box of the tree as it is: nothing is laid out, so other box numbers stay good.
@@ -230,6 +236,7 @@ priv fn local_zoom(h:Host,n:base.NodeId) -> f32 {
 
 pub fn offset_parent(mut h: Host, n: base.NodeId) -> base.NodeId {
     let b = geometry_box(mut h,n,"offset parent")
+    if b == layout.NONE && enter_foreign(mut h, n) { let out = offset_parent(mut h, n); leave_foreign(mut h); return out }
     if b == layout.NONE || h.doc.is_element(n, base.atom.BODY) || h.doc.at(n).parent == h.doc.root { return base.NO_NODE }
     let s = style_of(h, n)
     if s != css.NO_STYLE && h.view.styles.pool[s].position is .Fixed {
@@ -246,7 +253,8 @@ priv fn style_parent(h:Host,n:base.NodeId,s:u32) -> base.NodeId {
     let at = flat_parent(h.doc, n)
     while at.is_some() {
         if h.doc.at(at).kind is .Element {
-            if h.doc.is_element(at, base.atom.BODY) { return at }
+            // HTML in a drawing counts from its foreignObject.
+            if h.doc.is_element(at, base.atom.BODY) || h.doc.at(at).ns is .Svg { return at }
             let id = style_of(h, at)
             if id != css.NO_STYLE {
                 let p: view css.ComputedStyle = h.view.styles.pool[id]
@@ -293,6 +301,7 @@ priv fn read_offset_parent(mut h:Host,n:base.NodeId) -> base.NodeId {
 priv fn offset_point(mut h: Host, n: base.NodeId) -> base.Point {
     let zero = base.Point { x: 0.0, y: 0.0 }
     let b = geometry_box(mut h,n,"offset point")
+    if b == layout.NONE && enter_foreign(mut h, n) { let out = offset_point(mut h, n); leave_foreign(mut h); return out }
     if b == layout.NONE || h.doc.is_element(n, base.atom.BODY) { return zero }
     let parent = offset_parent(mut h, n)
     let p = flow_offset(h, b, layout.NONE)
@@ -315,7 +324,8 @@ pub fn HTMLElement_offset_top(mut rt: js.Runtime, this: base.NodeId) -> i32 { wh
 /// Border box size without transforms, rounded as `offsetWidth` is.
 priv fn offset_size(mut h: Host, n: base.NodeId) -> (i32, i32) {
     let b = geometry_box(mut h,n,"offset size")
-    if b == layout.NONE { return if h.view.inside { (0, 0) } else { foreign_size(mut h, n) } }
+    if b == layout.NONE && enter_foreign(mut h, n) { let out = offset_size(mut h, n); leave_foreign(mut h); return out }
+    if b == layout.NONE { return (0, 0) }
     let z = local_zoom(h,n)
     if h.view.tree.boxes[b].kind is .Inline | .Text | .Break {
         let r = bounds_of(frag_rects(h, b, line_owner(h, b)))
@@ -416,6 +426,7 @@ pub fn Element_client_width(mut rt: js.Runtime, this: base.NodeId) -> i32 {
     if viewport && rt.host.o.layout_mode is .Demand | .Batch { sync_frame_viewport(mut rt.host); return whole(rt.host.view.size.w) }
     let b = geometry_box(mut rt.host,this,if viewport { "viewport" } else { "client size" })
     if viewport { return whole(rt.host.view.size.w) }
+    if b == layout.NONE && enter_foreign(mut rt.host, this) { let out = Element_client_width(mut rt, this); leave_foreign(mut rt.host); return out }
     if !has_padding_box(rt.host, b) { return 0 }
     let x: view layout.LBox = rt.host.view.tree.boxes[b]
     let (left, right) = field_sides(rt.host, this, b)
@@ -426,6 +437,7 @@ pub fn Element_client_height(mut rt: js.Runtime, this: base.NodeId) -> i32 {
     if viewport && rt.host.o.layout_mode is .Demand | .Batch { sync_frame_viewport(mut rt.host); return whole(rt.host.view.size.h) }
     let b = geometry_box(mut rt.host,this,if viewport { "viewport" } else { "client size" })
     if viewport { return whole(rt.host.view.size.h) }
+    if b == layout.NONE && enter_foreign(mut rt.host, this) { let out = Element_client_height(mut rt, this); leave_foreign(mut rt.host); return out }
     if !has_padding_box(rt.host, b) { return 0 }
     let x: view layout.LBox = rt.host.view.tree.boxes[b]
     whole((x.h - x.border.t - x.border.b)/local_zoom(rt.host,this))
@@ -495,7 +507,7 @@ pub fn wake_sections(mut h: Host) {
     h.layout_for("visibility")
 }
 pub fn Element_check_visibility(mut rt: js.Runtime, this: base.NodeId, options: CheckVisibilityOptions) -> bool {
-    if fresh_box(mut rt.host, this) == layout.NONE && inside_rect(mut rt.host, this).is_none() && !svg_kept(mut rt.host, this) { return false }
+    if fresh_box(mut rt.host, this) == layout.NONE && !in_foreign(mut rt.host, this) && inside_rect(mut rt.host, this).is_none() && !svg_kept(mut rt.host, this) { return false }
     // What a closed `<details>` holds is skipped, as if by `content-visibility`.
     let inner = this
     let up = rt.host.doc.at(this).parent

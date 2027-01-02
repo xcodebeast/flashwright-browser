@@ -1,0 +1,99 @@
+/// Markup in editors: inserted, copied, pasted and dropped. Every value is Chromium's.
+namespace web
+
+/// `editor` with a caret at "|" after `part` was put in there.
+priv fn inserted(editor: str, part: str) -> str fails { std.sys.IoError, ScriptError } {
+    let p = input_page("<div id=x contenteditable>$editor</div>")?
+    defer p.close()
+    p.evaluate("""
+        {x.focus();const w=document.createTreeWalker(x,4);let t;while(t=w.nextNode()){const i=t.data.indexOf('|');if(i>=0){t.deleteData(i,1);getSelection().collapse(t,i);break}}
+        if(!t)getSelection().collapse(x.firstChild,0);document.execCommand('insertHTML',false,`$part`);const s=getSelection();s.focusNode.nodeType===3?s.focusNode.insertData(s.focusOffset,'|'):s.focusNode.insertBefore(document.createTextNode('|'),s.focusNode.childNodes[s.focusOffset]??null);x.innerHTML}
+    """)?
+}
+
+test "markup in an editor: a line goes on in the paragraph, blocks part it, and their first and last lines join it" {
+    for (editor, part, shown) in [
+        ("<p>a|b</p>", "x<b>y</b>", "<p>ax<b>y|</b>b</p>"), ("<p><br></p>", "<b>x</b>", "<p><b>x|</b></p>"), ("<p><b>a|b</b></p>", "x", "<p><b>a</b>x|<b>b</b></p>")
+        ("<p>a|b</p>", "<p>x</p>", "<p>ax|b</p>"), ("<p>a|b</p>", "<p>x</p><p>y</p>", "<p>ax</p><p>y|b</p>"), ("<h1>a|b</h1>", "<h1>x</h1><p>y</p>", "<h1>ax</h1><h1>y|b</h1>")
+        ("<p>a|b</p>", "<h1>x</h1>", "<p>a</p><h1>x|</h1><p>b</p>"), ("<p>|ab</p>", "<h1>x</h1>", "<h1>x|</h1><p>ab</p>"), ("<p>ab|</p>", "<ul><li>x</li></ul>", "<p>ab</p><ul><li>x|</li></ul>")
+        ("<p><br></p>", "<div>x</div>", "<div>x|</div>"), ("<ul><li>a|b</li></ul>", "<ul><li>x</li><li>y</li></ul>", "<ul><li>a</li><li>x</li><li>y|</li><li>b</li></ul>")
+        ("a|b", "<p>x</p><p>y</p>", "ax<br>y|b"), ("<p>a|b</p>", "<div><p>x</p><p>y</p></div>", "<p>ax</p><p>y|b</p>")
+    ] { assert inserted(editor, part)? == "\"$shown\"" }
+}
+
+test "markup in an editor: styles that change nothing go, others stay" {
+    assert inserted("<p>a|b</p>", "<span style='color:rgb(0,0,0);font-weight:400'>x</span>")? == "\"<p>ax|b</p>\""
+    assert inserted("<h1>a|b</h1>", "<span style='color:rgb(0,0,0);font-weight:400'>x</span>")? == "\"<h1>a<span style=\\\"font-weight: 400;\\\">x|</span>b</h1>\""
+}
+
+priv const PASTES: str = """
+var L=[];for(const t of ['paste','beforeinput','input'])document.addEventListener(t,e=>{const d=e.clipboardData??e.dataTransfer;L.push(t+(d?'['+[...d.types].join()+']':'')+(t==='paste'?d.getData('text/html').replace(/ style="[^"]*"/g,''):''))});
+to=()=>{y.focus();getSelection().collapse(y.querySelector('p').firstChild,1);L=[];0}
+"""
+
+test "copy and paste: markup comes along, and without formatting only the text" {
+    let p = input_page("<div id=x contenteditable><p>one <b>two</b> three</p></div><div id=y contenteditable><p>ab</p></div>")?
+    defer p.close()
+    let _ = p.evaluate("$PASTES;x.focus();getSelection().setBaseAndExtent(x.querySelector('p').firstChild,1,x.querySelector('b').nextSibling,3)")?
+    p.press("Control+c")?
+    let _ = p.evaluate("to()")?
+    p.press("Control+v")?
+    assert p.evaluate("L.join(' ')+y.innerHTML")? == "\"paste[text/plain,text/html]<span>ne </span><b>two</b><span> th</span> beforeinput[text/plain,text/html] input[text/plain,text/html]<p>ane <b>two</b> thb</p>\""
+    let _ = p.evaluate("y.innerHTML='<p>ab</p>';to()")?
+    p.press("Control+Shift+v")?
+    assert p.evaluate("L.join(' ')+y.innerHTML")? == "\"paste[text/plain] beforeinput[text/plain] input<p>ane two thb</p>\""
+}
+
+test "copy and paste: what the page puts in comes back with its types, and nothing pasted runs" {
+    let p = input_page("<div id=x contenteditable><p>one</p></div><div id=y contenteditable><p>ab</p></div>")?
+    defer p.close()
+    let _ = p.evaluate("$PASTES;ran=0;x.focus();getSelection().selectAllChildren(x);document.oncopy=e=>{e.preventDefault();const d=e.clipboardData;d.setData('text/plain','P');d.setData('text/html','<i onclick=1>H</i><img src=data:, onerror=ran++><script>ran++<\\/script><svg><a href=\"java\\tscript:1\" xlink:href=javascript:1 class=\"javascript:\"></a></svg>');d.setData('application/x-own','1')}")?
+    p.press("Control+c")?
+    let _ = p.evaluate("to()")?
+    p.press("Control+v")?
+    assert p.evaluate("L.at(-1)+y.innerHTML+ran")? == "\"input[text/plain,text/html,application/x-own]<p>a<i>H</i><img src=\\\"data:,\\\"><svg><a class=\\\"javascript:\\\"></a></svg>b</p>0\""
+}
+
+test "copied markup: a list, a heading and a link are whole, with full addresses" {
+    let p = input_page("<ul id=l><li>aa</li><li>bb</li></ul><h2 id=h>Title</h2><p>a <a id=a href=/q>link</a></p><textarea id=t></textarea>")?
+    defer p.close()
+    let _ = p.evaluate("""
+        part=(n,a,m,b)=>{document.activeElement.blur();getSelection().setBaseAndExtent(n.firstChild,a,m.firstChild,b)};document.onpaste=e=>{H=e.clipboardData.getData('text/html').replace(/ style="[^"]*"/g,'')}
+    """)?
+    for (pick, markup) in [("part(l.firstChild,1,l.lastChild,1)", "<ul id=\\\"l\\\"><li>a</li><li>b</li></ul>"), ("part(h,1,h,3)", "<h2 id=\\\"h\\\">it</h2>"), ("part(a,1,a,3)", "<a id=\\\"a\\\" href=\\\"https://events.test/q\\\">in</a>"), ("part(a.parentNode,0,a.parentNode,1)", "<span>a</span>")] {
+        let _ = p.evaluate("$pick;0")?
+        p.press("Control+c")?
+        let _ = p.evaluate("t.focus()")?
+        p.press("Control+v")?
+        assert p.evaluate("H")? == "\"$markup\""
+    }
+}
+
+/// Drags `#g` into `#x`, and says what came of it.
+priv fn dropped(source: str, target: str) -> str fails { std.sys.IoError, ScriptError } {
+    let p = input_page("<style>#g{position:fixed;left:300px;top:10px;width:50px;height:50px}</style>$source$target")?
+    defer p.close()
+    let _ = p.evaluate("""
+        var L=[];for(const t of ['dragstart','dragover','drop','beforeinput','input','dragend'])document.addEventListener(t,e=>{const d=e.dataTransfer;L.push(t+(d?'['+[d.dropEffect,d.effectAllowed,...d.types].join()+']':''))})
+    """)?
+    let .Some(h) = p.open_heap(0) else { return "no page" }
+    for (x, y, held) in [(310.0f32, 30.0f32, 0u16), (310.0, 30.0, 1), (330.0, 30.0, 1), (14.0, 22.0, 1), (14.0, 24.0, 1), (14.0, 24.0, 0)] {
+        let at = base.Point { x, y }
+        let over = hit_test(mut p.runtimes[h.ix].host, at.x, at.y)
+        let pointer = Pointer { at, button: 0, buttons: held, count: 1 }
+        if x == 310.0 && held == 1 { user_down(mut p.runtimes[h.ix], over, pointer) } else if x == 14.0 && held == 0 { user_up(mut p.runtimes[h.ix], over, pointer) } else { user_move(mut p.runtimes[h.ix], over, pointer) }
+    }
+    p.close_heap(h)
+    p.evaluate("[...new Set(L)].join(' ')+'|'+(x.value??x.innerHTML)")?
+}
+
+test "drops: an editor and a field take a picture, a link and text by themselves, and nothing else" {
+    let editor = "<div id=x contenteditable><p>ab</p></div>"
+    let text = "<div id=g draggable=true ondragstart=\"event.dataTransfer.setData('text/plain','T')\">d</div>"
+    let link = dropped("<a id=g href=/q>link</a>", editor)?
+    assert link.starts_with("\"dragstart[none,uninitialized,text/uri-list,text/plain,text/html] dragover[copy,all,text/plain,text/uri-list,text/html] drop[copy,all,text/plain,text/uri-list,text/html] beforeinput[none,all")
+    assert link.contains("<a id=\\\"g\\\" href=\\\"https://events.test/q\\\"")
+    assert dropped(text, "<input id=x>")?.ends_with("drop[copy,all,text/plain] beforeinput input dragend[copy,uninitialized,text/plain]|T\"")
+    assert dropped(text, "<div id=x>ab</div>")?.ends_with("dragover[copy,all,text/plain] dragend[none,uninitialized,text/plain]|ab\"")
+    assert dropped("<div id=g draggable=true>d</div>", editor)?.ends_with("dragover[copy,all] dragend[none,uninitialized]|<p>ab</p>\"")
+}

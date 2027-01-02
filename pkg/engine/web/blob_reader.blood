@@ -15,22 +15,31 @@ pub fn FileReader_error(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slot
 pub fn FileReader_ready_state(rt: js.Runtime, this: Handle) -> u16 { rt.host.slots.file_reader.at[this.ix].state }
 
 pub fn FileReaderSync_read_as_array_buffer(mut rt: js.Runtime, b: Handle) -> js.Value fails { js.Throw } {
-    let v = rt.host.slots.blob.at[b.ix].data.clone()
+    let v = sync_read(mut rt,b,"readAsArrayBuffer")?
     rt.bytes_object(move v,false)?
 }
-pub fn FileReaderSync_read_as_binary_string(mut rt: js.Runtime, b: Handle) -> js.Value {
-    let v = rt.host.slots.blob.at[b.ix].data.clone()
+pub fn FileReaderSync_read_as_binary_string(mut rt: js.Runtime, b: Handle) -> js.Value fails { js.Throw } {
+    let v = sync_read(mut rt,b,"readAsBinaryString")?
     rt.str_latin1(v)
 }
-pub fn FileReaderSync_read_as_text(rt: js.Runtime, b: Handle, enc: Option<str>) -> str {
+priv fn sync_read(mut rt: js.Runtime, b: Handle, name: str) -> Vec<u8> fails { js.Throw } { blob_read(mut rt,b,"Failed to execute '$name' on 'FileReaderSync': ")? }
+pub fn FileReaderSync_read_as_text(mut rt: js.Runtime, b: Handle, enc: Option<str>) -> str fails { js.Throw } {
+    let data = sync_read(mut rt,b,"readAsText")?
+    reader_text(rt,b,data,enc)
+}
+priv fn reader_text(rt: js.Runtime, b: Handle, data: [u8], enc: Option<str>) -> str {
     let label = if enc is .Some(s) && html.encoding_name(s).is_some() { s.clone() }
         else { mime_param(Blob_type(rt,b),"charset") ?? "utf-8" }
-    html.decode(rt.host.slots.blob.at[b.ix].data,label)
+    html.decode(data,label)
 }
-pub fn FileReaderSync_read_as_data_url(rt: js.Runtime, b: Handle) -> str {
+pub fn FileReaderSync_read_as_data_url(mut rt: js.Runtime, b: Handle) -> str fails { js.Throw } {
+    let data = sync_read(mut rt,b,"readAsDataURL")?
+    reader_url(rt,b,data)
+}
+priv fn reader_url(rt: js.Runtime, b: Handle, data: [u8]) -> str {
     let mime = Blob_type(rt,b)
     if mime.is_empty() { mime = "application/octet-stream" }
-    "data:$mime;base64,${std.enc.base64_str(rt.host.slots.blob.at[b.ix].data,.Standard)}"
+    "data:$mime;base64,${std.enc.base64_str(data,.Standard)}"
 }
 
 priv fn data_task(mut rt: js.Runtime, op: u32, values: [js.Value], delay: u32) {
@@ -66,21 +75,27 @@ pub fn FileReader_abort(mut rt: js.Runtime, this: Handle) {
     if FileReader_ready_state(rt,this) != 1 { progress(mut rt,target,"loadend",0,.None) }
 }
 
+priv fn reader_failed(mut rt: js.Runtime, h: Handle, t: BlobTrouble, total: Option<u64>) {
+    let target = Ref { cls:CLS_FILE_READER,ix:h.ix }
+    let e = trouble_error(mut rt,t)
+    rt.host.slots.file_reader.at[h.ix].error = e.v
+    rt.host.slots.file_reader.at[h.ix].state = 2
+    progress(mut rt,target,"error",0,total)
+    if FileReader_ready_state(rt,h) != 1 { progress(mut rt,target,"loadend",0,total) }
+}
+
 priv fn file_deliver(mut rt: js.Runtime, h: Handle, op: u32, cb: js.Value) fails { js.Throw } {
     let b = value_handle(rt,rt.hidden(cb,3))
     let label = rt.hidden(cb,4)
     let serial = rt.hidden(cb,5).ix()
     let target = Ref { cls:CLS_FILE_READER,ix:h.ix }
-    let size = Blob_size(rt,b)
     if rt.host.slots.file_reader.at[h.ix].serial != serial { return }
+    let size = Blob_size(mut rt,b)
     if op == 71 { progress(mut rt,target,"loadend",size,.Some(size)); return }
     if FileReader_ready_state(rt,h) != 1 { return }
-    if blob_gone(mut rt,b) is .Some(e) {
-        rt.host.slots.file_reader.at[h.ix].error = e
-        rt.host.slots.file_reader.at[h.ix].state = 2
-        progress(mut rt,target,"error",0,.None)
-        if FileReader_ready_state(rt,h) != 1 { progress(mut rt,target,"loadend",0,.None) }
-        return
+    if rt.host.slots.blob.at[b.ix].gone || !rt.host.slots.blob.at[b.ix].parts.is_empty() {
+        let blob = rt.host.slots.blob.at[b.ix].clone()
+        if blob_trouble(mut rt.host,blob) is .Some(t) { reader_failed(mut rt,h,t,.None); return }
     }
     // Distinct file-reading tasks allow abort from promise reactions to
     // loadstart/progress before the bytes are published.
@@ -92,11 +107,12 @@ priv fn file_deliver(mut rt: js.Runtime, h: Handle, op: u32, cb: js.Value) fails
         data_task(mut rt,if op < 50 { op+40 } else { op+10 },[reader,blob,label,js.Value.raw(serial.to_u64())],0)
         return
     }
+    let data = blob_bytes(mut rt,b) catch { t => { reader_failed(mut rt,h,t,.Some(size)); return } }
     let v = match op-50 {
-        11 => { let enc = rt.to_utf8(label); let text = FileReaderSync_read_as_text(rt,b,.Some(move enc)); rt.str(text) }
-        12 => { let text = FileReaderSync_read_as_data_url(rt,b); rt.str(text) }
-        13 => FileReaderSync_read_as_array_buffer(mut rt,b)?
-        _ => FileReaderSync_read_as_binary_string(mut rt,b)
+        11 => { let enc = rt.to_utf8(label); rt.str(reader_text(rt,b,data,.Some(move enc))) }
+        12 => { let text = reader_url(rt,b,data); rt.str(text) }
+        13 => rt.bytes_object(move data,false)?
+        _ => rt.str_latin1(data)
     }
     rt.host.slots.file_reader.at[h.ix].result = v
     rt.host.slots.file_reader.at[h.ix].state = 2

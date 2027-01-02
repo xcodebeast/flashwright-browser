@@ -368,7 +368,9 @@ priv fn hits_at(mut h: Host, x: f32, y: f32, svgs: bool = false) -> Vec<Hit> {
         }
     }
     let w = HitWalk { x, y, at, out: [], inlines: [], within: [], wide: svgs, svgs: Map.new() }
-    if svgs {
+    // The boxes in a `<foreignObject>` are others under the same numbers.
+    let kept = svgs && !h.view.foreign.entered
+    if kept {
         if h.view.svgs.layouts != h.work.layouts || h.view.svgs.moves != h.cssom.moves { h.view.svgs = SvgReaches { layouts: h.work.layouts, moves: h.cssom.moves } }
         w.svgs = std.mem.take(mut h.view.svgs.of)
     }
@@ -387,7 +389,7 @@ priv fn hits_at(mut h: Host, x: f32, y: f32, svgs: bool = false) -> Vec<Hit> {
         }
         walk_layer(h,b,x,y,mut w,0)
     }
-    if svgs { h.view.svgs.of = std.mem.take(mut w.svgs) }
+    if kept { h.view.svgs.of = std.mem.take(mut w.svgs) }
     std.mem.take(mut w.out)
 }
 /// The element a box belongs to.
@@ -429,7 +431,11 @@ pub fn elements_at(mut h: Host, x: f32, y: f32, first: bool) -> Vec<base.NodeId>
         // Flashwright: layout has one box for all of an `<svg>`, and what is in it can take the pointer when that doesn't.
         if n.is_some() && h.doc.at(n).ns is .Svg && !hit_inert(h, list[i].box) {
             let shape = svg_hit(mut h, n, x, y)
-            if shape != n && !out.contains(shape) { out.push(shape); if first { return out } }
+            if shape != n && !out.contains(shape) {
+                if svg_name(h.doc, shape) == "foreignObject" { out.append_move(foreign_at(mut h, shape, x, y, first)) }
+                if !first || out.is_empty() { out.push(shape) }
+                if first { return out }
+            }
         }
         if list[i].over || !hit_visible(h, list[i].box) { continue }
         // In a list, text in a slot stands for what is around the slot; its own parent comes when its box does.
@@ -444,7 +450,7 @@ pub fn elements_at(mut h: Host, x: f32, y: f32, first: bool) -> Vec<base.NodeId>
         if first { return out }
     }
     let root = root_element(h.doc)
-    if root.is_some() && !out.contains(root) { out.push(root) }
+    if root.is_some() && !out.contains(root) && !h.view.foreign.entered { out.push(root) }
     out
 }
 /// A result as `tree` may see it: what is inside a shadow tree is its host from outside.
@@ -614,13 +620,15 @@ priv fn frag_rtl(h: Host, f: layout.Frag) -> bool { f.run != layout.NONE && f.ru
 pub fn text_rects(mut h: Host, n: base.NodeId, from: u32, to: u32) -> Vec<base.Rect> {
     let b = fresh_box(mut h, n)
     if b == NO_BOX {
-        // SVG text has a shaped run instead of inline boxes. When this
-        // range covers the whole run, use its transformed client bounds.
-        if from == 0 && to > 0 && n.is_some() && n.ix < h.doc.nodes.len() {
-            let up = h.doc.at(n).parent
-            if up.is_some() && h.doc.at(up).ns is .Svg && h.doc.atoms.text(h.doc.at(up).name) == "text"
-                && h.doc.at(up).first == n && h.doc.at(n).next.is_none() && to >= units(h.doc.at(n).text) {
-                if inside_rect(mut h, up) is .Some(r) { return [r] }
+        if enter_foreign(mut h, n) { let out = text_rects(mut h, n, from, to); leave_foreign(mut h); return out }
+        // SVG text has shaped runs instead of inline boxes. When this
+        // range covers all of a node, use their transformed client bounds.
+        if from == 0 && to > 0 && n.is_some() && n.ix < h.doc.nodes.len() && to >= units(h.doc.at(n).text) {
+            let top = svg_top(h.doc, h.doc.at(n).parent)
+            if top.is_some() && svg_shapes(mut h, top) is .Some(m) {
+                let out: Vec<base.Rect> = []
+                for s in h.view.svg_reads.list { if s.text == n { out.push(s.path.transformed(m).bounds()) } }
+                return out
             }
         }
         return []

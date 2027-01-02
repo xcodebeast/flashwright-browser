@@ -153,11 +153,11 @@ priv fn Io.h1_send(mut io: Io, ci: u32, j: u32) needs { std.sys.Net, std.sys.Pol
         push_http_field(mut m,h,io.jobs[ji].req)
     }
     m.push_str("\r\n")
-    if !io.jobs[ji].preflight && !io.jobs[ji].req.body.is_empty() {
+    if !io.jobs[ji].preflight && io.jobs[ji].req.size() != 0 {
         if has_header(headers, "expect") {
             io.conns[c].continue_ns = io.now + SEC
             io.soon(io.conns[c].continue_ns)
-        } else { m.push_bytes(io.jobs[ji].req.body) }
+        } else if !io.jobs[ji].req.pieces.is_empty() { io.body_begins(ji) } else { m.push_bytes(io.jobs[ji].req.body) }
     }
     io.jobs[ji].sent = move headers
     io.conns[c].job = j
@@ -185,9 +185,10 @@ priv fn Io.h2_send(mut io: Io, ci: u32, j: u32) -> bool needs { std.sys.Net, std
     let out = std.bytes.Bytes.new()
     io.jobs[ji].sent = move headers
     let uploading = io.jobs[ji].req.non_replayable && !io.jobs[ji].preflight
-    let empty = !uploading && (io.jobs[ji].preflight || io.jobs[ji].req.body.is_empty())
+    let empty = !uploading && (io.jobs[ji].preflight || io.jobs[ji].req.size() == 0)
     let .Some(id) = io.conns[c].h2[0].request(fields, empty, mut out) else { return false }
-    if !empty && !uploading { let _ = io.conns[c].h2[0].send(id, io.jobs[ji].req.body, true, mut out) }
+    if !empty && !io.jobs[ji].req.pieces.is_empty() { io.body_begins(ji) }
+    else if !empty && !uploading { let _ = io.conns[c].h2[0].send(id, io.jobs[ji].req.body, true, mut out) }
     io.conn_put(c, out)
     io.conns[c].streams.push((id, j))
     io.jobs[ji].stream = id
@@ -325,7 +326,7 @@ priv fn Io.h1_done(mut io: Io, ci: u32) needs { std.sys.Fs, std.sys.Net, std.sys
     io.conns[c].reading = .Head
     if io.conns[c].held { io.conns[c].held = false; let _ = io.conn_watch(c) }
     if j != NONE { io.jobs[j.to_u64()].conn = NONE }
-    if io.conns[c].reuse && io.conns[c].tx.is_empty() {
+    if io.conns[c].reuse && io.conns[c].tx.is_empty() && (j == NONE || !io.jobs[j].from_disk) {
         io.conns[c].deadline_ns = io.now + IDLE_NS
         io.soon(io.conns[c].deadline_ns)
         if io.conns[c].group != NONE { io.touch(io.conns[c].group) }
@@ -486,6 +487,7 @@ pub fn Io.continue_upload(mut io: Io, ci: u32) needs { std.sys.Net, std.sys.Poll
     io.conns[c].continue_ns = 0
     let j = io.conns[c].job
     if j == NONE { return }
+    if !io.jobs[j].req.pieces.is_empty() { io.body_begins(j.to_u64()); return }
     let bytes = io.jobs[j.to_u64()].req.body.clone()
     io.conn_put(c, bytes)
     let _ = io.conn_flush(ci)
