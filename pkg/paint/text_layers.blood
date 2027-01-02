@@ -16,7 +16,7 @@ priv struct TextLayers {
 }
 
 /// `ground`: there's something opaque under the whole page, if it has nothing of its own there.
-priv fn plan_text_layers(mut db: fonts.FontDb, v: View, ratio: f32, dense: bool, ground: bool, focus: Option<Caret>) -> TextLayers {
+priv fn plan_text_layers(mut db: fonts.FontDb, mut letters: Glyphs, v: View, ratio: f32, dense: bool, ground: bool, focus: Option<Caret>) -> TextLayers {
     let caret: Option<Blinking> = if focus is .Some(c) { blinking(mut db,v,c) } else { .None }
     let rolls = page_rolls(v)
     let moving = moving_pictures(v)
@@ -25,7 +25,7 @@ priv fn plan_text_layers(mut db: fonts.FontDb, v: View, ratio: f32, dense: bool,
     for b in v.scene.order { if any { break }; any = scrolls(v,b) || port_of(v,b,dense) || v.tree.boxes[b].kind is .Replaced && dense && scroll_port(mut db,v,b) != 0 }
     if !any { return TextLayers {} }
     let grid = lay_grid(mut db,v,dense)
-    let cut = cut_page(mut db,mut grid,v,ratio,ground,caret,moving)
+    let cut = cut_page(mut db,mut letters,mut grid,v,ratio,ground,caret,moving)
     let (grey, real) = grey_chunks(grid,cut)
     let out = TextLayers { frags: Vec.filled(v.tree.frags.len(),false) }
     for i in 1..real.len() { if real[i] && grid.fxs[i].box != NONE { out.groups.insert(grid.fxs[i].box,(out.groups.lookup(grid.fxs[i].box) ?? 0) | grid.fxs[i].part) } }
@@ -260,31 +260,60 @@ priv fn within(a: base.Rect, b: base.Rect) -> bool {
     a.x >= b.x && a.y >= b.y && a.right() <= b.right() && a.bottom() <= b.bottom()
 }
 
-/// What a piece of text covers: its box and the bounds of its first and last letters, all in whole device pixels.
-priv fn text_extent(mut db: fonts.FontDb, mut tips: Map<u64,(f32,f32)>, v: View, r: base.Rect, run: fonts.Run) -> base.Rect {
-    let k = v.scale
-    let from = r.x * k
-    let to = r.right() * k
-    let n = run.glyphs.len()
-    if n > 0 && run.size > 0.0 {
-        let em = run.size * k
-        let first = tip_of(mut db,mut tips,run,0).0
-        let last = tip_of(mut db,mut tips,run,n - 1).1
-        from = min2(from,from + std.f32.floor(first * em))
-        to = max2(to,to - run.glyphs[n - 1].advance * k + std.f32.ceil(last * em))
-    }
-    let (x, y) = (std.f32.floor(from + 0.001),std.f32.floor(r.y * k + 0.001))
-    rect(x / k,y / k,(std.f32.ceil(to - 0.001) - x) / k,(std.f32.ceil(r.bottom() * k - 0.001) - y) / k)
+/// The bounds of the letters of one font at one size that were looked at last, by glyph: most are looked at many times.
+priv struct Near {
+    face: u32 = NONE
+    size: u32 = 0
+    how: u32 = 0
+    round: u32 = 0
+    seen: Vec<u32> = []
+    at: Vec<base.Rect> = []
 }
 
-/// Where letter `i` of a run starts and ends, in ems.
-priv fn tip_of(mut db: fonts.FontDb, mut tips: Map<u64,(f32,f32)>, run: fonts.Run, i: u64) -> (f32, f32) {
-    let g = run.glyphs[i].id
-    let key = (run.face.ix.to_u64() << 33) | (if run.synth_bold { 1u64 << 32 } else { 0 }) | g.to_u64()
-    if tips.lookup(key) is .Some(t) { return t }
-    let r = path_bounds(glyph_shape(mut db,run.face,g,run.synth_bold))
-    tips.insert(key,(r.x,r.right()))
-    (r.x,r.right())
+/// What a piece of text covers, in whole device pixels, `rise` above its baseline and the rest below. Where letters reach out of its
+/// place, it goes on to whole pixels from where it starts, on all sides (InkOverflow::SetTextInkOverflow).
+priv fn text_extent(mut db: fonts.FontDb, mut letters: Glyphs, mut near: Near, v: View, r: base.Rect, run: fonts.Run, rise: f32) -> base.Rect {
+    let k = v.scale
+    let (w, h) = (r.w * k,r.h * k)
+    let (left, top, right, bottom) = (0.0f32,0.0f32,w,h)
+    let size = run.size * k
+    let pen: f32 = 0.0
+    let how: u32 = (if run.synth_bold { 1 } else { 0 }) | (if run.synth_italic { 2 } else { 0 })
+    if near.face != run.face.ix || near.size != std.f32.to_bits(size) || near.how != how {
+        near.face = run.face.ix
+        near.size = std.f32.to_bits(size)
+        near.how = how
+        near.round += 1
+        if near.seen.is_empty() { near.seen = Vec.filled(1024,0); near.at = Vec.filled(1024,EMPTY) }
+    }
+    if size > 0.0 {
+        for g in run.glyphs {
+            let id = g.id.to_u64()
+            let q = if id < 1024 && near.seen[id] == near.round { near.at[id] } else {
+                let q = glyph_bounds(mut letters,mut db,run,g.id,size)
+                if id < 1024 { near.seen[id] = near.round; near.at[id] = q }
+                q
+            }
+            if !q.is_empty() {
+                let x = pen + g.dx * k + q.x
+                let y = (rise - g.dy) * k + q.y
+                left = min2(left,x)
+                top = min2(top,y)
+                right = max2(right,x + q.w)
+                bottom = max2(bottom,y + q.h)
+            }
+            pen += g.advance * k
+        }
+    }
+    // Places are in 64ths of a pixel.
+    let little: f32 = 0.01
+    if left < 0.0 - little || top < 0.0 - little || right > w + little || bottom > h + little {
+        left = std.f32.floor(left + little)
+        top = std.f32.floor(top + little)
+        right = std.f32.ceil(right - little)
+        bottom = std.f32.ceil(bottom - little)
+    }
+    around(ltrb(r.x + left / k,r.y + top / k,r.x + right / k,r.y + bottom / k),k)
 }
 
 /// Where a piece of text in block `b` is: its line starts on a whole pixel.

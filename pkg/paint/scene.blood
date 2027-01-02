@@ -28,6 +28,9 @@ priv struct Item {
     box: u32
     z: i32
     context: bool
+    /// It hides its back, which gives it a layer but no place among what's stacked: it's painted before that, and what's stacked
+    /// in it is painted with the rest of the page.
+    flows: bool = false
     /// Transform, opacity, filter, mask or clip-path: it changes the canvas for everything inside.
     changes_canvas: bool
     /// Blend descendants sample only this stacking context's backdrop.
@@ -276,12 +279,15 @@ priv fn stack_items(tree: layout.Tree, doc: dom.Document, st: css.Styles, mut sc
             let top = if tree.boxes[b].parent == 0 && !doc.top_layer.is_empty() {
                 doc.top_layer.lookup(tree.boxes[b].node.ix) ?? 0
             } else { 0 }
-            let own = top != 0 || makes_context(tree, s, b) || layer_bits(tree, st, b) != 0 || preserve_depth(st,tree.boxes[b].style,s) || hides_back(st,tree.boxes[b].style)
-            if own || !(s.position is .Static) {
+            let own = top != 0 || makes_context(tree, s, b) || layer_bits(tree, st, b) != 0 || preserve_depth(st,tree.boxes[b].style,s)
+            let plane = !own && hides_back(st,tree.boxes[b].style)
+            // In a space with depth it turns away with all that's in it.
+            if plane && in_depth(sc,tree,st,b) { own = true }
+            if own || plane || !(s.position is .Static) {
                 let ix = sc.items.len().to_u32()
                 let z = if s.z_index is .Some(z) && (!(s.position is .Static) || is_flex_item(tree,b)) { z } else { 0 }
                 let blends = s.blend != 0
-                sc.items.push(Item { box: b, z, context: own, changes_canvas: changes_canvas(s), kids: [], frags: [], reach: EMPTY })
+                sc.items.push(Item { box: b, z, context: own, flows: !own && s.position is .Static, changes_canvas: changes_canvas(s), kids: [], frags: [], reach: EMPTY })
                 if top != 0 {
                     sc.items[ix].z = 0
                     overlays.push((top,ix))
@@ -312,7 +318,7 @@ priv fn stack_items(tree: layout.Tree, doc: dom.Document, st: css.Styles, mut sc
     }
     for i in 0..sc.items.len() {
         if sc.items[i].kids.len() > 1 {
-            let keyed: Vec<(i32, u32)> = [(sc.items[k].z, k) for k in sc.items[i].kids]
+            let keyed: Vec<(i64, u32)> = [(sc.items[k].z.to_i64() * 2 - (if sc.items[k].flows { 1 } else { 0 }), k) for k in sc.items[i].kids]
             keyed.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
             sc.items[i].kids = [k.1 for k in keyed]
         }
@@ -323,6 +329,13 @@ priv fn stack_items(tree: layout.Tree, doc: dom.Document, st: css.Styles, mut sc
         overlays.sort_by { a,b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
         for item in overlays { sc.items[0].kids.push(item.1) }
     }
+}
+
+/// Whether the element around a box keeps the depth of what's in it.
+priv fn in_depth(sc: Scene, tree: layout.Tree, st: css.Styles, b: u32) -> bool {
+    let p = tree.boxes[b].parent
+    while p != NONE && p != 0 && tree.boxes[p].node.is_none() && tree.boxes[p].pseudo is .None { p = tree.boxes[p].parent }
+    p != NONE && p != 0 && preserve_depth(st,tree.boxes[p].style,used_style(sc,st,tree.boxes[p].style))
 }
 
 priv fn reverse_from(mut v: Vec<(u32, u32, u32)>, from: u64) {
