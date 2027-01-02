@@ -5,7 +5,12 @@ namespace web
 
 /// Something at the point. Later ones are painted over earlier ones.
 @derive(Copy)
-priv struct Hit { box: u32, frag: u32 }
+priv struct Hit {
+    box: u32
+    frag: u32
+    /// Only what an `<svg>` draws outside of its box may be there.
+    over: bool = false
+}
 priv struct HitWalk {
     /// The point in the coordinates `at` uses for the layer being walked.
     x: f32
@@ -17,12 +22,13 @@ priv struct HitWalk {
     inlines: Vec<Vec<(u32, u32)>>
     /// For every box which of those paints it, if one does. Empty without such layers.
     within: Vec<u32>
-    /// Name drawings too that may have something at the point though their box ends before it.
-    drawn: bool
+    /// Whether an `<svg>` that draws outside of its box counts there, and how far each one draws.
+    wide: bool
+    svgs: Map<u32, base.Rect>
 }
+/// `HitWalk.svgs`, for as long as nothing is laid out again or moves.
+priv struct SvgReaches { layouts: u64 = 0, moves: u64 = 0, of: Map<u32, base.Rect> = Map.new() }
 priv const NO_BOX: u32 = layout.NONE
-/// In place of a fragment: the point isn't in the box, only its drawing may be there.
-priv const DRAWN_OUTSIDE: u32 = layout.NONE - 1
 
 priv fn box_style(h: Host, b: u32) -> u32 { h.view.tree.boxes[b].style }
 priv fn hit_inert(h: Host, b: u32) -> bool {
@@ -75,7 +81,7 @@ priv fn is_context(h: Host, b: u32) -> bool {
     if !row { for l in p.mask_layers { if !(l.image is .None) { return true } } }
     if p.contain & 6 != 0 && !row && !(h.view.tree.boxes[b].kind is .Inline) { return true }
     p.position is .Fixed | .Sticky || p.z_index is .Some(_) && (!(p.position is .Static) || item) || p.opacity < 1.0 || turned || !p.filters.is_empty()
-        || !p.backdrop_filters.is_empty() || p.isolate || p.will_change_stacking || p.blend != 0 || !p.clip_path.is_empty()
+        || !p.backdrop_filters.is_empty() || p.isolate || p.will_change_stacking || css.layer_of_anims(h.view.styles,node,h.view.tree.boxes[b].pseudo) != 0 || p.blend != 0 || !p.clip_path.is_empty()
 }
 priv fn level_of(h: Host, b: u32) -> i32 {
     let p: view css.ComputedStyle = h.view.styles.pool[box_style(h, b)]
@@ -207,7 +213,14 @@ priv fn hit_box(h: Host, b: u32, mut w: HitWalk) {
     let dx = w.x - w.at[b].x
     let dy = w.y - w.at[b].y
     if dx >= 0.0 && dy >= 0.0 && dx < x.w && dy < x.h && in_corners(h, b, x.w, x.h, dx, dy) { w.out.push(Hit { box: b, frag: NO_BOX }) }
-    else if w.drawn && draws_outside(h, b) { w.out.push(Hit { box: b, frag: DRAWN_OUTSIDE }) }
+    else if x.kind is .Replaced && w.wide && h.doc.at(x.node).ns is .Svg && !clips(h, b) && svg_around(h, b, dx, dy, mut w) { w.out.push(Hit { box: b, frag: NO_BOX, over: true }) }
+}
+/// Whether the `<svg>` of box `b` may draw something at a point outside of it.
+priv fn svg_around(h: Host, b: u32, dx: f32, dy: f32, mut w: HitWalk) -> bool {
+    if w.svgs.lookup(b) is .Some(r) { return r.contains(dx, dy) }
+    let r = paint.svg_reach(h.doc, h.view.styles, h.view.tree.boxes[b].node, svg_area(h, b))
+    w.svgs.insert(b, r)
+    r.contains(dx, dy)
 }
 priv fn blocked_here(h: Host, b: u32, w: HitWalk) -> bool { b != 0 && clips(h, b) && !in_clip(h, b, w.x - w.at[b].x, w.y - w.at[b].y) }
 priv fn floats(h: Host, b: u32) -> bool {
@@ -337,7 +350,7 @@ priv fn walk_frag(h: Host, b: u32, k: u32, from: u64, mut w: HitWalk, depth: u32
     }
 }
 /// Everything at a point of the viewport, the topmost last.
-priv fn hits_at(mut h: Host, x: f32, y: f32, drawn: bool = false) -> Vec<Hit> {
+priv fn hits_at(mut h: Host, x: f32, y: f32, svgs: bool = false) -> Vec<Hit> {
     h.layout_for("hit")
     if h.view.tree.boxes.is_empty() { return [] }
     let n = h.view.tree.boxes.len().to_u32()
@@ -354,7 +367,13 @@ priv fn hits_at(mut h: Host, x: f32, y: f32, drawn: bool = false) -> Vec<Hit> {
             at[c] = p
         }
     }
-    let w = HitWalk { x, y, at, out: [], inlines: [], within: [], drawn }
+    let w = HitWalk { x, y, at, out: [], inlines: [], within: [], wide: svgs, svgs: Map.new() }
+    // The boxes in a `<foreignObject>` are others under the same numbers.
+    let kept = svgs && !h.view.foreign.entered
+    if kept {
+        if h.view.svgs.layouts != h.work.layouts || h.view.svgs.moves != h.cssom.moves { h.view.svgs = SvgReaches { layouts: h.work.layouts, moves: h.cssom.moves } }
+        w.svgs = std.mem.take(mut h.view.svgs.of)
+    }
     sort_inlines(h, mut w)
     walk_layer(h, 0, x, y, mut w, 0)
     // Match paint's top layer. The most recent modal makes lower
@@ -370,6 +389,7 @@ priv fn hits_at(mut h: Host, x: f32, y: f32, drawn: bool = false) -> Vec<Hit> {
         }
         walk_layer(h,b,x,y,mut w,0)
     }
+    if kept { h.view.svgs.of = std.mem.take(mut w.svgs) }
     std.mem.take(mut w.out)
 }
 /// The element a box belongs to.
@@ -408,24 +428,21 @@ pub fn elements_at(mut h: Host, x: f32, y: f32, first: bool) -> Vec<base.NodeId>
     while i > 0 {
         i -= 1
         let n = element_of(h, list[i].box)
-        // The shapes of a drawing can take the pointer when the drawing itself doesn't.
-        let itself = list[i].frag != DRAWN_OUTSIDE && hit_visible(h, list[i].box)
-        if !itself && !(n.is_some() && h.doc.at(n).ns is .Svg && !hit_inert(h, list[i].box)) { continue }
+        // Flashwright: layout has one box for all of an `<svg>`, and what is in it can take the pointer when that doesn't.
+        if n.is_some() && h.doc.at(n).ns is .Svg && !hit_inert(h, list[i].box) {
+            let shape = svg_hit(mut h, n, x, y)
+            if shape != n && !out.contains(shape) {
+                if svg_name(h.doc, shape) == "foreignObject" { out.append_move(foreign_at(mut h, shape, x, y, first)) }
+                if !first || out.is_empty() { out.push(shape) }
+                if first { return out }
+            }
+        }
+        if list[i].over || !hit_visible(h, list[i].box) { continue }
         // In a list, text in a slot stands for what is around the slot; its own parent comes when its box does.
         if !first && h.doc.shadows > 0 { n = around_slot(h, list[i].box, n) }
         if n.is_none() || out.contains(n) { continue }
-        if h.doc.at(n).ns is .Svg {
-            // Layout has one box for all of an `<svg>`.
-            let shape = svg_hit(mut h, n, x, y)
-            if shape != n {
-                if svg_name(h.doc, shape) == "foreignObject" { out.append_move(foreign_at(mut h, shape, x, y, first)) }
-                if first && !out.is_empty() { return out }
-                out.push(shape)
-                if first { return out }
-            }
-            if !itself { continue }
-        } else if is_list_box(h.doc, n) {
-            // Nor for the rows of a list.
+        if is_list_box(h.doc, n) {
+            // Layout has no boxes for the rows of a list.
             let row = row_at(mut h, n, x, y)
             if row.is_some() { out.push(row); if first { return out } }
         }

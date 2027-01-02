@@ -1,0 +1,293 @@
+/// Flashwright: how the content of columns breaks: between lines (two of a paragraph stay together on either side), between
+/// blocks at any depth, and never within what says `break-inside: avoid`.
+namespace layout
+
+/// `ComputedStyle.breaks`.
+const BREAK_NOT_INSIDE: u8 = 1
+const BREAK_COLUMN_BEFORE: u8 = 2
+const BREAK_COLUMN_AFTER: u8 = 4
+
+/// A box that moves as a whole, or between whose lines columns break. `y` counts from the top of the content of the columns.
+@derive(Copy)
+priv struct ColumnItem {
+    b: u32
+    y: f32
+    h: f32
+    group: u32
+    dx: f32 = 0.0
+    /// Where it comes to.
+    to: f32 = 0.0
+    /// How far its other parts are to the right.
+    reach: f32 = 0.0
+}
+
+/// A plain block around some of them.
+@derive(Copy)
+priv struct ColumnGroup {
+    b: u32
+    up: u32
+    y: f32
+    from: f32
+    end: f32
+    to: f32 = 0.0
+}
+
+/// Collects what is between `first` and `end`.
+priv fn column_items(c: Ctx, first: u32, end: u32, base: f32, up: u32, mut items: Vec<ColumnItem>, mut groups: Vec<ColumnGroup>) {
+    let x = first
+    while x != end && x != NONE {
+        if !c.has(x, W_OOF) {
+            let y = base + c.t.boxes[x].y
+            if opens_columns(c, x) {
+                let g = groups.len().to_u32()
+                groups.push(ColumnGroup { b: x, up, y, from: std.f32.INFINITY, end: -std.f32.INFINITY })
+                column_items(c, c.t.boxes[x].first, NONE, y, g, mut items, mut groups)
+            } else { items.push(ColumnItem { b: x, y, h: c.t.boxes[x].h, group: up }) }
+        }
+        x = c.t.boxes[x].next
+    }
+}
+
+/// Whether columns break between the blocks in `x`. One with a height or an edge of its own stays in one piece here.
+priv fn opens_columns(c: Ctx, x: u32) -> bool {
+    if !(c.t.boxes[x].kind is .Block) || c.has(x, W_INLINE | W_ROOT | W_FLOAT) || c.st(x).breaks & BREAK_NOT_INSIDE != 0 { return false }
+    if !(c.st(x).height is .Auto) || c.bp_y(x) != 0.0 { return false }
+    let at = c.t.boxes[x].first
+    while at != NONE {
+        if !c.has(at, W_OOF) { return true }
+        at = c.t.boxes[at].next
+    }
+    false
+}
+
+priv fn breaks_lines(c: Ctx, x: u32) -> bool {
+    c.has(x, W_INLINE) && !c.has(x, W_ROOT) && c.st(x).breaks & BREAK_NOT_INSIDE == 0 && c.st(x).height is .Auto && c.t.boxes[x].lines_to > c.t.boxes[x].lines_from
+}
+
+/// The first line after `s` that isn't in the same column, which has `room` left. It's `s` when the whole paragraph had better
+/// start in the next one, which `fresh` columns rule out.
+priv fn next_part(c: Ctx, x: u32, s: u32, room: f32, fresh: bool) -> u32 {
+    let from = c.t.boxes[x].lines_from
+    let to = c.t.boxes[x].lines_to
+    let base = if s == from { 0.0 } else { c.t.lines[s].y }
+    let i = s
+    while i < to && c.t.lines[i].y + c.t.lines[i].h - base <= room + 0.001 { i += 1 }
+    // The edge below goes with the last line.
+    if i == to && s + 1 < to && c.t.boxes[x].h - base > room + EPS { i = to - 1 }
+    if i == to { return to }
+    if i == s { return if fresh { s + 1 } else { s } }
+    // Flashwright: a paragraph of three lines leaves its last one alone rather than go to the next column as a whole.
+    if i + 1 == to && i >= s + 3 { i -= 1 }
+    if s == from && i == s + 1 && !fresh { return s }
+    i
+}
+
+/// An empty block lets margins through, and has no place of its own that could be too low.
+priv fn past_end(c: Ctx, it: ColumnItem, end: f32) -> bool {
+    it.y + it.h > end + 0.001 && (it.h > 0.0 || c.has(it.b, W_ROOT))
+}
+
+/// The part of a box in one piece that is longer than a column goes on in the next ones.
+priv fn columns_over(c: Ctx, x: u32, h: f32, limit: f32) -> f32 {
+    if h > limit + EPS && limit > EPS && c.has(x, W_INLINE) { fmin((h / limit).ceil() - 1.0, 1023.0) } else { 0.0 }
+}
+
+/// How low columns can be at least.
+priv fn column_minimum(c: Ctx, items: Vec<ColumnItem>, origin: f32) -> f32 {
+    let least: f32 = 0.0
+    for k in 0..items.len() {
+        let it = items[k]
+        // The margin above the first box stays in the first column with it.
+        let above = if k == 0 { fmax(it.y - origin, 0.0) } else { 0.0 }
+        if c.has(it.b, W_INLINE) && c.st(it.b).breaks & BREAK_NOT_INSIDE == 0 {
+            for i in c.t.boxes[it.b].lines_from..c.t.boxes[it.b].lines_to { least = fmax(least, above + c.t.lines[i].h) }
+        } else { least = fmax(least, above + it.h) }
+    }
+    least
+}
+
+/// Whether columns `limit` high need no more than `n`.
+priv fn columns_fit(c: Ctx, items: Vec<ColumnItem>, origin: f32, limit: f32, n: f32) -> bool {
+    let count: f32 = 1.0
+    let top = origin
+    let fresh = true
+    let after = false
+    for it in items {
+        if (after || c.st(it.b).breaks & BREAK_COLUMN_BEFORE != 0) && !fresh { count += 1.0; top = it.y; fresh = true }
+        after = c.st(it.b).breaks & BREAK_COLUMN_AFTER != 0
+        if past_end(c, it, top + limit) {
+            if breaks_lines(c, it.b) {
+                let from = c.t.boxes[it.b].lines_from
+                let s = from
+                loop {
+                    let base = if s == from { it.y } else { it.y + c.t.lines[s].y }
+                    let e = next_part(c, it.b, s, top + limit - base, fresh)
+                    if e == c.t.boxes[it.b].lines_to { break }
+                    count += 1.0
+                    // Flashwright: `orphans` and `widows` want two lines in each. Chromium makes columns longer for the former.
+                    if count > n || e == s + 1 { return false }
+                    top = if e == from { it.y } else { it.y + c.t.lines[e].y }
+                    s = e
+                    fresh = true
+                }
+            } else {
+                if !fresh && it.y > top + EPS { count += 1.0; top = it.y }
+                let over = columns_over(c, it.b, it.h, limit)
+                count += over
+                top += limit * over
+            }
+        }
+        if it.h > 0.0 { fresh = false }
+        if count > n { return false }
+    }
+    true
+}
+
+/// Balanced columns are as low as what is in them allows, and never lower than their share.
+priv fn balanced_height(c: Ctx, items: Vec<ColumnItem>, origin: f32, whole: f32, n: f32) -> f32 {
+    let limit = fmax(column_minimum(c, items, origin), whole / n)
+    if n <= 1.0 || items.is_empty() || items.len() == 1 && !breaks_lines(c, items[0].b) { return limit }
+    // In 64ths, so that the parts and the box around them have the same.
+    limit = (limit * 64.0).ceil() / 64.0
+    if columns_fit(c, items, origin, limit, n) { return limit }
+    let hi = fmax((whole * 64.0).ceil() / 64.0, limit)
+    for _pass in 0..24 {
+        if hi <= limit { break }
+        let trial = ((limit + hi) * 32.0).floor() / 64.0
+        if columns_fit(c, items, origin, trial, n) { hi = trial } else { limit = trial + 0.015625 }
+    }
+    fmax(limit, hi)
+}
+
+/// Puts a set of columns `limit` high at `y`, and says how high it is. A spanner ends one independent set of columns: `origin`
+/// is where this one starts in what was laid out as one column.
+priv fn column_set(mut c: Ctx, mut items: Vec<ColumnItem>, mut groups: Vec<ColumnGroup>, origin: f32, y: f32, limit: f32, step: f32, initial: f32) -> f32 {
+    let start = origin
+    let used: f32 = 0.0
+    let column: f32 = 0.0
+    let fresh = true
+    let after = false
+    for k in 0..items.len() {
+        let it = items[k]
+        let x = it.b
+        if (after || c.st(x).breaks & BREAK_COLUMN_BEFORE != 0) && !fresh { column += 1.0; start = it.y; fresh = true }
+        after = c.st(x).breaks & BREAK_COLUMN_AFTER != 0
+        let cuts: Vec<u32> = []
+        let part = it.y - start
+        if past_end(c, it, start + limit) {
+            if breaks_lines(c, x) {
+                let from = c.t.boxes[x].lines_from
+                let s = from
+                loop {
+                    let base = if s == from { it.y } else { it.y + c.t.lines[s].y }
+                    let e = next_part(c, x, s, start + limit - base, fresh)
+                    if e == c.t.boxes[x].lines_to { break }
+                    column += 1.0
+                    if e == from { start = it.y; part = 0.0 } else { cuts.push(e); start = it.y + c.t.lines[e].y }
+                    s = e
+                    fresh = true
+                }
+            } else if !fresh && it.y > start + EPS { column += 1.0; start = it.y; part = 0.0 }
+        }
+        let first = column - cuts.len().to_f32()
+        items[k].dx = initial + column_at(step, first)
+        if !cuts.is_empty() {
+            let reach = column_at(step, column) - column_at(step, first)
+            spread_lines(mut c, x, cuts, part, step, first, fmax(-reach, 0.0))
+            c.t.boxes[x].w += reach.abs()
+            c.t.boxes[x].h = limit
+            items[k].dx += fmin(reach, 0.0)
+            items[k].reach = reach.abs()
+            items[k].to = y
+            used = fmax(used, limit)
+        } else {
+            items[k].to = y + part
+            let extra = columns_over(c, x, it.h, limit)
+            if extra > 0.0 {
+                c.t.boxes[x].h = limit
+                let reach = column_at(step, column + extra) - column_at(step, column)
+                c.t.boxes[x].w += reach.abs()
+                items[k].dx += fmin(reach, 0.0)
+                items[k].reach = reach.abs()
+                // What follows stands below the lines of the last part.
+                let top: f32 = 0.0
+                let breaks: f32 = 0.0
+                for i in c.t.boxes[x].lines_from..c.t.boxes[x].lines_to {
+                    let l = c.t.lines[i]
+                    if l.y > top + EPS && l.y + l.h > top + limit + EPS { top = l.y; breaks += 1.0 }
+                }
+                split_columns(mut c, x, limit, extra, reach / extra)
+                // The box is now around all its parts, and no measure of one in one piece.
+                if c.w[x].measure != NONE { c.measures[c.w[x].measure].out = std.f32.NAN }
+                column += extra
+                start += if breaks == extra { top } else { limit * extra }
+                used = fmax(used, limit)
+            }
+            used = fmax(used, it.y + it.h - start)
+        }
+        if it.h > 0.0 { fresh = false }
+    }
+    settle_columns(mut c, items, mut groups, y, limit)
+    used
+}
+
+/// Moves the lines of a paragraph to the columns that start with `cuts`. The box is around all of them, from `shift` left of
+/// the first on.
+priv fn spread_lines(mut c: Ctx, x: u32, cuts: Vec<u32>, part: f32, step: f32, first: f32, shift: f32) {
+    let tops: Vec<f32> = [c.t.lines[i].y for i in cuts]
+    let j: u64 = 0
+    for i in c.t.boxes[x].lines_from..c.t.boxes[x].lines_to {
+        while j < cuts.len() && i >= cuts[j] { j += 1 }
+        let across = shift + column_at(step, first + j.to_f32()) - column_at(step, first)
+        let down = if j == 0 { part } else { 0.0 - tops[j - 1] }
+        c.t.lines[i].x += across
+        c.t.lines[i].y += down
+        for f in c.t.lines[i].from..c.t.lines[i].to {
+            c.t.frags[f].x += across
+            c.t.frags[f].y += down
+            let b = c.t.frags[f].box
+            if !(c.t.boxes[b].kind is .Text | .Inline | .Break) {
+                c.t.boxes[b].x = c.t.frags[f].x
+                c.t.boxes[b].y = c.t.frags[f].y
+            }
+        }
+    }
+    c.fragment_bounds(x, true)
+    if c.w[x].measure != NONE { c.measures[c.w[x].measure].out = std.f32.NAN }
+    let marker = c.t.boxes[x].first
+    if marker != NONE && c.has(marker, W_MARKER_OUT) {
+        c.t.boxes[marker].x += shift
+        c.t.boxes[marker].y += part
+    }
+}
+
+/// The boxes count from the block they are in, which can be in several columns itself.
+priv fn settle_columns(mut c: Ctx, items: Vec<ColumnItem>, mut groups: Vec<ColumnGroup>, y: f32, limit: f32) {
+    for it in items {
+        let g = it.group
+        while g != NONE {
+            // Everything in one column has moved up or down alike.
+            if groups[g].from == std.f32.INFINITY { groups[g].to = groups[g].y + it.to - it.y }
+            groups[g].from = fmin(groups[g].from, it.dx)
+            groups[g].end = fmax(groups[g].end, it.dx + it.reach)
+            g = groups[g].up
+        }
+    }
+    for g in mut groups { if g.end > g.from { g.to = y } }
+    for it in items {
+        let (dx, top) = if it.group == NONE { (0.0f32, 0.0f32) } else { (groups[it.group].from, groups[it.group].to) }
+        c.t.boxes[it.b].x += it.dx - dx
+        c.t.boxes[it.b].y = it.to - top
+    }
+    for i in 0..groups.len() {
+        let g = groups[i]
+        let (dx, top) = if g.up == NONE { (0.0f32, 0.0f32) } else { (groups[g.up].from, groups[g.up].to) }
+        c.t.boxes[g.b].x += g.from - dx
+        c.t.boxes[g.b].y = g.to - top
+        if g.end > g.from {
+            c.t.boxes[g.b].w += g.end - g.from
+            c.t.boxes[g.b].h = limit
+            if c.w[g.b].measure != NONE { c.measures[c.w[g.b].measure].out = std.f32.NAN }
+        }
+    }
+}

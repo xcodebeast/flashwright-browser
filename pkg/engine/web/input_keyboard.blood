@@ -243,7 +243,7 @@ priv fn quiet_radio(mut h: Host, modal: base.NodeId, n: base.NodeId) -> bool {
 /// Tab from `from`, or into this document when that is nothing. Going past an end leaves a frame, and
 /// from the page itself goes to the browser, which leaves nothing focused.
 priv fn input_tab(mut rt: js.Runtime, from: base.NodeId, reverse: bool, after: bool = false) {
-    if from == input_focused(rt.host) && player_tab(mut rt, from, reverse) { return }
+    if from == input_focused(rt.host) && (player_tab(mut rt, from, reverse) || date_tab(mut rt, from, reverse)) { return }
     let list = tab_stops(mut rt.host, from, reverse, after)
     if reverse { list.reverse() }
     let modal = active_modal(rt.host.doc)
@@ -254,9 +254,9 @@ priv fn input_tab(mut rt: js.Runtime, from: base.NodeId, reverse: bool, after: b
         if rt.host.view.frames.contains(n.ix) { rt.host.events.input.leap = .Into(n); return }
         input_focus(mut rt, n)
         if input_focused(rt.host) == n {
-            if reverse { player_last(mut rt.host, n) }
+            if reverse { player_last(mut rt.host, n); date_last(mut rt, n) }
             scroll_into_view(mut rt.host, n, .Nearest, .Nearest, false)
-            if html_tag(rt.host.doc, n) == "input" && text_control(rt.host.doc, n) { edit_set(mut rt.host, n, 0, html_units(edit_value(rt, n))) }
+            if html_tag(rt.host.doc, n) == "input" && has_caret(rt.host.doc, n) && edit_set(mut rt.host, n, 0, html_units(edit_value(rt, n))) { user_selected(mut rt, n) }
         }
         return
     }
@@ -297,11 +297,13 @@ priv fn key_default(mut rt: js.Runtime, n: base.NodeId, k: KeyStroke) {
     if k.key == "Tab" && !k.ctrl && !k.alt && !k.meta { tab_key(mut rt, k.shift); return }
     if run_commands(mut rt, n, k) || edit_shortcut(mut rt, n, k) { return }
     if k.key == "Escape" {
+        if n.is_some() && rt.host.doc.is_element(n, base.atom.INPUT) && input_type(rt.host.doc, n) == "search" && !control_disabled(rt.host.doc, n) && !rt.host.doc.has_attr(n, base.atom.READONLY) && edit_value(rt, n) != "" { field_empty(mut rt, n); return }
         if drop_drag(mut rt) { return }
         if watcher_escape(mut rt) || pop_escape(mut rt) || escape_fullscreen(mut rt) { return }
         dialog_escape(mut rt)
         return
     }
+    if date_key(mut rt, n, k) { return }
     let tag = base.own(html_tag(rt.host.doc, n))
     let typ = if tag == "input" { input_type(rt.host.doc, n) } else { "" }
     if tag == "select" {
@@ -377,7 +379,7 @@ priv fn edit_shortcut(mut rt: js.Runtime, n: base.NodeId, k: KeyStroke) -> bool 
 
 /// Everything in the control or editable element that has the keys, else in the page.
 priv fn select_all(mut rt: js.Runtime, n: base.NodeId) {
-    if is_field(rt.host.doc, n) { edit_set(mut rt.host, n, 0, html_units(edit_value(rt, n))); return }
+    if is_field(rt.host.doc, n) { let _ = edit_set(mut rt.host, n, 0, html_units(edit_value(rt, n))); user_selected(mut rt, n); return }
     let top = editing_host(rt.host.doc, n)
     if top.is_none() { top = rt.host.doc.find(rt.host.doc.root, base.atom.BODY) }
     if top.is_none() { return }
@@ -463,12 +465,8 @@ priv fn edit_notify(mut rt: js.Runtime, n: base.NodeId, kind: str, data: Option<
     accepted
 }
 
-priv fn edit_set(mut h: Host, n: base.NodeId, anchor: u32, focus: u32) {
-    let i = field_ix(mut h, n)
-    h.html_api.data[i].start = std.num.min(anchor, focus)
-    h.html_api.data[i].end = std.num.max(anchor, focus)
-    h.html_api.data[i].direction = if focus < anchor { "backward" } else if focus == anchor { "none" } else { "forward" }
-    h.html_api.data[i].selection_moves += 1
+priv fn edit_set(mut h: Host, n: base.NodeId, anchor: u32, focus: u32) -> bool {
+    field_range(mut h, n, std.num.min(anchor, focus), std.num.max(anchor, focus), if focus < anchor { "backward" } else if focus == anchor { "none" } else { "forward" })
 }
 
 priv fn edit_key(mut rt: js.Runtime, n: base.NodeId, k: KeyStroke) {
@@ -487,8 +485,9 @@ priv fn edit_key(mut rt: js.Runtime, n: base.NodeId, k: KeyStroke) {
     if caret_move(mut rt.host, c, focus, k.key, word, mut walk) is .Some(to) {
         let next = caret_place(c, to).at
         if !k.shift && !word && start != end && k.key is "ArrowLeft" | "ArrowRight" { next = if k.key == "ArrowRight" { end } else { start } }
-        edit_set(mut rt.host, n, if k.shift { anchor } else { next }, next)
+        let moved = edit_set(mut rt.host, n, if k.shift { anchor } else { next }, next)
         if next != (if back { start } else { end }) { show_caret(mut rt, n) }
+        if moved { user_selected(mut rt, n) }
         return
     }
     if rt.host.doc.has_attr(n, base.atom.READONLY) { return }
@@ -594,7 +593,7 @@ priv fn field_edit(mut rt: js.Runtime, n: base.NodeId, kind: str, mut data: Opti
     begin_edit(mut rt, n)
     field_typed(mut rt, n, move next)
     let caret = std.num.min(a.to_u64() + added.to_u64(), html_units(edit_value(rt, n)).to_u64()).to_u32()
-    edit_set(mut rt.host, n, caret, caret)
+    let _ = edit_set(mut rt.host, n, caret, caret)
     true
 }
 

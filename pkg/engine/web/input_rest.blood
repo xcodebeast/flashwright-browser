@@ -1,25 +1,52 @@
-/// Flashwright: a mouse that rests while the page changes under it. Chromium looks again what lies there in a frame after the layout,
-/// so that a page hears of what comes to light when a dialog closes, a list scrolls or a menu opens. There are no mouse moves then.
+/// Flashwright: a mouse that rests while the page changes under it. Chromium looks again what lies there in a frame after a layout
+/// or a scroll (MouseEventManager::RecomputeMouseHoverStateIfNeeded): that is hovered now and gets the events for it, but no move, so
+/// that a page hears of what comes to light when a dialog closes, a list scrolls or a menu opens. The first page that a window goes
+/// to gets a move, at its corner.
 namespace web
 
 /// How long the page may keep what it did before a frame is worth it: two frames, which is when Chromium looks.
 const REST_NS: u64 = 32_000_000
 
-/// What the document was like when somebody last looked under the mouse.
+/// What document `doc` was like when somebody last looked under the mouse: `Document.version` and `Cssom.moves`.
 @derive(Copy)
-pub struct Resting { version: u64 = 0, moves: u64 = 0, due: u64 = 0, mouse: bool = false }
+pub struct Resting { doc: u32 = 0, version: u64 = 0, moves: u64 = 0, due: u64 = 0, mouse: bool = false }
 
-priv fn note_rest(mut h: Host) {
-    h.events.input.rest = Resting { version: h.doc.version, moves: h.cssom.moves, mouse: h.events.input.finger == 0 }
+/// The move that the first page gets, until it has it. `unseen`: nobody listened when it came.
+@derive(Copy)
+pub struct MouseArrival { doc: u32, unseen: bool = false }
+
+/// It's for the current document. Input belongs to a heap, and that has none yet, so this waits with the page.
+pub fn mouse_arrives(mut h: Host) { h.tools.arrival = .Some(MouseArrival { doc: h.at }) }
+
+/// After each task.
+priv fn note_arrival(mut h: Host) {
+    let .Some(a) = h.tools.arrival else { return }
+    if a.doc == h.at && !a.unseen && h.view.phase is .Complete && !hears_mouse(h) { h.tools.arrival = .Some(MouseArrival { doc: a.doc, unseen: true }) }
 }
 
-/// Flashwright: what an animation moved may have left the mouse, or come under it, without a change of the document.
+priv fn arrival_due(h: Host) -> bool {
+    let .Some(a) = h.tools.arrival else { return false }
+    a.doc == h.at && !a.unseen && h.view.phase is .Complete
+}
+
+priv fn hears_mouse(h: Host) -> bool {
+    for name in ["pointerover", "pointerenter", "mouseover", "mouseenter", "pointerrawupdate", "pointermove", "mousemove"] {
+        if h.events.hears(name) || h.doc.atoms.find("on$name").is_some() { return true }
+    }
+    false
+}
+
+priv fn note_rest(mut h: Host) {
+    h.events.input.rest = Resting { doc: h.at, version: h.doc.version, moves: h.cssom.moves, mouse: h.events.input.finger == 0 }
+}
+
+/// What an animation moved may have left the mouse, or come under it, without a change of the document.
 priv fn rest_look(mut h: Host) { h.events.input.rest.moves = 0 }
 
 /// Something may have moved since. A mouse that carries something, or whose events all go to one element, has no use for it.
 priv fn rest_stale(h: Host) -> bool {
     let i: view InputState = h.events.input
-    i.rest.mouse && i.over.is_some() && !i.dragging && !holds_mouse(h) && i.sizing.is_none() && (i.rest.version != h.doc.version || i.rest.moves != h.cssom.moves)
+    i.rest.mouse && i.rest.doc == h.at && i.over.is_some() && !i.dragging && !holds_mouse(h) && i.sizing.is_none() && (i.rest.version != h.doc.version || i.rest.moves != h.cssom.moves)
 }
 
 /// How many milliseconds from now the document needs a frame for this. Long after layouts that take long.
@@ -35,13 +62,157 @@ priv fn rest_wait(mut h: Host) -> Option<f64> {
 
 /// In a frame: at once where the layout is there anyway, otherwise when its time has come.
 priv fn rest_step(mut rt: js.Runtime) {
+    if arrival_due(rt.host) { rt.host.tools.arrival = .None; look_under(mut rt, true); return }
     if !rest_stale(rt.host) { return }
     let due = rt.host.events.input.rest.due
     if rt.host.view.layout_dirty && (due == 0 || rt.host.page_now() < due) { return }
+    look_under(mut rt, false)
+}
+
+priv fn look_under(mut rt: js.Runtime, arrives: bool) {
     let at = rt.host.events.input.point
-    let n = pointer_hit(mut rt.host, at.x, at.y)
+    let n = hit_or_root(mut rt.host, at)
     note_rest(mut rt.host)
-    if n.is_some() { pointer_target(mut rt, n, at, false); settle(mut rt) }
+    if n.is_some() { pointer_target(mut rt, n, at, arrives); settle(mut rt) }
+}
+
+priv fn hit_or_root(mut h: Host, at: base.Point) -> base.NodeId {
+    let n = pointer_hit(mut h, at.x, at.y)
+    if n.is_none() { root_element(h.doc) } else { n }
+}
+
+/// Before the mouse moves on from a corner where nobody heard it arrive.
+priv fn rest_quietly(mut h: Host) {
+    let .Some(a) = h.tools.arrival else { return }
+    if a.doc != h.at { return }
+    h.tools.arrival = .None
+    let at = h.events.input.point
+    let n = hit_or_root(mut h, at)
+    let _ = hover_change(mut h, n)
+}
+
+/// Hovers what's under the mouse, for a picture of the page.
+pub fn Page.rest_mouse(mut p: Page) {
+    let back = p.host.at
+    let doc = p.top
+    let at = base.Point { x: 0.0, y: 0.0 }
+    let arrives = false
+    if p.host.tools.arrival is .Some(a) { doc = a.doc; arrives = true }
+    for _i in 0..8 {
+        if doc >= p.host.documents() { break }
+        p.host.enter(doc)
+        let ix = p.host.view.scripts.realm
+        let inner: Option<(u32, base.Point)> = .None
+        if ix == NO_SLOT {
+            if arrives && p.host.view.phase is .Complete { inner = rest_bare(mut p.host, at) }
+        } else {
+            let due = arrives && p.host.view.phase is .Complete
+            if !arrives {
+                let r = p.runtimes[ix].host.events.input.rest
+                due = r.mouse && r.doc == doc && (r.version != p.host.doc.version || r.moves != p.host.cssom.moves || p.host.view.layout_dirty)
+            }
+            p.host.enter(back)
+            if !due { break }
+            let .Some(h) = p.open_heap(doc) else { break }
+            inner = rest_shown(mut p.runtimes[h.ix], arrives, at)
+            p.close_heap(h)
+        }
+        let .Some(next) = inner else { break }
+        doc = next.0
+        at = next.1
+    }
+    p.host.enter(back)
+}
+
+/// A page without scripts has no heap to keep what's hovered: `hover_change` finds it in `early`.
+priv fn rest_bare(mut h: Host, at: base.Point) -> Option<(u32, base.Point)> {
+    h.tools.arrival = .None
+    h.ensure_layout()
+    let n = hit_or_root(mut h, at)
+    for x in state_chain(h, n) {
+        chain_flag(mut h, x, dom.F_HOVER, true)
+        h.tools.early.push((h.at, x))
+    }
+    rest_inside(mut h, n, at)
+}
+
+priv fn rest_shown(mut rt: js.Runtime, arrives: bool, at: base.Point) -> Option<(u32, base.Point)> {
+    if !arrives {
+        rt.host.ensure_layout()
+        if rest_stale(rt.host) { look_under(mut rt, false) }
+        return .None
+    }
+    let arrival = std.mem.take(mut rt.host.tools.arrival)
+    let quiet = !hears_mouse(rt.host)
+    if arrival is .Some(a) && a.unseen { quiet = true }
+    rt.host.events.input.point = at
+    let n = hit_or_root(mut rt.host, at)
+    note_rest(mut rt.host)
+    if quiet { let _ = hover_change(mut rt.host, n) } else { pointer_target(mut rt, n, at, arrival.is_some()) }
+    rest_inside(mut rt.host, n, at)
+}
+
+/// The frame under the mouse, and where in it. At first the mouse is in none.
+priv fn rest_inside(mut h: Host, n: base.NodeId, at: base.Point) -> Option<(u32, base.Point)> {
+    let doc = h.view.frames.lookup(n.ix)?
+    .Some((doc, into_frame(mut h, n, at)?))
+}
+
+/// Gives `n` and what it's in the state, and takes it from what had it. Both lists have only those for which it changes.
+priv fn hover_change(mut h: Host, n: base.NodeId) -> (Vec<base.NodeId>, Vec<base.NodeId>) {
+    let previous = h.events.input.over
+    h.events.input.over = n
+    // What's left of the chain when the element itself is gone.
+    let leave = if previous.is_none() || connected(h.doc, previous) { state_chain(h, previous) } else { h.events.input.chain.clone() }
+    if !h.tools.early.is_empty() {
+        for x in h.tools.early { if x.0 == h.at { leave.push(x.1) } }
+        let here = h.at
+        h.tools.early.retain { x => x.0 != here }
+    }
+    leave.retain { x => connected(h.doc, x) }
+    let enter = state_chain(h, n)
+    h.events.input.chain = enter.clone()
+    while !leave.is_empty() && !enter.is_empty() && leave[leave.len()-1] == enter[enter.len()-1] {
+        let _ = try leave.pop()
+        let _ = try enter.pop()
+    }
+    enter.reverse()
+    for old in leave { chain_flag(mut h, old, dom.F_HOVER, false) }
+    for item in enter { chain_flag(mut h, item, dom.F_HOVER, true) }
+    (move leave, move enter)
+}
+
+/// The elements that are hovered or pressed along with `n`, the innermost first: also the slot it's in, and the host of its
+/// shadow tree.
+priv fn state_chain(h: Host, n: base.NodeId) -> Vec<base.NodeId> {
+    let list: Vec<base.NodeId> = []
+    let at = n
+    while at.is_some() {
+        if h.doc.at(at).kind is .Element && h.doc.at(at).flags & dom.F_SHADOW_ROOT == 0 { list.push(at) }
+        let slot = if h.doc.shadows == 0 { base.NO_NODE } else { slot_of(h, at) }
+        at = if slot.is_some() { slot } else { flat_parent(h.doc, at) }
+    }
+    list
+}
+
+/// A label shares both states with its field.
+priv fn chain_flag(mut h: Host, n: base.NodeId, flag: u32, on: bool) {
+    html_flag(mut h.doc, n, flag, on)
+    if !h.doc.is_element(n, base.atom.LABEL) { return }
+    let field = HTMLLabelElement_control(h.doc, n)
+    if field.is_some() { html_flag(mut h.doc, field, flag, on) }
+}
+
+/// The mouse button goes down on `n`.
+priv fn press_chain(mut h: Host, n: base.NodeId) {
+    let list = state_chain(h, n)
+    for x in list { chain_flag(mut h, x, dom.F_ACTIVE, true) }
+    h.events.input.held = move list
+}
+
+priv fn release_chain(mut h: Host) {
+    let list = std.mem.take(mut h.events.input.held)
+    for x in list { if connected(h.doc, x) { chain_flag(mut h, x, dom.F_ACTIVE, false) } }
 }
 
 /// `n`, or what is in it, goes away. Under the mouse is its parent then, and nobody hears that the mouse left what went.
@@ -49,9 +220,10 @@ priv fn rest_leaves(mut h: Host, n: base.NodeId, children: bool) {
     let over = h.events.input.over
     if over.is_none() || children && over == n || !h.doc.is_inclusive_ancestor(n, over) { return }
     let stays = if children { n } else { h.doc.at(n).parent }
-    let at = over
-    while at.is_some() && at != stays { html_flag(mut h.doc, at, dom.F_HOVER, false); at = h.doc.at(at).parent }
     while stays.is_some() && !(h.doc.at(stays).kind is .Element) { stays = h.doc.at(stays).parent }
+    let left = state_chain(h, stays)
+    for x in state_chain(h, over) { if !left.contains(x) { chain_flag(mut h, x, dom.F_HOVER, false) } }
+    h.events.input.chain = move left
     h.events.input.over = stays
     h.events.input.over_left = true
 }

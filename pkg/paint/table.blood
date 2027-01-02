@@ -14,8 +14,28 @@ priv struct Segment {
     box: u32
 }
 
+/// What meets in a corner of the grid.
 @derive(Copy)
-priv struct Junction { across: Option<Segment> = .None, down: Option<Segment> = .None }
+priv struct Junction { left: Option<Segment> = .None, right: Option<Segment> = .None, over: Option<Segment> = .None, under: Option<Segment> = .None }
+
+/// Which of two edges paints where they meet: above 0 for `a`, 0 for both (TableCollapsedEdge::CompareForPaint).
+priv fn compare_for_paint(a: Option<Segment>, b: Option<Segment>) -> i32 {
+    let .Some(x) = a else { return if b.is_some() { -1 } else { 0 } }
+    let .Some(y) = b else { return 1 }
+    if x.side.width != y.side.width { return if x.side.width > y.side.width { 1 } else { -1 } }
+    if x.side.style != y.side.style { return if rank_style(x.side.style) > rank_style(y.side.style) { 1 } else { -1 } }
+    if x.source != y.source { return if x.source > y.source { 1 } else { -1 } }
+    if x.box == y.box { 0 } else if x.box < y.box { 1 } else { -1 }
+}
+
+/// The edge that crosses `j`, if there's one, and whether the edge that starts there, or ends, goes on through it (ComputeEdgeJoints).
+priv fn at_joint(j: Junction, horizontal: bool, start: bool) -> (Option<Segment>, bool) {
+    let along = compare_for_paint(j.left,j.right)
+    let down = compare_for_paint(j.over,j.under)
+    let (h, v) = (if along == 1 { j.left } else { j.right }, if down == 1 { j.over } else { j.under })
+    let both = compare_for_paint(h,v)
+    if horizontal { (v,both != -1 && along != (if start { 1 } else { -1 })) } else { (h,both != 1 && down != (if start { 1 } else { -1 })) }
+}
 
 priv fn rank_style(s: css.BorderStyle) -> u32 {
     match s {
@@ -93,16 +113,16 @@ priv fn paint_collapsed(mut p: Painter, v: View, table: u32) {
     collapse_lines(mut h,true,mut winners)
     collapse_lines(mut vert,false,mut winners)
     // Each outer corner needs the last half-width of the crossing edge.
-    // Only the stronger edge paints through the join; trim the other one.
+    // Only the stronger edges paint through the join; trim the others.
     let joints: Map<(i32,i32),Junction> = Map.new()
     for entry in winners {
         let a = entry.1
-        for pos in [a.start,a.end] {
+        for start in [true,false] {
+            let pos = if start { a.start } else { a.end }
             let at = if entry.0 { (pos,a.line) } else { (a.line,pos) }
             let joint = joints.lookup(at) ?? Junction {}
-            let prev = if entry.0 { joint.across } else { joint.down }
-            if prev is .Some(old) && !stronger(a,old) { continue }
-            if entry.0 { joint.across = .Some(a) } else { joint.down = .Some(a) }
+            if entry.0 { if start { joint.right = .Some(a) } else { joint.left = .Some(a) } }
+            else if start { joint.under = .Some(a) } else { joint.over = .Some(a) }
             joints.insert(at,joint)
         }
     }
@@ -154,15 +174,10 @@ priv fn paint_segment(mut p: Painter,a: Segment,horizontal: bool,joints: Map<(i3
     for i in 0..2 {
         let coord = if i == 0 { a.start } else { a.end }
         let at = if horizontal { (coord,a.line) } else { (a.line,coord) }
-        if joints.lookup(at) is .Some(j) && j.across is .Some(h) && j.down is .Some(v) {
-            let width = snap_width(if horizontal { v.side.width } else { h.side.width },scale)
-            let first = (if horizontal { v.before } else { h.before }) / scale
-            let last = width-first
-            let best = if stronger(v,h) { v } else { h }
-            // Equal opaque double borders must both go through the joint:
-            // trimming one leaves holes between the two rails of the other.
-            let crossing = s.style is .Double && s.color.a == 255 && h.side == s && v.side == s
-            let win = crossing || ((horizontal != stronger(v,h)) && !stronger(best,a))
+        let (cross, win) = at_joint(joints.lookup(at) ?? Junction {},horizontal,i == 0)
+        if cross is .Some(c) {
+            let first = c.before / scale
+            let last = snap_width(c.side.width,scale)-first
             if i == 0 { x += if win { -first } else { last } }
             else { end += if win { last } else { -first } }
         }

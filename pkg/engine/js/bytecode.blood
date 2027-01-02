@@ -58,12 +58,14 @@ priv const CLOSE_ITER: u32 = 72
 priv const METHOD: u32 = 73
 
 @derive(Copy)
+@repr(C)
 pub struct Handler { pub frame: u32, pub pc: u32, pub env: Value, pub dst: u32, pub cleanup: bool }
 
 /// Four own slots plus one fact about the prototype chain, guarded
 /// by receiver shape and epoch. Nonzero holder is a watched slot address
 /// (data or accessor); with holder zero, a new property transition on PUT.
 @derive(Copy)
+@repr(C)
 pub struct Site {
     pub key: Key
     pub shapes: [u32; 4] = [0; 4]
@@ -104,8 +106,16 @@ priv fn cached_slot(mut rt: Runtime, site: u32, v: Value, read: bool) -> u32 {
         if o != 0 && rt.sites[site].slot >= ACCESS_SLOT { return NIL }
         if read && o != 0 { return o }
         if !read && o == 0 && rt.heap[v.ix()] & (HF_WATCHED | HF_LAZY) == 0 {
-            rt.set_shape(v.ix(), rt.sites[site].slot)
-            return v.ix() + 2 + rt.shapes[shape].count
+            let to = rt.sites[site].slot
+            let n = rt.shapes[shape].count
+            // Flashwright: also when its own cell is full, as of objects with more than a few properties.
+            if n >= rt.shapes[shape].inline_slots.to_u32() {
+                slot_room(mut rt, v.ix(), to, n)
+                rt.set_shape(v.ix(), to)
+                return rt.slot_at(v.ix(), to, n)
+            }
+            rt.set_shape(v.ix(), to)
+            return v.ix() + 2 + n
         }
     }
     for i in 0u32..4 {
@@ -397,6 +407,8 @@ priv const SWITCH: u32 = 133
 /// Use the extended opcode space to keep the ascending loop's fast path unchanged.
 priv const LOOP_GT: u32 = 134
 priv const LOOP_ENV: u32 = 135
+/// Flashwright: what `super()` gave becomes `this`. Apart from SUPER_CALL, so that this needs no dispatcher of its own.
+priv const BIND_THIS: u32 = 136
 priv const SUPER_GET: u32 = 86
 priv const SUPER_SET: u32 = 87
 priv const PRIVATE_KEY: u32 = 88
@@ -482,6 +494,7 @@ priv fn compile(mut rt: Runtime, number: u32) fails { Throw } {
     rt.funcs[number].start = b.origin
     rt.funcs[number].end = b.here()
     rt.funcs[number].regs = b.high
+    rt.funcs[number].quick |= quick_facts(rt.funcs[number], rt.units[info.unit].tree.is_module)
     charge_metadata(mut rt, b.code.len() * 4 + b.sites.len() * 64 + b.values.len() * 8 + b.call_positions.len() * 8)
     rt.code.append_move(move b.code)
     rt.call_positions.append_move(move b.call_positions)
@@ -533,12 +546,14 @@ priv fn keep_facts(mut rt: Runtime, number: u32, ast: js.ast.Func) {
             let bind = rt.units[unit].tree.bindings[rt.units[unit].tree.list(rt.units[unit].tree.scopes[ast.scope].bindings)[i]]
             if bind.kind is .This && bind.captured { rt.funcs[number].this_name = bind.name }
         }
+        if rt.funcs[number].this_name == NIL { rt.funcs[number].quick |= QUICK_OWN_THIS }
     }
     if mapped_arguments(ast) {
         let names: Vec<u32> = []
         for i in 0..rt.units[unit].tree.list(ast.params).len() {
             names.push(rt.units[unit].tree.nodes[rt.units[unit].tree.list(ast.params)[i]].a)
         }
+        if names.is_empty() { rt.funcs[number].quick |= QUICK_ARGUMENTS }
         rt.units[unit].shared_params.insert(rt.funcs[number].index, move names)
     }
 }
@@ -816,6 +831,13 @@ priv fn write_place(mut b: Builder, u: Unit, p: Place, src: u32, init: bool) {
     else { b.emit(p.op + 1, src, p.base, p.key) }
 }
 
+/// The name of `{name: target}`, or NIL for a computed key, a number, and a string that could be an index.
+priv fn plain_name(u: Unit, item: js.ast.Node) -> u32 {
+    if item.flags & js.ast.F_COMPUTED != 0 || !(u.tree.nodes[item.a].op is .Str) { return NIL }
+    let text = u.tree.str(u.tree.nodes[item.a].a)
+    if text.is_empty() || (text[0] >= 48 && text[0] <= 57) { NIL } else { u.tree.nodes[item.a].a }
+}
+
 priv fn pattern(mut b: Builder, u: Unit, id: u32, value: u32, init: bool) {
     if !b.error.is_empty() { return }
     let n = u.tree.nodes[id]
@@ -844,17 +866,23 @@ priv fn pattern(mut b: Builder, u: Unit, id: u32, value: u32, init: bool) {
                     pattern(mut b, u, item.a, r, init)
                 } else {
                     let k = b.reg()
-                    expr(mut b, u, item.a, k)
-                    b.emit(TO_KEY, k, k, 0)
-                    if rest { b.emit(APPEND, used, k, 0) }
+                    // Flashwright: a plain name gets a place that remembers where the property is, as in `value.name`.
+                    let name = plain_name(u, item)
+                    if name == NIL || rest {
+                        expr(mut b, u, item.a, k)
+                        b.emit(TO_KEY, k, k, 0)
+                        if rest { b.emit(APPEND, used, k, 0) }
+                    }
+                    let read = if name == NIL { INDEX } else { GET }
+                    if name != NIL { k = b.site(Value { bits: UNMADE | name.to_u64() }) }
                     let prop = u.tree.nodes[item.b]
                     let target = if prop.op is .PatDefault { prop.a } else { item.b }
                     if u.tree.nodes[target].op is .PatArray | .PatObject {
-                        b.emit(INDEX, r, value, k)
+                        b.emit(read, r, value, k)
                         pattern(mut b, u, item.b, r, init)
                     } else {
                         let p = place(mut b, u, target)
-                        b.emit(INDEX, r, value, k)
+                        b.emit(read, r, value, k)
                         if prop.op is .PatDefault {
                             let j = b.jump(JDEF, r)
                             expr(mut b, u, prop.b, r)
@@ -1037,6 +1065,7 @@ priv fn expr(mut b: Builder, u: Unit, id: u32, dst: u32) {
             b.emit(ARRAY, args, 0, 0)
             array_items(mut b, u, n.a, args)
             b.emit(SUPER_CALL, dst, f, args)
+            b.emit(BIND_THIS, dst, 0, 0)
             write_ref(mut b, u, sup.a, dst, true)
             b.emit(INIT_INSTANCE, dst, f, 0)
         }

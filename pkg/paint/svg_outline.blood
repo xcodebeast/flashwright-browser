@@ -1,8 +1,25 @@
 namespace paint
 
-/// Flashwright: the `outline` of an SVG shape, around its fill and stroke in its own coordinates (LayoutSVGModelObject's
-/// AddOutlineRects). `border-radius` rounds it. The shape's opacity, clip and filter leave it alone.
-priv fn svg_outline(mut p: Painter, g: Svg, n: base.NodeId, a: Pen, m: base.Affine, bounds: base.Rect) {
+/// Flashwright: how far Chromium takes the stroke of a shape to go, per unit of its width, without looking where the corners
+/// of its path are (LayoutSVGShape::ApproximateStrokeBoundingBox).
+priv fn stroke_share(g: Svg, n: base.NodeId, a: Pen, straight: bool = false) -> f32 {
+    if !(a.stroke.a > 0 || a.paint_stroke.is_some()) || a.width <= 0.0 { return 0.0 }
+    let tag = g.d.atoms.text(g.d.at(n).name)
+    let square = a.cap is .Square
+    if tag is "path" | "polygon" | "polyline" && a.join is .Miter && !straight {
+        let limit = length(svg_property(g, n, css.prop.STROKE_MITERLIMIT, "stroke-miterlimit"), 1.0, 4.0)
+        return (if limit < std.f32.sqrt(2.0) && square { std.f32.sqrt(2.0) } else { max2(limit, 1.0) }) / 2.0
+    }
+    if tag is "path" | "polygon" | "polyline" | "line" && square { return std.f32.sqrt(2.0) / 2.0 }
+    0.5
+}
+
+/// One straight line has no corner for a mitre.
+priv fn is_line(q: raster.Path) -> bool { q.verbs.len() == 2 && q.verbs[1] is .Line }
+
+/// Flashwright: the `outline` of an SVG shape or group, around its fill and stroke in its own coordinates
+/// (LayoutSVGModelObject's AddOutlineRects). `border-radius` rounds it. Opacity, clip and filter leave it alone.
+priv fn svg_outline(mut p: Painter, mut db: fonts.FontDb, g: Svg, n: base.NodeId, old: Pen, a: Pen, m: base.Affine, shape_box: Option<base.Rect>) {
     let .Some(st) = g.css else { return }
     let .Some(s) = node_style(g, n) else { return }
     let ix = st.of_node[n.ix]
@@ -11,8 +28,19 @@ priv fn svg_outline(mut p: Painter, g: Svg, n: base.NodeId, a: Pen, m: base.Affi
     if a.hidden || p.text_mask || !shown { return }
     save(mut p)
     concat(mut p, m)
-    let line = (a.stroke.a > 0 || a.paint_stroke.is_some()) && a.width > 0.0
-    let whole = grow(bounds, if line { stroke_reach(p, g, n, a) / 2.0 } else { 0.0 })
+    let whole = rect(0.0, 0.0, 0.0, 0.0)
+    if shape_box is .Some(b) { whole = grow(b, stroke_reach(p, g, n, a) * stroke_share(g, n, a)) }
+    else {
+        let .Some(back) = invert(m) else { restore(mut p); return }
+        let inside: Vec<SvgPlace> = []
+        let budget: u32 = 20_000
+        place_node(g, mut db, n, old, back, 0, base.NO_NODE, mut budget, mut inside)
+        if inside.is_empty() { restore(mut p); return }
+        for i in 0..inside.len() {
+            let r = map_rect(inside[i].at, inside[i].room)
+            whole = if i == 0 { r } else { whole.union(r) }
+        }
+    }
     let r = snap(whole, 1.0)
     if auto_outline {
         let off = s.outline_offset.trunc()

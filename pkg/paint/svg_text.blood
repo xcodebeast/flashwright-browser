@@ -19,8 +19,25 @@ priv struct TextWalk {
 }
 
 /// A shaped piece on its line. `x` counts from its chunk's start until the chunk is anchored.
-/// `top` and `high` are of its line: how far above the baseline the font's letters go, and their whole height.
-priv struct TextRun { run: fonts.Run, part: u32, from: u32, to: u32, x: f32, y: f32, first: u32, ascent: f32, top: f32, high: f32, scale:f32 = 1.0, spacing:f32 = 0.0 }
+/// `ascent`, `descent` and `px`, the font's size, are as large as the letters are seen.
+priv struct TextRun { run: fonts.Run, part: u32, from: u32, to: u32, x: f32, y: f32, first: u32, ascent: f32, descent: f32, px: f32, scale:f32 = 1.0, spacing:f32 = 0.0 }
+
+/// A `text` element with everything in its place.
+priv struct LaidText { walk: TextWalk, runs: Vec<TextRun> = [], guides: Map<u32,Guide> = Map.new() }
+
+/// Flashwright: a piece of a `text` element in that element's coordinates, as `getBoundingClientRect` and `getBBox` see it. `node`
+/// is what it's directly in.
+@derive(Copy)
+pub struct SvgTextBox {
+    pub node: base.NodeId
+    /// The text node its letters are from.
+    pub from: base.NodeId
+    /// As wide as its advances and as high as its line.
+    pub line: base.Rect
+    /// With what letters have beyond that.
+    pub ink: base.Rect
+    part: u32
+}
 
 priv struct TextChunk { first: u64, last: u64, part: u32, width: f32 }
 
@@ -120,7 +137,10 @@ priv fn baseline_drop(g: Svg, n: base.NodeId, m: fonts.Metrics) -> f32 {
 priv fn font_scale(seen: base.Affine, a: Pen) -> f32 {
     let .Some(host) = a.host else { return 1.0 }
     let .Some(back) = invert(host) else { return 1.0 }
-    let m = back.mul(seen)
+    seen_scale(back.mul(seen))
+}
+
+priv fn seen_scale(m: base.Affine) -> f32 {
     let k = std.f32.sqrt((m.a*m.a+m.b*m.b+m.c*m.c+m.d*m.d)/2.0)
     if !(k > 0.0 && k.is_finite()) || abs1(k-1.0) < 1.0e-5 { 1.0 } else { k }
 }
@@ -159,16 +179,16 @@ priv fn shrink_run(mut run: fonts.Run, k: f32) {
     run.width /= k
 }
 
-/// The letters of a `text` and where each shaped piece of them goes, for who paints and for who asks.
-priv fn lay_svg_text(mut db: fonts.FontDb,g: Svg,n: base.NodeId,a: Pen,zoom: f32) -> Option<(TextWalk,Vec<TextRun>)> {
-    if !(a.em > 0.0 && a.em < 20000.0) { return .None }
+/// `zoom` is how much larger than in its own coordinates the text is seen.
+priv fn lay_text(mut db: fonts.FontDb, g: Svg, n: base.NodeId, a: Pen, zoom: f32) -> LaidText {
     let w = TextWalk {}
+    if !(a.em > 0.0 && a.em < 20000.0) { return LaidText { walk: move w } }
     walk_text(mut w,g,n,a,a.hidden,0)
     if w.cells.len() > 0 && w.space && w.text.ends_with(" ") {
         w.cells.truncate(w.cells.len()-1)
         w.text = base.own(w.text[..w.text.len()-1])
     }
-    if w.cells.is_empty() { return .None }
+    if w.cells.is_empty() { return LaidText { walk: move w } }
     let runs: Vec<TextRun> = []
     let chunks: Vec<TextChunk> = []
     let drops: Vec<f32> = []
@@ -187,7 +207,8 @@ priv fn lay_svg_text(mut db: fonts.FontDb,g: Svg,n: base.NodeId,a: Pen,zoom: f32
                 if !std.f32.is_nan(c.x) { x = c.x }
                 if !std.f32.is_nan(c.y) && part.path.is_none() { y = c.y }
             }
-            start = x
+            // Flashwright: what moves its first letter moves the whole chunk, and isn't part of what an anchor centres.
+            start = x+c.dx
             chunks.push(TextChunk { first: runs.len(), last: runs.len(), part: c.part, width: 0.0 })
         }
         x += c.dx
@@ -228,7 +249,7 @@ priv fn lay_svg_text(mut db: fonts.FontDb,g: Svg,n: base.NodeId,a: Pen,zoom: f32
             let run = db.shape(piece[span.start..span.end],span.face,opts)
             shrink_run(mut run,zoom)
             let width = run.width
-            runs.push(TextRun { run: move run, part: c.part, from: (from+span.start).to_u32(), to: (from+span.end).to_u32(), x, y: y+drop, first: i.to_u32(), ascent: fonts.whole(line.ascent), top: line.ascent/zoom, high: (line.ascent+line.descent)/zoom })
+            runs.push(TextRun { run: move run, part: c.part, from: (from+span.start).to_u32(), to: (from+span.end).to_u32(), x, y: y+drop, first: i.to_u32(), ascent: fonts.whole(line.ascent), descent: fonts.whole(line.descent), px: size })
             x += width
         }
         // Flashwright: a stretch of letters takes whole 64ths of a pixel, rounded up, as everywhere in Blink.
@@ -272,11 +293,53 @@ priv fn lay_svg_text(mut db: fonts.FontDb,g: Svg,n: base.NodeId,a: Pen,zoom: f32
         for k in c.first..c.last { runs[k].x -= shift }
     }
     cut_starts(mut runs,w,zoom)
-    .Some((w,runs))
+    let guides: Map<u32,Guide> = Map.new()
+    for part in w.parts {
+        if part.path.is_some() && !guides.contains(part.path.ix) { guides.insert(part.path.ix,guide_of(g,part.path,a)) }
+    }
+    LaidText { walk: move w, runs: move runs, guides: move guides }
+}
+
+priv fn text_boxes(mut db: fonts.FontDb, laid: LaidText, zoom: f32, ink: bool) -> Vec<SvgTextBox> {
+    let gs = new_glyphs()
+    let out: Vec<SvgTextBox> = []
+    for r in laid.runs {
+        let node = laid.walk.parts[r.part].node
+        let from = laid.walk.cells[r.first].node
+        let path = laid.walk.parts[r.part].path
+        let top = r.y-r.ascent/zoom
+        let high = (r.ascent+r.descent)/zoom
+        if path.is_some() {
+            let .Some(way) = laid.guides.get_view(path.ix) else { continue }
+            let pos = way.start+r.x
+            for glyph in r.run.glyphs {
+                let wide = glyph.advance*r.scale
+                if baseline_at(way.route,pos+wide/2.0) is .Some(axis) {
+                    let b = map_rect(axis,rect(0.0-wide/2.0,top,wide,high))
+                    out.push(SvgTextBox { node, from, line: b, ink: b, part: r.part })
+                }
+                pos += wide+r.spacing
+            }
+            continue
+        }
+        let line = rect(r.x,top,std.f32.ceil(r.run.width*zoom*64.0-0.01)/64.0*r.scale/zoom,high)
+        let whole = line
+        if ink && r.run.face.ix < db.face_count() {
+            let x: f32 = 0.0
+            for glyph in r.run.glyphs {
+                let b = glyph_bounds(mut gs,mut db,r.run,glyph.id,r.px)
+                if !b.is_empty() { whole = whole.union(rect(r.x+(x+glyph.dx+b.x/zoom)*r.scale,r.y-glyph.dy+b.y/zoom,b.w*r.scale/zoom,b.h/zoom)) }
+                x += glyph.advance
+            }
+        }
+        out.push(SvgTextBox { node, from, line, ink: whole, part: r.part })
+    }
+    out
 }
 
 priv fn svg_text(mut p: Painter,mut db: fonts.FontDb,g: Svg,n: base.NodeId,a: Pen,depth: u32,mut budget: u32) {
-    let .Some((w,runs)) = lay_svg_text(mut db,g,n,a,font_scale(p.m,a)) else { return }
+    let LaidText { walk: w, runs, guides } = lay_text(mut db,g,n,a,font_scale(p.m,a))
+    if runs.is_empty() { return }
     let chosen: Option<(u64,u64)> = if g.external { .None } else { svg_selected(g.d,n,p.cache.selection) }
     // Gradients span the whole text's box.
     let bounds = rect(0.0,0.0,0.0,0.0)
@@ -285,25 +348,34 @@ priv fn svg_text(mut p: Painter,mut db: fonts.FontDb,g: Svg,n: base.NodeId,a: Pe
         let part = rect(r.x,r.y-m.ascent,r.run.width,m.ascent+m.descent)
         bounds = if bounds.is_empty() { part } else { bounds.union(part) }
     }
-    let guides: Map<u32,Guide> = Map.new()
-    for part in w.parts {
-        if part.path.is_some() && !guides.contains(part.path.ix) { guides.insert(part.path.ix,guide_of(g,part.path,a)) }
-    }
     for r in runs {
         let part = w.parts[r.part]
         if part.hidden || part.path.is_none() { continue }
         if guides.get_view(part.path.ix) is .Some(line) { paint_on_curve(mut p,mut db,g,part,r,line,depth,mut budget) }
     }
-    for r in runs { if !w.parts[r.part].hidden && w.parts[r.part].path.is_none() { paint_text_run(mut p,mut db,g,n,w,r,bounds,chosen,depth,mut budget) } }
+    for r in runs {
+        if w.parts[r.part].hidden || w.parts[r.part].path.is_some() { continue }
+        save(mut p)
+        if r.scale != 1.0 { concat(mut p,translate(r.x,0.0).mul(scaling(r.scale,1.0)).mul(translate(0.0-r.x,0.0))) }
+        paint_text_run(mut p,mut db,g,n,w,r,bounds,chosen,depth,mut budget)
+        restore(mut p)
+    }
 }
 
 /// `textLength`: spread the difference between letters, or stretch the letters too.
 priv fn stretch_text(g: Svg, n: base.NodeId, a: Pen, mut runs: Vec<TextRun>, mut chunks: Vec<TextChunk>) {
     let want = length(attr(g.d,n,"textLength"),a.size.w,0.0)
     if want <= 0.0 || chunks.len() != 1 || runs.is_empty() || chunks[0].width <= 0.0 { return }
+    if attr(g.d,n,"lengthAdjust") == "spacingAndGlyphs" {
+        let from = runs[0].x
+        let scale = want/chunks[0].width
+        for r in mut runs { r.x = from+(r.x-from)*scale; r.scale = scale }
+        chunks[0].width = want
+        return
+    }
     let glyphs: u32 = 0
     for r in runs { glyphs += r.run.glyphs.len().to_u32() }
-    if glyphs < 2 || attr(g.d,n,"lengthAdjust") == "spacingAndGlyphs" { return }
+    if glyphs < 2 { return }
     let more = (want-chunks[0].width)/(glyphs-1).to_f32()
     let shift: f32 = 0.0
     for r in mut runs {

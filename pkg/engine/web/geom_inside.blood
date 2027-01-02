@@ -22,6 +22,8 @@ priv struct SvgReads {
     pass: u64 = 0
     fonts: u64 = 0
     area: base.Rect = base.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    /// See svg_places.
+    want: base.NodeId = base.NO_NODE
     list: Vec<paint.SvgPlace> = []
 }
 
@@ -31,16 +33,23 @@ priv fn svg_area(h: Host, b: u32) -> base.Rect {
     base.Rect { x: x.border.l + x.padding.l, y: x.border.t + x.padding.t, w: x.w - x.border.l - x.border.r - x.padding.l - x.padding.r, h: x.h - x.border.t - x.border.b - x.padding.t - x.padding.b }
 }
 
-/// Have the shapes of `<svg>` element `top` in `svg_reads`. Gives how to get from their coordinates to the viewport's.
-priv fn svg_shapes(mut h: Host, top: base.NodeId) -> Option<base.Affine> {
+/// Have the shapes of `<svg>` element `top` in `svg_reads`. Gives how to get from their coordinates to the viewport's. For who
+/// asks about element `want` its letters are measured too, and the rest is left out. Until somebody asks about another one: then
+/// all are there for the next.
+priv fn svg_shapes(mut h: Host, top: base.NodeId, want: base.NodeId = base.NO_NODE) -> Option<base.Affine> {
     let b = fresh_box(mut h, top)
     if b == layout.NONE { return .None }
     let area = svg_area(h, b)
+    if h.view.svg_reads.want.is_some() != want.is_some() {
+        let other = std.mem.replace(mut h.view.svg_other, SvgReads {})
+        h.view.svg_other = std.mem.replace(mut h.view.svg_reads, move other)
+    }
     let old: view SvgReads = h.view.svg_reads
-    let same = old.of == top && old.version == h.doc.version && old.pass == h.view.style_pass && old.fonts == h.db.version && old.area == area
-    if !same || !h.cssom.anims.is_empty() || !h.view.svg_clocks.is_empty() {
-        let list = paint.svg_places(h.doc, h.view.styles, mut h.db, top, area)
-        h.view.svg_reads = SvgReads { of: top, version: h.doc.version, pass: h.view.style_pass, fonts: h.db.version, area, list: move list }
+    let same = old.of == top && old.version == h.doc.version && old.pass == h.view.style_pass && old.fonts == h.db.version && old.area == area && h.cssom.anims.is_empty() && h.view.svg_clocks.is_empty()
+    if !same || old.want != want && old.want != top {
+        let all = if same { top } else { want }
+        let list = paint.svg_places(h.doc, h.view.styles, mut h.db, top, area, all)
+        h.view.svg_reads = SvgReads { of: top, version: h.doc.version, pass: h.view.style_pass, fonts: h.db.version, area, want: all, list: move list }
     }
     .Some(box_matrix(h, b, layout.NONE))
 }
@@ -51,7 +60,10 @@ priv fn svg_point(mut h: Host, top: base.NodeId, n: base.NodeId, m: base.Affine)
     if !svg_drawn_in(h, n, top) { return .None }
     let b = fresh_box(mut h, top)
     if b == layout.NONE { return .None }
-    let own = m.mul(paint.svg_matrix(h.doc, h.view.styles, top, n, svg_area(h, b)))
+    // Text without a letter has no lines, so it's nowhere.
+    if svg_name(h.doc, n) is "text" | "tspan" | "textPath" { return .Some(base.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }) }
+    let area = svg_area(h, b)
+    let own = m.mul(paint.svg_matrix(h.doc, h.view.styles, mut h.db, top, n, area))
     .Some(map_bounds(own, base.Rect { x: std.num.parse_f32(ha(h.doc, n, "x")) ?? 0.0, y: std.num.parse_f32(ha(h.doc, n, "y")) ?? 0.0, w: 0.0, h: 0.0 }))
 }
 
@@ -78,7 +90,7 @@ priv fn svg_kept(mut h: Host, n: base.NodeId) -> bool {
 priv fn inside_rect(mut h: Host, n: base.NodeId) -> Option<base.Rect> {
     let top = svg_top(h.doc, n)
     if top.is_some() {
-        let m = svg_shapes(mut h, top)?
+        let m = svg_shapes(mut h, top, n)?
         let rects: Vec<base.Rect> = []
         for s in h.view.svg_reads.list { if h.doc.is_inclusive_ancestor(n, s.node) { rects.push(s.path.transformed(m).bounds()) } }
         return if rects.is_empty() { svg_point(mut h, top, n, m) } else { .Some(bounds_of(rects)) }
@@ -129,42 +141,22 @@ priv fn svg_hit(mut h: Host, n: base.NodeId, x: f32, y: f32) -> base.NodeId {
     while i > 0 {
         i -= 1
         let s: view paint.SvgPlace = h.view.svg_reads.list[i]
-        let id = style_of(h, s.node)
-        if id != css.NO_STYLE {
-            let text = h.view.styles.pool[id].text
-            if text < h.view.styles.texts.len() && !h.view.styles.texts[text].pointer_events { continue }
-        }
+        // Flashwright: PointerEventsHitRules. By default only what is drawn takes the pointer.
+        let rule = css.computed_text(h.view.styles, s.node, .None, "pointer-events")
+        if rule == "none" || !s.shown && !(rule is "painted" | "fill" | "stroke" | "all" | "bounding-box") { continue }
+        let drawn = !(rule is "visible" | "visiblefill" | "visiblestroke" | "fill" | "stroke" | "all")
+        // Text and pictures are there in all of their box, and a stroke doesn't make that larger.
+        let inside = if s.whole { !drawn || s.filled || s.stroke > 0.0 } else if drawn { s.filled } else { !(rule is "visiblestroke" | "stroke") }
+        let width = if s.whole { 0.0 } else if drawn { s.stroke } else if rule is "visiblefill" | "fill" { 0.0 } else { s.width }
         let q = s.path.transformed(m)
         let b = q.bounds()
         // The outline grows and shrinks with the drawing.
-        let near = s.stroke * 0.5 * (m.a * m.d - m.b * m.c).abs().sqrt()
+        let near = width * (m.a * m.d - m.b * m.c).abs().sqrt() * 0.5
         if x < b.x - near || y < b.y - near || x > b.right() + near || y > b.bottom() + near { continue }
-        let (fill, stroke) = pointer_parts(h, s)
-        if (fill && q.contains(x, y, s.rule)) || (stroke && near > 0.0 && on_outline(q, x, y, near)) { return s.node }
+        if rule == "bounding-box" { return s.node }
+        if inside && (s.whole || q.contains(x, y, s.rule)) || near > 0.0 && on_outline(q, x, y, near) { return s.node }
     }
     n
-}
-
-/// Whether the inside and the outline of a shape take the pointer, by its `pointer-events`.
-priv fn pointer_parts(h: Host, s: paint.SvgPlace) -> (bool, bool) {
-    let how = css.computed_text(h.view.styles, s.node, .None, "pointer-events")
-    match how {
-        "visibleFill" | "visiblefill" => (s.shown, false)
-        "visibleStroke" | "visiblestroke" => (false, s.shown)
-        "visible" => (s.shown, s.shown)
-        "painted" => (s.filled, s.stroked)
-        "fill" => (true, false)
-        "stroke" => (false, true)
-        "all" | "bounding-box" => (true, true)
-        _ => (s.shown && s.filled, s.shown && s.stroked)
-    }
-}
-
-/// Whether an `<svg>` may draw outside of its box, where its shapes take the pointer all the same.
-priv fn draws_outside(h: Host, b: u32) -> bool {
-    let x: view layout.LBox = h.view.tree.boxes[b]
-    if x.node.is_none() || !(h.doc.at(x.node).ns is .Svg) || x.style >= h.view.styles.pool.len() { return false }
-    h.view.styles.pool[x.style].overflow_x is .Visible
 }
 
 priv fn on_outline(q: raster.Path, x: f32, y: f32, near: f32) -> bool {
@@ -247,13 +239,13 @@ pub fn node_quads(mut h: Host, n: base.NodeId) -> Vec<[base.Point; 4]> {
 priv fn drawn_quad(mut h: Host, n: base.NodeId) -> Option<[base.Point; 4]> {
     let top = svg_top(h.doc, n)
     if top.is_none() { return .None }
-    let m = svg_shapes(mut h, top)?
+    let m = svg_shapes(mut h, top, n)?
     let rects: Vec<base.Rect> = []
     let one = corners(base.IDENTITY, base.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
     for s in h.view.svg_reads.list {
         if !h.doc.is_inclusive_ancestor(n, s.node) { continue }
-        one = corners(m.mul(s.at), s.drawn)
-        rects.push(map_bounds(m.mul(s.at), s.drawn))
+        one = corners(m.mul(s.at), s.room)
+        rects.push(map_bounds(m.mul(s.at), s.room))
     }
     if rects.is_empty() { .None } else if rects.len() == 1 { .Some(one) } else { .Some(corners(base.IDENTITY, bounds_of(rects))) }
 }

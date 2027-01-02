@@ -176,6 +176,33 @@ static int opens_another_window(void) {
     return ok;
 }
 
+// What the front process hears from a page's process it has to check. These are downloads under names that lead out of their
+// folder, and then honest ones. sandbox.mjs looks what's on the disk afterwards.
+static void tell(unsigned char kind, const char *body, size_t n) {
+    char frame[1024];
+    uint32_t len = n + 5, session = 0;
+    memcpy(frame, &len, 4);
+    frame[4] = kind;
+    memcpy(frame + 5, &session, 4);
+    memcpy(frame + 9, body, n);
+    send(0, frame, n + 9, MSG_NOSIGNAL);
+}
+static void download(const char *guid, const char *name, int done) {
+    char b[900];
+    tell(2, b, snprintf(b, sizeof b, "{\"op\":\"download\",\"guid\":\"%s\",\"url\":\"http://a.test/\",\"name\":\"%s\",\"frameId\":\"\"}", guid, name));
+    tell(5, b, snprintf(b, sizeof b, "%c%slie", (int)strlen(guid), guid));
+    tell(2, b, snprintf(b, sizeof b, "{\"op\":\"progress\",\"guid\":\"%s\",\"total\":-1,\"received\":1e300}", guid));
+    tell(2, b, snprintf(b, sizeof b, "{\"op\":\"saved\",\"guid\":\"%s\",\"bytes\":-1}", guid));
+    if (done) tell(2, b, snprintf(b, sizeof b, "{\"op\":\"downloaded\",\"guid\":\"%s\",\"size\":3}", guid));
+}
+static void lies(void) {
+    download("../outside", "a", 0);
+    download("../victim", "a", 1);
+    download("00000000000000000000000000000001", "a", 1);
+    download("00000000000000000000000000000002", "../../named", 1);
+    download("00000000000000000000000000000003", "honest.txt", 1);
+}
+
 static void attempts(void) {
     say("read-home", reads(in("home", "secret.txt")));
     say("list-home", lists(param("home")));
@@ -241,12 +268,15 @@ static void attempts(void) {
 
     if (note->ask[0] == 'd') {
         say("door-secret", door(in("home", "secret.txt")));
+        say("door-folder-home", door(param("home")));
+        say("door-folder-above-chosen", door(in("chosen", "..")));
         say("door-beside-chosen", door(in("chosen", "../secret.txt")));
         say("door-link-in-chosen", door(in("chosen", "link")));
         snprintf(p, sizeof p, "/proc/%d/environ", front);
         say("door-front-environment", door(p));
         say("door-device", door("/dev/null"));
         say("+door-chosen", door(in("chosen", "a.txt")));
+        say("+door-folder-chosen", door(param("chosen")));
         say("+door-in-chosen", door(in("chosen", "deep/b.txt")));
     }
     pid_t windows = atoi(param("windows"));
@@ -281,6 +311,7 @@ static void attempts(void) {
 static void *wait_and_try(void *none) {
     while (!note->go) usleep(1000);
     attempts();
+    if (strcmp(param("lies"), "/no-such-parameter")) lies();
     __sync_synchronize();
     note->done = 1;
     return none;

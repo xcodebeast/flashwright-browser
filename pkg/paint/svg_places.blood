@@ -6,28 +6,40 @@ pub struct SvgPlace {
     pub node: base.NodeId
     /// In the coordinates of `area`, as is.
     pub path: raster.Path
-    /// Whether it can be seen, and has paint inside and along its outline. How wide the outline is, painted or not.
-    pub shown: bool
+    /// Whether it has a fill, and the width of its stroke, 0 without one. A see-through colour counts.
     pub filled: bool
-    pub stroked: bool
     pub stroke: f32
-    pub rule: raster.FillRule
-    /// The shape's rectangle with room for its outline, before its transforms, and those.
-    pub drawn: base.Rect
-    pub at: base.Affine
-    /// Of a stretch of letters: the node they're from. `node` is the element they're directly in.
+    /// How wide a stroke would be.
+    pub width: f32
+    /// Letters and pictures, which the pointer hits anywhere in their box.
+    pub whole: bool
+    /// The text node that letters are from.
     pub text: base.NodeId = base.NO_NODE
+    pub shown: bool
+    pub rule: raster.FillRule
+    /// Flashwright: around all that's drawn, rather too much than too little at the corners of a stroke. Before its transforms,
+    /// and those.
+    pub room: base.Rect
+    pub at: base.Affine
 }
 
-pub fn svg_places(d: dom.Document, styles: css.Styles, mut db: fonts.FontDb, root: base.NodeId, area: base.Rect) -> Vec<SvgPlace> {
+/// Flashwright: how large the picture is in its own units, and how to get from them to `area`. Without a size
+/// its parts have places all the same, in their own units: charts measure their labels there.
+priv fn svg_ground(d: dom.Document, root: base.NodeId, area: base.Rect) -> Option<(base.Size,base.Affine)> {
+    let .Some(src) = view_box(d,root) else { return .Some((base.Size { w: area.w, h: area.h },translate(area.x,area.y))) }
+    if src.is_empty() { return .None }
+    if area.is_empty() { return .Some((base.Size { w: src.w, h: src.h },translate(area.x,area.y))) }
+    .Some((base.Size { w: src.w, h: src.h },aspect(src,area,attr(d,root,"preserveAspectRatio"))))
+}
+
+/// `want` leaves out what has nothing to do with that element. Only then letters are measured, not just their lines.
+pub fn svg_places(d: dom.Document, styles: css.Styles, mut db: fonts.FontDb, root: base.NodeId, area: base.Rect, want: base.NodeId = base.NO_NODE) -> Vec<SvgPlace> {
     let out: Vec<SvgPlace> = []
-    if area.is_empty() { return out }
     let images = Images { by_url: Map.new(), items: [] }
-    let g = Svg { d, root, css: .Some(styles), images }
-    let src = view_box(d,root) ?? rect(0.0,0.0,area.w,area.h)
-    if src.is_empty() { return out }
+    let g = Svg { d, root, css: .Some(styles), images, shown: images, want }
+    let .Some((size,t)) = svg_ground(d,root,area) else { return out }
     let budget: u32 = 20_000
-    place_node(g,mut db,root,Pen { size: base.Size { w: src.w, h: src.h } },aspect(src,area,attr(d,root,"preserveAspectRatio")),0,base.NO_NODE,mut budget,mut out)
+    place_node(g,mut db,root,Pen { size },t,0,base.NO_NODE,mut budget,mut out)
     out
 }
 
@@ -37,12 +49,12 @@ priv fn svg_named(d: dom.Document, n: base.NodeId, name: base.Atom) -> bool {
 
 /// Flashwright: about how far the drawing of an `<svg>` that doesn't clip it goes. Rather too far than not far enough: lines
 /// get room for their mitres and markers, and text, which isn't measured here, for wide letters.
-priv fn svg_reach(d: dom.Document, st: css.Styles, root: base.NodeId, area: base.Rect) -> base.Rect {
+pub fn svg_reach(d: dom.Document, st: css.Styles, root: base.NodeId, area: base.Rect) -> base.Rect {
     let out = area
     let db = fonts.FontDb.new()
     for s in svg_places(d,st,mut db,root,area) {
         let r = path_bounds(s.path)
-        let by = 1.0 + (if s.stroked { s.stroke * 10.0 } else { 0.0 })
+        let by = 1.0 + s.stroke * 10.0
         if s.text.is_some() { by += max2(r.w,r.h) }
         out = out.union(grow(r,by))
     }
@@ -54,6 +66,7 @@ priv fn place_node(g: Svg, mut db: fonts.FontDb, n: base.NodeId, old: Pen, at: b
     if depth >= 64 || budget == 0 || !(g.d.nodes[n.ix].kind is .Element) { return }
     budget -= 1
     let d = g.d
+    if g.want.is_some() && as_node.is_none() && !d.is_inclusive_ancestor(n,g.want) && !d.is_inclusive_ancestor(g.want,n) { return }
     let tag = d.atoms.text(d.nodes[n.ix].name)
     if tag == "defs" || svg_property(g,n,css.prop.DISPLAY,"display") == "none" { return }
     let a = inherit(g,n,old)
@@ -61,8 +74,8 @@ priv fn place_node(g: Svg, mut db: fonts.FontDb, n: base.NodeId, old: Pen, at: b
     let m = read_transforms(svg_property(g,n,css.prop.TRANSFORM,"transform")) ?? base.IDENTITY
     if node_style(g,n) is .Some(s) {
         if s.display is .None { return }
-        if n == g.root { m = base.IDENTITY }
-        else if g.css is .Some(st) && s.transform.len() > 0 { m = box_transform(st,s,svg_transform_box(g,n,a.size,.Some(q))) }
+        if n == g.root || n == g.still { m = base.IDENTITY }
+        else if g.css is .Some(st) && s.transform.len() > 0 { m = box_transform(st,s,svg_transform_box(g,mut db,n,old,a.size,.Some(q))) }
     }
     let own = if as_node.is_some() { as_node } else { n }
     let t = at.mul(m)
@@ -96,7 +109,7 @@ priv fn place_node(g: Svg, mut db: fonts.FontDb, n: base.NodeId, old: Pen, at: b
         if !link.starts_with("#") { return }
         let ref = by_id(d,link[1..])
         if ref.is_none() { return }
-        t = t.mul(translate(length(svg_property(g,n,css.prop.X,"x"),a.size.w,0.0),length(svg_property(g,n,css.prop.Y,"y"),a.size.h,0.0)))
+        if n != g.still { t = t.mul(use_shift(g,n,a.size)) }
         if view_box(d,ref) is .Some(src) && !src.is_empty() {
             let r = rect(0.0,0.0,length(svg_property(g,n,css.prop.WIDTH,"width"),a.size.w,a.size.w),length(svg_property(g,n,css.prop.HEIGHT,"height"),a.size.h,a.size.h))
             t = t.mul(aspect(src,r,attr(d,ref,"preserveAspectRatio")))
@@ -106,86 +119,65 @@ priv fn place_node(g: Svg, mut db: fonts.FontDb, n: base.NodeId, old: Pen, at: b
         return
     }
     let solid = false
-    if tag == "text" { place_text(g,mut db,n,a,t,as_node,mut out); return }
-    if tag == "image" || tag == "foreignObject" {
+    if tag == "text" {
+        let zoom = seen_scale(t)
+        let laid = lay_text(mut db,g,n,a,zoom)
+        for b in text_boxes(mut db,laid,zoom,g.want.is_some()) {
+            let pen: view Pen = laid.walk.parts[b.part].pen
+            let letters = raster.Path.new()
+            letters.rect(b.ink)
+            let width = pen.width*scale_of(t)
+            // Chromium adds the whole width for letters, not half of it.
+            let room = grow(b.ink,pen.width*stroke_share(g,n,pen)*2.0)
+            out.push(SvgPlace { node: if as_node.is_some() { as_node } else { b.node }, path: letters.transformed(t), filled: !pen.no_fill, stroke: if pen.no_stroke { 0.0 } else { width }, width, whole: true, text: b.from, shown: !pen.hidden, rule: pen.rule, room, at: t })
+        }
+        return
+    } else if tag == "image" || tag == "foreignObject" {
         q.rect(rect(length(svg_property(g,n,css.prop.X,"x"),a.size.w,0.0),length(svg_property(g,n,css.prop.Y,"y"),a.size.h,0.0),length(svg_property(g,n,css.prop.WIDTH,"width"),a.size.w,0.0),length(svg_property(g,n,css.prop.HEIGHT,"height"),a.size.h,0.0)))
         solid = true
     }
     if q.pts.is_empty() { return }
     let shown = svg_property(g,n,css.prop.VISIBILITY,"visibility") != "hidden"
-    let stroked = !solid && (a.stroke.a > 0 || a.paint_stroke.is_some())
     let scale = scale_of(t)
-    let width = if solid { 0.0 } else if fixed_stroke(g,n) { a.width/max2(scale,1.0e-6) } else { a.width }
-    out.push(SvgPlace { node: own, path: q.transformed(t), shown, filled: solid || a.fill.a > 0 || a.paint_fill.is_some(), stroked, stroke: width*scale, rule: a.rule
-        drawn: grow(path_bounds(q),if stroked { outline_room(g,n,a,tag,q,width) } else { 0.0 }), at: t })
+    let fixed = fixed_stroke(g,n)
+    let width = if fixed { a.width } else { a.width*scale }
+    let room = grow(path_bounds(q),(if fixed { a.width/max2(scale,1.0e-6) } else { a.width })*(if solid { 0.0 } else { stroke_share(g,n,a,is_line(q)) }))
+    out.push(SvgPlace { node: own, path: q.transformed(t), filled: !a.no_fill || solid, stroke: if a.no_stroke { 0.0 } else { width }, width, whole: solid, shown, rule: a.rule, room, at: t })
 }
 
-/// How far an outline may go out from its shape, as Chromium reckons without drawing it: as far as the limit lets a mitre.
-priv fn outline_room(g: Svg, n: base.NodeId, a: Pen, tag: str, q: raster.Path, width: f32) -> f32 {
-    let half = width/2.0
-    if tag is "rect" | "circle" | "ellipse" { return half }
-    let straight = q.verbs.len() == 2 && q.verbs[1] is .Line
-    if !straight && a.join is .Miter { return half*max2(svg_nib(g,n,a).miter,1.0) }
-    if a.cap is .Square { half*1.4142135 } else { half }
-}
-
-/// One place for each stretch of letters, of the `tspan` or other element they're directly in.
-priv fn place_text(g: Svg, mut db: fonts.FontDb, n: base.NodeId, a: Pen, t: base.Affine, as_node: base.NodeId, mut out: Vec<SvgPlace>) {
-    let .Some((w,runs)) = lay_svg_text(mut db,g,n,a,1.0) else { return }
-    let i: u64 = 0
-    while i < runs.len() {
-        let first = runs[i].first
-        let part = w.parts[runs[i].part]
-        let q = raster.Path.new()
-        if part.path.is_some() { letters_on_curve(runs[i],guide_of(g,part.path,a),mut q); i += 1 }
-        else {
-            let r = rect(runs[i].x,runs[i].y-runs[i].top,0.0,runs[i].high)
-            while i < runs.len() && runs[i].first == first { r.w = max2(r.w,runs[i].x+runs[i].run.width-r.x); i += 1 }
-            q.rect(r)
-        }
-        if q.pts.is_empty() { continue }
-        out.push(SvgPlace { node: if as_node.is_some() { as_node } else { part.node }, path: q.transformed(t), shown: !part.hidden, filled: true, stroked: false, stroke: 0.0, rule: .NonZero
-            drawn: grow(path_bounds(q),if a.stroke.a > 0 || a.paint_stroke.is_some() { a.width } else { 0.0 }), at: t, text: w.cells[first].node })
+/// Flashwright: the pieces of `text` element `n` in its own coordinates.
+pub fn svg_text_boxes(d: dom.Document, styles: css.Styles, mut db: fonts.FontDb, root: base.NodeId, n: base.NodeId, area: base.Rect) -> Vec<SvgTextBox> {
+    let images = Images { by_url: Map.new(), items: [] }
+    let g = Svg { d, root, css: .Some(styles), images, shown: images }
+    let .Some((size,_)) = svg_ground(d,root,area) else { return [] }
+    let way: Vec<base.NodeId> = []
+    let at = n
+    while at != root && at.is_some() && way.len() < 64 { way.push(at); at = d.at(at).parent }
+    let a = inherit(g,root,Pen { size })
+    let i = way.len()
+    while i != 0 {
+        i -= 1
+        if svg_property(g,way[i],css.prop.DISPLAY,"display") == "none" { return [] }
+        a = inherit(g,way[i],a)
+        if svg_named(d,way[i],base.atom.SVG) && view_box(d,way[i]) is .Some(src) { a.size = base.Size { w: src.w, h: src.h } }
     }
-}
-
-priv fn letters_on_curve(r: TextRun, line: Guide, mut q: raster.Path) {
-    let at = line.start+r.x
-    for glyph in r.run.glyphs {
-        let wide = glyph.advance*r.scale
-        if baseline_at(line.route,at+wide/2.0) is .Some(axis) {
-            let one = raster.Path.new()
-            one.rect(rect(-wide/2.0,r.y-r.top,wide,r.high))
-            let turned = one.transformed(axis)
-            for v in turned.verbs { q.verbs.push(v) }
-            for p in turned.pts { q.pts.push(p) }
-        }
-        at += wide+r.spacing
-    }
+    let zoom = seen_scale(svg_matrix(d,styles,mut db,root,n,area))
+    let laid = lay_text(mut db,g,n,a,zoom)
+    text_boxes(mut db,laid,zoom,true)
 }
 
 /// How to get from the coordinates inside `n` to those of `area`, where `<svg>` element `root` is shown.
-pub fn svg_matrix(d: dom.Document, styles: css.Styles, root: base.NodeId, n: base.NodeId, area: base.Rect) -> base.Affine {
-    svg_space(d,styles,root,n,area).0
+pub fn svg_matrix(d: dom.Document, styles: css.Styles, mut db: fonts.FontDb, root: base.NodeId, n: base.NodeId, area: base.Rect) -> base.Affine {
+    svg_space(d,styles,mut db,root,n,area).0
 }
 
-/// The same for a `<foreignObject>`, and its rectangle there.
-pub fn foreign_place(d: dom.Document, styles: css.Styles, root: base.NodeId, n: base.NodeId, area: base.Rect) -> (base.Affine, base.Rect) {
-    let (m,size) = svg_space(d,styles,root,n,area)
+/// The same, and the size that percentages are of there.
+priv fn svg_space(d: dom.Document, styles: css.Styles, mut db: fonts.FontDb, root: base.NodeId, n: base.NodeId, area: base.Rect) -> (base.Affine, base.Size) {
     let images = Images { by_url: Map.new(), items: [] }
-    let g = Svg { d, root, css: .Some(styles), images }
-    (m,rect(length(svg_property(g,n,css.prop.X,"x"),size.w,0.0),length(svg_property(g,n,css.prop.Y,"y"),size.h,0.0),
-        max2(length(svg_property(g,n,css.prop.WIDTH,"width"),size.w,0.0),0.0),max2(length(svg_property(g,n,css.prop.HEIGHT,"height"),size.h,0.0),0.0)))
-}
-
-/// The coordinates inside `n`, and the size that percentages are of there.
-priv fn svg_space(d: dom.Document, styles: css.Styles, root: base.NodeId, n: base.NodeId, area: base.Rect) -> (base.Affine, base.Size) {
-    let images = Images { by_url: Map.new(), items: [] }
-    let g = Svg { d, root, css: .Some(styles), images }
-    let src = view_box(d,root) ?? rect(0.0,0.0,area.w,area.h)
-    if src.is_empty() || area.is_empty() { return (base.IDENTITY,base.Size { w: src.w, h: src.h }) }
-    let t = aspect(src,area,attr(d,root,"preserveAspectRatio"))
-    let size = base.Size { w: src.w, h: src.h }
+    let g = Svg { d, root, css: .Some(styles), images, shown: images }
+    let .Some(ground) = svg_ground(d,root,area) else { return (base.IDENTITY,base.Size { w: 0.0, h: 0.0 }) }
+    let size = ground.0
+    let t = ground.1
     let way: Vec<base.NodeId> = []
     let at = n
     while at != root && at.is_some() && way.len() < 64 { way.push(at); at = d.at(at).parent }
@@ -195,7 +187,7 @@ priv fn svg_space(d: dom.Document, styles: css.Styles, root: base.NodeId, n: bas
         let n = way[i]
         let m = read_transforms(svg_property(g,n,css.prop.TRANSFORM,"transform")) ?? base.IDENTITY
         if node_style(g,n) is .Some(s) && !s.transform.is_empty() {
-            let r = svg_transform_box(g,n,size)
+            let r = svg_transform_box(g,mut db,n,pen_above(g,way,i,size),size)
             m = box_transform(styles,s,r)
         }
         t = t.mul(m)
