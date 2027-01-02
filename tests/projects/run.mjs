@@ -53,7 +53,7 @@ function useNewShell() {
   const folder = fs.readdirSync(browsers.chromium).find(file => file.startsWith('chromium_headless_shell-')), at = path.join(browsers.chromium, folder, 'chrome-linux');
   fs.cpSync(browsers.chromium, browsers.old, { recursive: true });
   fs.rmSync(at, { recursive: true });
-  shell(`curl -sSfo new.zip https://cdn.playwright.dev/chrome-for-testing-public/159.0.8154.6/linux64/chrome-headless-shell-linux64.zip && unzip -q new.zip && mv chrome-headless-shell-linux64 "${at}" && mv "${at}/chrome-headless-shell" "${at}/headless_shell" && "${at}/headless_shell" --version`, temp);
+  shell(`curl -sSfLo new.zip https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.6/linux64/chrome-headless-shell-linux64.zip && unzip -q new.zip && mv chrome-headless-shell-linux64 "${at}" && mv "${at}/chrome-headless-shell" "${at}/headless_shell" && "${at}/headless_shell" --version`, temp);
 }
 
 /** Playwright takes a browser whose user agent doesn't say "Headless" for one with a window, where page.pause() waits for a person.
