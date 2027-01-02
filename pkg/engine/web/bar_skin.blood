@@ -1,0 +1,149 @@
+/// Flashwright: scrollbars that `::-webkit-scrollbar` rules draw, from the page's rules to what pkg/paint/bar_skin.blood
+/// lays out.
+namespace web
+
+/// The names that rules have for the states of a part.
+priv const BAR_STATES: [str; 15] = ["horizontal", "vertical", "hover", "active", "enabled", "disabled", "start", "end", "increment", "decrement", "single-button", "double-button", "no-button", "corner-present", "window-inactive"]
+
+/// `n::-webkit-scrollbar-thumb:hover` as `.thumb.hover`, as weighty as it was.
+priv fn skin_rule(h: Host, n: base.NodeId, rule: css.CueRule) -> str {
+    if rule.tree != dom_root_of_sheet(h, n) { return "" }
+    let out = ""
+    for sel in css.selector_list(rule.selector) {
+        let at = sel.find("::-webkit-scrollbar") ?? continue
+        let before = base.own(sel[..at])
+        let rest: view str = sel[at + 19..]
+        if before.is_empty() || before.ends_with(" ") || before.ends_with(">") { before.push("*") }
+        let weight = ""
+        if before != "*" {
+            let list = css.parse_selector(before) catch { _ => continue }
+            if !css.matches(h.doc, n, list) { continue }
+            weight = ":is(*,$before)"
+        }
+        let end = rest.find(":") ?? rest.len()
+        let part = if rest[..end] == "" { "bar" } else if rest[..end] is "-track" | "-track-piece" | "-thumb" | "-button" | "-corner" { rest[1..end] } else { continue }
+        let states = base.own(rest[end..])
+        for s in BAR_STATES { states = states.replace(":$s", ".$s") }
+        out.push(".$part$weight$states{--on:1;${rule.block}}\n")
+    }
+    out
+}
+
+/// What the rules for the parts of `n` set, and what those take over from it.
+priv fn skin_of(h: Host, n: base.NodeId) -> (str, str) {
+    let sheet = ""
+    for rule in h.view.css.bar_rules() { sheet.push(skin_rule(h, n, rule)) }
+    let own = "color:${css.computed_text(h.view.styles, n, .None, "color")};font-size:${css.computed_text(h.view.styles, n, .None, "font-size")}"
+    let id = css.style_id(h.view.styles, n, .None)
+    if id < h.view.styles.pool.len() && h.view.styles.texts[h.view.styles.pool[id].text].dark { own.push(";color-scheme:dark") }
+    let from: u64 = 0
+    while sheet[from..].find("var(") is .Some(i) {
+        from += i + 4
+        let end = sheet[from..].find(")") ?? break
+        let name = base.own(sheet[from..from + end].split(",")[0].trim())
+        if name.starts_with("--") && !own.contains("$name:") { own.push(";$name:${css.computed_text(h.view.styles, n, .None, name)}") }
+    }
+    (move sheet, escape_attr(own))
+}
+
+/// The room that the parts of a bar take, where rules say so.
+priv fn bar_cuts(h: Host, look: css.BarStyle, upright: bool, len: f32) -> layout.BarCuts {
+    if look.drawn_by.is_none() { return layout.usual_cuts(len, look.thin, h.o.scale) }
+    let (sheet, own) = skin_of(h, look.drawn_by)
+    skin_cuts(sheet, own, upright, len)
+}
+
+priv fn skin_cuts(sheet: str, own: str, upright: bool, len: f32) -> layout.BarCuts {
+    let way = if upright { "vertical" } else { "horizontal" }
+    let parts = [
+        paint.SkinPart { classes: "button single-button enabled start decrement $way" }, paint.SkinPart { classes: "button single-button enabled end increment $way" }
+        paint.SkinPart { classes: "track enabled $way" }, paint.SkinPart { classes: "thumb enabled $way" }
+    ]
+    let doc = html.parse(std.bytes.of_str(paint.skin_html(parts, own, false)), html.Options { charset: "utf-8" })
+    let s = paint.skin_styles(mut doc, sheet, base.Size { w: len, h: len })
+    let out = layout.BarCuts { less: 0.0, more: 0.0 }
+    let n = doc.at(doc.find(doc.root, base.atom.BODY)).first
+    for i in 0..4 {
+        let id = css.style_id(s, n, .None)
+        if id >= s.pool.len() { break }
+        let k: view css.ComputedStyle = s.pool[id]
+        let on = css.computed_text(s, n, .None, "--on") == "1" && !(k.display is .None)
+        n = doc.at(n).next
+        let long = skin_len(s, if upright { k.height } else { k.width }, len, if i < 2 { 15.0 } else { 17.0 })
+        let least = skin_len(s, if upright { k.min_height } else { k.min_width }, len, 0.0)
+        long = std.f32.max(long, least)
+        if i == 2 {
+            if k.margin[if upright { 0 } else { 3 }] is .Len(l) { out.before = s.resolve(l, len).round() }
+            if k.margin[if upright { 2 } else { 1 }] is .Len(l) { out.after = s.resolve(l, len).round() }
+        } else if i == 3 { out.least = long } else if !on {} else if i == 0 { out.less = long } else { out.more = long }
+    }
+    // Without room for both, there's none.
+    if out.less + out.more > len { out.less = 0.0; out.more = 0.0 }
+    out
+}
+priv fn skin_len(s: css.Styles, d: css.Dim, whole: f32, auto: f32) -> f32 { if d is .Len(l) { std.f32.max(0.0, s.resolve(l, whole).round()) } else { auto } }
+
+/// For a picture: every bar in it that the page draws.
+priv fn skin_pictures(mut h: Host, clip: base.Rect) {
+    h.pictures.skins.clear()
+    if h.view.tree.bars.of_box.is_empty() { return }
+    let all: Vec<u32> = []
+    for b in h.view.tree.bars.of_box.keys_view() { all.push(b) }
+    for b in all {
+        let node = h.view.tree.boxes[b].node
+        if b != 0 && node.is_none() { continue }
+        let what = if b == 0 { Scroller.Viewport } else { Scroller.Box(node) }
+        let .Some((port, has, look, left)) = bars_around(h, what) else { continue }
+        if look.drawn_by.is_none() { continue }
+        if b != 0 && rect_of_box(h, b).offset(h.view.scroll.x, h.view.scroll.y).intersect(clip).is_empty() { continue }
+        let (sheet, own) = skin_of(h, look.drawn_by)
+        let hot = hot_bar_of(h)
+        let who = if b == 0 { layout.THE_PAGE } else { node.ix }
+        let parts: Vec<paint.SkinPart> = []
+        let inner = base.Rect { x: 0.0, y: 0.0, w: port.w, h: port.h }
+        let both = has == layout.BAR_V | layout.BAR_H
+        for upright in [false, true] {
+            if has & (if upright { layout.BAR_V } else { layout.BAR_H }) == 0 { continue }
+            let here = if hot.node == who && hot.vertical == upright { hot } else { paint.HotBar {} }
+            skin_parts(h, what, upright, layout.bar_rect(inner, has, look.across, look.down, left, upright), skin_cuts(sheet, own, upright, if upright { port.h - (if both { look.down } else { 0.0 }) } else { port.w - (if both { look.across } else { 0.0 }) }), here, both, mut parts)
+        }
+        if both {
+            let down = layout.bar_rect(inner, has, look.across, look.down, left, true)
+            // Without a rule about it, it's white.
+            let plain = if sheet.contains(".corner") { "" } else { " plain" }
+            parts.push(paint.SkinPart { classes: "corner$plain", at: base.Rect { x: down.x, y: down.bottom(), w: down.w, h: port.h - down.h } })
+        }
+        sheet.push(".plain{background:#fff}")
+        let doc = html.parse(std.bytes.of_str(paint.skin_html(parts, own, true)), html.Options { charset: "utf-8" })
+        let size = base.Size { w: port.w, h: port.h }
+        let scale = h.o.scale
+        h.pictures.skins.insert(who, paint.lay_skin(mut h.db, move doc, sheet, size, scale))
+    }
+}
+
+/// The parts of one bar from the lowest to the topmost, with the states that rules can ask for.
+priv fn skin_parts(h: Host, what: Scroller, upright: bool, r: base.Rect, cuts: layout.BarCuts, hot: paint.HotBar, both: bool, mut out: Vec<paint.SkinPart>) {
+    if r.is_empty() { return }
+    let (all, seen) = size_of(h, what)
+    let now = scroll_offset(h, what)
+    let (whole, shown, at) = if upright { (all.h, seen.h, now.y) } else { (all.w, seen.w, now.x) }
+    let more = whole.round() - shown.round()
+    let back = h.view.tree.boxes[match what { .Viewport => 0, .Box(n) => h.view.tree.of_node[n.ix] }].scroll_back & (if upright { 2 } else { 1 }) != 0
+    let p = layout.bar_parts(if upright { r.h } else { r.w }, cuts, shown, whole, if back { at + more } else { at }, 1.0)
+    let common = "${if upright { "vertical" } else { "horizontal" }} ${if more < 1.0 { "disabled" } else { "enabled" }}${if both { " corner-present" } else { "" }}"
+    let buttons = if cuts.less > 0.0 || cuts.more > 0.0 { "single-button" } else { "no-button" }
+    let hovered = !(hot.part is .None)
+    let on_track = hot.part is .Before | .After | .Thumb
+    out.push(paint.SkinPart { classes: "bar $common${lit(hot, hovered)}", at: r })
+    out.push(paint.SkinPart { classes: "track $common $buttons${lit(hot, on_track)}", at: stretch(r, upright, p.track, p.track_long) })
+    // Both pieces of the track reach to the middle of the thumb.
+    let middle = if p.long > 0.0 { (p.from - p.track + p.long / 2.0).floor() } else { p.track_long }
+    out.push(paint.SkinPart { classes: "track-piece $common $buttons start decrement${lit(hot, hot.part is .Before)}", at: stretch(r, upright, p.track, middle) })
+    if p.long > 0.0 { out.push(paint.SkinPart { classes: "track-piece $common $buttons end increment${lit(hot, hot.part is .After)}", at: stretch(r, upright, p.track + middle, p.track_long - middle) }) }
+    if p.less > 0.0 { out.push(paint.SkinPart { classes: "button $common $buttons start decrement${lit(hot, hot.part is .Less)}", at: stretch(r, upright, 0.0, p.less) }) }
+    let long = if upright { r.h } else { r.w }
+    if p.more > 0.0 { out.push(paint.SkinPart { classes: "button $common $buttons end increment${lit(hot, hot.part is .More)}", at: stretch(r, upright, long - p.more, p.more) }) }
+    if p.long > 0.0 { out.push(paint.SkinPart { classes: "thumb $common${lit(hot, hot.part is .Thumb)}", at: stretch(r, upright, p.from, p.long) }) }
+}
+priv fn lit(hot: paint.HotBar, on: bool) -> str { if !on { "" } else if hot.pressed { " hover active" } else { " hover" } }
+priv fn stretch(r: base.Rect, upright: bool, at: f32, long: f32) -> base.Rect { if upright { base.Rect { x: r.x, y: r.y + at, w: r.w, h: long } } else { base.Rect { x: r.x + at, y: r.y, w: long, h: r.h } } }

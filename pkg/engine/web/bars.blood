@@ -124,8 +124,9 @@ priv struct BarSpot {
     what: Scroller
     upright: bool
     part: paint.BarPart
-    /// How far the pointer is along it, and how far the content scrolls for each pixel that the thumb moves.
-    along: f32
+    /// The point, in the border box of what scrolls.
+    at: base.Point
+    /// How far the content scrolls for each pixel that the thumb moves.
     ratio: f32
 }
 
@@ -179,17 +180,17 @@ priv fn bar_spot(h: Host, s: Scroller, p: base.Point) -> Option<BarSpot> {
         if !inside(r, p) { continue }
         let (all, seen) = size_of(h, s)
         let now = scroll_offset(h, s)
-        let (whole, shown, at) = if upright { (all.h, seen.h, now.y) } else { (all.w, seen.w, now.x) }
+        let (whole, shown, now_at) = if upright { (all.h, seen.h, now.y) } else { (all.w, seen.w, now.x) }
         let long = if upright { r.h } else { r.w }
         let along = if upright { p.y - r.y } else { p.x - r.x }
         let more = whole.round() - shown.round()
         let back = h.view.tree.boxes[match s { .Viewport => 0, .Box(n) => h.view.tree.of_node[n.ix] }].scroll_back & (if upright { 2 } else { 1 }) != 0
-        let parts = layout.bar_parts(long, look.thin, shown, whole, if back { at + more } else { at }, h.o.scale)
-        let room = long - 2.0 * parts.button - parts.long
+        let parts = layout.bar_parts(long, bar_cuts(h, look, upright, long), shown, whole, if back { now_at + more } else { now_at }, h.o.scale)
+        let room = parts.track_long - parts.long
         let part = if more < 1.0 { paint.BarPart.None }
-            else if along < parts.button { .Less } else if along >= long - parts.button { .More }
-            else if along >= parts.from && along < parts.from + parts.long { .Thumb } else { .Track }
-        return .Some(BarSpot { what: s, upright, part, along, ratio: if room > 0.0 { more / room } else { 0.0 } })
+            else if along < parts.less { paint.BarPart.Less } else if along >= long - parts.more { paint.BarPart.More }
+            else if along < parts.from { paint.BarPart.Before } else if along < parts.from + parts.long { paint.BarPart.Thumb } else { paint.BarPart.After }
+        return .Some(BarSpot { what: s, upright, part, at: p, ratio: if room > 0.0 { more / room } else { 0.0 } })
     }
     .None
 }
@@ -231,36 +232,23 @@ priv fn bar_press(mut rt: js.Runtime, n: base.NodeId, p: Pointer) -> bool {
     focus_window(mut rt)
     if p.button == 2 && !(std.os.target() is .Windows) { let _ = mouse_notify(mut rt, n, "contextmenu", 0, base.NO_NODE) }
     light_bar(mut rt.host, .Some(spot), true)
-    if spot.part is .Less | .More | .Track && still_scrolls(rt.host, spot.what) { bar_scroll(mut rt, spot) }
+    if spot.part is .Less | .More | .Before | .After && still_scrolls(rt.host, spot.what) { bar_scroll(mut rt, spot) }
     true
 }
 
 priv fn still_scrolls(h: Host, s: Scroller) -> bool { match s { .Viewport => true, .Box(n) => connected(h.doc, n) && scroll_container(h, n) } }
 
-/// Which way a press goes, by how much at first: a line, or most of what shows.
+/// Which way a press goes, by how much at first: a line, or most of what shows. 0 when the thumb is there.
 priv fn bar_step(mut h: Host, s: BarSpot) -> f32 {
     h.ensure_layout()
-    let (all, seen) = size_of(h, s.what)
-    let _ = all
+    let (_, seen) = size_of(h, s.what)
     let page = std.f32.max((if s.upright { seen.h } else { seen.w }) * 0.875, 1.0)
     match s.part {
         .Less => -BAR_LINE
         .More => BAR_LINE
-        .Track => if before_thumb(h, s) is .Some(less) { if less { -page } else { page } } else { 0.0 }
+        .Before | .After => if bar_spot(h, s.what, s.at) is .Some(now) { if now.part is .Before { -page } else if now.part is .After { page } else { 0.0 } } else { 0.0 }
         _ => 0.0
     }
-}
-
-/// Whether the pointer is before the thumb or after it. Nothing when it's on it.
-priv fn before_thumb(h: Host, s: BarSpot) -> Option<bool> {
-    let (port, has, look, left) = bars_around(h, s.what)?
-    let r = layout.bar_rect(port, has, look.across, look.down, left, s.upright)
-    let (all, seen) = size_of(h, s.what)
-    let now = scroll_offset(h, s.what)
-    let at = if s.upright { now.y } else { now.x }
-    let (whole, shown) = if s.upright { (all.h, seen.h) } else { (all.w, seen.w) }
-    let parts = layout.bar_parts(if s.upright { r.h } else { r.w }, look.thin, shown, whole, if at < 0.0 || left && !s.upright { at + whole.round() - shown.round() } else { at }, h.o.scale)
-    if s.along < parts.from { .Some(true) } else if s.along >= parts.from + parts.long { .Some(false) } else { .None }
 }
 
 priv fn bar_scroll(mut rt: js.Runtime, s: BarSpot) {
@@ -284,8 +272,8 @@ priv fn bar_move(mut rt: js.Runtime, g: BarGrab, p: Pointer) {
     }
     let next = g
     let under = bar_under(mut rt.host, match g.spot.what { .Viewport => root_element(rt.host.doc), .Box(n) => n }, p.at)
-    next.on = if under is .Some(u) { u.upright == g.spot.upright && (u.part == g.spot.part || g.spot.part is .Track && u.part is .Thumb) } else { false }
-    if under is .Some(u) { if next.on { next.spot.along = u.along } }
+    next.on = if under is .Some(u) { u.upright == g.spot.upright && (u.part == g.spot.part || g.spot.part is .Before | .After && u.part is .Before | .After | .Thumb) } else { false }
+    if under is .Some(u) { if next.on { next.spot.at = u.at } }
     if !next.on { next.going = .None }
     rt.host.events.input.bar = .Some(next)
 }
@@ -303,7 +291,7 @@ priv fn bar_release(mut rt: js.Runtime, g: BarGrab, n: base.NodeId, p: Pointer) 
     light_bar(mut rt.host, spot, false)
 }
 
-priv fn bar_due(h: Host) -> bool { if h.events.input.bar is .Some(g) { g.doc == h.at && g.on && g.spot.part is .Less | .More | .Track } else { false } }
+priv fn bar_due(h: Host) -> bool { if h.events.input.bar is .Some(g) { g.doc == h.at && g.on && g.spot.part is .Less | .More | .Before | .After } else { false } }
 
 /// Each frame: one that is held goes on, as long as there's more and the thumb hasn't come to the pointer.
 priv fn bar_tick(mut rt: js.Runtime, stamp: f64) {
@@ -326,4 +314,4 @@ priv fn bar_tick(mut rt: js.Runtime, stamp: f64) {
 }
 
 /// The document whose bar the mouse holds: it hears of the mouse wherever that goes.
-pub fn Page.held_bar(p: Page) -> Option<u32> { p.host.events.input.bar.map({ g => g.doc }) }
+pub fn Page.held_bar(p: Page) -> Option<u32> { if p.host.events.input.bar is .Some(g) { .Some(g.doc) } else { .None } }

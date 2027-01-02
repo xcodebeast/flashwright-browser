@@ -241,6 +241,7 @@ These switches of Chrome do here what they do there:
 | `--disable-notifications` | No `Notification` |
 | `--disable-http2` | HTTP/1.1 only |
 | `--accept-lang=de,en` | `Accept-Language` and `navigator.languages` |
+| `--hide-scrollbars` | Without it, and without a window, pages have Chromium's classic scrollbars: 15 pixels of room, `scrollbar-width`, `scrollbar-color` and `::-webkit-scrollbar` rules, and they can be dragged and clicked. With it there's none, and no room for any. Windows have thin ones either way: [HEADED.md](HEADED.md) |
 | `--force-device-scale-factor=2` | Device pixel ratio, unless a client sets one |
 | `--autoplay-policy`, `--use-fake-device-for-media-stream`, `--use-fake-ui-for-media-stream` | As in Chrome |
 
