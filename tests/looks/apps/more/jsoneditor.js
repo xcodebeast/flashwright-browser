@@ -1,0 +1,4 @@
+const root = document.getElementById('root'), dark = /dark/.test(location.search), el = (style = '', tag = 'div') => { const e = document.createElement(tag); e.style.cssText = style; root.append(e); return e; };
+import JSONEditor from 'jsoneditor/dist/jsoneditor-minimalist.js'; import 'jsoneditor/dist/jsoneditor.css'; root.style.cssText = 'display:grid;grid-template-columns:1fr 1fr;gap:16px;padding:16px;height:100vh;box-sizing:border-box';
+const json = { name: 'flash', version: '2.4.0', private: true, stars: 1834, ratio: 0.75, color: '#ee422e', nothing: null, home: 'https://example.com/docs', files: ['lib', 'index.js', 'readme.md'], scripts: { build: 'node build', test: 'node --test' } };
+new JSONEditor(el(), { mode: 'tree', name: 'package' }, json).expandAll(); new JSONEditor(el(), { mode: 'text' }, json);

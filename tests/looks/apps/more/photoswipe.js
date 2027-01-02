@@ -1,0 +1,3 @@
+const root = document.getElementById('root'), dark = /dark/.test(location.search), el = (style = '', tag = 'div') => { const e = document.createElement(tag); e.style.cssText = style; root.append(e); return e; };
+import PhotoSwipe from 'photoswipe'; import 'photoswipe/style.css'; root.style.cssText = 'padding:16px;font-family:sans-serif'; root.innerHTML = '<h1>Album</h1><p>Twelve pictures from the coast.</p><div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px">' + '<img src="/photo.jpg" style="width:100%">'.repeat(6) + '</div>';
+new PhotoSwipe({ dataSource: [{ src: '/photo.jpg', width: 1200, height: 800, alt: 'Coast' }, { src: '/photo.jpg', width: 800, height: 800 }], index: 0, showHideAnimationType: 'none', bgOpacity: .8 }).init();
