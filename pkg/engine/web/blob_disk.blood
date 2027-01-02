@@ -6,9 +6,11 @@ namespace web
 priv const ON_DISK: u64 = 16_777_216
 /// Files that nothing has any more are kept for so long: a message or a navigation may be on its way with one.
 priv const FORGET_NS: u64 = 5_000_000_000
+/// And nobody had them so many times in a row. While a script runs for long nobody looks, whatever the clock says.
+priv const FORGET_LOOKS: u32 = 5
 
-/// A file of the I/O thread's with parts of blobs. `seen`: when somebody last had it.
-pub struct OwnFile { file: u64, size: u64, seen: u64 }
+/// A file of the I/O thread's with parts of blobs. `seen`: when somebody last had it. `missed`: how often nobody did since.
+pub struct OwnFile { file: u64, size: u64, seen: u64, missed: u32 = 0 }
 
 @derive(Copy, Eq)
 priv enum BlobTrouble { Gone, Unreadable }
@@ -146,26 +148,43 @@ priv fn stored_blob(mut rt: js.Runtime, move b: Blob) -> Blob {
     b
 }
 
-/// Tell the I/O thread which of its files nobody has any more. `busy`: those of requests that may be made again.
-pub fn Page.forget_files(mut p: Page, busy: Vec<u64>) {
-    if p.host.own_files.is_empty() || now() - p.host.own_looked < 1_000_000_000 { return }
-    p.host.own_looked = now()
+/// The files that objects of scripts have. Their state stays with the heap, so between tasks `Page.host` has none of it.
+priv fn files_of_scripts(s: Slots, mut used: Set<u64>) {
+    for b in s.blob.at { for x in b.parts { let _ = used.insert(x.own) } }
+    for r in s.readable_stream.at { for x in r.parts { let _ = used.insert(x.own) } }
+    for r in s.request.at { for x in r.pieces { let _ = used.insert(x.own) } }
+}
+
+/// The files that the page itself has for its documents.
+priv fn files_of_page(h: Host) -> Set<u64> {
     let used: Set<u64> = Set.new()
-    for f in busy { let _ = used.insert(f) }
-    let h: view Host = p.host
-    for b in h.slots.blob.at { for x in b.parts { let _ = used.insert(x.own) } }
-    for s in h.slots.readable_stream.at { for x in s.parts { let _ = used.insert(x.own) } }
-    for r in h.slots.request.at { for x in r.pieces { let _ = used.insert(x.own) } }
     for d in 0..h.documents() { for r in frame_view(h, d).sent { for x in r.pieces { let _ = used.insert(x.own) } } }
     h.services.fetches.for_each { _, f => for x in f.req.pieces { let _ = used.insert(x.own) } }
     h.network.objects.for_each { _, b => for x in b.parts { let _ = used.insert(x.own) } }
     h.network.leaving.for_each { _, b => for x in b.parts { let _ = used.insert(x.own) } }
     h.network.lazy.for_each { id, parts => if h.loads.contains(id) { for x in parts { let _ = used.insert(x.own) } } }
     for d in h.tools.downloads { if d.2 is .Some(parts) { for x in parts { let _ = used.insert(x.own) } } }
+    used
+}
+
+/// Tell the I/O thread which of its files nobody has any more. `busy`: those of requests that may be made again. Between tasks.
+pub fn Page.forget_files(mut p: Page, busy: Vec<u64>) {
+    if p.host.own_files.is_empty() || now() - p.host.own_looked < 1_000_000_000 { return }
+    // A worker that computes has its heap with it, and nobody can see what that holds.
+    for i in 0..p.hands.len_linear() { if p.hands[i].away { return } }
+    p.host.own_looked = now()
+    let used = files_of_page(p.host)
+    for f in busy { let _ = used.insert(f) }
+    for i in 0..p.runtimes.len_linear() { files_of_scripts(p.runtimes[i].host.slots, mut used) }
+    for i in 0..p.frozen.len_linear() {
+        let its = files_of_page(p.frozen[i].host)
+        for f in its.items_view() { let _ = used.insert(f) }
+        for j in 0..p.frozen[i].heaps.len_linear() { files_of_scripts(p.frozen[i].heaps[j].host.slots, mut used) }
+    }
     let t = now()
-    for f in mut p.host.own_files { if used.contains(f.file) { f.seen = t } }
+    for f in mut p.host.own_files { if used.contains(f.file) { f.seen = t; f.missed = 0 } else { f.missed += 1 } }
     let over: Vec<u64> = []
-    for f in p.host.own_files { if t - f.seen > FORGET_NS { over.push(f.file) } }
+    for f in p.host.own_files { if f.missed >= FORGET_LOOKS && t - f.seen > FORGET_NS { over.push(f.file) } }
     if over.is_empty() { return }
     p.host.own_files.retain { f => !over.contains(f.file) }
     p.host.io.send(.Forget(over.clone()))
