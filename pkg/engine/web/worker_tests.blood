@@ -324,3 +324,27 @@ test "a module worker that could not be loaded is over, one whose code throws is
     assert p.evaluate("log.join('|')")? == "\"error Uncaught Error: top|ran\""
     assert p.host.running_workers().len() == 1
 }
+
+test "a port takes along what came for it before it moved, and delivers once somebody listens" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("<p>hi", "https://a.test/p")
+    let _ = p.evaluate("""
+        var src = URL.createObjectURL(new Blob(["let p; onmessage = e => { const p = e.ports[0]; if (e.data === 'read') p.onmessage = m => postMessage(m.data); else postMessage('back', [p]); }"], { type: 'text/javascript' }));
+        var seen = [], a = new MessageChannel(), b = new MessageChannel(), w = new Worker(src);
+        w.onmessage = e => { seen.push(e.data); if (e.ports[0]) e.ports[0].onmessage = m => seen.push('b' + m.data); };
+        a.port1.postMessage(1); a.port1.postMessage(2, []);
+        w.postMessage('read', [a.port2]);
+        a.port1.postMessage(3);
+        void 0;
+        """)?
+    assert worker_wait(mut p, "seen.join() === '1,2,3'")
+    let _ = p.evaluate("seen = []; b.port1.postMessage(1); w.postMessage('back', [b.port2]); b.port1.postMessage(2); void 0")?
+    assert worker_wait(mut p, "seen.join() === 'back,b1,b2'")
+    let _ = p.evaluate("b.port1.close(); a.port1.close(); void 0")?
+    assert worker_wait(mut p, "true")
+    // One realm: what came before there was a listener, and after a clone.
+    let _ = p.evaluate("seen = []; var c = new MessageChannel(); c.port1.postMessage('x'); setTimeout(() => { var d = structuredClone(c.port2, { transfer: [c.port2] }); c.port1.postMessage('y'); d.onmessage = e => seen.push(e.data); }, 5); void 0")?
+    assert worker_wait(mut p, "seen.join() === 'x,y'")
+    assert p.host.platform.moves.is_empty() && p.host.platform.early.is_empty()
+}
