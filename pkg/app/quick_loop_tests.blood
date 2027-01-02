@@ -132,3 +132,28 @@ test "a loop sees what it changes under another name too" {
     let _ = rt.run_module(src, url)?
     assert twice(mut rt, "sum") == "40504500,9000"
 }
+
+test "a heap with steady garbage stops growing, and gives back what it needed once" {
+    for quick in [0u64, provide { loops.Native } { loops.Native.quick_at() }] {
+        let rt = js.Runtime.new()?
+        defer rt.close()
+        rt.host.o.quick_at = quick
+        // Some of each round stays for a while, so that each collection finds something in use at the end of the heap.
+        let _ = rt.eval_script("var keep=Array.from({length:20000},(_,i)=>({i,a:[i]}));function work(n){let last=[];for(let i=0;i<n;i++){const o={i,a:[i,i+1,i+2]};last.push(o);if(last.length>2000)last=[];if(i%5===0)keep[i/5%20000]=o}return last.length}", "garbage.js")?
+        let sizes: Vec<u64> = []
+        for _ in 0..30 {
+            let _ = rt.eval_script("work(100000)", "garbage.js")?
+            sizes.push(rt.heap.len())
+        }
+        let early: u64 = 0
+        let late: u64 = 0
+        for i in 0u64..30 { if i >= 5 && i < 15 { early = std.num.max(early, sizes[i]) } else if i >= 15 { late = std.num.max(late, sizes[i]) } }
+        assert late <= early + early / 8
+        assert late * 8 < rt.live_bytes * 3 + 4_194_304
+        let _ = rt.eval_script("var much=Array.from({length:300000},(_,i)=>[i])", "garbage.js")?
+        rt.collect()
+        let most = rt.heap.len()
+        let _ = rt.eval_script("much=null;for(let i=0;i<20;i++)work(100000)", "garbage.js")?
+        assert rt.heap.len() < most / 2
+    }
+}
