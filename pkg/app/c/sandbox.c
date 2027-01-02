@@ -11,6 +11,7 @@
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -18,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -44,6 +46,13 @@
 enum { DOOR = 3, WINDOWS = 200, NO_DOOR = -1000000 };
 static int inside, windows;
 static pthread_mutex_t one_asks = PTHREAD_MUTEX_INITIALIZER;
+
+// Files for large blobs: a page process has so many at most, and nothing that it writes gets longer than that. An honest one stays
+// below: OWN_MOST in pkg/netio/disk.blood and STORE_MOST in pkg/engine/web/blob_disk.blood together are 1.25 GB.
+enum { OWN_FILES = 32 };
+#define LONGEST (3ull << 29)
+static uint8_t given[65536]; // In the front process, by the number of the door.
+static int idle[OWN_FILES], idles; // In the page process: empty again, for the next blob.
 
 // Rights of Landlock, by the version that brought them.
 enum {
@@ -116,6 +125,7 @@ static const uint16_t calls[] = {
 };
 
 #define ARGUMENT(n) BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[n])) // Its lower half: both processors store that first.
+#define UPPER(n) BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[n]) + 4)
 #define IS(value, yes, no) BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, value, yes, no)
 #define YES BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)
 #define NO(code) BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (code))
@@ -142,8 +152,8 @@ static int system_calls(void) {
         IS(SYS_fcntl, 0, 6), ARGUMENT(1), IS(8 /* F_SETOWN */, 3, 0), IS(10 /* F_SETSIG */, 2, 0), IS(15 /* F_SETOWN_EX */, 1, 0), YES, NO(EPERM),
         // Memory for the pictures of windows: closed when a program starts, and sealable. No other kind.
         IS(SYS_memfd_create, 0, 4), ARGUMENT(1), IS(windows ? 3 : 0xffffffff, 0, 1), YES, NO(EPERM),
-        // The process itself only.
-        IS(SYS_prlimit64, 0, 4), ARGUMENT(0), IS(0, 0, 1), YES, NO(EPERM),
+        // The process itself only, and its limits only to read: root could raise them again.
+        IS(SYS_prlimit64, 0, 8), ARGUMENT(0), IS(0, 0, 5), ARGUMENT(2), IS(0, 0, 3), UPPER(2), IS(0, 0, 1), YES, NO(EPERM),
         IS(SYS_tgkill, 0, 4), ARGUMENT(0), IS(getpid(), 0, 1), YES, NO(EPERM),
         NO(EPERM),
     };
@@ -183,6 +193,15 @@ static void own_windows(void) {
     else dup2(two[0], WINDOWS);
 }
 
+// Whoever writes more gets an error, not the signal.
+static bool short_files(void) {
+    struct rlimit now;
+    if (getrlimit(RLIMIT_FSIZE, &now)) return false;
+    if (now.rlim_max > LONGEST) now.rlim_max = LONGEST;
+    if (now.rlim_cur > now.rlim_max) now.rlim_cur = now.rlim_max;
+    return !setrlimit(RLIMIT_FSIZE, &now) && signal(SIGXFSZ, SIG_IGN) != SIG_ERR;
+}
+
 static void shut(unsigned from, unsigned to) {
     if (syscall(NR_close_range, from, to, 0)) for (unsigned fd = from; fd <= to && fd < 65536; fd++) close(fd);
 }
@@ -201,7 +220,7 @@ int32_t fwb_sandbox(const char *places, size_t size) {
     // Whatever else was open where we were started: the wire, the null device twice, the door and the windows are ours.
     shut(DOOR + 1, windows ? WINDOWS - 1 : ~0U);
     if (windows) shut(WINDOWS + 1, ~0U);
-    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) return -errno;
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || !short_files()) return -errno;
     int bad = files(places, size);
     if (!bad) bad = system_calls();
     inside = !bad;
@@ -215,7 +234,7 @@ int32_t fwb_door(int32_t pair[2]) {
     int made[2];
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, made)) return -errno;
     for (int i = 0; i < 2; i++) { pair[i] = fcntl(made[i], F_DUPFD_CLOEXEC, 16); close(made[i]); }
-    if (pair[0] >= 0 && pair[1] >= 0) return 0;
+    if (pair[0] >= 0 && pair[1] >= 0) { for (int i = 0; i < 2; i++) if (pair[i] < 65536) given[pair[i]] = 0; return 0; }
     for (int i = 0; i < 2; i++) if (pair[i] >= 0) close(pair[i]);
     return -EMFILE;
 }
@@ -246,15 +265,18 @@ int32_t fwb_door_open(const char *path, size_t size) {
     return fd < 0 ? -bad : fd;
 }
 
-// A disk with at least 2 GB free: a file takes about 1 GB at most. Files in tmpfs and ramfs are in memory, which is what they are to be kept out of.
-static bool roomy(int folder) {
+// A disk with at least 2 GB free, and as much as the `others` could still take. Files in tmpfs and ramfs are in memory, which is what they are to be kept out of.
+static bool roomy(int folder, int others) {
     struct statfs s;
-    return !fstatfs(folder, &s) && (uint32_t)s.f_type != 0x01021994 && (uint32_t)s.f_type != 0x858458f6 && (uint64_t)s.f_bavail * s.f_bsize >= 2ull << 30;
+    return !fstatfs(folder, &s) && (uint32_t)s.f_type != 0x01021994 && (uint32_t)s.f_type != 0x858458f6 && (uint64_t)s.f_bavail * s.f_bsize >= (2ull << 30) + others * LONGEST;
 }
 
 // A file to write and read for what's too large for memory. It never has a name, so the system frees it as soon as nobody has it open,
-// whatever ends us. /var/tmp is the place for large ones; /tmp is often memory, and so last.
-int32_t fwb_own_file(void) {
+// whatever ends us. /var/tmp is the place for large ones; /tmp is often memory, and so last. `door`: whose it is, or -1 for our own.
+int32_t fwb_own_file(int32_t door) {
+    if (door >= 65536) return -ENFILE;
+    int others = door < 0 ? 0 : given[door];
+    if (others >= OWN_FILES) return -ENFILE;
     char cache[4096] = "", name[40];
     const char *set = getenv("XDG_CACHE_HOME"), *home = getenv("HOME");
     if (set && *set) snprintf(cache, sizeof cache, "%s", set);
@@ -264,7 +286,7 @@ int32_t fwb_own_file(void) {
         if (!places[i] || !*places[i]) continue;
         int folder = open(places[i], O_RDONLY | O_DIRECTORY | O_CLOEXEC), fd = -1;
         if (folder < 0) continue;
-        if (roomy(folder)) {
+        if (roomy(folder, others)) {
             fd = openat(folder, ".", O_TMPFILE | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
             uint64_t some;
             // Not every file system can do that. There it has a name for a moment.
@@ -275,7 +297,7 @@ int32_t fwb_own_file(void) {
             }
         }
         close(folder);
-        if (fd >= 0) return fd;
+        if (fd >= 0) { if (door >= 0) given[door]++; return fd; }
     }
     return -ENOSPC;
 }
@@ -326,6 +348,30 @@ int32_t fwb_door_ask(const char *path, size_t size) {
     int32_t file = ask(path, size);
     pthread_mutex_unlock(&one_asks);
     return file;
+}
+
+// The front process counts what it gives and can't see what was closed. So files go round: nobody needs `fd` any more, and it takes
+// no room from here on. 0 if it's to be closed.
+int32_t fwb_own_back(int32_t fd) {
+    if (!inside || ftruncate(fd, 0)) return 0;
+    pthread_mutex_lock(&one_asks);
+    int kept = idles < OWN_FILES;
+    if (kept) idle[idles++] = fd;
+    pthread_mutex_unlock(&one_asks);
+    return kept;
+}
+int32_t fwb_own_again(void) {
+    pthread_mutex_lock(&one_asks);
+    int fd = idles ? idle[--idles] : -1;
+    pthread_mutex_unlock(&one_asks);
+    return fd;
+}
+int32_t fwb_own_idle(int32_t fd) {
+    int found = 0;
+    pthread_mutex_lock(&one_asks);
+    for (int i = 0; i < idles; i++) found |= idle[i] == fd;
+    pthread_mutex_unlock(&one_asks);
+    return found;
 }
 
 // The names in a folder that came through the door, each with a zero byte behind it: their length, as much as there is room for.

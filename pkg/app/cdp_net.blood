@@ -7,6 +7,9 @@ priv struct ReqRec {
     started: f64 = 0.0
     loader: str
     url: str
+    /// Flashwright: for the console: where it began, if that was elsewhere, and whether a worker asked, whose page doesn't hear of it.
+    first: str = ""
+    of_worker: bool = false
     kind: str
     req: net.Request
     head: Option<net.Head> = .None
@@ -39,6 +42,8 @@ priv struct NetLog {
     /// Longer bodies of requests aren't part of the event that tells of the request.
     post_limit: u64 = std.u64.MAX
     sockets: Map<u64, str> = Map.new()
+    /// Flashwright: where they go, for the console.
+    socket_urls: Map<u64, str> = Map.new()
     /// Flashwright: preflights that no client hears of, and what each is for.
     probes: Map<u64, u64> = Map.new()
     /// Bytes of bodies kept for `Network.getResponseBody`, oldest dropped first.
@@ -71,7 +76,7 @@ priv fn net_error(k: net.ErrorKind, message: str) -> str {
         .Protocol => "net::ERR_EMPTY_RESPONSE", .Timeout => "net::ERR_TIMED_OUT", .TooLarge => "net::ERR_INSUFFICIENT_RESOURCES"
         .TooManyRedirects => "net::ERR_TOO_MANY_REDIRECTS", .Blocked => if message.starts_with(net.MIXED_CONTENT) { "" } else if message.contains("port") { "net::ERR_UNSAFE_PORT" } else { "net::ERR_BLOCKED_BY_CLIENT" }, .Cors => "net::ERR_FAILED"
         .Aborted => if message.starts_with("net::") { base.own(message) } else { "net::ERR_ABORTED" }
-        .NotFound => "net::ERR_FILE_NOT_FOUND", .Changed => "net::ERR_UPLOAD_FILE_CHANGED", .Denied => "net::ERR_ACCESS_DENIED"
+        .NotFound => "net::ERR_FILE_NOT_FOUND", .LocalNetwork => "net::ERR_BLOCKED_BY_LOCAL_NETWORK_ACCESS_CHECKS", .Changed => "net::ERR_UPLOAD_FILE_CHANGED", .Denied => "net::ERR_ACCESS_DENIED"
     }
 }
 
@@ -278,6 +283,7 @@ priv fn net_notes(mut c: Cdp, mut p: web.Page) {
             .WsOpen { id, url } => if c.wanted(.Network) && !of_shared(c, p, id.raw) {
                 let name = "${c.id[..6]}.${id.raw}"
                 c.net.sockets.insert(id.raw, "")
+                c.net.socket_urls.insert(id.raw, url.clone())
                 c.emit(.Network, "Network.webSocketCreated", "{\"requestId\":\"$name\",\"url\":${q(url)},\"initiator\":{\"type\":\"script\"}}")
             }
             .WsHandshake { id, status, reason, raw } => if c.net.sockets.contains(id.raw) {
@@ -298,6 +304,7 @@ priv fn net_notes(mut c: Cdp, mut p: web.Page) {
                 c.emit(.Network, if sent { "Network.webSocketFrameSent" } else { "Network.webSocketFrameReceived" }, "{\"requestId\":\"${c.id[..6]}.${id.raw}\",\"timestamp\":${num(mono())},\"response\":{\"opcode\":${if text { "1" } else { "2" }},\"mask\":$sent,\"payloadData\":$data}}")
             }
             .WsClosed(id) => {
+                let _ = c.net.socket_urls.remove(id.raw)
                 if c.net.sockets.remove(id.raw) is .None && of_shared(c, p, id.raw) { continue }
                 c.emit(.Network, "Network.webSocketClosed", "{\"requestId\":\"${c.id[..6]}.${id.raw}\",\"timestamp\":${num(mono())}}")
             }
@@ -305,7 +312,12 @@ priv fn net_notes(mut c: Cdp, mut p: web.Page) {
                 if cookies { p.host.tools.cookies_dirty = true }
                 if c.net.sockets.remove(id.raw).is_some() {
                     let name = "${c.id[..6]}.${id.raw}"
-                    c.emit(.Network, "Network.webSocketFrameError", "{\"requestId\":\"$name\",\"timestamp\":${num(mono())},\"errorMessage\":${q(message)}}")
+                    let url = c.net.socket_urls.remove(id.raw) ?? ""
+                    let why = if kind is .Protocol | .Aborted { base.own(message) } else { "Error in connection establishment: ${net_error(kind, message)}" }
+                    if c.wanted(.Log) && !(kind is .Aborted) {
+                        c.emit(.Log, "Log.entryAdded", "{\"entry\":{\"source\":\"javascript\",\"level\":\"error\",\"text\":${q("WebSocket connection to '$url' failed: $why")},\"timestamp\":${num(p.host.io.now_ms())},\"url\":${q(p.host.doc.url)}}}")
+                    }
+                    c.emit(.Network, "Network.webSocketFrameError", "{\"requestId\":\"$name\",\"timestamp\":${num(mono())},\"errorMessage\":${q(why)}}")
                     c.emit(.Network, "Network.webSocketClosed", "{\"requestId\":\"$name\",\"timestamp\":${num(mono())}}")
                     continue
                 }
@@ -371,14 +383,25 @@ priv fn shown_request(c: Cdp, mut p: web.Page, req: net.Request, held: bool, who
 priv fn log_failure(mut c: Cdp, raw: u64, kind: net.ErrorKind, message: str, error: str, at: f64) {
     if !c.wanted(.Log) || error == "net::ERR_ABORTED" { return }
     let .Some(r) = c.net.reqs.get_view(raw) else { return }
-    if r.done || r.failed { return }
+    // A frame that may not go there has its error page.
+    if r.done || r.failed || r.of_worker || kind is .LocalNetwork { return }
     let name = r.id.clone()
     let url = r.url.clone()
     let page = c.frames[r.frame].url.clone()
+    if kind is .Blocked && message.starts_with(net.MIXED_CONTENT) {
+        let what: str = match r.kind { "Document" => "frame", "Script" | "Stylesheet" | "Image" | "Font" => r.kind.ascii_lower_str(), _ => "resource" }
+        // Of a frame, the page around it.
+        let asked = if r.req.referrer == "" { page } else { r.req.referrer.clone() }
+        let text = "Mixed Content: The page at '$asked' was loaded over HTTPS, but requested an insecure $what '$url'. This request has been blocked; the content must be served over HTTPS."
+        c.emit(.Log, "Log.entryAdded", "{\"entry\":{\"source\":\"security\",\"level\":\"error\",\"text\":${q(text)},\"timestamp\":${num(at)},\"url\":${q(page)}}}")
+        return
+    }
     if kind is .Cors {
         let what: str = match r.kind { "Fetch" => "fetch", "XHR" => "XMLHttpRequest", "Stylesheet" => "CSS stylesheet", _ => r.kind.ascii_lower_str() }
-        let origin = origin_of(page)
-        let text = "Access to $what at '$url' from origin '${if origin == "://" { "null" } else { origin }}' has been blocked by CORS policy: $message"
+        // Who asked, for a frame without an address of its own.
+        let origin = origin_of(if r.req.referrer == "" { page } else { r.req.referrer.clone() })
+        let way = if r.first == "" { "" } else { " (redirected from '${r.first}')" }
+        let text = "Access to $what at '$url'$way from origin '${if origin == "://" { "null" } else { origin }}' has been blocked by CORS policy: $message"
         c.emit(.Log, "Log.entryAdded", "{\"entry\":{\"source\":\"javascript\",\"level\":\"error\",\"text\":${q(text)},\"timestamp\":${num(at)},\"url\":${q(page)}}}")
     }
     c.emit(.Log, "Log.entryAdded", "{\"entry\":{\"source\":\"network\",\"level\":\"error\",\"text\":${q("Failed to load resource: $error")},\"timestamp\":${num(at)},\"url\":${q(url)},\"networkRequestId\":\"$name\"}}")
@@ -416,6 +439,7 @@ priv fn request_started(mut c: Cdp, mut p: web.Page, id: net.ReqId, req: net.Req
     let name = "${c.id[..6]}.$raw"
     let is_nav = false
     let redirect = ",\"redirectHasExtraInfo\":false"
+    let (first, of_worker) = ("", false)
     let doc_url = c.frames[0].url.clone()
     if c.nav is .Some(n) && n.req == raw {
         is_nav = true
@@ -442,6 +466,7 @@ priv fn request_started(mut c: Cdp, mut p: web.Page, id: net.ReqId, req: net.Req
     } else if p.host.loads.get_view(raw) is .Some(l) {
         frame = c.frame_of_doc(l.doc)
         // A worker's own script is the page's request; what the worker then asks for is the worker's.
+        of_worker = c.frames[frame].worker != 0 && !(req.dest is .Worker)
         if c.frames[frame].worker != 0 && !c.frames[frame].seen.commit { frame = frame_for_clients(c, frame) }
         loader = if c.frames[frame].worker != 0 { "" } else { c.frames[frame].loader.clone() }
         doc_url = c.frames[frame].url.clone()
@@ -449,6 +474,7 @@ priv fn request_started(mut c: Cdp, mut p: web.Page, id: net.ReqId, req: net.Req
     }
     if !is_nav && c.net.reqs.get_view(raw) is .Some(old) && old.head is .Some(h) {
         name = old.id.clone()
+        first = if old.first == "" { old.url.clone() } else { old.first.clone() }
         redirect = ",\"redirectHasExtraInfo\":false,\"redirectResponse\":${response_json(h, 0, old.started)}"
     }
     let kind = kind_of(req.dest)
@@ -482,7 +508,7 @@ priv fn request_started(mut c: Cdp, mut p: web.Page, id: net.ReqId, req: net.Req
         c.emit_in(frame, .Network, "Network.requestWillBeSent", "{\"requestId\":\"$name\",\"loaderId\":\"$network_loader\",\"documentURL\":${q(doc_url)},\"request\":$rj,\"timestamp\":${num(started)},\"wallTime\":${num(at / 1000.0)},\"initiator\":$initiator$redirect,\"type\":\"$network_kind\"$frame_field${if req.from_css { ",\"fromStyle\":true" } else { "" }},\"hasUserGesture\":false}")
     }
     let intercept = c.wanted(.Fetch) && c.fetch.patterns.any({ x => x.response && (x.kind == "" || x.kind == kind) && glob(x.url, req.url) })
-    let rec = ReqRec { started, intercept, id: name.clone(), frame, loader, url: req.url.clone(), kind: kind.clone(), req: req.clone(), body: std.bytes.Bytes.new() }
+    let rec = ReqRec { started, intercept, first, of_worker, id: name.clone(), frame, loader, url: req.url.clone(), kind: kind.clone(), req: req.clone(), body: std.bytes.Bytes.new() }
     if !again { c.net.reqs.insert(raw, move rec) }
     if !held { return }
     let blocked = false
