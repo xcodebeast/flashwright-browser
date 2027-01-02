@@ -115,9 +115,12 @@ pub fn Io.job_send(mut io: Io, j: u32) needs { std.sys.Fs, std.sys.Net, std.sys.
         return
     }
     io.jobs[ji].status = 0
+    io.held -= io.jobs[ji].body.len()
     io.jobs[ji].body = []
     io.jobs[ji].decoding = []
     io.jobs[ji].total = 0
+    io.jobs[ji].ahead = 0
+    io.jobs[ji].unsaid = 0
     io.jobs[ji].encoded = 0
     io.jobs[ji].extra = []
     io.jobs[ji].keep = []
@@ -276,6 +279,7 @@ priv fn Io.job_detach(mut io: Io, j: u32) needs { std.sys.Net, std.sys.Poll } {
 pub fn Io.job_free(mut io: Io, j: u32) {
     let ji = j.to_u64()
     let _ = io.ids.remove(io.jobs[ji].id.raw)
+    io.held -= io.jobs[ji].body.len()
     io.jobs[ji] = Job { req: net.Request { url: "" }, url: blank_url(), method: "" }
     io.free_jobs.push(j)
 }
@@ -399,10 +403,11 @@ pub fn Io.job_head(mut io: Io, j: u32, status: u16, reason: str, headers: Vec<ne
     }
     io.jobs[ji].keep = []
     if status != 204 && status != 304 && io.jobs[ji].method != "HEAD" && header_get(headers, "content-length") is .Some(n) {
-        if (std.num.parse_u64(n) ?? 0) > io.config.max_body { io.job_fail(j, .TooLarge, "the answer is larger than allowed ($n bytes)"); return false }
+        // Flashwright: only what is collected first has to fit, see flow.blood.
+        if (std.num.parse_u64(n) ?? 0) > std.num.min(io.config.max_body, if io.jobs[ji].req.stream { std.u64.MAX } else { io.config.max_held }) { io.job_fail(j, .TooLarge, "the answer is larger than allowed ($n bytes)"); return false }
     }
     if status != 204 && status != 304 && io.jobs[ji].method != "HEAD" && has_header(headers, "content-encoding") {
-        if move Decoding.from_header(header_all(headers, "content-encoding"), io.config.max_body) is .Some(d) { io.jobs[ji].decoding.push(move d) }
+        if move Decoding.from_header(header_all(headers, "content-encoding"), io.config.max_body, std.num.min(io.config.max_body, WHOLE_MOST)) is .Some(d) { io.jobs[ji].decoding.push(move d) }
     }
     io.jobs[ji].status = status
     io.jobs[ji].phase = .Body
@@ -460,51 +465,27 @@ pub fn Io.job_body(mut io: Io, j: u32, bytes: [u8]) needs { std.sys.Net, std.sys
     io.job_alive(ji)
     if io.jobs[ji].hollow { return }
     io.jobs[ji].encoded = io.jobs[ji].encoded.saturating_add(bytes.len())
-    if io.jobs[ji].decoding.is_empty() {
-        if bytes.len() > io.config.max_body || io.jobs[ji].total > io.config.max_body - bytes.len() { io.job_fail(j, .TooLarge, "the answer is larger than allowed"); return }
-        io.jobs[ji].total += bytes.len()
-        io.cache_body(ji, bytes)
-        if io.jobs[ji].req.stream {
-            let v: Vec<u8> = []
-            v.push_bytes(bytes)
-            io.emit(.Data { id: io.jobs[ji].id, bytes: move v })
-        } else { io.jobs[ji].body.push_bytes(bytes) }
+    if !io.jobs[ji].decoding.is_empty() {
+        if io.jobs[ji].more { io.jobs[ji].decoding[0].wait(bytes) } else { let _ = io.job_decode(j, bytes, false) }
         return
     }
-    let out: Vec<u8> = []
-    let r = try io.jobs[ji].decoding[0].feed(bytes, mut out)
-    if r is .Ok(_) && io.jobs[ji].req.stream { io.jobs[ji].decoding[0].flush(mut out) }
-    if !io.job_decoded(j, move out) { return }
-    if r is .Err(e) { io.job_fail(j, if e == .TooLarge { .TooLarge } else { .Protocol }, if e == .TooLarge { "the answer is larger than allowed" } else { "the answer could not be decompressed" }) }
-}
-
-/// Pass decoded bytes on. `false` when the job has ended.
-priv fn Io.job_decoded(mut io: Io, j: u32, move out: Vec<u8>) -> bool needs { std.sys.Net, std.sys.Poll } {
-    if out.is_empty() { return true }
-    let ji = j.to_u64()
-    io.jobs[ji].total += out.len()
-    if io.jobs[ji].total > io.config.max_body { io.job_fail(j, .TooLarge, "the answer is larger than allowed"); return false }
-    io.cache_body(ji, out)
-    if io.jobs[ji].req.stream { io.emit(.Data { id: io.jobs[ji].id, bytes: move out }) }
-    else if io.jobs[ji].body.is_empty() { io.jobs[ji].body = move out }
-    else { io.jobs[ji].body.push_bytes(out) }
-    true
+    let v: Vec<u8> = []
+    v.push_bytes(bytes)
+    let _ = io.job_pass(j, move v)
 }
 
 /// The answer is complete and the job is off its connection.
 pub fn Io.job_end(mut io: Io, j: u32) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
     let ji = j.to_u64()
     if io.jobs[ji].phase != .Body { return }
-    if !io.jobs[ji].decoding.is_empty() {
-        let out: Vec<u8> = []
-        let r = try io.jobs[ji].decoding[0].finish(mut out)
-        if r is .Err(e) {
-            io.job_fail(j, if e == .TooLarge { .TooLarge } else { .Protocol }, if e == .TooLarge { "the answer is larger than allowed" } else { "the answer could not be decompressed" })
-            return
-        }
-        if !io.job_decoded(j, move out) { return }
+    // Flashwright: the page gets the rest as it keeps up, see flow.blood.
+    if io.jobs[ji].more { io.jobs[ji].over = true; return }
+    if !io.jobs[ji].decoding.is_empty() && !io.job_decode(j, [], true) {
+        if io.jobs[ji].more { io.jobs[ji].over = true }
+        return
     }
     if io.jobs[ji].issuer {
+        io.held -= io.jobs[ji].body.len()
         let der = std.mem.take(mut io.jobs[ji].body)
         io.issuer_came(j, der)
         return
@@ -513,6 +494,7 @@ pub fn Io.job_end(mut io: Io, j: u32) needs { std.sys.Fs, std.sys.Net, std.sys.P
     if io.jobs[ji].req.inspect {
         io.emit(.EncodedSize { id: io.jobs[ji].id, bytes: io.jobs[ji].encoded })
     }
+    io.held -= io.jobs[ji].body.len()
     let bytes = std.mem.take(mut io.jobs[ji].body)
     io.emit(.Done { id: io.jobs[ji].id, bytes: move bytes })
     io.job_free(j)
@@ -591,7 +573,7 @@ priv fn names_body(name: str) -> bool {
 
 // ---- data: and file:
 
-priv fn Io.answer_locally(io: Io, id: net.ReqId, url: str, mime: str, move bytes: Vec<u8>, protocol: str, stream: bool, changed: Option<std.time.Timestamp>) {
+fn Io.answer_locally(io: Io, id: net.ReqId, url: str, mime: str, move bytes: Vec<u8>, protocol: str, stream: bool, changed: Option<std.time.Timestamp>) {
     let headers: Vec<net.Header> = [net.Header { name: "content-type", value: net.own(mime) }]
     // What Chrome says of a file.
     if changed is .Some(t) { headers.push(net.Header { name: "last-modified", value: std.time.format_civil(std.time.utc(t), "%a, %d %b %Y %H:%M:%S GMT") }) }
@@ -610,7 +592,7 @@ priv fn Io.data_url(io: Io, id: net.ReqId, req: net.Request) {
     match move data_body(u[from + 5..end]) {
         .None => io.refuse(id, .BadUrl, "the data URL is malformed")
         .Some((mime, bytes)) => {
-            if bytes.len() > io.config.max_body { io.refuse(id, .TooLarge, "the data URL is larger than allowed"); return }
+            if bytes.len() > std.num.min(io.config.max_body, io.config.max_held) { io.refuse(id, .TooLarge, "the data URL is larger than allowed"); return }
             io.answer_locally(id, req.url, mime, move bytes, "data", req.stream, .None)
         }
     }
@@ -690,15 +672,16 @@ priv fn Io.file_url(io: Io, id: net.ReqId, req: net.Request, url: std.url.Url) n
         }
         path = base.own(path[1..])
     }
-    let f = local_file(path, io.config.max_body) catch { e => { io.refuse(id, .NotFound, "$e"); return } }
-    if f.folder { io.refuse(id, .NotFound, "$path is a directory"); return }
+    let most = std.num.min(io.config.max_body, io.config.max_held)
+    let f = local_file(path, most) catch { e => { io.refuse(id, .NotFound, "$e"); return } }
+    if f.folder { io.folder_url(id, req, url.text, path, f); return }
     if !f.file { io.refuse(id, .Blocked, "$path is not a file"); return }
-    if f.len > io.config.max_body { io.refuse(id, .TooLarge, "$path is larger than allowed"); return }
+    if f.len > most { io.refuse(id, .TooLarge, "$path is larger than allowed"); return }
     let changed = f.modified
     // Flashwright: as in Chrome, a link has its own address and the type of the file it leads to.
     let place = f.place.clone()
     let .Some(raw) = move f.data else { io.refuse(id, .NotFound, "$path can't be read"); return }
     let bytes = std.bytes.Bytes.into_vec(move raw)
-    let mime = std.mime.from_path(place) ?? std.mime.sniff_with(bytes, std.mime.SniffOptions { scriptable: true })
+    let mime = type_of_file(place, bytes)
     io.answer_locally(id, url.text, mime, move bytes, "file", req.stream, .Some(changed))
 }

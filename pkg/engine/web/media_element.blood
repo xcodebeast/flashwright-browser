@@ -68,6 +68,8 @@ priv struct MediaFile {
     whole: bool = false
     spans: Vec<(u64, u64)> = []
     told: u64 = 0
+    /// Flashwright: bytes that the network doesn't know are wanted, from a server that can't give parts.
+    due: u64 = 0
 }
 
 pub struct HtmlMedia {
@@ -518,11 +520,24 @@ priv fn media_fetch(mut h: Host, i: u32, from: u64) {
         referrer: move referrer, stream: true, headers: [net.Header { name: "range", value: "bytes=$from-" }]
     }, API_MEDIA, i)
     h.html_api.media[i].file.request = id.raw
+    let _ = h.io.slow.insert(id.raw)
+}
+/// Flashwright: a server that can't give parts waits while enough lies ahead. Before the length is known all may be needed.
+priv fn media_told(mut h: Host, i: u32) {
+    let f: view MediaFile = h.html_api.media[i].file
+    let ahead = if h.html_api.media[i].paused { AHEAD_WAITING } else { AHEAD_PLAYING }
+    let known = h.html_api.media[i].duration
+    if f.due == 0 || f.request == 0 || !f.seekable && f.total != 0 && known.is_finite() && known > 0.0 && f.at > byte_of(h, i, media_time(h, i)) + ahead { return }
+    let (id, due) = (f.request, f.due)
+    h.html_api.media[i].file.due = 0
+    h.io.send(.Took { id: net.ReqId { raw: id }, bytes: due })
 }
 priv fn stop_request(mut h: Host, i: u32) {
     let id = h.html_api.media[i].file.request
     if id == 0 { return }
     h.html_api.media[i].file.request = 0
+    h.html_api.media[i].file.due = 0
+    let _ = h.io.slow.remove(id)
     cancel_binding(mut h, net.ReqId { raw: id })
 }
 priv fn close_file(mut h: Host, i: u32) {
@@ -540,12 +555,18 @@ priv fn media_download(mut h: Host, i: u32, move event: net.Event) {
     if i >= h.html_api.media.len() || h.html_api.media[i].file.request != event_id(event) { return }
     match move event {
         .Head { head, .. } => media_head(mut h, i, head)
-        .Data { bytes, .. } => media_bytes(mut h, i, bytes)
-        .Done { bytes, .. } => {
+        .Data { bytes, due, .. } => {
+            h.html_api.media[i].file.due += due
+            media_bytes(mut h, i, bytes)
+            media_told(mut h, i)
+        }
+        .Done { id, bytes } => {
+            let _ = h.io.slow.remove(id.raw)
             media_bytes(mut h, i, bytes)
             if h.html_api.media[i].file.request != 0 { media_all_here(mut h, i) }
         }
-        .Failed { kind, blocked_url, .. } => {
+        .Failed { id, kind, blocked_url, .. } => {
+            let _ = h.io.slow.remove(id.raw)
             h.html_api.media[i].file.request = 0
             if kind is .Blocked { csp_redirect_note(mut h, "media-src", base.NO_NODE, blocked_url) }
             if h.html_api.media[i].ready == HAVE_NOTHING { media_failed(mut h, i, "MEDIA_ELEMENT_ERROR: Format error") }
@@ -637,6 +658,7 @@ priv fn media_all_here(mut h: Host, i: u32) {
 }
 /// Playing has used up part of what was loaded ahead: go on with the download.
 priv fn media_fill(mut h: Host, i: u32) {
+    media_told(mut h, i)
     let f: view MediaFile = h.html_api.media[i].file
     if f.request != 0 || f.whole || !f.seekable || f.total == 0 { return }
     let at = byte_of(h, i, media_time(h, i))

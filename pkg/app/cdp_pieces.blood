@@ -1,0 +1,105 @@
+/// Flashwright: a download on its way to the disk. Each piece goes there as it comes, and the page's process gets the next
+/// ones once the front process has taken this one. Like Chrome's, the file gets its own name when it's complete.
+namespace app
+
+/// A piece of a download: the length of its guid, the guid, the bytes.
+priv const FRAME_PIECE: u8 = 5
+priv const PIECE_MOST: u64 = 1_048_576
+
+/// `own`: the file is this download's and not one that was there before.
+priv struct Saving { path: str, size: u64 = 0, broken: bool = false, own: bool = false }
+
+/// Whether it has the form of `Cdp.fresh_id`. A page's process may be somebody else's by now and say anything.
+priv fn made_id(s: str) -> bool {
+    if s.len() != 32 { return false }
+    for i in 0..32 { let b = s.byte(i); if !(b >= 48 && b <= 57 || b >= 65 && b <= 70) { return false } }
+    true
+}
+
+priv fn send_pieces(mut c: Cdp, guid: str, bytes: [u8]) {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.num.min(at + PIECE_MOST, bytes.len())
+        c.tx.push_u32_le((end - at + guid.len() + 6).to_u32())
+        c.tx.push_byte(FRAME_PIECE)
+        c.tx.push_u32_le(c.win)
+        c.tx.push_byte(guid.len().to_u8())
+        c.tx.push_str(guid)
+        c.tx.push_bytes(bytes[at..end])
+        at = end
+    }
+}
+
+/// Where downloads of a context go, and whether they're named by their guid. None: nowhere.
+priv fn download_place(f: Front, ctx: u64) -> Option<(str, bool)> {
+    let rules = std.json.Value.parse(f.contexts[ctx].downloads) ?? .Null
+    let behavior = j_str(rules, "behavior")
+    let dir = j_str(rules, "downloadPath")
+    if !(behavior is "allow" | "allowAndName") || dir == "" { return .None }
+    if !f.cfg.page.files && !(f.cfg.tool_policy.enabled && f.cfg.tool_policy.downloads != "") { return .None }
+    .Some((move dir, behavior == "allowAndName"))
+}
+
+priv fn piece_came(mut f: Front, t: u64, body: [u8]) needs { std.sys.Fs } {
+    let ctx = find_context(f, f.targets[t].ctx) ?? return
+    if body.is_empty() || body[0].to_u64() >= body.len() { return }
+    let end = 1 + body[0].to_u64()
+    let guid = base.own(std.text.from_utf8_lossy(body[1..end]))
+    if !f.contexts[ctx].names.contains(guid) { return }
+    let .Some((dir, _)) = download_place(f, ctx) else { return }
+    save_piece(mut f.contexts[ctx].saving, dir, guid, body[end..])
+}
+
+priv fn save_piece(mut all: Map<str, Saving>, dir: str, guid: str, bytes: [u8]) needs { std.sys.Fs } {
+    let first = !all.contains(guid)
+    let s = all.remove(guid) ?? Saving { path: std.path.join(dir, "$guid.crdownload") }
+    if first { let _ = try std.sys.Fs.make_dir_all(dir) }
+    if !s.broken {
+        // Never another's file, and never through a link.
+        match move (try std.sys.Fs.open(s.path, if first { .CreateNew } else { .Append })) {
+            .Ok(fd) => {
+                s.own = true
+                s.broken = (try std.sys.Fs.write_all(fd, bytes)).is_err()
+                if (try std.sys.Fs.close(move fd)).is_err() { s.broken = true }
+            }
+            .Err(_) => s.broken = true
+        }
+        s.size += bytes.len()
+    }
+    all.insert(base.own(guid), move s)
+}
+
+/// The last piece is there. Where the file is now, or "" when it couldn't be saved.
+priv fn keep_pieces(mut f: Front, ctx: u64, guid: str, name: str, size: u64) -> str needs { std.sys.Fs } {
+    let .Some((dir, by_guid)) = download_place(f, ctx) else { drop_pieces(mut f, ctx, guid); return "" }
+    if size == 0 { save_piece(mut f.contexts[ctx].saving, dir, guid, []) }
+    let s = f.contexts[ctx].saving.remove(guid) ?? return ""
+    let place = if s.broken || s.size != size { "" } else { name_download(dir, if by_guid { guid } else { name }, s.path) }
+    if place == "" { forget_file(s) }
+    place
+}
+
+priv fn drop_pieces(mut f: Front, ctx: u64, guid: str) needs { std.sys.Fs } {
+    if f.contexts[ctx].saving.remove(guid) is .Some(s) { forget_file(s) }
+}
+
+priv fn forget_file(s: Saving) needs { std.sys.Fs } { if s.own { let _ = try std.sys.Fs.remove(s.path) } }
+
+/// Reserve a new name, never that of another file, and move `from` there.
+priv fn name_download(dir: str, suggested: str, from: str) -> str needs { std.sys.Fs } {
+    let name = safe_name(suggested)
+    let dot = name.rfind(".") ?? name.len()
+    for i in 0..1000 {
+        let leaf = if i == 0 { name.clone() } else { "${name[..dot]} ($i)${name[dot..]}" }
+        let path = std.path.join(dir, leaf)
+        let fd = std.sys.Fs.open(path, .CreateNew) catch {
+            std.sys.IoError { kind, .. } => if kind is .Exists { continue } else { return "" }
+        }
+        let _ = try std.sys.Fs.close(move fd)
+        if (try std.sys.Fs.rename(from, path)).is_ok() { return path }
+        // Some systems don't replace a file.
+        let _ = try std.sys.Fs.remove(path)
+        return if (try std.sys.Fs.rename(from, path)).is_ok() { path } else { "" }
+    }
+    ""
+}
