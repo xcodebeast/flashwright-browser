@@ -59,9 +59,9 @@ priv struct ClipNote {
 @derive(Copy)
 priv struct MaskNote { print: u64, core: Area }
 
-/// A layer in progress: its first step, how many `fresh` there were, and what it reads of the pixels below.
+/// A layer in progress: its first step, and what it reads of the pixels below.
 @derive(Copy)
-priv struct GroupNote { at: u64, fresh: u64, what: u64, spreads: bool, reads: Option<Area> = .None }
+priv struct GroupNote { at: u64, what: u64, spreads: bool, reads: Option<Area> = .None }
 
 pub struct Notes {
     priv on: bool = false
@@ -70,12 +70,10 @@ pub struct Notes {
     /// Of `Canvas.masks`.
     priv masks: Vec<MaskNote> = []
     priv groups: Vec<GroupNote> = []
-    /// Parts that show something new although their steps are the same.
-    priv fresh: Vec<Area> = []
     /// Parts whose pixels depend on their neighbours, so that they are only painted whole.
     priv whole: Vec<Area> = []
-    /// The next picture drawn: what it is, and which parts of it are new.
-    priv known: Option<(u64, Vec<Area>)> = .None
+    /// The next picture drawn: what it is.
+    priv known: Option<u64> = .None
     /// Something was drawn that can't be noted.
     priv lost: bool = false
 }
@@ -110,7 +108,6 @@ pub fn Notes.append(mut n: Notes, more: Notes) {
     let first = n.clips.len().to_u32()
     for k in more.clips { n.clips.push(k) }
     for s in more.steps { n.steps.push(NoteStep { clip: s.clip + first, ..s }) }
-    for a in more.fresh { n.fresh.push(a) }
     for a in more.whole { n.whole.push(a) }
     n.lost = n.lost || more.lost
 }
@@ -330,10 +327,9 @@ priv fn Canvas.note_letter(mut c: Canvas, m: Mask, x: i32, y: i32, w: u32, how: 
     c.note(fold(fold(how, content(m.a)), m.w.to_u64()), 0, reach, Area {})
 }
 
-/// Notes a picture of `w` by `h` pixels that is known by `print`, so nobody has to look at them. Only `parts` of it differ from the
-/// last time it was drawn.
-pub fn Canvas.note_picture(mut c: Canvas, print: u64, w: u32, h: u32, parts: Vec<Area>, src: base.Rect, dst: base.Rect, q: Sampling, alpha: f32) {
-    c.notes.known = .Some((print, parts.clone()))
+/// Notes a picture of `w` by `h` pixels that is known by `print`, so nobody has to look at them.
+pub fn Canvas.note_picture(mut c: Canvas, print: u64, w: u32, h: u32, src: base.Rect, dst: base.Rect, q: Sampling, alpha: f32) {
+    c.notes.known = .Some(print)
     c.image(Bitmap { w, h, px: [] }, src, dst, q, alpha, .SrcOver)
     c.notes.known = .None
 }
@@ -347,7 +343,7 @@ fn Canvas.note_texture(mut c: Canvas, p: Path, rule: FillRule, img: Bitmap, m: b
     let .Some(b) = device_bounds(p, c.m) else { return }
     let shown = Area { x0: to_px(b.x0.floor()), y0: to_px(b.y0.floor()), x1: to_px(b.x1.ceil()), y1: to_px(b.y1.ceil()) }.meet(clip_area(c.clip))
     if shown.is_empty() { return }
-    let print = if known is .Some(k) { k.0 } else { content(img.px) }
+    let print = known ?? content(img.px)
     let h = fold(fold(scales(10, whole), print), img.w.to_u64() << 32 | img.h.to_u64())
     h = fold(fold(h, exact_pair(src.x, src.y)), exact_pair(src.w, src.h))
     h = fold(fold(h, exact_pair(step_x, step_y)), alpha.to_bits().to_u64() << 8 | (if clamp { 1u64 } else { 0 }))
@@ -356,17 +352,6 @@ fn Canvas.note_texture(mut c: Canvas, p: Path, rule: FillRule, img: Bitmap, m: b
     let corner = whole.apply(0.0, 0.0)
     let (x, y) = (to_px(b.x0.floor()), to_px(b.y0.floor()))
     c.note_path(p, c.m, 0.0, fold(fold(h, seen_from(corner, x, y)), if rule is .NonZero { 1 } else { 2 }), .Solid(base.BLACK), blend, false)
-    if known is .Some(k) {
-        for a in k.1 {
-            let r = Path.new()
-            r.rect(base.Rect { x: a.x0.to_f32(), y: a.y0.to_f32(), w: (a.x1 - a.x0).to_f32(), h: (a.y1 - a.y0).to_f32() })
-            let .Some(e) = device_bounds(r, whole) else { c.notes.fresh.push(shown); continue }
-            // Smoothing takes from the pixels next to it, of the picture and of the canvas.
-            let by = 2.0 + 2.0 * stretch(whole)
-            let part = Area { x0: to_px((e.x0 - by).floor()), y0: to_px((e.y0 - by).floor()), x1: to_px((e.x1 + by).ceil()), y1: to_px((e.y1 + by).ceil()) }.meet(shown)
-            if !part.is_empty() { c.notes.fresh.push(if step_x > 0.0 || step_y > 0.0 { shown } else { part }) }
-        }
-    }
 }
 
 /// Everything was drawn anew in a way that can't be noted.
@@ -401,7 +386,7 @@ fn Canvas.note_push(mut c: Canvas, alpha: u32, blend: Blend, filters: Vec<Filter
         h = fold(h, filter_print(f))
         if !(f is .Matrix(_) | .LinearMatrix(_)) { spreads = true }
     }
-    c.notes.groups.push(GroupNote { at: c.notes.steps.len(), fresh: c.notes.fresh.len(), what: h, spreads })
+    c.notes.groups.push(GroupNote { at: c.notes.steps.len(), what: h, spreads })
     let clip = c.note_clip()
     c.notes.steps.push(NoteStep { what: h, x: 0, y: 0, box: Area {}, clip, group: true })
 }
@@ -417,7 +402,7 @@ fn Canvas.note_pop(mut c: Canvas, blend: Blend, filters: Vec<Filter>) {
         let r = filter_reach(filters)
         part = if used.is_empty() { used } else { Area { x0: used.x0 - r.x1, y0: used.y0 - r.y1, x1: used.x1 + r.x0, y1: used.y1 + r.y0 }.meet(clip) }
     }
-    if part.is_empty() { c.notes.steps.truncate(g.at); c.notes.fresh.truncate(g.fresh); return }
+    if part.is_empty() { c.notes.steps.truncate(g.at); return }
     let k = c.note_clip()
     if !g.spreads {
         c.notes.steps[g.at].box = part
@@ -429,7 +414,6 @@ fn Canvas.note_pop(mut c: Canvas, blend: Blend, filters: Vec<Filter>) {
     for i in g.at + 1..c.notes.steps.len() { h = fold(h, print_step(c.notes.steps[i], c.notes.clips, 0 - part.x0, 0 - part.y0, FAR_AND_WIDE)) }
     c.notes.steps.truncate(g.at)
     c.notes.steps.push(NoteStep { what: h, x: part.x0, y: part.y0, box: part, clip: k })
-    if c.notes.fresh.len() > g.fresh { c.notes.fresh.truncate(g.fresh); c.notes.fresh.push(part) }
     if g.reads is .Some(a) { c.notes.whole.push(part.join(a.meet(Area { x0: 0, y0: 0, x1: c.w.to_i32(), y1: c.h.to_i32() }))) }
 }
 

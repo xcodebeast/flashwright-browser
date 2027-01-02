@@ -1,0 +1,585 @@
+/// Flashwright: formatting in editors, by key and by `execCommand`: bold, italic, colours, fonts and links. It makes the markup that Chromium makes.
+namespace web
+
+@derive(Copy, Eq)
+priv enum Ink { Bold, Italic, Underline, Strike, Sub, Super, Color, Back, Font, Size, Link }
+
+/// A format to give to text, or with `on` false one to take away. `value` is a colour, a font, a size from 1 to 7 or an address.
+priv struct Format { ink: Ink, value: str = "", on: bool = true }
+
+priv fn ink_named(name: str) -> Option<Ink> {
+    .Some(match name {
+        "bold" => .Bold, "italic" => .Italic, "underline" => .Underline, "strikethrough" => .Strike, "subscript" => .Sub, "superscript" => .Super
+        "forecolor" => .Color, "backcolor" | "hilitecolor" => .Back, "fontname" => .Font, "fontsize" => .Size
+        _ => return .None
+    })
+}
+
+/// What `input` and `beforeinput` call it.
+priv fn ink_event(ink: Ink) -> str {
+    match ink {
+        .Bold => "formatBold", .Italic => "formatItalic", .Underline => "formatUnderline", .Strike => "formatStrikeThrough"
+        .Sub => "formatSubscript", .Super => "formatSuperscript", .Link => "insertLink", _ => ""
+    }
+}
+
+priv fn ink_property(ink: Ink) -> str {
+    match ink {
+        .Bold => "font-weight", .Italic => "font-style", .Underline | .Strike => "text-decoration-line", .Sub | .Super => "vertical-align"
+        .Color => "color", .Back => "background-color", .Font => "font-family", .Size => "font-size", .Link => ""
+    }
+}
+
+priv const SIZES: [str; 7] = ["x-small", "small", "medium", "large", "x-large", "xx-large", "xxx-large"]
+
+priv fn ink_style(f: Format) -> str {
+    match f.ink {
+        .Bold => if f.on { "bold" } else { "normal" }
+        .Italic => if f.on { "italic" } else { "normal" }
+        .Underline => "underline", .Strike => "line-through"
+        .Sub => if f.on { "sub" } else { "baseline" }
+        .Super => if f.on { "super" } else { "baseline" }
+        .Size => base.own(SIZES[std.num.clamp((std.num.parse_u32(f.value) ?? 3).to_u64(), 1, 7) - 1])
+        _ => f.value.clone()
+    }
+}
+
+// What an element says itself, and what its text looks like ---------------------------------------
+
+/// What the element's name or attributes give, "" for nothing.
+priv fn tag_gives(d: dom.Document, n: base.NodeId, ink: Ink) -> str {
+    let tag: view str = html_tag(d, n)
+    match ink {
+        .Bold => if tag is "b" | "strong" { "bold" } else { "" }
+        .Italic => if tag is "i" | "em" { "italic" } else { "" }
+        .Underline => if tag == "u" { "underline" } else { "" }
+        .Strike => if tag is "s" | "strike" { "line-through" } else { "" }
+        .Sub | .Super => if tag == "sub" { "sub" } else if tag == "sup" { "super" } else { "" }
+        .Color => if tag == "font" { base.own(ha(d, n, "color")) } else { "" }
+        .Font => if tag == "font" { base.own(ha(d, n, "face")) } else { "" }
+        .Size => if tag == "font" { base.own(ha(d, n, "size")) } else { "" }
+        .Link => if tag == "a" && has_html(d, n, "href") { "a" } else { "" }
+        .Back => ""
+    }
+}
+
+priv fn style_gives(d: dom.Document, n: base.NodeId, ink: Ink) -> str {
+    let text: view str = ha(d, n, "style")
+    if text.is_empty() || ink is .Link { return "" }
+    css.Decls.parse(text).get(ink_property(ink))
+}
+
+priv fn is_heavy(weight: str) -> bool { weight is "bold" | "bolder" || (std.num.parse_u32(weight) ?? 400) >= 600 }
+
+priv fn same_color(a: str, b: str) -> bool {
+    if a == b { return true }
+    let .Some(x) = color_given(a) else { return false }
+    let .Some(y) = color_given(b) else { return false }
+    x == y
+}
+
+/// Whether the element itself stands in the way of `f`.
+priv fn conflicts(d: dom.Document, n: base.NodeId, f: Format) -> bool {
+    if !(d.at(n).kind is .Element) { return false }
+    let tag = tag_gives(d, n, f.ink)
+    let style = style_gives(d, n, f.ink)
+    match f.ink {
+        .Bold => if f.on { style != "" && !is_heavy(style) } else { tag != "" || is_heavy(style) }
+        .Italic => if f.on { style == "normal" } else { tag != "" || style is "italic" | "oblique" }
+        .Underline | .Strike => !f.on && (tag != "" || style.contains(ink_style(f)))
+        .Sub | .Super => { let want = if f.ink is .Sub { "sub" } else { "super" }; if f.on { tag != "" && tag != want || style is "sub" | "super" && style != want } else { tag == want || style == want } }
+        .Color => tag != "" && !(f.on && same_color(tag, f.value)) || style != "" && !(f.on && same_color(style, f.value))
+        .Link => tag != ""
+        .Back | .Font | .Size => tag != "" && !(f.on && tag == f.value) || style != "" && !(f.on && (style == ink_style(f) || f.ink is .Back && same_color(style, f.value)))
+    }
+}
+
+/// Whether the text in element `n` looks as `f` with `on` would make it.
+priv fn looks(h: Host, n: base.NodeId, f: Format) -> bool {
+    match f.ink {
+        .Bold => is_heavy(command_css(h, n, "font-weight"))
+        .Italic => command_css(h, n, "font-style") is "italic" | "oblique"
+        .Underline | .Strike => {
+            let want = ink_style(f)
+            let at = n
+            while at.is_some() && h.doc.at(at).kind is .Element {
+                if command_css(h, at, "text-decoration-line").contains(want) { return true }
+                at = h.doc.at(at).parent
+            }
+            false
+        }
+        .Sub | .Super => raised(h, n) == (if f.ink is .Sub { "sub" } else { "super" })
+        .Color => same_color(command_css(h, n, "color"), f.value)
+        .Back => same_color(command_css(h, n, "background-color"), f.value)
+        .Font => command_css(h, n, "font-family").replace("\"", "") == f.value.replace("\"", "")
+        .Size => "${legacy_size(h, n)}" == f.value
+        .Link => within_link(h.doc, n) == f.value
+    }
+}
+/// The `vertical-align` of `n` or of the nearest element around it in its line that has one.
+priv fn raised(h: Host, n: base.NodeId) -> str {
+    let at = n
+    while at.is_some() && h.doc.at(at).kind is .Element && !edit_block(h.doc, at) {
+        let align = command_css(h, at, "vertical-align")
+        if align != "baseline" { return align }
+        at = h.doc.at(at).parent
+    }
+    "baseline"
+}
+priv fn within_link(d: dom.Document, n: base.NodeId) -> str {
+    let at = n
+    while at.is_some() && d.at(at).kind is .Element { if tag_gives(d, at, .Link) != "" { return base.own(ha(d, at, "href")) }; at = d.at(at).parent }
+    ""
+}
+
+/// The size from 1 to 7 that `<font size>` would need.
+priv fn legacy_size(h: Host, n: base.NodeId) -> u32 {
+    let px = css_px(h, n, css.prop.FONT_SIZE)
+    let size: u32 = 1
+    let steps: [f32; 6] = [13.0, 16.0, 18.0, 24.0, 32.0, 48.0]
+    for step in steps { if px >= step - 0.5 { size += 1 } }
+    size
+}
+
+// What is selected --------------------------------------------------------------------------------
+
+/// The pieces of text that show between `a` and `b`, with the breaks and pictures among them. Islands that can't be edited don't count.
+priv fn chosen_leaves(mut rt: js.Runtime, top: base.NodeId, a: Bound, b: Bound) -> Vec<base.NodeId> {
+    rt.host.ensure_layout()
+    let d: view dom.Document = rt.host.doc
+    let out: Vec<base.NodeId> = []
+    let n = if text_node(d, a.node) { a.node } else { let c = d.child_at(a.node, a.at); if c.is_some() { c } else { d.next_skipping(a.node, top) } }
+    while n.is_some() {
+        if compare_bounds(d, Bound { node: n }, b) > 0 || !text_node(d, n) && compare_bounds(d, place_beside(d, n, false), b) >= 0 { break }
+        if text_node(d, n) {
+            let from = if n == a.node { a.at } else { 0u32 }
+            let to = if n == b.node { b.at } else { html_units(d.at(n).text) }
+            if from < to && css_box(rt.host, n) != layout.NONE { out.push(n) }
+        } else if d.at(n).kind is .Element && (edit_atomic(d, n) || html_tag(d, n) == "br") {
+            if ElementContentEditable_content_editable(d, n) != "false" && !d.is_inclusive_ancestor(n, b.node) { out.push(n) }
+            n = d.next_skipping(n, top)
+            continue
+        }
+        n = d.next_in(n, top)
+    }
+    out
+}
+
+/// What is selected in the editor, in the order of the page.
+priv fn chosen_bounds(mut rt: js.Runtime, top: base.NodeId) -> (Bound, Bound) {
+    let (anchor, focus) = edit_ends(mut rt, top)
+    if compare_bounds(rt.host.doc, focus, anchor) < 0 { (focus, anchor) } else { (anchor, focus) }
+}
+
+/// Whether all of the selected text has the format, and whether some of it has. At a caret that's what would be typed.
+priv fn format_state(mut rt: js.Runtime, f: Format) -> (bool, bool) {
+    let n = command_place(rt)
+    let top = if n.is_some() { editing_host(rt.host.doc, n) } else { base.NO_NODE }
+    for p in rt.host.events.input.pending { if p.ink == f.ink { return (p.on, p.on) } }
+    rt.host.ensure_style()
+    if top.is_none() { let it = n.is_some() && looks(rt.host, n, f); return (it, it) }
+    let (a, b) = chosen_bounds(mut rt, top)
+    let (all, some, any) = (true, false, false)
+    if a != b {
+        for leaf in chosen_leaves(mut rt, top, a, b) {
+            if !text_node(rt.host.doc, leaf) { continue }
+            any = true
+            if looks(rt.host, rt.host.doc.at(leaf).parent, f) { some = true } else { all = false }
+        }
+    }
+    if any { return (all, some) }
+    let it = looks(rt.host, n, f)
+    (it, it)
+}
+
+// Changing the markup -----------------------------------------------------------------------------
+
+priv fn inline_element(d: dom.Document, n: base.NodeId, top: base.NodeId) -> bool { n.is_some() && n != top && d.at(n).kind is .Element && !edit_block(d, n) && !edit_atomic(d, n) }
+
+/// Put the children of `n` in its place.
+priv fn unwrap_node(mut rt: js.Runtime, n: base.NodeId) {
+    let up = rt.host.doc.nodes[n.ix].parent
+    while rt.host.doc.nodes[n.ix].first.is_some() { let c = rt.host.doc.nodes[n.ix].first; insert_node(mut rt, up, c, n) }
+    remove_node(mut rt, n)
+}
+
+/// The same element with its attributes around what comes before `at` in it, which stays in the one after that.
+priv fn split_before(mut rt: js.Runtime, n: base.NodeId, at: base.NodeId) fails { js.Throw } {
+    if at.is_none() || rt.host.doc.nodes[n.ix].first == at { return }
+    let half = Node_clone_node(mut rt, n, false)?
+    insert_node(mut rt, rt.host.doc.nodes[n.ix].parent, half, n)
+    while rt.host.doc.nodes[n.ix].first != at { let c = rt.host.doc.nodes[n.ix].first; insert_node(mut rt, half, c, base.NO_NODE) }
+}
+
+priv fn plain_element(mut rt: js.Runtime, top: base.NodeId, name: str) -> base.NodeId {
+    let owner = rt.host.doc.nodes[top.ix].owner
+    let tag = rt.host.doc.atoms.intern(name)
+    make_element(mut rt, owner, tag, dom.Namespace { ns: .Html }, base.NO_ATOM)
+}
+
+/// Write a style attribute, none when nothing is left of it.
+priv fn write_style(mut rt: js.Runtime, n: base.NodeId, s: css.Decls) { html_attr(mut rt, n, "style", if s.items.is_empty() { .None } else { .Some(s.serialize()) }) }
+
+/// Take `ink` off the element itself. What is left without a reason to be there goes.
+priv fn strip(mut rt: js.Runtime, n: base.NodeId, f: Format) {
+    if style_gives(rt.host.doc, n, f.ink) != "" {
+        let s = css.Decls.parse(ha(rt.host.doc, n, "style"))
+        let name = ink_property(f.ink)
+        let rest = if f.ink is .Underline | .Strike { s.get(name).replace(ink_style(f), "").trim() } else { "" }
+        // A line's colour and thickness go with the last line.
+        if rest.is_empty() { let _ = s.remove(if f.ink is .Underline | .Strike { "text-decoration" } else { name }) } else { let _ = s.set(name, rest, false) }
+        write_style(mut rt, n, s)
+    }
+    let tag = base.own(html_tag(rt.host.doc, n))
+    if tag_gives(rt.host.doc, n, f.ink) != "" {
+        if f.ink is .Color | .Font | .Size { html_attr(mut rt, n, if f.ink is .Color { "color" } else if f.ink is .Font { "face" } else { "size" }, .None) }
+        else if f.ink is .Link || rt.host.doc.at(n).attrs.is_empty() { unwrap_node(mut rt, n); return }
+        else {
+            // Its attributes stay on a plain element.
+            let span = plain_element(mut rt, n, "span")
+            for name in Element_get_attribute_names(rt.host.doc, n) { html_attr(mut rt, span, name, .Some(base.own(ha(rt.host.doc, n, name)))) }
+            insert_node(mut rt, rt.host.doc.nodes[n.ix].parent, span, n)
+            while rt.host.doc.nodes[n.ix].first.is_some() { let c = rt.host.doc.nodes[n.ix].first; insert_node(mut rt, span, c, base.NO_NODE) }
+            remove_node(mut rt, n)
+            return
+        }
+    }
+    if tag is "span" | "font" && rt.host.doc.at(n).attrs.is_empty() { unwrap_node(mut rt, n) }
+}
+
+/// Whether one of `list` is in `n` or is it, and whether all that shows in `n` is.
+priv fn holds_any(d: dom.Document, n: base.NodeId, list: Vec<base.NodeId>) -> bool { for x in list { if d.is_inclusive_ancestor(n, x) { return true } }; false }
+priv fn holds_only(h: Host, n: base.NodeId, list: Vec<base.NodeId>) -> bool {
+    if list.contains(n) { return true }
+    if h.doc.at(n).kind is .Element && edit_atomic(h.doc, n) { return false }
+    let at = h.doc.at(n).first
+    let some = false
+    while at.is_some() {
+        let leaf = text_node(h.doc, at) || h.doc.at(at).kind is .Element && (edit_atomic(h.doc, at) || html_tag(h.doc, at) == "br")
+        if leaf && list.contains(at) { some = true } else if leaf && !(text_node(h.doc, at) && h.doc.at(at).text.trim_view().is_empty()) { return false }
+        at = if leaf { h.doc.next_skipping(at, n) } else { h.doc.next_in(at, n) }
+    }
+    some
+}
+
+/// Give the format of `from`, which was taken off an element around `n`, to everything in `n` that isn't selected.
+priv fn push_down(mut rt: js.Runtime, n: base.NodeId, from: base.NodeId, list: Vec<base.NodeId>) fails { js.Throw } {
+    let c = rt.host.doc.nodes[n.ix].first
+    let open = base.NO_NODE
+    while c.is_some() {
+        let next = rt.host.doc.nodes[c.ix].next
+        let block = rt.host.doc.at(c).kind is .Element && edit_block(rt.host.doc, c)
+        if holds_any(rt.host.doc, c, list) || block {
+            open = base.NO_NODE
+            if !list.contains(c) { push_down(mut rt, c, from, list)? }
+        } else if open.is_some() || !(text_node(rt.host.doc, c) && rt.host.doc.at(c).text.trim_view().is_empty()) {
+            if open.is_none() {
+                open = Node_clone_node(mut rt, from, false)?
+                insert_node(mut rt, n, open, c)
+            }
+            insert_node(mut rt, open, c, base.NO_NODE)
+        }
+        c = next
+    }
+}
+
+/// An element that gives to others only what `n` gives of `f`.
+priv fn lone_format(mut rt: js.Runtime, n: base.NodeId, f: Format) -> base.NodeId {
+    let style = style_gives(rt.host.doc, n, f.ink)
+    let tag = tag_gives(rt.host.doc, n, f.ink)
+    let out = plain_element(mut rt, n, if tag == "" { "span" } else { base.own(html_tag(rt.host.doc, n)) })
+    if tag != "" && f.ink is .Color | .Font | .Size { html_attr(mut rt, out, if f.ink is .Color { "color" } else if f.ink is .Font { "face" } else { "size" }, .Some(tag)) }
+    else if f.ink is .Link { for name in Element_get_attribute_names(rt.host.doc, n) { html_attr(mut rt, out, name, .Some(base.own(ha(rt.host.doc, n, name)))) } }
+    else if tag == "" {
+        let s = css.Decls.parse("")
+        let _ = s.set(ink_property(f.ink), if f.ink is .Underline | .Strike { ink_style(f) } else { style }, false)
+        write_style(mut rt, out, s)
+    }
+    out
+}
+
+/// Take away what conflicts with `f` around and in the selected pieces. What isn't selected keeps it.
+priv fn clear_way(mut rt: js.Runtime, top: base.NodeId, f: Format, list: Vec<base.NodeId>) fails { js.Throw } {
+    for leaf in list {
+        for _i in 0..64 {
+            let highest = base.NO_NODE
+            let at = rt.host.doc.nodes[leaf.ix].parent
+            while at.is_some() && at != top { if conflicts(rt.host.doc, at, f) { highest = at }; at = rt.host.doc.nodes[at.ix].parent }
+            if highest.is_none() { break }
+            if !holds_only(rt.host, highest, list) {
+                let from = lone_format(mut rt, highest, f)
+                push_down(mut rt, highest, from, list)?
+            }
+            strip(mut rt, highest, f)
+        }
+    }
+}
+
+/// The element of `n` and what is beside it, if that has nothing else in it.
+priv fn only_parent(d: dom.Document, first: base.NodeId, last: base.NodeId, top: base.NodeId) -> base.NodeId {
+    let up = d.at(first).parent
+    if d.at(first).prev.is_none() && d.at(last).next.is_none() && inline_element(d, up, top) { up } else { base.NO_NODE }
+}
+
+/// Move what is in an equal element beside `n` into it.
+priv fn join_equal(mut rt: js.Runtime, n: base.NodeId) {
+    for after in [false, true] {
+        let m = if after { rt.host.doc.nodes[n.ix].next } else { rt.host.doc.nodes[n.ix].prev }
+        if m.is_none() || !(rt.host.doc.at(m).kind is .Element) || !(html_tag(rt.host.doc, m) is "b" | "i" | "u" | "strike" | "sub" | "sup" | "font" | "span" | "a") || html_tag(rt.host.doc, m) != html_tag(rt.host.doc, n) { continue }
+        let names = Element_get_attribute_names(rt.host.doc, m)
+        if names.len() != rt.host.doc.at(n).attrs.len() || names.any({ x => !has_html(rt.host.doc, n, x) || ha(rt.host.doc, n, x) != ha(rt.host.doc, m, x) }) { continue }
+        let front = rt.host.doc.nodes[n.ix].first
+        while rt.host.doc.nodes[m.ix].first.is_some() { let c = rt.host.doc.nodes[m.ix].first; insert_node(mut rt, n, c, if after { base.NO_NODE } else { front }) }
+        remove_node(mut rt, m)
+    }
+}
+
+/// Give `f` to the siblings from `first` to `last`.
+priv fn dress_run(mut rt: js.Runtime, top: base.NodeId, f: Format, first: base.NodeId, last: base.NodeId) fails { js.Throw } {
+    let by_style = f.ink is .Back || (rt.host.events.input.by_style || !f.on) && !(f.ink is .Link)
+    let around = only_parent(rt.host.doc, first, last, top)
+    if by_style {
+        let n = around
+        if n.is_none() && first == last && inline_element(rt.host.doc, first, top) { n = first }
+        let fresh = n.is_none()
+        if fresh { n = surround(mut rt, top, "span", first, last) }
+        let s = css.Decls.parse(ha(rt.host.doc, n, "style"))
+        let old = s.get(ink_property(f.ink))
+        let _ = s.set(ink_property(f.ink), if f.ink is .Underline | .Strike && old != "" && old != "none" { "$old ${ink_style(f)}" } else { ink_style(f) }, false)
+        write_style(mut rt, n, s)
+        if fresh { join_equal(mut rt, n) }
+        return
+    }
+    let font = match f.ink { .Color => "color", .Font => "face", .Size => "size", _ => "" }
+    let given = if f.ink is .Color { color_given(f.value) ?? f.value.clone() } else { f.value.clone() }
+    if font != "" && around.is_some() && html_tag(rt.host.doc, around) == "font" { html_attr(mut rt, around, font, .Some(move given)); return }
+    let tag = match f.ink { .Bold => "b", .Italic => "i", .Underline => "u", .Strike => "strike", .Sub => "sub", .Super => "sup", .Link => "a", _ => "font" }
+    let n = surround(mut rt, top, tag, first, last)
+    if font != "" { html_attr(mut rt, n, font, .Some(move given)) }
+    if f.ink is .Link { html_attr(mut rt, n, "href", .Some(f.value.clone())) }
+    join_equal(mut rt, n)
+}
+
+priv fn surround(mut rt: js.Runtime, top: base.NodeId, tag: str, first: base.NodeId, last: base.NodeId) -> base.NodeId {
+    let n = plain_element(mut rt, top, tag)
+    insert_node(mut rt, rt.host.doc.nodes[first.ix].parent, n, first)
+    let c = first
+    while c.is_some() {
+        let next = rt.host.doc.nodes[c.ix].next
+        insert_node(mut rt, n, c, base.NO_NODE)
+        if c == last { break }
+        c = next
+    }
+    n
+}
+
+/// Give `f` to those of the selected pieces that don't look so yet, as few elements as it takes.
+priv fn dress(mut rt: js.Runtime, top: base.NodeId, f: Format, list: Vec<base.NodeId>) fails { js.Throw } {
+    let done: Vec<base.NodeId> = []
+    for leaf in list {
+        if done.contains(leaf) || !text_node(rt.host.doc, leaf) { continue }
+        rt.host.ensure_style()
+        if looks(rt.host, rt.host.doc.at(leaf).parent, f) == f.on { continue }
+        // Underlines of what is around can't be taken off a part.
+        if !f.on && f.ink is .Underline | .Strike { continue }
+        let first = leaf
+        loop {
+            let up = rt.host.doc.nodes[first.ix].parent
+            if !inline_element(rt.host.doc, up, top) || !holds_only(rt.host, up, list) || rt.host.doc.is_inclusive_ancestor(up, list[0]) && rt.host.doc.is_inclusive_ancestor(up, list[list.len() - 1]) { break }
+            if rt.host.doc.nodes[up.ix].first != first { break }
+            first = up
+        }
+        let last = first
+        loop {
+            let next = rt.host.doc.nodes[last.ix].next
+            if next.is_none() || rt.host.doc.at(next).kind is .Element && edit_block(rt.host.doc, next) || !holds_only(rt.host, next, list) { break }
+            last = next
+        }
+        for x in list { let c = under(rt.host.doc, rt.host.doc.nodes[first.ix].parent, x); let at = first; while at.is_some() { if at == c { done.push(x); break }; if at == last { break }; at = rt.host.doc.nodes[at.ix].next } }
+        // The same format further in isn't needed any more.
+        let inner: Vec<base.NodeId> = []
+        let at = first
+        while at.is_some() {
+            let n = at
+            while n.is_some() { if inline_element(rt.host.doc, n, top) && (tag_gives(rt.host.doc, n, f.ink) != "" || !(f.ink is .Underline | .Strike) && style_gives(rt.host.doc, n, f.ink) != "") { inner.push(n) }; n = rt.host.doc.next_in(n, at) }
+            if at == last { break }
+            at = rt.host.doc.nodes[at.ix].next
+        }
+        // The ends of the run may be what goes.
+        let (before, after, up) = (rt.host.doc.nodes[first.ix].prev, rt.host.doc.nodes[last.ix].next, rt.host.doc.nodes[first.ix].parent)
+        for n in inner { if rt.host.doc.nodes[n.ix].parent.is_some() { strip(mut rt, n, f) } }
+        first = if before.is_some() { rt.host.doc.nodes[before.ix].next } else { rt.host.doc.nodes[up.ix].first }
+        last = if after.is_some() { rt.host.doc.nodes[after.ix].prev } else { rt.host.doc.child_at(up, rt.host.doc.child_count(up) - 1) }
+        dress_run(mut rt, top, f, first, last)?
+    }
+}
+
+/// Split the text at both ends of `a..b`, and an element right around it that conflicts with one of `formats`. Returns the pieces between.
+priv fn cut_out(mut rt: js.Runtime, top: base.NodeId, a: Bound, b: Bound, formats: Vec<Format>) -> Vec<base.NodeId> fails { js.Throw } {
+    let list = chosen_leaves(mut rt, top, a, b)
+    let b = b
+    if a.at > 0 && list.contains(a.node) && text_node(rt.host.doc, a.node) {
+        let rest = split_text(mut rt, a.node, a.at)?
+        for i in 0..list.len() { if list[i] == a.node { list[i] = rest } }
+        if b.node == a.node { b = Bound { node: rest, at: b.at - a.at } }
+        let up = rt.host.doc.nodes[rest.ix].parent
+        if inline_element(rt.host.doc, up, top) && formats.any({ f => conflicts(rt.host.doc, up, f) }) { split_before(mut rt, up, rest)? }
+    }
+    if list.contains(b.node) && text_node(rt.host.doc, b.node) && b.at < html_units(rt.host.doc.at(b.node).text) {
+        let rest = split_text(mut rt, b.node, b.at)?
+        let up = rt.host.doc.nodes[rest.ix].parent
+        if inline_element(rt.host.doc, up, top) && formats.any({ f => conflicts(rt.host.doc, up, f) }) { split_before(mut rt, up, rest)? }
+    }
+    list
+}
+
+/// Text that was split for nothing is one piece again. Returns the selection, from the first of `list` to the last.
+priv fn mend(mut rt: js.Runtime, list: Vec<base.NodeId>) -> (Bound, Bound) fails { js.Throw } {
+    let (first, last) = (list[0], list[list.len() - 1])
+    let a = if text_node(rt.host.doc, first) { Bound { node: first } } else { place_beside(rt.host.doc, first, false) }
+    let b = if text_node(rt.host.doc, last) { Bound { node: last, at: html_units(rt.host.doc.at(last).text) } } else { place_beside(rt.host.doc, last, true) }
+    for n in [last, first] {
+        if !text_node(rt.host.doc, n) { continue }
+        for after in [true, false] {
+            let (left, right) = if after { (n, rt.host.doc.nodes[n.ix].next) } else { (rt.host.doc.nodes[n.ix].prev, n) }
+            if !text_node(rt.host.doc, left) || !text_node(rt.host.doc, right) { continue }
+            let len = html_units(rt.host.doc.at(left).text)
+            let more = rt.host.doc.at(right).text.clone()
+            remove_node(mut rt, right)
+            CharacterData_append_data(mut rt, left, more)?
+            if a.node == right { a = Bound { node: left, at: a.at + len } }
+            if b.node == right { b = Bound { node: left, at: b.at + len } }
+        }
+    }
+    (a, b)
+}
+
+/// Give all of `formats` to what is between `a` and `b`. Returns where that is then.
+priv fn format_range(mut rt: js.Runtime, top: base.NodeId, a: Bound, b: Bound, formats: Vec<Format>) -> Option<(Bound, Bound)> fails { js.Throw } {
+    let list = cut_out(mut rt, top, a, b, formats)?
+    if list.is_empty() { return .None }
+    for f in formats {
+        clear_way(mut rt, top, f, list)?
+        if !(f.ink is .Link) || f.on { dress(mut rt, top, f, list)? }
+    }
+    .Some(mend(mut rt, list)?)
+}
+
+// Commands ----------------------------------------------------------------------------------------
+
+priv fn is_formatting(tag: str) -> bool {
+    tag is "acronym" | "b" | "bdo" | "big" | "cite" | "code" | "dfn" | "em" | "font" | "i" | "ins" | "kbd" | "nobr" | "q" | "s" | "samp" | "small" | "strike" | "strong" | "sub" | "sup" | "tt" | "u" | "var"
+}
+priv const FORMAT_INKS: [Ink; 10] = [.Color, .Font, .Size, .Back, .Bold, .Italic, .Underline, .Strike, .Sub, .Super]
+
+/// `removeFormat`.
+priv fn plain_range(mut rt: js.Runtime, top: base.NodeId, a: Bound, b: Bound) -> Option<(Bound, Bound)> fails { js.Throw } {
+    let none: Vec<Format> = []
+    for ink in FORMAT_INKS { none.push(Format { ink, on: false }) }
+    let list = cut_out(mut rt, top, a, b, none)?
+    if list.is_empty() { return .None }
+    for leaf in list {
+        for _i in 0..64 {
+            let highest = base.NO_NODE
+            let at = rt.host.doc.nodes[leaf.ix].parent
+            while at.is_some() && at != top { if is_formatting(html_tag(rt.host.doc, at)) { highest = at }; at = rt.host.doc.nodes[at.ix].parent }
+            if highest.is_none() { break }
+            if !holds_only(rt.host, highest, list) && inline_only(rt.host.doc, highest) { part_from(mut rt, highest, list)?; continue }
+            if !holds_only(rt.host, highest, list) { let from = Node_clone_node(mut rt, highest, false)?; push_down(mut rt, highest, from, list)? }
+            unwrap_node(mut rt, highest)
+        }
+    }
+    for f in none { clear_way(mut rt, top, f, list)?; if !(f.ink is .Color | .Font | .Size | .Back) { continue } }
+    .Some(mend(mut rt, list)?)
+}
+priv fn inline_only(d: dom.Document, n: base.NodeId) -> bool {
+    let at = d.at(n).first
+    while at.is_some() { if d.at(at).kind is .Element && edit_block(d, at) { return false }; at = d.next_in(at, n) }
+    true
+}
+/// Split `n`, all the way down, into parts that have only selected pieces or none.
+priv fn part_from(mut rt: js.Runtime, n: base.NodeId, list: Vec<base.NodeId>) fails { js.Throw } {
+    let first = base.NO_NODE
+    let last = base.NO_NODE
+    for x in list { if rt.host.doc.is_inclusive_ancestor(n, x) { if first.is_none() { first = x }; last = x } }
+    let after = rt.host.doc.next_skipping(last, n)
+    // The part behind stays in `n`, so the selected one comes off it last.
+    split_up(mut rt, n, first)?
+    if after.is_some() { split_up(mut rt, n, after)? }
+}
+/// Split everything from `at` up to `n`, so that `at` is the first in the second part, which is `n`.
+priv fn split_up(mut rt: js.Runtime, n: base.NodeId, at: base.NodeId) fails { js.Throw } {
+    let c = at
+    while c != n {
+        let up = rt.host.doc.nodes[c.ix].parent
+        split_before(mut rt, up, c)?
+        c = up
+    }
+}
+
+/// `createLink` where nothing is selected: the address itself.
+priv fn put_link(mut rt: js.Runtime, top: base.NodeId, at: Bound, url: str) -> Option<(Bound, Bound)> fails { js.Throw } {
+    let end = put_text(mut rt, top, at, url)?
+    format_range(mut rt, top, Bound { node: end.node, at: end.at - html_units(url) }, end, [Format { ink: .Link, value: base.own(url) }])?
+}
+
+/// Do `name` for the editor that has `n`. Keys have asked the page already. False when there is nothing to do it to.
+priv fn format_command(mut rt: js.Runtime, n: base.NodeId, name: str, value: str) -> bool {
+    let top = editing_host(rt.host.doc, n)
+    if top.is_none() || ElementContentEditable_content_editable(rt.host.doc, top) == "plaintext-only" { return false }
+    let (a, b) = chosen_bounds(mut rt, top)
+    let format = Format { ink: ink_named(name) ?? .Link, value: base.own(value) }
+    match format.ink {
+        .Bold | .Italic | .Underline | .Strike | .Sub | .Super => { let (all, _) = format_state(mut rt, format); format.on = !all }
+        .Color | .Back => if color_given(value).is_none() { return false }
+        .Size => { let size = std.num.parse_i64(value.trim()) ?? 0; if size == 0 { return false }; format.value = "${std.num.clamp(size, 1, 7)}" }
+        .Font => if value.is_empty() { return false }
+        .Link => if name == "createlink" && value.is_empty() { return false }
+    }
+    if a == b && name != "createlink" {
+        if name is "removeformat" | "unlink" { return false }
+        let ink = format.ink
+        rt.host.events.input.pending.retain { p => p.ink != ink && !(p.ink is .Sub | .Super && ink is .Sub | .Super) }
+        rt.host.events.input.pending.push(move format)
+        return true
+    }
+    rt.no_gc += 1
+    defer { rt.no_gc -= 1 }
+    let before = snap(mut rt, top)
+    let back = rt.host.dom.selection.backwards
+    let kind = if name == "removeformat" { "formatRemove" } else if name == "unlink" { "" } else { ink_event(format.ink) }
+    let at = try {
+        if name == "removeformat" { plain_range(mut rt, top, a, b)? }
+        else if name == "unlink" { format_range(mut rt, top, a, b, [Format { ink: .Link, on: false }])? }
+        else if a == b { put_link(mut rt, top, a, value)? }
+        else { format_range(mut rt, top, a, b, [format.clone()])? }
+    } catch { js.Throw { .. } => .None }
+    let .Some((from, to)) = at else { return false }
+    if back { select_between(mut rt, to, from) } else { select_between(mut rt, from, to) }
+    announce_selection(mut rt)
+    remember(mut rt, top, if kind == "" { name } else { kind }, move before)
+    let _ = edit_notify(mut rt, n, kind, if name == "createlink" { .Some(base.own(value)) } else { .None }, false)
+    true
+}
+
+/// A colour as `<font color>` takes it, none if it isn't one.
+priv fn color_given(value: str) -> Option<str> {
+    let .Some(p) = cv_paint(value, base.BLACK) else { return .None }
+    .Some("#${hex_pair(p.c.r)}${hex_pair(p.c.g)}${hex_pair(p.c.b)}")
+}
+priv fn hex_pair(x: u8) -> str {
+    let digits = "0123456789abcdef"
+    let (a, b) = ((x / 16).to_u64(), (x % 16).to_u64())
+    "${digits[a..a + 1]}${digits[b..b + 1]}"
+}
+
+/// What was typed at a caret takes the formats that were chosen there. Returns the place after it.
+priv fn dress_typed(mut rt: js.Runtime, top: base.NodeId, end: Bound, text: str, move pending: Vec<Format>) -> Bound fails { js.Throw } {
+    let len = html_units(text)
+    if pending.is_empty() || !text_node(rt.host.doc, end.node) || end.at < len { return end }
+    // The one that goes around the others comes first.
+    let sorted: Vec<Format> = []
+    for ink in FORMAT_INKS { for p in pending { if p.ink == ink { sorted.push(p.clone()) } } }
+    let .Some((_, to)) = format_range(mut rt, top, Bound { node: end.node, at: end.at - len }, end, sorted)? else { return end }
+    to
+}

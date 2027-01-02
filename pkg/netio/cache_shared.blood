@@ -8,8 +8,13 @@ namespace net
 @derive(Copy, Eq)
 priv struct FileMark { inode: u64, changed: i64 }
 
-/// Start to share, or go to another folder. `fresh`: what this page has isn't for there.
-priv fn share_http(mut io: Io, dir: str, fresh: bool) needs { std.sys.Fs } {
+/// In a folder while the page that was alone until then still brings what it has: an entry that isn't there may come any moment.
+pub const ARRIVING: str = "arriving"
+/// That page may be busy, or gone.
+const ARRIVAL_LIMIT_NS: u64 = 50_000_000
+
+/// Start to share, or go to another folder. `fresh`: what this page has isn't for there. `brings`: others wait for what it has.
+priv fn share_http(mut io: Io, dir: str, fresh: bool, brings: bool) needs { std.sys.Fs } {
     if dir.is_empty() || fresh {
         io.cache = Cache.new(io.config.cache_bytes, io.config.cache_dir)
         io.permissions = []
@@ -25,6 +30,7 @@ priv fn share_http(mut io: Io, dir: str, fresh: bool) needs { std.sys.Fs } {
         if move (std.mem.replace(mut io.cache.slots[si].keep, .None)) is .Some(k) { io.cache.slots[si].keep = .Some(shared_write(dir, move k)) }
     }
     for p in io.permissions { permission_write(dir, p) }
+    if brings { let _ = try std.sys.Fs.remove(std.path.join(dir, ARRIVING)) }
 }
 
 /// The page clears the cache. The front process has already given the context another folder, or none.
@@ -57,14 +63,28 @@ priv fn shared_write(dir: str, move k: CacheKeep) -> CacheKeep needs { std.sys.F
     move item
 }
 
+/// The file at `path`, which may still have to arrive.
+priv fn shared_arrival(dir: str, path: str) -> Option<FileMark> needs { std.sys.Fs, std.sys.Clock } {
+    let sign = std.path.join(dir, ARRIVING)
+    let until = std.sys.Clock.now() + ARRIVAL_LIMIT_NS
+    loop {
+        // Looked at before the file: the sign goes after the last one has come.
+        let arriving = shared_mark(sign).is_some()
+        let mark = shared_mark(path)
+        if mark.is_some() || !arriving { return mark }
+        if std.sys.Clock.now() >= until { let _ = try std.sys.Fs.remove(sign); return .None }
+        std.sys.Clock.sleep(std.time.nanos(200_000))
+    }
+}
+
 /// The entry of `found`, when its file is still the one it came from, or else what the folder has.
-priv fn shared_find(dir: str, move found: Option<CacheKeep>, url: str, partition: str, sent: Vec<Header>, limit: u64) -> Option<CacheKeep> needs { std.sys.Fs } {
+priv fn shared_find(dir: str, move found: Option<CacheKeep>, url: str, partition: str, sent: Vec<Header>, limit: u64) -> Option<CacheKeep> needs { std.sys.Fs, std.sys.Clock } {
     if move found is .Some(k) {
         if k.file.is_some() && shared_mark(shared_path(dir, k.meta.url, k.meta.partition)) == k.file { return .Some(move k) }
     }
     let path = shared_path(dir, url, partition)
     // Looked at first: if the file is replaced in between, the entry is only taken for older than it is.
-    let mark = shared_mark(path) ?? return .None
+    let mark = shared_arrival(dir, path) ?? return .None
     let blob = std.sys.Fs.read_regular_bounded_nofollow(path, limit.saturating_add(524288)) ?? return .None
     let raw = std.bytes.Bytes.into_vec(move blob)
     let n = std.bytes.find_byte(raw, 0, raw.len(), '\n')

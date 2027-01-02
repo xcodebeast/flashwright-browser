@@ -1,0 +1,337 @@
+/// Flashwright: commands for whole lines of an editor: lists, headings, alignment and indentation. They make the markup that Chromium makes,
+/// except that paragraphs stay paragraphs when they come out of an indentation.
+namespace web
+
+/// A line of an editor: siblings from `first` to `last` in `up`, with the break that ends it.
+@derive(Copy)
+priv struct EditLine { first: base.NodeId, last: base.NodeId, up: base.NodeId }
+
+priv const INDENT: str = "margin: 0 0 0 40px; border: none; padding: 0px;"
+
+priv fn block_element(d: dom.Document, n: base.NodeId) -> bool { n.is_some() && d.at(n).kind is .Element && edit_block(d, n) }
+priv fn is_list(d: dom.Document, n: base.NodeId) -> bool { n.is_some() && html_tag(d, n) is "ul" | "ol" }
+priv fn blank_node(d: dom.Document, n: base.NodeId) -> bool { d.at(n).kind is .Comment || text_node(d, n) && d.at(n).text.trim_view().is_empty() }
+/// The sibling after or before `n` that isn't only space.
+priv fn neighbour(d: dom.Document, n: base.NodeId, after: bool) -> base.NodeId {
+    let at = if after { d.at(n).next } else { d.at(n).prev }
+    while at.is_some() && blank_node(d, at) { at = if after { d.at(at).next } else { d.at(at).prev } }
+    at
+}
+
+priv fn line_around(d: dom.Document, leaf: base.NodeId, top: base.NodeId) -> EditLine {
+    let c = leaf
+    while inline_element(d, d.at(c).parent, top) { c = d.at(c).parent }
+    let (first, last) = (c, c)
+    loop { let n = d.at(first).prev; if n.is_none() || block_element(d, n) || html_tag(d, n) == "br" { break }; first = n }
+    while html_tag(d, last) != "br" { let n = d.at(last).next; if n.is_none() || block_element(d, n) { break }; last = n }
+    EditLine { first, last, up: d.at(c).parent }
+}
+
+/// The same line after others were changed, which can have moved it into another element. None if it's gone.
+priv fn line_now(d: dom.Document, line: EditLine) -> Option<EditLine> {
+    let up = d.at(line.first).parent
+    if up.is_none() || !connected(d, line.first) { .None } else { .Some(EditLine { up, ..line }) }
+}
+
+/// The lines that `a..b` touches, in the order of the page.
+priv fn chosen_lines(mut rt: js.Runtime, top: base.NodeId, a: Bound, b: Bound) -> Vec<EditLine> {
+    let leaves = chosen_leaves(mut rt, top, a, b)
+    if leaves.is_empty() {
+        let n = a.node
+        while !text_node(rt.host.doc, n) {
+            let count = rt.host.doc.child_count(n)
+            let c = if count == 0 { base.NO_NODE } else { rt.host.doc.child_at(n, if n == a.node { std.num.min(a.at, count - 1) } else { 0 }) }
+            if c.is_none() {
+                // An empty editor gets a line to work on.
+                if edit_atomic(rt.host.doc, n) || html_tag(rt.host.doc, n) == "br" { break }
+                let br = new_break(mut rt, top)
+                insert_node(mut rt, n, br, base.NO_NODE)
+                c = br
+            }
+            n = c
+        }
+        leaves.push(n)
+    }
+    let out: Vec<EditLine> = []
+    for leaf in leaves {
+        let line = line_around(rt.host.doc, leaf, top)
+        if out.is_empty() || out[out.len() - 1].first != line.first { out.push(line) }
+    }
+    out
+}
+
+/// Put `line` into `into`, before `before`. The break at its end stays only if it's all there is, or if `broken`.
+priv fn move_line(mut rt: js.Runtime, line: EditLine, into: base.NodeId, before: base.NodeId, broken: bool) {
+    let c = line.first
+    while c.is_some() {
+        let next = rt.host.doc.nodes[c.ix].next
+        if !broken && c == line.last && c != line.first && html_tag(rt.host.doc, c) == "br" { remove_node(mut rt, c) } else { insert_node(mut rt, into, c, before) }
+        if c == line.last { break }
+        c = next
+    }
+}
+
+/// Remove `n` and what is around it, as far as nothing is left in them.
+priv fn drop_empty(mut rt: js.Runtime, n: base.NodeId, top: base.NodeId) {
+    let at = n
+    while at.is_some() && at != top && !(html_tag(rt.host.doc, at) is "td" | "th" | "caption") {
+        let c = rt.host.doc.at(at).first
+        while c.is_some() && blank_node(rt.host.doc, c) { c = rt.host.doc.at(c).next }
+        if c.is_some() { break }
+        let up = rt.host.doc.nodes[at.ix].parent
+        remove_node(mut rt, at)
+        at = up
+    }
+}
+
+/// Split `up` so that only what is from `first` to `last` stays in it.
+priv fn alone_in(mut rt: js.Runtime, up: base.NodeId, first: base.NodeId, last: base.NodeId) fails { js.Throw } {
+    let after = neighbour(rt.host.doc, last, true)
+    if after.is_some() {
+        let rest = Node_clone_node(mut rt, up, false)?
+        insert_node(mut rt, rt.host.doc.nodes[up.ix].parent, rest, rt.host.doc.nodes[up.ix].next)
+        let c = after
+        while c.is_some() { let next = rt.host.doc.nodes[c.ix].next; insert_node(mut rt, rest, c, base.NO_NODE); c = next }
+    }
+    if neighbour(rt.host.doc, first, false).is_some() { split_before(mut rt, up, first)? }
+}
+
+/// Lists of the same kind right beside each other are one.
+priv fn join_lists(mut rt: js.Runtime, list: base.NodeId) -> base.NodeId {
+    let out = list
+    for after in [false, true] {
+        let m = neighbour(rt.host.doc, out, after)
+        if m.is_none() || html_tag(rt.host.doc, m) != html_tag(rt.host.doc, out) { continue }
+        let (to, from) = if after { (out, m) } else { (m, out) }
+        while rt.host.doc.nodes[from.ix].first.is_some() { let c = rt.host.doc.nodes[from.ix].first; insert_node(mut rt, to, c, base.NO_NODE) }
+        remove_node(mut rt, from)
+        out = to
+    }
+    out
+}
+
+/// The list item whose own line `n` is in.
+priv fn list_item_of(d: dom.Document, n: base.NodeId, top: base.NodeId) -> base.NodeId {
+    let at = n
+    while at.is_some() && at != top {
+        if html_tag(d, at) == "li" && is_list(d, d.at(at).parent) { return at }
+        if html_tag(d, at) is "td" | "th" { break }
+        at = d.at(at).parent
+    }
+    base.NO_NODE
+}
+
+/// Take `li` out of its list. One of a list in another goes into that one, what is in others stands by itself.
+priv fn leave_list(mut rt: js.Runtime, li: base.NodeId) fails { js.Throw } {
+    let list = rt.host.doc.nodes[li.ix].parent
+    alone_in(mut rt, list, li, li)?
+    let up = rt.host.doc.nodes[list.ix].parent
+    if html_tag(rt.host.doc, up) == "li" || is_list(rt.host.doc, up) { insert_node(mut rt, up, li, list); remove_node(mut rt, list); return }
+    let only = rt.host.doc.nodes[li.ix].first
+    if only.is_some() && html_tag(rt.host.doc, only) is "p" | "div" && neighbour(rt.host.doc, only, true).is_none() { unwrap_node(mut rt, only) }
+    let (first, last) = (rt.host.doc.nodes[li.ix].first, rt.host.doc.nodes[li.ix].last)
+    insert_node(mut rt, up, li, list)
+    remove_node(mut rt, list)
+    if first.is_some() {
+        let before = neighbour(rt.host.doc, li, false)
+        if before.is_some() && !block_element(rt.host.doc, before) && html_tag(rt.host.doc, before) != "br" && !block_element(rt.host.doc, first) { let br = new_break(mut rt, up); insert_node(mut rt, up, br, li) }
+        if neighbour(rt.host.doc, li, true).is_some() && !block_element(rt.host.doc, last) && html_tag(rt.host.doc, last) != "br" { let br = new_break(mut rt, up); insert_node(mut rt, li, br, base.NO_NODE) }
+    }
+    unwrap_node(mut rt, li)
+}
+
+/// `insertUnorderedList` and `insertOrderedList`.
+priv fn list_lines(mut rt: js.Runtime, top: base.NodeId, lines: Vec<EditLine>, tag: str) fails { js.Throw } {
+    let all = lines.all({ x => let li = list_item_of(rt.host.doc, x.up, top); li.is_some() && html_tag(rt.host.doc, rt.host.doc.at(li).parent) == tag })
+    let made = base.NO_NODE
+    for was in lines {
+        let .Some(line) = line_now(rt.host.doc, was) else { continue }
+        let li = list_item_of(rt.host.doc, line.up, top)
+        if all { if li.is_some() { leave_list(mut rt, li)? }; continue }
+        if li.is_some() {
+            let list = rt.host.doc.nodes[li.ix].parent
+            if html_tag(rt.host.doc, list) == tag { continue }
+            alone_in(mut rt, list, li, li)?
+            let other = plain_element(mut rt, top, tag)
+            insert_node(mut rt, rt.host.doc.nodes[list.ix].parent, other, list)
+            insert_node(mut rt, other, li, base.NO_NODE)
+            remove_node(mut rt, list)
+            let _ = join_lists(mut rt, other)
+            continue
+        }
+        let item = plain_element(mut rt, top, "li")
+        // The line goes on a list that ends right before it or starts right after it.
+        let after = if made.is_some() && connected(rt.host.doc, made) { rt.host.doc.next_skipping(made, top) } else { base.NO_NODE }
+        while after.is_some() && blank_node(rt.host.doc, after) { after = rt.host.doc.next_skipping(after, top) }
+        let goes_on = after.is_some() && rt.host.doc.is_inclusive_ancestor(after, line.first) && cell_of(rt.host.doc, made, top) == cell_of(rt.host.doc, line.up, top)
+        let whole = line.up != top && html_tag(rt.host.doc, line.up) is "p" | "div" && neighbour(rt.host.doc, line.first, false).is_none() && neighbour(rt.host.doc, line.last, true).is_none()
+        let near = if whole { neighbour(rt.host.doc, line.up, false) } else { base.NO_NODE }
+        let next = if whole { neighbour(rt.host.doc, line.up, true) } else { base.NO_NODE }
+        let fresh = false
+        if goes_on { insert_node(mut rt, made, item, base.NO_NODE) }
+        else if near.is_some() && html_tag(rt.host.doc, near) == tag { made = near; insert_node(mut rt, made, item, base.NO_NODE) }
+        else if next.is_some() && html_tag(rt.host.doc, next) == tag { made = next; insert_node(mut rt, made, item, rt.host.doc.nodes[made.ix].first) }
+        else { made = plain_element(mut rt, top, tag); insert_node(mut rt, line.up, made, line.first); insert_node(mut rt, made, item, base.NO_NODE); fresh = true }
+        move_line(mut rt, line, item, base.NO_NODE, false)
+        if !fresh { drop_empty(mut rt, line.up, top) }
+        made = join_lists(mut rt, made)
+    }
+}
+
+priv fn takes_format_block(tag: str) -> bool {
+    tag is "address" | "article" | "aside" | "blockquote" | "dd" | "div" | "dl" | "dt" | "footer" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "header" | "hgroup" | "main" | "nav" | "p" | "pre" | "section"
+}
+
+/// Lines of one element with only a break between them, as one.
+priv fn joined_lines(d: dom.Document, lines: Vec<EditLine>) -> Vec<EditLine> {
+    let out: Vec<EditLine> = []
+    for line in lines {
+        let n = out.len()
+        if n > 0 && html_tag(d, out[n - 1].last) == "br" && d.at(out[n - 1].last).next == line.first { out[n - 1].last = line.last } else { out.push(line) }
+    }
+    out
+}
+
+/// `formatBlock`. A block that has other lines too stays, with the new one in it.
+priv fn block_lines(mut rt: js.Runtime, top: base.NodeId, lines: Vec<EditLine>, tag: str) fails { js.Throw } {
+    let made = base.NO_NODE
+    for was in joined_lines(rt.host.doc, lines) {
+        let .Some(line) = line_now(rt.host.doc, was) else { continue }
+        let (first, last, up) = (line.first, line.last, line.up)
+        let in_item = html_tag(rt.host.doc, up) == "li" && is_list(rt.host.doc, rt.host.doc.at(up).parent)
+        if up != top && html_tag(rt.host.doc, up) == tag { made = base.NO_NODE; continue }
+        let whole = neighbour(rt.host.doc, first, false).is_none() && neighbour(rt.host.doc, last, true).is_none()
+        let replaces = up != top && whole && takes_format_block(html_tag(rt.host.doc, up))
+        // What the new block takes the place of, or goes around.
+        let place = first
+        if in_item { place = rt.host.doc.nodes[up.ix].parent; alone_in(mut rt, place, up, up)? }
+        else if replaces { place = up }
+        let joins = made.is_some() && neighbour(rt.host.doc, place, false) == made && (tag != "p" || in_item)
+        if !joins {
+            made = plain_element(mut rt, top, tag)
+            insert_node(mut rt, rt.host.doc.nodes[place.ix].parent, made, place)
+        }
+        if in_item { insert_node(mut rt, made, place, base.NO_NODE); continue }
+        if joins && html_tag(rt.host.doc, rt.host.doc.at(made).last) != "br" { let br = new_break(mut rt, top); insert_node(mut rt, made, br, base.NO_NODE) }
+        move_line(mut rt, line, made, base.NO_NODE, false)
+        if replaces { remove_node(mut rt, up) }
+    }
+}
+
+/// `justifyLeft` and its like: on the block that is the line's own, otherwise on one made for it.
+priv fn align_lines(mut rt: js.Runtime, top: base.NodeId, lines: Vec<EditLine>, align: str) {
+    for was in lines {
+        let .Some(line) = line_now(rt.host.doc, was) else { continue }
+        let n = line.up
+        if n == top || neighbour(rt.host.doc, line.first, false).is_some() || neighbour(rt.host.doc, line.last, true).is_some() {
+            n = plain_element(mut rt, top, "div")
+            insert_node(mut rt, line.up, n, line.first)
+            move_line(mut rt, line, n, base.NO_NODE, false)
+        }
+        let s = css.Decls.parse(ha(rt.host.doc, n, "style"))
+        let _ = s.set("text-align", align, false)
+        write_style(mut rt, n, s)
+    }
+}
+
+/// `indent`: an item gets a list of its own in the list, anything else a block quote with no border around it.
+priv fn indent_lines(mut rt: js.Runtime, top: base.NodeId, lines: Vec<EditLine>) fails { js.Throw } {
+    let made = base.NO_NODE
+    for was in lines {
+        let .Some(line) = line_now(rt.host.doc, was) else { continue }
+        let li = list_item_of(rt.host.doc, line.up, top)
+        if li.is_some() {
+            if made.is_some() && rt.host.doc.is_inclusive_ancestor(made, li) { continue }
+            let list = rt.host.doc.nodes[li.ix].parent
+            if made.is_none() || neighbour(rt.host.doc, li, false) != made {
+                made = plain_element(mut rt, top, base.own(html_tag(rt.host.doc, list)))
+                insert_node(mut rt, list, made, li)
+            }
+            insert_node(mut rt, made, li, base.NO_NODE)
+            continue
+        }
+        let cell = cell_of(rt.host.doc, line.up, top)
+        let root = if cell.is_some() { cell } else { top }
+        let (first, last) = (line.first, line.last)
+        while rt.host.doc.nodes[first.ix].parent != root {
+            let up = rt.host.doc.nodes[first.ix].parent
+            alone_in(mut rt, up, first, last)?
+            if html_tag(rt.host.doc, last) == "br" && first != last { remove_node(mut rt, last) }
+            first = up
+            last = up
+        }
+        if made.is_none() || neighbour(rt.host.doc, first, false) != made {
+            made = plain_element(mut rt, top, "blockquote")
+            html_attr(mut rt, made, "style", .Some(base.own(INDENT)))
+            insert_node(mut rt, root, made, first)
+        }
+        move_line(mut rt, EditLine { first, last, up: root }, made, base.NO_NODE, false)
+    }
+}
+
+/// `outdent`.
+priv fn outdent_lines(mut rt: js.Runtime, top: base.NodeId, lines: Vec<EditLine>) fails { js.Throw } {
+    for was in lines {
+        let .Some(line) = line_now(rt.host.doc, was) else { continue }
+        let li = list_item_of(rt.host.doc, line.up, top)
+        if li.is_some() { leave_list(mut rt, li)?; continue }
+        let quote = line.up
+        while quote.is_some() && quote != top && html_tag(rt.host.doc, quote) != "blockquote" { quote = rt.host.doc.nodes[quote.ix].parent }
+        if quote.is_none() || quote == top { continue }
+        let (first, last) = (line.first, line.last)
+        if line.up != quote { first = under(rt.host.doc, quote, line.first); last = first }
+        alone_in(mut rt, quote, first, last)?
+        if !block_element(rt.host.doc, last) && html_tag(rt.host.doc, last) != "br" && neighbour(rt.host.doc, quote, true).is_some() { let br = new_break(mut rt, top); insert_node(mut rt, quote, br, base.NO_NODE) }
+        unwrap_node(mut rt, quote)
+    }
+}
+
+/// What `input` calls it, none if `name` isn't a command for lines.
+priv fn line_event(name: str) -> Option<str> {
+    .Some(match name {
+        "insertunorderedlist" => "insertUnorderedList", "insertorderedlist" => "insertOrderedList", "formatblock" => "", "indent" => "formatIndent", "outdent" => "formatOutdent"
+        "justifyleft" => "formatJustifyLeft", "justifycenter" => "formatJustifyCenter", "justifyright" => "formatJustifyRight", "justifyfull" => "formatJustifyFull"
+        _ => return .None
+    })
+}
+
+/// Where an end of the selection is after its line was moved: at the same text, or beside the same node.
+priv fn held_place(d: dom.Document, b: Bound, held: base.NodeId) -> Bound {
+    if text_node(d, b.node) || held.is_none() || !connected(d, held) { b } else { place_beside(d, held, false) }
+}
+
+/// Do `name` to the lines that are selected in the editor that has `n`.
+priv fn line_command(mut rt: js.Runtime, n: base.NodeId, name: str, value: str) -> bool {
+    let top = editing_host(rt.host.doc, n)
+    let .Some(kind) = line_event(name) else { return false }
+    if top.is_none() || ElementContentEditable_content_editable(rt.host.doc, top) == "plaintext-only" { return false }
+    let tag = lower(value.trim())
+    if tag.starts_with("<") && tag.ends_with(">") { tag = base.own(tag[1..tag.len() - 1]) }
+    if name == "formatblock" && !takes_format_block(tag) { return false }
+    rt.no_gc += 1
+    defer { rt.no_gc -= 1 }
+    let before = snap(mut rt, top)
+    let back = rt.host.dom.selection.backwards
+    let (a, b) = chosen_bounds(mut rt, top)
+    let lines = chosen_lines(mut rt, top, a, b)
+    let (from, to) = (if text_node(rt.host.doc, a.node) { a.node } else { rt.host.doc.child_at(a.node, a.at) }, if text_node(rt.host.doc, b.node) { b.node } else { rt.host.doc.child_at(b.node, b.at) })
+    let done = try {
+        match name {
+            "insertunorderedlist" => list_lines(mut rt, top, lines, "ul")?
+            "insertorderedlist" => list_lines(mut rt, top, lines, "ol")?
+            "formatblock" => block_lines(mut rt, top, lines, tag)?
+            "indent" => indent_lines(mut rt, top, lines)?
+            "outdent" => outdent_lines(mut rt, top, lines)?
+            _ => align_lines(mut rt, top, lines, match name { "justifyleft" => "left", "justifycenter" => "center", "justifyright" => "right", _ => "justify" })
+        }
+        true
+    } catch { js.Throw { .. } => false }
+    if !done { return false }
+    let (a, b) = (held_place(rt.host.doc, a, from), held_place(rt.host.doc, b, to))
+    if !connected(rt.host.doc, a.node) || !connected(rt.host.doc, b.node) { a = first_place(rt.host.doc, top); b = a }
+    if back { select_between(mut rt, b, a) } else { select_between(mut rt, a, b) }
+    announce_selection(mut rt)
+    remember(mut rt, top, if kind == "" { name } else { kind }, move before)
+    let _ = edit_notify(mut rt, n, kind, .None, false)
+    true
+}

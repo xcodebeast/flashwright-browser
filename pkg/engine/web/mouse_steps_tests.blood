@@ -1,0 +1,66 @@
+/// What a page hears of single steps of the mouse. Every value is Chromium's.
+namespace web
+
+/// `kind`: "move", "down", "up", or "out" of the window.
+priv fn mouse_step(mut p: Page, kind: str, x: f32, y: f32, button: i16 = 0) {
+    let .Some(h) = p.open_heap(0) else { return }
+    p.runtimes[h.ix].host.ensure_layout()
+    let at = base.Point { x, y }
+    let over = if kind == "out" { base.NO_NODE } else { hit_test(mut p.runtimes[h.ix].host, x, y) }
+    let held = if kind == "down" { if button == 2 { 2u16 } else { 1 } } else if kind == "up" { 0 } else { p.runtimes[h.ix].host.events.input.mask }
+    let step = Pointer { at, button, buttons: held, count: if kind == "move" { 0 } else { 1 } }
+    match kind {
+        "down" => user_down(mut p.runtimes[h.ix], over, step)
+        "up" => user_up(mut p.runtimes[h.ix], over, step)
+        _ => user_move(mut p.runtimes[h.ix], over, step)
+    }
+    p.close_heap(h)
+}
+
+test "the page hears of every move, also to where the mouse is, and the document of the mouse's coming and going" {
+    let p = input_page("<style>body{margin:0}div{height:60px}</style><div>a</div>")?
+    defer p.close()
+    let _ = p.evaluate("""
+        var L=[];document.addEventListener('mouseenter',e=>L.push('in'));document.addEventListener('mouseleave',e=>L.push('away'));
+        document.addEventListener('pointermove',e=>L.push('p'+e.movementX+' '+e.buttons));document.addEventListener('mousemove',e=>L.push('m'+e.movementX+' at '+e.clientX+' '+e.offsetX))
+    """)?
+    for (kind, x) in [("move", 10.0f32), ("move", 10.0), ("down", 10.0), ("move", 10.0), ("up", 10.0), ("move", 10.6), ("move", 11.2), ("out", -5.0)] { mouse_step(mut p, kind, x, 10.0) }
+    assert p.evaluate("L.join()")? == "\"in,p0 0,m0 at 10 10,p0 0,m0 at 10 10,p0 1,m0 at 10 10,p0 0,m0 at 10 11,p1 0,m1 at 11 11,away\""
+}
+
+test "the right button places the caret, and leaves what it's pressed in selected" {
+    let p = input_page("<style>body{margin:0}div{height:40px}</style><div id=e contenteditable>edit this text</div><div id=d draggable=true>drag</div>")?
+    defer p.close()
+    let _ = p.evaluate("var L=[];document.addEventListener('selectstart',()=>L.push('start'));said=()=>L.splice(0).join()+getSelection().type+(getSelection().anchorOffset>0);0")?
+    mouse_step(mut p, "down", 50.0, 10.0, 2)
+    mouse_step(mut p, "up", 50.0, 10.0, 2)
+    assert p.evaluate("said()")? == "\"startCarettrue\""
+    let _ = p.evaluate("getSelection().selectAllChildren(e)")?
+    mouse_step(mut p, "down", 50.0, 10.0, 2)
+    mouse_step(mut p, "up", 50.0, 10.0, 2)
+    assert p.evaluate("said()")? == "\"Rangefalse\""
+    for button in [0i16, 2] {
+        mouse_step(mut p, "down", 20.0, 50.0, button)
+        mouse_step(mut p, "up", 20.0, 50.0, button)
+        assert !p.evaluate("said()")?.contains("start")
+    }
+}
+
+test "what a drag has just entered hears of the next step alone, and the source again when nothing is taken" {
+    for (taken, last) in [("", "drag dragover@t drag dragleave@t dragend"), ("t.ondragover=e=>e.preventDefault();", "drag dragover@t drop@t dragend")] {
+        let p = input_page("<style>body{margin:0}div{height:40px}</style><div id=d draggable=true>drag</div><div id=t>target</div>")?
+        defer p.close()
+        let _ = p.evaluate("""
+            var L=[];for(const t of ['dragstart','drag','dragenter','dragleave','dragover','drop','dragend'])document.addEventListener(t,e=>L.push(t+(['dragstart','drag','dragend'].includes(t)?'':'@'+e.target.id)));$taken
+            step=()=>L.splice(0).join(' ');0
+        """)?
+        mouse_step(mut p, "move", 10.0, 10.0)
+        mouse_step(mut p, "down", 10.0, 10.0)
+        for (x, y, heard) in [(20.0f32, 15.0f32, "dragstart drag dragenter@d"), (10.0, 50.0, "drag dragenter@t dragleave@d"), (12.0, 51.0, "dragover@t"), (12.0, 51.0, "drag dragover@t")] {
+            mouse_step(mut p, "move", x, y)
+            assert p.evaluate("step()")? == "\"$heard\""
+        }
+        mouse_step(mut p, "up", 12.0, 51.0)
+        assert p.evaluate("step()")? == "\"$last\""
+    }
+}

@@ -8,11 +8,24 @@ priv fn edit_ends(mut rt: js.Runtime, top: base.NodeId) -> (Bound, Bound) {
     if h.is_some() {
         let r = range_at(rt, h)
         if rt.host.doc.is_inclusive_ancestor(top, r.start.node) && rt.host.doc.is_inclusive_ancestor(top, r.end.node) {
-            return if rt.host.dom.selection.backwards { (r.end, r.start) } else { (r.start, r.end) }
+            let (start, end) = (whole_letter(rt.host.doc, r.start), whole_letter(rt.host.doc, r.end))
+            return if rt.host.dom.selection.backwards { (end, start) } else { (start, end) }
+        }
+        // Flashwright: one that leaves the editor ends at its edge.
+        let back = rt.host.dom.selection.backwards
+        let anchor = if back { r.end } else { r.start }
+        if rt.host.doc.is_inclusive_ancestor(top, anchor.node) {
+            return (whole_letter(rt.host.doc, anchor), if back { first_place(rt.host.doc, top) } else { Bound { node: top, at: rt.host.doc.child_count(top) } })
         }
     }
     let b = first_place(rt.host.doc, top)
     (b, b)
+}
+
+/// Flashwright: scripts can select half an emoji. An edit there would leave half a letter.
+priv fn whole_letter(d: dom.Document, b: Bound) -> Bound {
+    if b.at == 0 || !text_node(d, b.node) { return b }
+    Bound { node: b.node, at: html_units(units_slice(d.at(b.node).text, 0, b.at)) }
 }
 
 priv fn text_node(d: dom.Document, n: base.NodeId) -> bool { n.is_some() && d.at(n).kind is .Text | .CData }
@@ -283,6 +296,7 @@ priv fn put_paragraph(mut rt: js.Runtime, top: base.NodeId, b: Bound) -> Bound f
     if html_tag(rt.host.doc, block) == "pre" { return put_break(mut rt, top, b)? }
     let owner = rt.host.doc.nodes[top.ix].owner
     let div = dom.Namespace { ns: .Html }
+    let paragraph = if rt.host.events.input.paragraphs { base.atom.P } else { base.atom.DIV }
     if block == top || html_tag(rt.host.doc, block) is "td" | "th" {
         // Text straight in the element: what follows it on its line moves into a `<div>`.
         let first = if b.node == block { rt.host.doc.child_at(block, b.at) } else { rt.host.doc.at(under(rt.host.doc, block, b.node)).next }
@@ -292,14 +306,14 @@ priv fn put_paragraph(mut rt: js.Runtime, top: base.NodeId, b: Bound) -> Bound f
         let r = new_range(mut rt, b, end)
         let part = Range_extract_contents(mut rt, r)?
         let before = tidy(mut rt, top, range_at(rt, r).start)
-        let fresh = make_element(mut rt, owner, base.atom.DIV, div, base.NO_ATOM)
+        let fresh = make_element(mut rt, owner, paragraph, div, base.NO_ATOM)
         insert_node(mut rt, fresh, part, base.NO_NODE)
         let at = if before.node == block { before.at } else { rt.host.doc.index_of(under(rt.host.doc, block, before.node)) + 1 }
         let lead = at == 0 || (rt.host.doc.at(rt.host.doc.child_at(block, at - 1)).kind is .Element && edit_block(rt.host.doc, rt.host.doc.child_at(block, at - 1)))
         insert_node(mut rt, block, fresh, rt.host.doc.child_at(block, at))
         if lead {
             // The first half is an empty line of its own.
-            let line = make_element(mut rt, owner, base.atom.DIV, div, base.NO_ATOM)
+            let line = make_element(mut rt, owner, paragraph, div, base.NO_ATOM)
             insert_node(mut rt, block, line, fresh)
             let _ = hold_open(mut rt, line)
         }
@@ -310,7 +324,7 @@ priv fn put_paragraph(mut rt: js.Runtime, top: base.NodeId, b: Bound) -> Bound f
     let list = rt.host.doc.nodes[block.ix].parent
     if tag == "li" && rt.host.doc.text_content(block).trim_view().is_empty() && html_tag(rt.host.doc, list) is "ul" | "ol" && list != top {
         // An empty item ends its list.
-        let line = make_element(mut rt, owner, base.atom.DIV, div, base.NO_ATOM)
+        let line = make_element(mut rt, owner, paragraph, div, base.NO_ATOM)
         let _ = hold_open(mut rt, line)
         if rt.host.doc.nodes[block.ix].next.is_some() {
             let more = Node_clone_node(mut rt, list, false)?
@@ -327,7 +341,7 @@ priv fn put_paragraph(mut rt: js.Runtime, top: base.NodeId, b: Bound) -> Bound f
     let part = Range_extract_contents(mut rt, r)?
     let _ = tidy(mut rt, top, range_at(rt, r).start)
     let empty = rt.host.doc.text_content(part).is_empty()
-    let next = if empty && tag is "h1" | "h2" | "h3" | "h4" | "h5" | "h6" { make_element(mut rt, owner, base.atom.DIV, div, base.NO_ATOM) } else { Node_clone_node(mut rt, block, false)? }
+    let next = if empty && tag is "h1" | "h2" | "h3" | "h4" | "h5" | "h6" { make_element(mut rt, owner, paragraph, div, base.NO_ATOM) } else { Node_clone_node(mut rt, block, false)? }
     html_attr(mut rt, next, "id", .None)
     insert_node(mut rt, next, part, base.NO_NODE)
     let _ = hold_open(mut rt, block)
@@ -372,6 +386,7 @@ priv fn edit_bounds(mut rt: js.Runtime, top: base.NodeId, kind: str) -> (Bound, 
     if a == b && deletes {
         let c = caret_spots(mut rt.host, top)
         let k = key_index(rt, c, a)
+        if rule_beside(rt.host.doc, c, k, kind) is .Some(rule) { return (rule.at, rule.end) }
         let to = delete_reach(mut rt.host, c, k, kind)
         if to == k { return (a, b) }
         let lo = std.num.min(k, to)
@@ -383,6 +398,34 @@ priv fn edit_bounds(mut rt: js.Runtime, top: base.NodeId, kind: str) -> (Bound, 
         b = if last.kind is .Edge { range_place(rt.host.doc, c, hi, true, top) } else if last.ch is ISLAND | MARK && hi < c.list.len() && c.list[hi].kind is .Char { c.list[hi].at } else { last.end }
     }
     (a, b)
+}
+
+/// Flashwright: a rule is deleted by itself: the paragraphs around it stay apart.
+priv fn rule_beside(d: dom.Document, c: Spots, k: u64, kind: str) -> Option<Spot> {
+    if !(kind is "deleteContentBackward" | "deleteContentForward" | "deleteWordBackward" | "deleteWordForward") { return .None }
+    let on = kind.ends_with("Forward")
+    let i = k
+    for _ in 0..2 {
+        if if on { i >= c.list.len() } else { i == 0 } { return .None }
+        let s = c.list[if on { i } else { i - 1 }]
+        if s.kind is .Object { return if html_tag(d, d.child_at(s.at.node, s.at.at)) == "hr" { .Some(s) } else { .None } }
+        if !(s.kind is .Edge) { return .None }
+        if on { i += 1 } else { i -= 1 }
+    }
+    .None
+}
+
+priv fn delete_hr(mut rt: js.Runtime, top: base.NodeId, rule: Bound, caret: Bound) {
+    remove_node(mut rt, rt.host.doc.child_at(rule.node, rule.at))
+    let at = if caret.node == rule.node { into_block(mut rt, top, rule) } else { caret }
+    select_between(mut rt, at, at)
+    if at != caret { announce_selection(mut rt) }
+}
+
+/// Flashwright: the start of the paragraph that follows `b` at once.
+priv fn into_block(mut rt: js.Runtime, top: base.NodeId, b: Bound) -> Bound {
+    let next = rt.host.doc.child_at(b.node, b.at)
+    if next.is_some() && edit_block(rt.host.doc, next) && !edit_atomic(rt.host.doc, next) { first_place(rt.host.doc, next) } else { shown_place(mut rt, top, b) }
 }
 
 /// At the end of a text node a forward range starts in the following
@@ -417,6 +460,8 @@ priv fn rich_edit(mut rt: js.Runtime, top: base.NodeId, kind: str, data: str) ->
     let (anchor, focus) = (ends(rt, true), ends(rt, false))
     let (a, b) = edit_bounds(mut rt, top, kind)
     let deletes = kind.starts_with("delete")
+    let pending = std.mem.take(mut rt.host.events.input.pending)
+    if deletes && anchor == focus && a.node == b.node && a.at + 1 == b.at && html_tag(rt.host.doc, rt.host.doc.child_at(a.node, a.at)) == "hr" { delete_hr(mut rt, top, a, focus); return true }
     if a == b {
         if deletes { return delete_by_table(mut rt, top, a, kind.ends_with("Forward"))? }
         if after_joined_table(rt.host.doc, a) { a = first_place(rt.host.doc, rt.host.doc.child_at(a.node, a.at)); b = a }
@@ -481,12 +526,17 @@ priv fn rich_edit(mut rt: js.Runtime, top: base.NodeId, kind: str, data: str) ->
         if text_node(rt.host.doc, at.node) { show_spaces(mut rt, at.node, at.at, at.at)? }
         at = shown_place(mut rt, top, at)
     }
-    let end = if text_node(rt.host.doc, at.node) && at.at > 0 { at } else { shown_place(mut rt, top, settle_place(rt.host.doc, at)) }
+    if kind is "insertText" && !data.contains("\n") { at = dress_typed(mut rt, top, at, data, std.mem.take(mut pending))? }
+    let end = if text_node(rt.host.doc, at.node) && at.at > 0 || markup_ends_at_rule(rt.host.doc, what, at) { at } else if what == "insertHTML" { into_block(mut rt, top, settle_place(rt.host.doc, at)) } else { shown_place(mut rt, top, settle_place(rt.host.doc, at)) }
     select_between(mut rt, end, end)
+    if kind is "insertParagraph" | "insertLineBreak" { rt.host.events.input.pending = move pending }
     // Flashwright: the caret can be there already, because it followed what was deleted around it.
     if anchor != end || focus != end { announce_selection(mut rt) }
     true
 }
+
+/// Flashwright: a caret stays behind a rule that was put in, where typing starts a line of its own.
+priv fn markup_ends_at_rule(d: dom.Document, what: str, at: Bound) -> bool { what == "insertHTML" && at.at > 0 && html_tag(d, d.child_at(at.node, at.at - 1)) == "hr" }
 
 priv fn in_one_piece(text: str) -> bool {
     for c in text.chars() { if c is ' ' | '\t' | '\n' | '\r' { return false } }

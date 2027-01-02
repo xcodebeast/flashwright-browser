@@ -367,8 +367,8 @@ priv fn edit_shortcut(mut rt: js.Runtime, n: base.NodeId, k: KeyStroke) -> bool 
     if !(k.ctrl || k.meta) || k.alt { return false }
     match lower(k.key) {
         "a" => { if !k.shift { select_all(mut rt, n) } }
-        "c" => { let _ = clip_command(mut rt, "copy") }
-        "x" => if clip_command(mut rt, "cut") { show_caret(mut rt, key_node(rt.host)) }
+        "c" => { let _ = clip_command(mut rt, "copy", true) }
+        "x" => if clip_command(mut rt, "cut", true) { show_caret(mut rt, key_node(rt.host)) }
         "v" => if clip_paste(mut rt, k.shift) { show_caret(mut rt, key_node(rt.host)) }
         "z" => { let _ = travel_edit(mut rt, !k.shift) }
         "y" => { let _ = travel_edit(mut rt, false) }
@@ -387,12 +387,23 @@ priv fn select_all(mut rt: js.Runtime, n: base.NodeId) {
     select_between(mut rt, caret_place(c, 0), c.tail)
 }
 
+/// Flashwright: the command of Ctrl+B, Ctrl+I and Ctrl+U.
+priv fn format_key(k: KeyStroke) -> Option<str> {
+    if !k.ctrl || k.alt || k.meta || k.shift { return .None }
+    match lower(k.key) { "b" => .Some("bold"), "i" => .Some("italic"), "u" => .Some("underline"), _ => .None }
+}
+
 priv fn rich_key(mut rt: js.Runtime, n: base.NodeId, k: KeyStroke) {
     let top = editing_host(rt.host.doc, n)
     if !selection_has_focus(rt, n, top) { return }
     let (anchor, focus) = (ends(rt, true), ends(rt, false))
     if rich_move(mut rt, top, k) { if ends(rt, true) != anchor || ends(rt, false) != focus { show_caret(mut rt, n) }; return }
     let kind = edit_kind(k, true)
+    if kind == "" && format_key(k) is .Some(name) {
+        let asked = ElementContentEditable_content_editable(rt.host.doc, top) == "plaintext-only" || edit_notify(mut rt, n, ink_event(ink_named(name) ?? .Bold), .None, true)
+        if asked && connected(rt.host.doc, n) { let _ = format_command(mut rt, n, name, "") }
+        return
+    }
     if kind == "" { return }
     let data: Option<str> = if kind == "insertText" { .Some(k.key.clone()) } else { .None }
     if !edit_notify(mut rt, n, kind, data, true) || !connected(rt.host.doc, n) { return }
@@ -591,9 +602,12 @@ priv fn field_edit(mut rt: js.Runtime, n: base.NodeId, kind: str, mut data: Opti
     // The same text over itself is an edit all the same: the caret goes behind it.
     if next == current && added == 0 { return false }
     begin_edit(mut rt, n)
+    let was = (rt.host.html_api.data[i].start, rt.host.html_api.data[i].end)
+    let told = rt.host.html_api.moved.len()
     field_typed(mut rt, n, move next)
     let caret = std.num.min(a.to_u64() + added.to_u64(), html_units(edit_value(rt, n)).to_u64()).to_u32()
     let _ = edit_set(mut rt.host, n, caret, caret)
+    if was == (caret, caret) { nothing_moved(mut rt.host, told) }
     true
 }
 
@@ -614,23 +628,38 @@ pub fn Document_exec_command(mut rt: js.Runtime, this: base.NodeId, command: str
     let name = lower(command)
     let n = edit_place(rt)
     match name {
-        "copy" | "cut" => return user_active(rt.host) && clip_command(mut rt, name)
+        "copy" | "cut" => return user_active(rt.host) && clip_command(mut rt, name, false)
         "selectall" => { select_all(mut rt, if n.is_some() { n } else { this }); return true }
         "undo" => return travel_edit(mut rt, true)
         "redo" => return travel_edit(mut rt, false)
         _ => {}
     }
+    if name == "stylewithcss" { rt.host.events.input.by_style = !same_ascii(value, "false"); return true }
+    if name == "defaultparagraphseparator" {
+        if !(lower(value) is "p" | "div") { return false }
+        rt.host.events.input.paragraphs = same_ascii(value, "p")
+        return true
+    }
     if n.is_none() { return false }
+    if line_event(name).is_some() { return !is_field(rt.host.doc, n) && line_command(mut rt, n, name, value) }
+    if name is "removeformat" | "createlink" | "unlink" || ink_named(name).is_some() { return !is_field(rt.host.doc, n) && format_command(mut rt, n, name, value) }
     let kind = match name {
         "inserttext" => "insertText", "delete" => "deleteContentBackward", "forwarddelete" => "deleteContentForward"
         "insertlinebreak" => "insertLineBreak", "insertparagraph" => "insertParagraph"
-        "inserthtml" => if is_field(rt.host.doc, n) { return false } else { "insertHTML" }
+        "inserthtml" | "insertimage" | "inserthorizontalrule" => if is_field(rt.host.doc, n) { return false } else { "insertHTML" }
         _ => return false
     }
-    let data: Option<str> = if name is "inserttext" | "inserthtml" { .Some(base.own(value)) } else { .None }
+    if name == "insertimage" && value.is_empty() { return false }
+    let quoted = value.replace("&", "&amp;").replace("\"", "&quot;")
+    let data: Option<str> = match name {
+        "inserttext" | "inserthtml" => .Some(base.own(value))
+        "insertimage" => .Some("<img src=\"$quoted\">")
+        "inserthorizontalrule" => .Some(if value.is_empty() { "<hr>" } else { "<hr id=\"$quoted\">" })
+        _ => .None
+    }
     edit_apply(mut rt, n, kind, data)
 }
 
 pub fn Document_query_command_supported(this: base.NodeId, command: str) -> bool {
-    lower(command) is "copy" | "cut" | "selectall" | "undo" | "redo" | "inserttext" | "delete" | "forwarddelete" | "insertlinebreak" | "insertparagraph" | "inserthtml"
+    lower(command) != "paste" && command_known(lower(command))
 }
