@@ -29,7 +29,7 @@ uint64_t fwlp_quick(uint64_t *q, uint64_t words) {
     X(O_INDEX, INDEX) X(O_SETINDEX, SETINDEX) X(O_CALL, CALL) X(O_BARE_CALL, BARE_CALL) X(O_INVOKE, INVOKE) X(O_RET, RET) X(O_ARG, ARG) X(O_LEAVE, LEAVE) X(O_TO_KEY, TO_KEY) \
     X(O_AS_NUM, AS_NUM) X(O_UPDATE, UPDATE) X(O_CLEAR, CLEAR) X(O_TOP, TOP) X(O_SET_TOP, SET_TOP) X(O_SCOPED, SCOPED) X(O_SET_SCOPED, SET_SCOPED) X(O_COERCIBLE, COERCIBLE) X(O_CHECK, CHECK) \
     X(O_LOOP_LT, LOOP_LT) X(O_STEP_LOCAL, STEP_LOCAL) X(O_JFCMP, JFCMP) X(O_NEW, NEW) X(O_ENV, MAKE) X(O_OBJECT, MAKE) X(O_RECORD, MAKE) X(O_ARRAY, MAKE) X(O_APPEND, MAKE) X(O_CLOSURE, MAKE) \
-    X(O_NEXT, MAKE) X(O_ITER, MAKE) X(O_CLOSE_ITER, MAKE) X(O_RESUME, RESUME) X(O_REENV, MAKE) X(O_FOR_KEYS, MAKE) X(O_TRY, MAKE) X(O_FINALLY, MAKE) X(O_END_TRY, MAKE) X(O_TO_TEXT, MAKE) \
+    X(O_NEXT, NEXT_OF) X(O_PAUSE, PAUSE) X(O_ITER, MAKE) X(O_CLOSE_ITER, MAKE) X(O_RESUME, RESUME) X(O_REENV, MAKE) X(O_FOR_KEYS, MAKE) X(O_TRY, MAKE) X(O_FINALLY, MAKE) X(O_END_TRY, MAKE) X(O_TO_TEXT, MAKE) \
     X(O_ENUM_NEXT, ENUM) X(O_INSTANCEOF, INSTANCEOF) X(O_IN, MAKE) X(O_DEFINE, MAKE) X(O_COPY, MAKE) X(O_INIT_INSTANCE, MAKE) X(O_REST, MAKE) X(O_SPREAD, MAKE) X(O_CALL_LIST, CALL_LIST) \
     X(O_TO_ARGS, MAKE) X(O_EXIT, EXIT)
 #define BOTH(op, name) [op] = &&n_##name, [op | 128] = &&w_##name,
@@ -48,7 +48,7 @@ uint64_t fwlp_quick(uint64_t *q, uint64_t words) {
 #define FUNC(n) ((const Func *)(q[Q_FUNCS] + (n) * q[Q_FUNC_BYTES]))
 /* `v` goes to the caller. */
 #define RETURN do { \
-    if (f->flags == FRAME_TEST) v = holds(H, v) ? TRUEV : FALSEV; else if (f->flags) { if (f->flags != FRAME_CONSTRUCT) END; if (!IS_OBJ(v)) { if (v != UNDEFINED || (v = S[2]) == EMPTY) END; } } \
+    if (f->flags == FRAME_TEST) v = holds(H, v) ? TRUEV : FALSEV; else if (f->flags) { if (f->flags != FRAME_CONSTRUCT) { if (f->flags == (FRAME_RESUMED | FRAME_STEP)) goto ended; END; } if (!IS_OBJ(v)) { if (v != UNDEFINED || (v = S[2]) == EMPTY) END; } } \
     if (q[Q_FRAMES_N] - 1 <= q[Q_ENTRY] || f[-1].realm != q[Q_REALM]) END; \
     if (!in_unit(q, FUNC(f[-1].func)->unit)) END; \
     stack[f->dst] = v; q[Q_TOP] = f->window == NIL ? f->base : f->window; f--; q[Q_FRAMES_N]--; \
@@ -195,6 +195,35 @@ access: { /* `fn` is the getter of `on`, for register `to`, or the setter, which
     /* quick_loop.blood calls it, like the one at `outside`. */
     fuel--; ip += place; f->pc = (u32)(ip - code); q[Q_OUTSIDE] = fn; q[Q_ARGS] = on; q[Q_ARGC] = v; q[Q_TO] = n ? NIL : (u64)(S - stack) + to; q[Q_TARGET] = EMPTY; END;
 }
+/* Generators, for `for` and `of`: step_frame, save_frame and give_step of generator.blood. A generator is STATE, DATA, COUNT, PC, INPUT, MODE and ASYNC, and DATA lists its
+ * registers and what its open `try` need. */
+resume: { /* NEXT with the register `args`, for register `to`. */
+    u64 keeps = S[args], it; if (!IS_OBJ(keeps) || H[(u32)keeps + 4] != ((const u64 *)q[Q_INTRINSICS])[I_GENERATOR_NEXT] || H[(u32)keeps + 5] == TRUEV || !IS_OBJ(it = H[(u32)keeps + 3]) || CLASS(H[(u32)it]) != C_GENERATOR) END;
+    u64 *g = H + (u32)it + 2; if ((g[0] != G_START && g[0] != G_YIELD) || g[6] != FALSEV) END;
+    const u64 *list = H + (u32)g[1] + 1; u32 live = (u32)(g[2] >> 16), n = (u32)g[2] & 65535, base = (u32)q[Q_TOP], func = (u32)H[(u32)list[3] + 2]; const Func *made = FUNC(func); Handler *open = (Handler *)q[Q_HANDLERS_AT] + q[Q_HANDLERS];
+    if (!in_unit(q, made->unit) || q[Q_FRAMES_N] >= q[Q_FRAMES_MAX] || base + made->regs > q[Q_ROOM] || q[Q_HANDLERS] + n > q[Q_HANDLERS_MAX]) END;
+    u32 asks = (u32)(S - stack); H[(u32)keeps + 5] = TRUEV; fuel--; f->pc = (u32)(ip - code) + place;
+    S = stack + base; for (u32 i = 0; i < live; i++) S[i] = list[i];
+    for (u32 i = live; i < made->regs; i++) S[i] = UNDEFINED;
+    list += live; for (u32 i = 0; i < n; i++, list += 3) open[i] = (Handler){(u32)q[Q_FRAMES_N], (u32)list[0], list[2], base + (u32)(list[1] >> 1), list[1] & 1};
+    if (g[0] != G_START) { S[(u32)g[4]] = UNDEFINED; S[(u32)g[5]] = UNDEFINED; }
+    f++; q[Q_FRAMES_N]++; q[Q_TOP] = base + made->regs; g[0] = G_RUNNING;
+    *f = (Frame){NIL, base, (u32)q[Q_HANDLERS], (u32)g[3], base, func, asks + to, 0, FRAME_RESUMED | FRAME_STEP, (u32)q[Q_REALM], it, asks + args, made->first_site};
+    q[Q_HANDLERS] += n; sites = (const Site *)q[Q_SITES] + made->first_site; ip = code + f->pc; KNOWN(func); if (pos) goto machine; FETCH;
+}
+pause: { /* `v` is the next value, `to` and `args` are the registers for what comes back and how, and `argc` of them are alive. */
+    u64 *g = H + (u32)f->new_target + 2; u32 n = (u32)q[Q_HANDLERS] - f->handler, all = argc + 3 * n, list = (u32)g[1], old = (u32)(g[2] >> 16) + 3 * ((u32)g[2] & 65535), room = (u32)H[list];
+    if (room < all || q[Q_FRAMES_N] - 1 <= q[Q_ENTRY] || f[-1].realm != q[Q_REALM] || !in_unit(q, FUNC(f[-1].func)->unit)) END;
+    u64 *at = H + list + 1; for (u32 i = 0; i < argc; i++) at[i] = S[i];
+    const Handler *open = (const Handler *)q[Q_HANDLERS_AT] + f->handler; at += argc; for (u32 i = 0; i < n; i++, at += 3) { at[0] = open[i].pc; at[1] = (u64)(open[i].dst - f->base) * 2 + (open[i].cleanup != 0); at[2] = open[i].env; }
+    for (u32 i = all; i < old && i < room; i++) *at++ = EMPTY;
+    g[0] = G_YIELD; g[2] = (u64)argc << 16 | n; g[3] = (u64)(ip - code) + place; g[4] = to; g[5] = args; q[Q_HANDLERS] = f->handler; H[(u32)stack[f->caller_realm] + 5] = FALSEV; goto given;
+}
+ended: /* The generator has returned. */
+    if (q[Q_FRAMES_N] - 1 <= q[Q_ENTRY] || f[-1].realm != q[Q_REALM] || !in_unit(q, FUNC(f[-1].func)->unit)) END;
+    { u64 *g = H + (u32)f->new_target + 2; g[0] = G_DONE; g[1] = UNDEFINED; } v = EMPTY;
+given:
+    stack[f->dst] = v; q[Q_TOP] = f->base; f--; q[Q_FRAMES_N]--; S = stack + f->base; sites = (const Site *)q[Q_SITES] + f->first_site; ip = code + f->pc; KNOWN(f->func); if (pos) goto machine; FETCH;
 test: { /* `fn` on `on` with `v`, as at `access`, for whether register `to` gets true. */
     u32 top = (u32)q[Q_TOP], is; const Func *g = FUNC((u32)H[(u32)fn + 2]); is = g->quick;
     if (!(is & F_READY) || !in_unit(q, g->unit) || fuel <= 1 || q[Q_FRAMES_N] >= q[Q_FRAMES_MAX] || top + 3 + g->regs > q[Q_ROOM]) END;
