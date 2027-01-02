@@ -30,7 +30,7 @@ priv struct Track {
 
 @derive(Copy)
 /// `content`: what of its height its contents take.
-priv struct Cell { b:u32, col:u32, row:u32, cols:u32, rows:u32, width:f32 = 0.0, height:f32 = 0.0, content:f32 = 0.0 }
+priv struct Cell { b:u32, col:u32, row:u32, cols:u32, rows:u32, width:f32 = 0.0, height:f32 = 0.0, content:f32 = 0.0, by_row:f32 = std.f32.NAN }
 
 priv struct Grid {
     xnames:Vec<Vec<base.Atom>> = []
@@ -825,6 +825,7 @@ priv fn width_needs(mut c:Ctx,g:Grid,mut out:Vec<Need>) {
                 v = (outer,outer)
             }
         }
+        if !a.by_row.is_nan() { v = (a.by_row + m.l + m.r,a.by_row + m.l + m.r) }
         let item = c.st(a.b)
         let cyclic = dim_pct(item.min_width) && (dim_pct(item.width) || item.width is .Auto)
         let scroll = !(item.overflow_x is .Visible | .Clip)
@@ -1064,8 +1065,9 @@ priv fn item_baseline(c:Ctx,x:u32) -> f32 {
 }
 
 /// `grows`: `h` is shared out among the rows, but the grid gets higher when they need more.
-pub fn Ctx.layout_grid(mut c:Ctx,b:u32,w:f32,h:f32,ph:f32,lo:f32,hi:f32,grows:bool = false) -> f32 {
+pub fn Ctx.layout_grid(mut c:Ctx,b:u32,w:f32,h:f32,ph:f32,lo:f32,hi:f32,grows:bool = false,by_row:Vec<f32> = []) -> f32 {
     let g = grid(mut c,b,w,h)
+    for i in 0..by_row.len() { g.cells[i].by_row = by_row[i] }
     let _intrinsic = grid_widths(mut c,mut g)
 
     let _width = resolve_tracks(mut g.x,g.gx,w,c.st(b).justify_content,c.st(b).safe & SAFE_JUSTIFY_CONTENT != 0)
@@ -1096,6 +1098,10 @@ pub fn Ctx.layout_grid(mut c:Ctx,b:u32,w:f32,h:f32,ph:f32,lo:f32,hi:f32,grows:bo
     }
     let used = resolve_tracks(mut g.y,g.gy,height,c.st(b).align_content,c.st(b).safe & SAFE_ALIGN_CONTENT != 0)
     if grows { height = fmax(height,fmin(used,hi)) }
+    if by_row.is_empty() {
+        let widths = widths_by_rows(mut c,g,b)
+        if !widths.is_empty() { return c.layout_grid(b,w,h,ph,lo,hi,grows,widths) }
+    }
     grid_positioned(mut c,b,g,w,height)
     let baseline = std.f32.NAN
     for a in g.cells {
@@ -1110,14 +1116,14 @@ pub fn Ctx.layout_grid(mut c:Ctx,b:u32,w:f32,h:f32,ph:f32,lo:f32,hi:f32,grows:bo
         let ht = if stretch { within(ch - m.t - m.b,c.height_limits(x,ch)) } else { std.f32.NAN }
         let width = a.width
         let named = ax is .Stretch && !c.margin_auto(x,1) && !c.margin_auto(x,3)
-        if c.st(x).aspect > 0.0 && c.st(x).width is .Auto && !(c.t.boxes[x].kind is .Replaced) && !named {
+        if c.st(x).aspect > 0.0 && c.st(x).width is .Auto && !(c.t.boxes[x].kind is .Replaced) && (!named || ay is .Stretch && takes_row(c,x,ay)) {
             // Now that the row is known, a box with a ratio can take its width from it.
             let fit = !stretches(ax) || c.margin_auto(x,1) || c.margin_auto(x,3)
             let avail = cw - m.l - m.r
-            if fit && stretches(ay) && c.st(x).height is .Auto && !c.margin_auto(x,0) && !c.margin_auto(x,2) {
+            if (fit || ay is .Stretch) && takes_row(c,x,ay) {
                 stretch = true
                 ht = within(ch - m.t - m.b,c.height_limits(x,ch))
-                width = c.clamp_w(x,c.ratio_width(x,ht),cw,avail)
+                if !named { width = c.clamp_w(x,c.ratio_width(x,ht),cw,avail) }
             } else if c.st(x).pct_height { width = c.auto_width(x,cw,ch,avail,fit) }
         }
         c.layout_box(x,width,ht,stretch,cw,ch)
