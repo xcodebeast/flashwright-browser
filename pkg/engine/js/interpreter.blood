@@ -303,10 +303,11 @@ priv fn unwind_frames(mut rt: Runtime, depth: u64, handler: u64) -> Value fails 
             // Flashwright: the native that called may go on with what the page has.
             .Ok(v) => { rt.at_home(); return v }
             .Err(e) => {
-                if rt.terminated || rt.handlers.len() <= handler { rt.at_home(); fail e }
+                if rt.terminated || rt.handlers.len() <= handler { drop_frames(mut rt, depth); rt.at_home(); fail e }
                 let last = rt.handlers.len() - 1
                 let h = rt.handlers[last]
                 rt.handlers.truncate(last)
+                drop_frames(mut rt, h.frame.to_u64() + 1)
                 rt.frames.truncate(h.frame.to_u64() + 1)
                 rt.frames[h.frame].pc = h.pc
                 let frame = rt.frames[h.frame]
@@ -498,7 +499,17 @@ priv fn dispatch(mut rt: Runtime, entry: u64) -> Value fails { Throw } {
             PAUSE | PAUSE_DELEGATE => {
                 if frame.flags & FRAME_RESUMED == 0 { fail rt.syntax_error("Invalid suspension") }
                 save_frame(mut rt, frame, frame.new_target, if op == PAUSE { G_YIELD } else { G_DELEGATE }, pc, a, b, c)
-                return rt.stack[dst]
+                let v = rt.stack[dst]
+                if frame.flags & (FRAME_STEP | FRAME_NEXT) == 0 { return v }
+                let step = frame
+                rt.handlers.truncate(frame.handler.to_u64())
+                rt.top = base
+                rt.frames.truncate(fi)
+                fi -= 1
+                frame = rt.frames[fi]
+                base = frame.base
+                pc = frame.pc
+                give_step(mut rt, step, v, if op == PAUSE { G_YIELD } else { G_DELEGATE })?
             }
             MOV => { rt.stack[dst] = rt.stack[base + b] }
             LOAD => { rt.stack[dst] = rt.consts[b | (c << 8)] }
@@ -749,6 +760,14 @@ priv fn dispatch(mut rt: Runtime, entry: u64) -> Value fails { Throw } {
                     }
                 }
                 rt.frames[fi].pc = pc
+                if c == 0 && state.is_object() && rt.hidden(state, 2) == rt.proto(F_GENERATOR_NEXT) && rt.hidden(state, 3) != TRUE && step_frame(mut rt, rt.hidden(state, 1), UNDEFINED, FRAME_STEP, dst, base + b) {
+                    rt.set_hidden(state, 3, TRUE)
+                    fi += 1
+                    frame = rt.frames[fi]
+                    base = frame.base
+                    pc = frame.pc
+                    continue
+                }
                 slow_op(mut rt, frame, op, dst, b, c)?
             }
             INDEX | SETINDEX => {
@@ -956,6 +975,11 @@ priv fn dispatch(mut rt: Runtime, entry: u64) -> Value fails { Throw } {
                         frame = rt.frames[fi]
                         base = frame.base
                         pc = frame.pc
+                    } else if op != NEW && push_body(mut rt, f, base + b, c, dst)? {
+                        fi += 1
+                        frame = rt.frames[fi]
+                        base = frame.base
+                        pc = frame.pc
                     } else {
                         let result = native_window(mut rt, f, base + b + 2, c, target)?
                         rt.stack[dst] = result
@@ -1030,6 +1054,19 @@ priv fn dispatch(mut rt: Runtime, entry: u64) -> Value fails { Throw } {
                         if slot != 0 { v = rt.val(slot) }
                     }
                     if v.is_empty() { fail rt.reference_error("super() has not been called") }
+                }
+                if frame.flags & (FRAME_STEP | FRAME_NEXT) != 0 {
+                    let step = frame
+                    finish_generator(mut rt, frame.new_target)
+                    rt.handlers.truncate(frame.handler.to_u64())
+                    rt.top = base
+                    rt.frames.truncate(fi)
+                    fi -= 1
+                    frame = rt.frames[fi]
+                    base = frame.base
+                    pc = frame.pc
+                    give_step(mut rt, step, v, G_DONE)?
+                    continue
                 }
                 if frame.flags & FRAME_RESUMED != 0 && rt.hidden(frame.new_target, G_ASYNC).is_undefined() {
                     let g = frame.new_target

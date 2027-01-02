@@ -1,0 +1,116 @@
+/// The array methods that call back are natives at first and scripts once they have run for some time (js/bodies.blood). Nobody may see which.
+namespace app
+
+priv const WARM: str = "for(let i=0;i<200;i++)[1,2,3].map(x=>x)"
+
+/// What `source` gives in a new heap, after `first`.
+priv fn outcome(first: str, source: str, quick: u64) -> str fails { std.sys.IoError } {
+    let rt = js.Runtime.new()?
+    rt.host.o.quick_at = quick
+    let _ = try rt.eval_script(first, "page.js")
+    let out = match try rt.eval_script("(function(){var log=[];$source})()", "page.js") { .Ok(v) => rt.to_text(v) ?? "?", .Err(e) => "threw ${rt.to_text(e.v) ?? "?"}" }
+    rt.close()
+    out
+}
+
+/// What `source` gives at once and after the change is the same, and `want`.
+priv fn both(source: str, want: str) needs { loops.Native } fails { std.sys.IoError } {
+    let at = loops.Native.quick_at()
+    // The last time with machine code for every function at once.
+    for (quick, heat) in [(0u64, 600u32), (at, 600), (at, 0)] {
+        loops.Native.quick_heat(heat)
+        for first in ["", WARM] {
+            let got = outcome(first, source, quick)?
+            // With what was asked, so that a failure says it.
+            assert "$first$source: $got" == "$first$source: $want"
+        }
+    }
+    loops.Native.quick_heat(600)
+}
+
+test "array methods give the same before and after they are scripts" {
+    provide { loops.Native } {
+        both("var a=[1,,3,undefined];a.forEach((v,i,o)=>{log.push(v,i,o===a)});return JSON.stringify([log,a.map(v=>v*2),a.filter(()=>1),1 in a.map(x=>x),a.filter(()=>0)])", "[[1,0,true,3,2,true,null,3,true],[2,null,6,null],[1,3,null],false,[]]")?
+        both("var a=[1,2,,4];return JSON.stringify([a.find(x=>x>1),a.findIndex(x=>x===undefined),a.findLast(x=>x<4),a.findLastIndex(x=>x<3),a.find(x=>x>9),a.findLastIndex(x=>x>9),a.some(x=>x===undefined),a.every(x=>x),[].every(x=>0),[].some(x=>1)])", "[2,2,2,1,null,-1,false,true,true,false]")?
+        both("var a=[1,2,3];return [a.reduce((x,y,i)=>x+y*i),a.reduce((x,y)=>x+y,'s'),a.reduceRight((x,y)=>x+'-'+y),a.reduceRight((x,y,i)=>x+y+i,''),[7].reduce(()=>0),[].reduce(()=>0,5),[7].reduceRight(()=>0),a.reduce((x,y)=>y,undefined)].join()", "9,s123,3-2-1,322110,7,5,7,3")?
+        both("for(const f of [()=>[].reduce(x=>x),()=>[,,].reduceRight(x=>x),()=>[1].map(3),()=>[1].sort(3),()=>[1].map()])try{f()}catch(e){log.push(e.name)}return log.join()", "TypeError,TypeError,TypeError,TypeError,TypeError")?
+    }
+}
+
+test "array methods follow what their callback does to the array" {
+    provide { loops.Native } {
+        both("var a=[1,2,3,4];a.forEach((v,i)=>{log.push(v);if(i===0)a.push(9);if(i===1)a.length=3});return log+'|'+a", "1,2,3|1,2,3")?
+        both("var a=[1,2,3,4];var r=a.map((v,i)=>{delete a[i+1];return v});return JSON.stringify([r,r.length,1 in r,a])", "[[1,null,3,null],4,false,[1,null,3,null]]")?
+        both("var a=[1,2,3];var r=a.map((v,i)=>{if(i===0){a[1]='x';a.length=2}return v});return JSON.stringify(r)+r.length+(2 in r)", "[1,\"x\",null]3false")?
+        both("var a=[1,2,3];a.map((v,i)=>{if(!i)Object.defineProperty(a,1,{get(){log.push('get');return 7}});log.push(v)});return log.join()", "1,get,7,3")?
+        both("try{var r=[1,2,3].map((v,i)=>{if(!i)Object.defineProperty(Array.prototype,1,{set(){log.push('set')},configurable:true});return v})}finally{delete Array.prototype[1]}return r.join()+log", "1,2,3")?
+        both("var a=[1,,3];Array.prototype[1]='p';try{a.forEach(v=>log.push(v));log.push(a.map(v=>v).hasOwnProperty(1))}finally{delete Array.prototype[1]}return log.join()", "1,p,3,true")?
+    }
+}
+
+test "array methods keep to what others changed" {
+    provide { loops.Native } {
+        both("class B extends Array{}var b=B.from([1,2,3]);return [b.map(x=>x) instanceof B,b.filter(x=>x>1) instanceof B,b.filter(x=>x>1).length,b.reduce((x,y)=>x+y)].join()", "true,true,2,6")?
+        both("var a=[1,2];a.constructor={[Symbol.species]:function(n){log.push(n);return {length:0}}};var r=a.map(x=>x);return log+JSON.stringify(r)", "2{\"0\":1,\"1\":2,\"length\":0}")?
+        both("var d=Object.getOwnPropertyDescriptor(Array,Symbol.species),n=0;Object.defineProperty(Array,Symbol.species,{get(){n++;return Array},configurable:true});[1].map(x=>x);[1].filter(x=>x);Object.defineProperty(Array,Symbol.species,d);return n", "2")?
+        both("return [1].map(function(){return typeof this+this},'t')+[1].map(function(){return this===globalThis})+[1].map(function(){'use strict';return this})+'|'+[1].map(function(){return this.a},{a:5})", "objectttrue|5")?
+        both("return ['1','2','3'].map(parseInt).join()+['a',''].filter(Boolean)+[1,2].map(String)+Array.prototype.map.call('ab',x=>x+x)", "1,NaN,NaNa1,2aa,bb")?
+    }
+}
+
+test "maps and sets are gone through in the same way, whatever happens to them" {
+    provide { loops.Native } {
+        both("var m=new Map([[1,'a'],['k',2],[NaN,undefined]]),s=new Set([0,'',null]);m.forEach((v,k,o)=>log.push(k,v,o===m));s.forEach((v,k,o)=>log.push(k===v,o===s));return log.join()+s.forEach(x=>x)+[...m.keys()]", "1,a,true,k,2,true,NaN,,true,true,true,true,true,true,trueundefined1,k,NaN")?
+        both("var m=new Map([[1,1],[2,2],[3,3]]);m.forEach((v,k)=>{log.push(k);if(v===1){m.delete(2);m.set(4,4);m.delete(1);m.set(1,5)}if(k===4)m.set(9,9)});return log.join()", "1,3,4,1,9")?
+        both("var m=new Map();for(let i=0;i<40;i++)m.set(i,i);for(const [k,v] of m){log.push(k);if(k<30)m.delete(k+1);if(k===20)m.clear();if(k===20)m.set('x',1)}return log.join()", "0,2,4,6,8,10,12,14,16,18,20,x")?
+        both("var s=new Set([1,2,3]),r=[];for(const v of s){r.push(v);if(v<6)s.add(v+3)}for(const e of s.entries())r.push(e.join('/'));for(const v of s.values()){if(v>2)break;r.push(v)}return r.join()", "1,2,3,4,5,6,7,8,1/1,2/2,3/3,4/4,5/5,6/6,7/7,8/8,1,2")?
+        both("var m=new Map([[1,2],[3,4]]),P=Object.getPrototypeOf(m.entries()),n=P.next,c=0;P.next=function(){c++;return n.call(this)};for(const x of m)log.push(x);m.forEach(v=>log.push(v));P.next=n;P.return=()=>{log.push('closed');return {}};for(const x of m)break;delete P.return;return c+'|'+log.join()", "3|1,2,3,4,2,4,closed")?
+        both("var m=new Map([[1,2]]);try{m.forEach(3)}catch(e){log.push(e.name)}m.forEach(function(){log.push(this.a)},{a:1});try{Map.prototype.forEach.call(new Set(),x=>x)}catch(e){log.push(e.name)}var it=m.keys();for(const k of it)log.push(k);log.push(it.next().done);return log.join()", "TypeError,1,TypeError,1,true")?
+    }
+}
+
+test "generators give their values to whoever asks, and end as they should" {
+    provide { loops.Native } {
+        both("function*g(n){for(let i=0;i<n;i++){const r=yield i;if(r)log.push(r)}return 'end'}for(const v of g(3))log.push(v);const q=g(2);log.push(q.next('x').value,q.next('y').value,JSON.stringify(q.next('z')),JSON.stringify(q.next()));return log.join()", "0,1,2,y,z,0,1,{\"value\":\"end\",\"done\":true},{\"done\":true}")?
+        both("function*g(){try{yield 1;yield 2}finally{log.push('f')}}for(const v of g())break;for(const v of g())log.push(v);try{for(const v of g())throw 5}catch(e){log.push(e)}const q=g();q.next();log.push(JSON.stringify(q.return(7)),q.next().done);return log.join()", "f,1,2,f,f,5,f,{\"value\":7,\"done\":true},true")?
+        both("function*a(){yield 1;yield*b();yield*[8,9];return 4}function*b(){const x=yield 2;log.push('x'+x);try{yield 3}catch(e){log.push('c'+e);yield 5}return 6}for(const v of a())log.push(v);const q=a();q.next();q.next();q.next('k');log.push(q.throw('t').value,q.next().value);return log.join()", "1,2,xundefined,3,8,9,xk,ct,5,8")?
+        both("function*g(){yield 1;throw 'no'}const q=g();try{for(const v of q)log.push(v)}catch(e){log.push(e)}log.push(q.next().done);function*h(){yield*{[Symbol.iterator]:()=>({next:()=>({get done(){log.push('d');return false},get value(){log.push('v');throw 'bad'}}),return(){log.push('never');return {}}})}}try{for(const v of h())log.push(v)}catch(e){log.push(e)}return log.join()", "1,no,true,d,d,v,bad")?
+        both("let q;function*g(){try{q.next()}catch(e){log.push(e.name)}yield* (function*(){yield 1})();log.push([...q].length)}q=g();try{log.push(q.next().value);q.next()}catch(e){log.push(e.name)}log.push(q.next().done);return log.join()", "TypeError,1,TypeError,true")?
+        both("function*up(n){if(n){yield n;yield*up(n-1)}}function*deep(n){for(const v of n?deep(n-1):[1])yield v+1}let s=0;for(const v of up(30))s+=v;for(const v of deep(50))s+=v;const it=(function*(){const r=[];for(const a of up(3))for(const b of up(2))r.push(a*b);yield r})();return s+','+it.next().value", "517,6,3,4,2,2,1")?
+        both("const P=Object.getPrototypeOf(function*(){}).prototype,n=P.next;let c=0;P.next=function(...a){c++;return n.apply(this,a)};function*g(){yield 1;yield 2}for(const v of g());P.next=n;const q=g();q.next=()=>({done:true});for(const v of q)log.push(v);try{n.call({})}catch(e){log.push(e.name)}return c+','+log", "3,TypeError")?
+        both("function*g(){for(let i=0;i<5;i++){const t=i;yield ()=>t+i}}const f=[...g()];let s='';for(const x of g())s+=x();function*w(){let keep=[];for(let i=0;i<3000;i++){keep=[i,keep[0]];yield keep}}let n=0;for(const k of w())n+=k[0]+(k[1]||0);return s+f.map(x=>x())+n", "024680,2,4,6,88994001")?
+        // Many times, so that compiled code asks: what goes in, what comes out at the end, each answer an object of its own, and none kept too short.
+        both("function*g(n){let s=0;try{for(let i=0;i<n;i++){const x=yield s;s+=x?.v??1}return 's'+s}finally{log.push(s)}}const all=[];for(const n of [0,3,2000]){const q=g(n);let r=q.next({v:9}),c=0;while(!r.done){if(all.push(r)>50)all.shift();c+=Object.keys(r).length;r=q.next(c%3?{v:2}:undefined)}log.push(r.value,c,q.next().value)}all[0].value='w';return log+'|'+all.slice(0,3).map(r=>r.value+'/'+r.done)+(all[1]===all[2])", "0,s0,0,,5,s5,6,,3334,s3334,4000,|w/false,3252/false,3254/falsefalse")?
+        both("function*g(){for(let i=0;;i++){if(i===700)throw 'no';yield i}}const q=g();let s=0;try{for(;;)s+=q.next().value}catch(e){log.push(e,s)}log.push(q.next().done);const o={next:g().next};try{for(let i=0;i<500;i++){const p=i<400?g():o;s+=p.next().value??0}}catch(e){log.push(e.name)}return log.join()", "no,244650,true,TypeError")?
+    }
+}
+
+test "errors look the same whether array methods are natives or scripts" {
+    provide { loops.Native } {
+        both("function f(){[1,2].forEach(function g(x){if(x>1)throw new Error('no')})}try{f()}catch(e){return e.stack.replace(/:\\d+:\\d+/g,'')}", "Error: no\n    at g (page.js)\n    at f (page.js)\n    at page.js\n    at page.js")?
+        both("function c(){return c.caller}function f(){return [3].map(c)[0]===f}return f()", "true")?
+        both("var n=0;function f(a){n++;a.forEach(()=>f(a))}try{f([1])}catch(e){return e.name+(n>50)}", "RangeErrortrue")?
+        both("try{[2,1].sort(()=>1n)}catch(e){log.push(e.name)}try{[2,1].sort(()=>Symbol())}catch(e){log.push(e.name)}try{Object.freeze([2,1]).sort((a,b)=>a-b)}catch(e){log.push(e.name)}return log.join()", "TypeError,TypeError,TypeError")?
+    }
+}
+
+test "sorting asks about the same pairs in the same order" {
+    provide { loops.Native } {
+        // What is said depends on all that was asked, for orders that are right, wrong, and no orders.
+        let source = "var h=0,seed=7,rnd=()=>seed=seed*48271%2147483647;var orders=[(a,b)=>a-b,(a,b)=>b-a,(a,b)=>a>b,(a,b)=>(a&15)-(b&15),(a,b)=>rnd()%3-1,()=>0,()=>-1,()=>{},(a,b)=>String(a<b?-1:1)];
+            for(const n of [0,1,2,3,7,15,16,17,31,64,65,100,129,300,1000])for(const k of [0,1,2,3])for(const o of orders){
+                var a=Array.from({length:n},(_,i)=>k===0?rnd()%1000:k===1?i:k===2?n-i:(i%40)*(i&64?1:-1)),c=(x,y)=>{h=(h*31+x*7+y)|0;return o(x,y)};
+                for(const v of a.toSorted(c))h=(h*33+v)|0;if(a.sort(c)!==a)throw 1;for(const v of a)h=(h*33+v)|0}
+            return h"
+        // A callback with a `this` of its own is never a script's: that gives what the native does.
+        let bound = "{const s=Array.prototype.sort,t=Array.prototype.toSorted;Array.prototype.sort=function(f){return s.call(this,f.bind())};Array.prototype.toSorted=function(f){return t.call(this,f.bind())}}"
+        let at = loops.Native.quick_at()
+        let found: Vec<str> = []
+        for quick in [0u64, at] { for first in [bound.clone(), WARM] { found.push(outcome(first, source, quick)?) } }
+        assert found[0] != "0" && found[1] == found[0] && found[2] == found[0] && found[3] == found[0]
+        both("var a=[3,undefined,1,,2];a.sort((x,y)=>{log.push(x,y);return x-y});return log+'|'+JSON.stringify(a)+a.length+(4 in a)", "1,3,2,3,2,1|[1,2,3,null,null]5false")?
+        both("var a=[3,undefined,1,2,undefined];return a.toSorted((x,y)=>x-y).join()+a", "1,2,3,,3,,1,2,")?
+        both("var a=Array.from({length:40},(_,i)=>i*7%40),n=0;a.sort((x,y)=>{if(n++%5===0)try{Array.from({length:80},(_,i)=>i*3%80).sort((p,q)=>{if(p===79)throw 1;return p-q})}catch{}return x-y});return a.every((v,i)=>v===i)+' '+a.length", "true 40")?
+        both("var a=[5,4,3,2,1];a.sort((x,y)=>{a.length=0;return x-y});return a.join()", "1,2,3,4,5")?
+    }
+}
