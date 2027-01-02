@@ -87,12 +87,14 @@ priv fn press_select(mut rt: js.Runtime, n: base.NodeId, p: Pointer) {
     }
     if is_field(rt.host.doc, n) {
         if input_focused(rt.host) != n || (html_tag(rt.host.doc, n) == "input" && !input_scrolls(rt.host.doc, n) && input_type(rt.host.doc, n) != "number") { return }
+        hold_selection(mut rt, n)
         let at = field_place(mut rt, n, p.at)
         let c = field_spots(edit_value(rt, n), n)
         let k = caret_index(rt.host.doc, c, Bound { node: n, at })
         let (a, b) = press_span(c, k, p.count, html_tag(rt.host.doc, n) == "input")
         let i = field_ix(mut rt.host, n)
-        let from = if p.shift { std.num.min(rt.host.html_api.data[i].start, rt.host.html_api.data[i].end) } else { caret_place(c, a).at }
+        if p.shift && p.count == 2 && rt.host.html_api.data[i].start != rt.host.html_api.data[i].end { return }
+        let from = if p.shift && p.count < 2 { std.num.min(rt.host.html_api.data[i].start, rt.host.html_api.data[i].end) } else { caret_place(c, a).at }
         let _ = edit_set(mut rt.host, n, from, caret_place(c, b).at)
         rt.host.events.input.press = .Some((Bound { node: n, at: from }, Bound { node: n, at: caret_place(c, b).at }))
         return
@@ -111,9 +113,12 @@ priv fn press_select(mut rt: js.Runtime, n: base.NodeId, p: Pointer) {
         select_between(mut rt, b, b)
         return
     }
-    if p.shift && rt.host.dom.selection.range.is_some() {
+    // Flashwright: with Shift the first press extends the selection, the second leaves it, and the third takes the paragraph.
+    let held = rt.host.dom.selection.range
+    let ranged = held.is_some() && range_at(rt, held).start != range_at(rt, held).end
+    if p.shift && held.is_some() && (p.count < 2 || p.count == 2 && ranged) {
         let a = raw_anchor(rt)
-        select_between(mut rt, a, at)
+        if p.count < 2 { select_between(mut rt, a, at) }
         rt.host.events.input.press = .Some((a, a))
         return
     }
@@ -131,9 +136,18 @@ priv fn press_select(mut rt: js.Runtime, n: base.NodeId, p: Pointer) {
     let paragraph = if p.count >= 3 && top.is_some() { click_paragraph(rt.host, at.node, block) } else { block }
     let c = caret_spots(mut rt.host, paragraph)
     let k = caret_index(rt.host.doc, c, at)
+    if p.count == 2 {
+        if press_gap(mut rt.host, c, k, block, top) is .Some((from, to)) {
+            select_between(mut rt, from, to)
+            rt.host.events.input.press = .Some((from, to))
+            return
+        }
+        // Outside of editors a place at the end of a wrapped line belongs to the word before it.
+        if top.is_none() && k > 0 && letter_class(c, k - 1) != 0 && wraps_after(mut rt.host, c, k) { k -= 1 }
+    }
     let (a, b) = press_span(c, k, p.count, false)
     let from = if a < c.list.len() { c.list[a].at } else { c.tail }
-    let to = caret_place(c, b)
+    let to = if p.count == 2 && a < c.list.len() && c.list[a].kind is .Break { c.list[a].end } else { caret_place(c, b) }
     if p.count >= 3 {
         let whole = b == c.list.len() || b + 1 == c.list.len() && c.list[b].kind is .Break
         if !whole && c.list[b].kind is .Break { to = c.list[b].end }
@@ -164,6 +178,22 @@ priv fn raw_anchor(rt: js.Runtime) -> Bound {
     if rt.host.dom.selection.backwards { r.end } else { r.start }
 }
 
+priv fn ends_paragraph(c: Spots, i: u64) -> bool { c.list[i].ch == '\n' || c.list[i].ch == BLOCK_ISLAND }
+
+/// Flashwright: what a second press in a row selects at the end of a paragraph: up to where the next one starts. That's a caret at the end
+/// of an editor or a table's cell, and nothing special (none) at the end of the page.
+priv fn press_gap(mut h: Host, c: Spots, k: u64, block: base.NodeId, top: base.NodeId) -> Option<(Bound, Bound)> {
+    let last = k == c.list.len() || k + 1 == c.list.len() && c.list[k].kind is .Break
+    if !last && !(c.list[k].kind is .Edge) && c.list[k].ch != BLOCK_ISLAND { return .None }
+    let here = if k < c.list.len() && c.list[k].kind is .Break { c.list[k].at } else { caret_place(c, k) }
+    let from = if last { place_beside(h.doc, block, true) } else { here }
+    let scope = if top.is_some() { top } else { h.doc.root_of(block) }
+    let next = text_or_rule_after(h, from)
+    if next.is_some() && h.doc.is_inclusive_ancestor(scope, next) && cell_of(h.doc, next, scope) != cell_of(h.doc, block, scope) { return .Some((here, here)) }
+    if paragraph_behind(h, block, from, top) is .Some(to) { return .Some((here, to)) }
+    if top.is_some() { .Some((here, here)) } else { .None }
+}
+
 /// The positions a press of this count at `k` selects.
 priv fn press_span(c: Spots, k: u64, count: i32, whole: bool) -> (u64, u64) {
     if count < 2 { return (k, k) }
@@ -171,17 +201,20 @@ priv fn press_span(c: Spots, k: u64, count: i32, whole: bool) -> (u64, u64) {
         if whole { return (0, c.list.len()) }
         let a = k
         let b = k
-        while a > 0 && c.list[a - 1].ch != '\n' { a -= 1 }
-        while b < c.list.len() && c.list[b].ch != '\n' { b += 1 }
+        while a > 0 && !ends_paragraph(c, a - 1) { a -= 1 }
+        while b < c.list.len() && !ends_paragraph(c, b) { b += 1 }
         return (a, b)
     }
-    // The word under the point, or before it at the end of a line.
-    let i = if k < c.list.len() && c.list[k].ch != '\n' { k } else if k > 0 { k - 1 } else { return (k, k) }
+    // Flashwright: the word behind the point, which is also the space or the sign that follows a word, and the break at the end of a
+    // line. At the very end it's the word before.
+    if k < c.list.len() && c.list[k].ch == '\n' { return (k, k + 1) }
+    let i = if k < c.list.len() { k } else if k > 0 { k - 1 } else { return (k, k) }
     if c.list[i].ch == '\n' { return (k, k) }
     let class = letter_class(c, i)
-    if class != 1 && k > 0 && i == k && letter_class(c, k - 1) == 1 { i = k - 1; class = 1 }
     let a = i
     let b = i + 1
+    // Each sign is a word of its own.
+    if class == 2 { return (a, b) }
     while a > 0 && c.list[a - 1].ch != '\n' && letter_class(c, a - 1) == class { a -= 1 }
     while b < c.list.len() && c.list[b].ch != '\n' && letter_class(c, b) == class { b += 1 }
     (a, b)

@@ -78,8 +78,8 @@ priv fn travel_edit(mut rt: js.Runtime, back: bool) -> bool {
 
 /// What is selected, as text: in the focused control, else in the page.
 priv fn chosen_text(mut rt: js.Runtime) -> str {
-    let n = input_focused(rt.host)
-    if n.is_some() && is_field(rt.host.doc, n) {
+    let n = holding_field(rt)
+    if n.is_some() {
         if input_type(rt.host.doc, n) == "password" { return "" }
         let i = field_ix(mut rt.host, n)
         return units_slice(edit_value(rt, n), rt.host.html_api.data[i].start, rt.host.html_api.data[i].end)
@@ -101,8 +101,28 @@ priv fn range_lines(mut rt: js.Runtime, r: AbstractRange) -> str {
     out
 }
 
-/// Send `copy`, `cut` or `paste`. Returns what the event carries and whether the browser goes on with it.
-priv fn clip_event(mut rt: js.Runtime, name: str, text: str, rest: [(str, str)]) -> (Handle, bool) {
+/// Flashwright: who hears of `copy`, `cut` and `paste`: the field or the element the selection starts in, whatever has the focus. Only for
+/// a key that finds no more than a caret in the page is it the element with the focus.
+priv fn clip_target(rt: js.Runtime, by_key: bool) -> base.NodeId {
+    let field = holding_field(rt)
+    if field.is_some() { return field }
+    let d: view dom.Document = rt.host.doc
+    let h = selected(rt)
+    if h.is_none() {
+        let body = d.find(d.root, base.atom.BODY)
+        return if by_key || body.is_none() { key_node(rt.host) } else { body }
+    }
+    let r = range_at(rt, h)
+    let top = editing_host(d, ends(rt, true).node)
+    if by_key && top.is_none() && r.start == r.end && input_focused(rt.host).is_some() { return input_focused(rt.host) }
+    let n = if top.is_some() && !d.is_inclusive_ancestor(top, r.start.node) { top } else { r.start.node }
+    while n.is_some() && !(d.at(n).kind is .Element | .Document) { n = if d.at(n).flags & dom.F_SHADOW_ROOT != 0 { d.at(n).host } else { d.at(n).parent } }
+    n
+}
+
+/// Send `copy`, `cut` or `paste`, or what comes before the first two. Returns what the event carries and whether the browser goes on
+/// with it.
+priv fn clip_event(mut rt: js.Runtime, n: base.NodeId, name: str, text: str, rest: [(str, str)]) -> (Handle, bool) {
     let store = DataTransfer_new(mut rt)
     let v = wrap_data_transfer(mut rt, store)
     let keep = rt.root(v)
@@ -112,16 +132,16 @@ priv fn clip_event(mut rt: js.Runtime, name: str, text: str, rest: [(str, str)])
     let items = DataTransfer_items(rt, store)
     if name == "paste" { rt.host.slots.data_transfer_item_list.at[items.ix].writable = false }
     let h = ClipboardEvent_new(mut rt, name, ClipboardEventInit { base: EventInit { bubbles: true, cancelable: true, composed: true }, clipboard_data: store })
-    let n = key_node(rt.host)
-    let sel = rt.host.dom.selection.range
-    if input_focused(rt.host).is_none() && sel.is_some() { n = range_at(rt, sel).start.node }
     let go = dispatch_event(mut rt, node_target(rt.host.doc, n), h, true)
     (store, go)
 }
 
-/// `copy` and `cut`, by key or by `execCommand`.
-priv fn clip_command(mut rt: js.Runtime, name: str) -> bool {
-    let (store, go) = clip_event(mut rt, name, "", [])
+/// `copy` and `cut`, by key or by `execCommand`, which is content with nothing to copy.
+priv fn clip_command(mut rt: js.Runtime, name: str, by_key: bool) -> bool {
+    let first = clip_target(rt, by_key)
+    if name == "copy" || !by_key || editing_host(rt.host.doc, first).is_some() || is_field(rt.host.doc, first) { let _ = clip_event(mut rt, first, "before${name}", "", []) }
+    let to = clip_target(rt, by_key)
+    let (store, go) = clip_event(mut rt, to, name, "", [])
     if !go {
         clipboard_clear(mut rt)
         rt.host.platform.realm.clipboard = DataTransfer_get_data(rt, store, "text/plain")
@@ -131,13 +151,14 @@ priv fn clip_command(mut rt: js.Runtime, name: str) -> bool {
     }
     let text = copied_text(mut rt)
     let markup = copied_markup(mut rt)
-    if text == "" && markup == "" { return false }
+    if text == "" && markup == "" { return !by_key }
     clipboard_clear(mut rt)
     if markup != "" { rt.host.platform.realm.clipboard_rest = [("text/html", markup)] }
     copied(mut rt.host, text)
     rt.host.platform.realm.clipboard = text
     if name == "cut" {
         let n = key_node(rt.host)
+        if is_field(rt.host.doc, n) && holding_field(rt).is_none() { return true }
         if edit_notify(mut rt, n, "deleteByCut", .None, true) { return edit_apply(mut rt, n, "deleteByCut", .None) }
     }
     true
