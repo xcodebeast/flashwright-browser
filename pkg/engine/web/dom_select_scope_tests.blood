@@ -1,0 +1,55 @@
+/// A selection in shadow roots, as scripts see it. Every value is Chromium's.
+namespace web
+
+test "a selection in a shadow root: what the document and the root show of it" {
+    let p = input_page("<p id=l>light</p><div id=h><b>slotted</b></div><p id=m>more</p>")?
+    defer p.close()
+    let _ = p.evaluate("""
+        R=h.attachShadow({mode:'open'});R.innerHTML='<p>shade one</p><p contenteditable>two</p><slot></slot>';
+        [s,t]=[...R.querySelectorAll('p')].map(e=>e.firstChild);l1=l.firstChild;m1=m.firstChild;D=getSelection();S=R.getSelection();
+        nm=n=>!n?'none':n===s?'s':n===t?'t':n===l1?'l':n===m1?'m':n===R?'R':n.id||n.localName;
+        one=x=>nm(x.anchorNode)+x.anchorOffset+'>'+nm(x.focusNode)+x.focusOffset+' '+x.type;
+        known=()=>[[],[R]].map(shadowRoots=>D.getComposedRanges({shadowRoots}).map(r=>nm(r.startContainer)+r.startOffset+'-'+nm(r.endContainer)+r.endOffset)).join(' ');
+        seen=()=>one(D)+', '+one(S)+', '+known()+', '+String(D).replaceAll(String.fromCharCode(10),'/');0
+        """)?
+    for v in [
+        ("D.collapse(s,2)", "s2>s2 Caret, s2>s2 Caret, body1-body2 s2-s2, "),
+        ("S.collapse(s,3)", "body1>body1 Caret, s3>s3 Caret, body1-body2 s3-s3, "),
+        ("S.collapse(s,2);D.extend(s,5)", "s2>s5 Range, s2>s5 Range, body1-body2 s2-s5, ade"),
+        ("S.setBaseAndExtent(l1,1,s,2)", "l1>h0 Range, none0>none0 None, l1-body2 l1-s2, ight//"),
+        ("D.setBaseAndExtent(m1,1,s,2)", "m1>m1 Range, none0>none0 None, body1-m1 s2-m1, /m"),
+        ("D.collapse(l1,2)", "l2>l2 Caret, none0>none0 None, l2-l2 l2-l2, "),
+        ("D.removeAllRanges();t.parentNode.focus();D.modify('move','forward','character')", "body1>body1 Caret, t1>t1 Caret, body1-body2 t1-t1, "),
+        ("D.modify('extend','forward','word')", "body1>body1 Range, t1>t3 Range, body1-body2 t1-t3, wo")
+    ] {
+        assert p.evaluate("${v.0};`${v.0}: `+seen()")? == p.evaluate("`${v.0}: ${v.1}`")?
+    }
+}
+
+test "a selection made with the mouse goes into shadow roots and out of them" {
+    let p = input_page("<p id=l>light</p><div id=h><b>slotted</b></div><p id=m>more</p>")?
+    defer p.close()
+    let _ = p.evaluate("""
+        R=h.attachShadow({mode:'open'});R.innerHTML='<p>shade one</p><p>two</p><slot></slot>';
+        T={l:l.firstChild,m:m.firstChild,s:R.firstChild.firstChild,t:R.children[1].firstChild,b:h.firstChild.firstChild};
+        spot=k=>{const r=document.createRange();r.setStart(T[k],1);r.setEnd(T[k],2);const q=r.getBoundingClientRect();return [q.x+1,q.y+q.height/2]};
+        nm=n=>Object.keys(T).find(k=>T[k]===n)??n.localName;
+        known=()=>{const r=getSelection().getComposedRanges({shadowRoots:[R]})[0];return nm(r.startContainer)+r.startOffset+'-'+nm(r.endContainer)+r.endOffset+' '+getSelection().direction};0
+        """)?
+    for (from, to, selected) in [("s", "t", "s1-t1 forward"), ("t", "s", "s1-t1 backward"), ("l", "s", "l1-s1 forward"), ("m", "s", "s1-m1 backward"), ("b", "s", "s1-b1 backward"), ("l", "m", "l1-m1 forward")] {
+        let _ = p.evaluate("getSelection().removeAllRanges();0")?
+        let spots = [mouse_spot(mut p, from)?, mouse_spot(mut p, to)?]
+        let .Some(h) = p.open_heap(0) else { assert false; return }
+        for (i, held) in [(0u64, 0u16), (0, 1), (1, 1), (1, 0)] {
+            let over = hit_test(mut p.runtimes[h.ix].host, spots[i].x, spots[i].y)
+            let pointer = Pointer { at: spots[i], button: 0, buttons: held, count: 1 }
+            if i == 0 && held == 1 { user_down(mut p.runtimes[h.ix], over, pointer) } else if i == 1 && held == 0 { user_up(mut p.runtimes[h.ix], over, pointer) } else { user_move(mut p.runtimes[h.ix], over, pointer) }
+        }
+        p.close_heap(h)
+        assert p.evaluate("known()")? == "\"$selected\""
+    }
+}
+priv fn mouse_spot(mut p: Page, name: str) -> base.Point fails { std.sys.IoError, ScriptError } {
+    let (x, y) = (p.evaluate("spot('$name')[0]")?, p.evaluate("spot('$name')[1]")?)
+    base.Point { x: (std.num.parse_f64(x) ?? 0.0).to_f32(), y: (std.num.parse_f64(y) ?? 0.0).to_f32() }
+}

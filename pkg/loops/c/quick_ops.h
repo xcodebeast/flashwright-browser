@@ -42,6 +42,7 @@ L(GET): {
     const Site *s = sites + C; u64 o = S[B];
     if (LIKELY((place = read_place(H, s, o, epoch, q[Q_LENGTH])) != 0)) S[A] = H[place];
     else if ((s->slot < ACCESS_SLOT || !IS_OBJ(o) || s->inherited != (u32)H[(u32)o]) && (v = read_named(q, s, o)) != EMPTY) S[A] = v;
+    else if ((v = typed_length(q, s, o)) != EMPTY) S[A] = v;
     else { if (!IS_OBJ(o) || !(fn = accessor(q, s, o, 1))) END; on = o; to = A; v = EMPTY; place = SIZE; goto access; }
     STEP;
 }

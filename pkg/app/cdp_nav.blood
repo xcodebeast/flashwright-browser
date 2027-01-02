@@ -45,6 +45,7 @@ priv fn navigate(mut c: Cdp, mut p: web.Page, frame: u32, url: str, referrer: st
             req.headers = f.headers.clone()
             take_body(mut req, f)
         }
+        if p.host.is_reloading(c.frames[frame].doc) { req.cache = .NoCache }
         // Flashwright: an `about:srcdoc` frame has no address that tells of the HTTPS page around it.
         if p.host.within_https(c.frames[frame].doc) { req.chain.secure_context = true }
         // A service worker may answer for frames as it does for the page.
@@ -60,8 +61,8 @@ priv fn navigate(mut c: Cdp, mut p: web.Page, frame: u32, url: str, referrer: st
     let form_navigation = c.form.is_some()
     let said = force_load || form_navigation || !same_but_fragment(c.frames[0].url, target)
     if said {
-        if cmd == 0 && c.form is .Some(req) {
-            let reason = if req.method == "POST" { "formSubmissionPost" } else { "anchorClick" }
+        if cmd == 0 && c.net.reload is .Default && c.form is .Some(req) {
+            let reason = if p.host.view.arrival is .Reload { "reload" } else if req.method == "POST" { "formSubmissionPost" } else { "anchorClick" }
             c.emit(.Page, "Page.frameRequestedNavigation", "{\"frameId\":\"$fid\",\"reason\":\"$reason\",\"url\":${q(target)},\"disposition\":\"currentTab\"}")
         }
         c.started(0, target, loader)
@@ -126,7 +127,7 @@ priv fn navigate(mut c: Cdp, mut p: web.Page, frame: u32, url: str, referrer: st
         req.headers = f.headers.clone()
         take_body(mut req, f)
     }
-    req.cache = c.net.reload
+    req.cache = if c.net.reload is .Default && p.host.is_reloading(p.top) { .NoCache } else { c.net.reload }
     let start_ns = std.perf.now_ns()
     let id = p.host.start_control_navigation(move req)
     c.nav = .Some(Nav { req: id.raw, frame, url: target, referrer: base.own(referrer), loader, session, cmd, start_ns })
@@ -247,12 +248,14 @@ priv fn nav_head(mut c: Cdp, mut p: web.Page, head: net.Head) {
     let backlog = std.mem.take(mut p.host.backlog)
     let get = c.net.reqs.get_view(nav.req) is .Some(r) && r.req.method == "GET"
     let from = committed_referrer(c, nav.req, head)
+    let sent = form_request(c, nav.req)
     let rules = p.host.local_rules(nav.url)
     replace_document(mut c, mut p, nav.url, nav.loader)
     p.host.obey(move rules)
     c.parkable = get && head.status == 200 && (nav.url.starts_with("https://") || nav.url.starts_with("http://"))
     p.host.view.phase = .Requested
     p.host.view.referrer = move from
+    if move sent is .Some(by) { p.host.keep_sent(p.top, move by) }
     p.host.doc.url = nav.url.clone()
     p.host.commit_control_navigation(nav.req)
     p.host.timing_control_navigation(nav.req, net.Request { url: nav.url.clone(), dest: .Document, mode: .Navigate }, nav.start_ns)
@@ -495,7 +498,7 @@ priv fn page_wishes(mut c: Cdp, mut p: web.Page) {
         if p.host.tools.popups[i].window != c.window { i += 1; continue }
         let u = p.host.tools.popups.remove(i) catch { NotFound {} => break }
         let object = if u.parcel is .Some(b) { let whole = p.host.whole_parcel(b); ",\"object\":${parcel_json(whole)}" } else { "" }
-        c.tell_front("{\"op\":\"popup\",\"url\":${q(u.url)},\"referrer\":${q(u.referrer)},\"alone\":${u.alone}$object}")
+        c.tell_front("{\"op\":\"popup\",\"url\":${q(u.url)},\"referrer\":${q(u.referrer)},\"alone\":${u.alone},\"width\":${u.width},\"height\":${u.height},\"left\":${u.left},\"top\":${u.top}$object}")
     }
     if p.host.tools.closing == .Some(c.window) {
         p.host.tools.closing = .None
@@ -578,6 +581,16 @@ priv fn committed_referrer(c: Cdp, raw: u64, head: net.Head) -> str {
     ""
 }
 
+/// Flashwright: what a document that came by a POST has to be asked for with again.
+priv fn form_request(c: Cdp, raw: u64) -> Option<net.Request> {
+    let .Some(r) = c.net.reqs.get_view(raw) else { return .None }
+    if r.req.method != "POST" { return .None }
+    let again = net.Request { url: r.req.url.clone(), dest: .Document, mode: .Navigate, stream: true }
+    redirect_upload(mut again, r.req, 307)
+    again.cache = .Default
+    .Some(move again)
+}
+
 /// As in the transport, apply a redirect's policy only *after* reducing the
 /// source to what this hop could send. Even a GET rewrite must do this.
 priv fn redirect_referrer(mut next: net.Request, old: net.Request, head: net.Head) {
@@ -638,6 +651,7 @@ priv fn finish_frame_request(mut c: Cdp, mut p: web.Page, id: net.ReqId, respons
             nav_download(mut c, mut p, id.raw, head, head.url)
         } else {
             let from = committed_referrer(c, id.raw, head)
+            let sent = form_request(c, id.raw)
             c.drop_worlds(mut p, frame)
             let i = c.frames.len()
             while i > 1 {
@@ -648,6 +662,7 @@ priv fn finish_frame_request(mut c: Cdp, mut p: web.Page, id: net.ReqId, respons
             c.frames[frame].seen = Steps {}
             c.frames[frame].opens = 0
             c.frames[frame].doc = p.commit_frame(c.frames[frame].doc, id, from, head.clone(), start_ns)
+            if move sent is .Some(by) { p.host.keep_sent(c.frames[frame].doc, move by) }
             p.host.enter(c.frames[frame].doc)
             p.host.commit_control_navigation(id.raw)
             p.host.enter(p.top)
