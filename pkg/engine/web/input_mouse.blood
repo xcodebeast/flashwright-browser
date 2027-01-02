@@ -58,11 +58,12 @@ priv fn mouse_notify(mut rt: js.Runtime, node: base.NodeId, name: str, detail: i
     go
 }
 
-priv fn input_move(mut rt: js.Runtime, node: base.NodeId, pt: base.Point) {
-    pointer_target(mut rt,node,pt,true)
+/// Flashwright: `told`: the client or the person moved the mouse, which the page hears of even if it's still at the same place.
+priv fn input_move(mut rt: js.Runtime, node: base.NodeId, pt: base.Point, told: bool) {
+    pointer_target(mut rt,node,pt,true,told)
 }
 
-priv fn pointer_target(mut rt: js.Runtime, node: base.NodeId, pt: base.Point, moving: bool) {
+priv fn pointer_target(mut rt: js.Runtime, node: base.NodeId, pt: base.Point, moving: bool, told: bool) {
     rest_quietly(mut rt.host)
     note_rest(mut rt.host)
     let before = rt.host.events.input.point
@@ -72,13 +73,17 @@ priv fn pointer_target(mut rt: js.Runtime, node: base.NodeId, pt: base.Point, mo
     let cap = captured_by(rt.host, MOUSE_ID)
     let n = if cap.is_some() && connected(rt.host.doc, cap) { cap } else { node }
     let left = std.mem.replace(mut rt.host.events.input.over_left, false) || previous.is_some() && !connected(rt.host.doc, previous)
-    if previous == n && before == pt && !left { return }
+    if previous == n && before == pt && !left && !told { return }
     let was = rt.host.events.input.step
-    rt.host.events.input.step = if rt.host.events.input.moved { base.Point { x: pt.x - before.x, y: pt.y - before.y } } else { was }
+    rt.host.events.input.step = if rt.host.events.input.moved { base.Point { x: std.f32.floor(pt.x) - std.f32.floor(before.x), y: std.f32.floor(pt.y) - std.f32.floor(before.y) } } else { was }
     rt.host.events.input.moved = true
     if previous != n || left {
         let from = if left { base.NO_NODE } else { previous }
         let (leave, enter) = hover_change(mut rt.host, n)
+        // Flashwright: the mouse goes into the document and out of it along with its element.
+        let root = root_element(rt.host.doc)
+        if root.is_some() && !leave.is_empty() && leave[leave.len() - 1] == root { leave.push(dom.PAGE) }
+        if root.is_some() && !enter.is_empty() && enter[0] == root { let _ = try enter.insert(0, dom.PAGE) }
         for prefix in ["pointer", "mouse"] {
             let _ = mouse_notify(mut rt, from, "${prefix}out", 0, n)
             for old in leave { let _ = mouse_notify(mut rt, old, "${prefix}leave", 0, n) }
@@ -164,12 +169,15 @@ priv fn input_down(mut rt: js.Runtime, target: base.NodeId, count: i32) -> (bool
         // Keep explicit selections made by synchronous focus handlers in both
         // text controls and editing hosts.
         let unchanged = if is_field(rt.host.doc, node) { rt.host.html_api.data[field].selection_moves == selection } else { !editor_selection }
-        if unchanged && !part && rt.host.events.input.button == 0 {
+        // Flashwright: the other buttons place the caret too, but leave alone what they're pressed in.
+        let other = rt.host.events.input.button != 0
+        let dragged = draggable(rt.host.doc, node).is_some()
+        if other && (dragged || is_slider(rt.host.doc, node) || pressed_selection(mut rt, node)) { allow_selection = false } else if unchanged && !part {
             let text = pressed_text(mut rt.host, node)
             let r = node_target(rt.host.doc, text)
             if in_link(rt.host.doc, node) {
                 allow_selection = false
-            } else if !(html_tag(rt.host.doc, node) is "button" | "select" | "option" | "img" | "video" | "audio" | "canvas" | "iframe") && !is_slider(rt.host.doc, node) && !fire_event(mut rt, r, "selectstart", true, true, false) {
+            } else if !(html_tag(rt.host.doc, node) is "button" | "select" | "option" | "img" | "video" | "audio" | "canvas" | "iframe") && !is_slider(rt.host.doc, node) && !dragged && !fire_event(mut rt, r, "selectstart", true, true, false) {
                 allow_selection = false
             } else if input_focused(rt.host) == node { mouse_caret(mut rt, node, count) }
         }
@@ -234,7 +242,7 @@ priv fn input_click(mut rt: js.Runtime, node: base.NodeId, count: i32) {
 }
 
 priv fn input_drag(mut rt: js.Runtime, n: base.NodeId, pt: base.Point, to: base.Point) {
-    input_move(mut rt, n, pt)
+    input_move(mut rt, n, pt, false)
     let (compat, _, _) = input_down(mut rt, n, 1)
     let store = DataTransfer_new(mut rt)
     let _ = wrap_data_transfer(mut rt, store)
@@ -254,7 +262,7 @@ priv fn input_drag(mut rt: js.Runtime, n: base.NodeId, pt: base.Point, to: base.
         let u = i.to_f32() / 8.0
         let p = base.Point { x: pt.x + (to.x - pt.x) * u, y: pt.y + (to.y - pt.y) * u }
         let item = pointer_hit(mut rt.host, p.x, p.y)
-        input_move(mut rt, item, p)
+        input_move(mut rt, item, p, false)
         if drag {
             let _ = mouse_notify(mut rt, n, "drag", 0, base.NO_NODE)
             if dest != item {
