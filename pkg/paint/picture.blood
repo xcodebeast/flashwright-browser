@@ -17,7 +17,8 @@ priv fn paint_picture(mut p: Painter, mut db: fonts.FontDb, images: Images, ix: 
             paint_vector(mut p, mut db, images, ix, d, dst, part)
             if alpha < 1.0 { p.c.pop_layer() }
         }
-        .Broken => {}
+        // Only an element shows one: `paint_object`.
+        .Page(_) | .Broken => {}
     }
 }
 
@@ -81,7 +82,7 @@ priv fn ensure_size(mut cache: Cache,ix: u32,e: Encoded,need_w: f32,need_h: f32)
 priv fn object_natural(v: View, b: u32, ix: u32, s: css.ComputedStyle) -> layout.Replaced {
     let size = v.images.items[ix].natural()
     if s.object_fit is .None && !v.tree.generated.contains(b) &&
-        v.images.density.lookup(v.tree.boxes[b].node.ix) is .Some(k) && k > 0.0 && k.is_finite() {
+        v.shown.density.lookup(v.tree.boxes[b].node.ix) is .Some(k) && k > 0.0 && k.is_finite() {
         let w = size.w / k
         let h = size.h / k
         if w.is_finite() && h.is_finite() { size.w = w; size.h = h }
@@ -141,7 +142,7 @@ priv fn paint_replaced(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32) {
         }
         return
     }
-    if v.images.by_node.get_view(n.ix) is .Some(i) {
+    if v.shown.by_node.get_view(n.ix) is .Some(i) {
         let ix = i.to_owned()
         if ix < v.images.items.len() && !(v.images.items[ix] is .Broken) {
             paint_object(mut p, mut db, v, b, area, ix)
@@ -168,10 +169,10 @@ priv fn paint_replaced(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32) {
 /// Flashwright: the controls. One that the page has no player for, because it never had a source, shows them pale.
 priv fn paint_media(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32, area: base.Rect) {
     let n = v.tree.boxes[b].node
-    if v.images.away is .Some(k) && k == n.ix { paint_away(mut p, mut db, area) }
-    if v.images.captions.get_view(n.ix) is .Some(c) { paint_captions(mut p, mut db, v.images, area, c) }
+    if v.shown.away is .Some(k) && k == n.ix { paint_away(mut p, mut db, area) }
+    if v.shown.captions.get_view(n.ix) is .Some(c) { paint_captions(mut p, mut db, v.images, area, c) }
     let m = Player { video: v.doc.at(n).name == base.atom.VIDEO, bare: !v.doc.has_attr(n, base.atom.POSTER) }
-    if v.images.players.lookup(n.ix) is .Some(known) { m = known } else if !v.doc.has_attr(n, base.atom.CONTROLS) { return }
+    if v.shown.players.lookup(n.ix) is .Some(known) { m = known } else if !v.doc.has_attr(n, base.atom.CONTROLS) { return }
     m.dark = text_style(v, b).dark
     paint_player(mut p, mut db, area, v.scale, m)
 }
@@ -188,11 +189,15 @@ priv fn paint_object(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32, area
     let n = v.tree.boxes[b].node
     if n.is_some() && v.doc.is_element(n,base.atom.VIDEO) { fitted = whole_size(fitted,v.scale) }
     let dst = snap(fitted,v.scale)
-    let shape = shrink(radii(v.css, s, whole, snap(whole, v.scale)), edges_add(snapped_border(v, b), v.tree.boxes[b].padding))
-    shape.r = show
+    let shape = picture_shape(v, b, area)
     let over = dst.x < show.x || dst.y < show.y || dst.right() > show.right() || dst.bottom() > show.bottom()
     let clip = is_round(shape) || over
     if clip { save(mut p); clip_box(mut p, shape) }
+    if v.images.items[ix] is .Page(k) {
+        paint_document(mut p, mut db, v, k, show)
+        if clip { restore(mut p) }
+        return
+    }
     // Resolve SVG preserveAspectRatio in the unsnapped object viewport,
     // then fit that picture to the device rectangle just like a bitmap.
     // Fitting the viewBox directly to rounded edges can add letterboxing.
@@ -213,7 +218,7 @@ priv fn sampling(v: View,b: u32) -> raster.Sampling {
     let n = v.tree.boxes[b].node
     // The compositor draws videos and canvases, straight from their pixels. A poster is a picture like others.
     let drawn: raster.Sampling = if n.is_some() && (d.is_element(n,base.atom.VIDEO) || d.is_element(n,base.atom.CANVAS)) &&
-        v.images.by_node.lookup(n.ix) is .Some(i) && i < v.images.items.len() && v.images.items[i] is .Pixels(_) { .Linear } else { .Picture }
+        v.shown.by_node.lookup(n.ix) is .Some(i) && i < v.images.items.len() && v.images.items[i] is .Pixels(_) { .Linear } else { .Picture }
     if resolved(v.css,v.tree.boxes[b].style,css.prop.IMAGE_RENDERING) is .Some(x) {
         if x is .Kw(css.kw.PIXELATED) | .Kw(css.kw.CRISP_EDGES) { return .Nearest }
         return drawn
@@ -222,30 +227,48 @@ priv fn sampling(v: View,b: u32) -> raster.Sampling {
     match prop(d,n,"image-rendering") { "pixelated" | "crisp-edges" => .Nearest, _ => drawn }
 }
 
+/// The smallest picture with a frame, which has room for the icon and its edge.
+priv const FRAMED: f32 = 18.0
+
+/// Where a picture shows: its box without what round corners cut.
+priv fn picture_shape(v: View, b: u32, area: base.Rect) -> RBox {
+    let whole = border_box(v, b)
+    let shape = shrink(radii(v.css, style(v, b), whole, snap(whole, v.scale)), edges_add(snapped_border(v, b), v.tree.boxes[b].padding))
+    shape.r = snap(area, v.scale)
+    shape
+}
+
 /// An `<img>` with nothing to show: a small icon and the alternative text.
-priv fn paint_missing(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32, area: base.Rect) {
+priv fn paint_missing(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32, room: base.Rect) {
+    let area = room
     let n = v.tree.boxes[b].node
     let label = layout.missing_label(v.doc, n)
-    let asked = v.doc.has_attr(n, base.atom.SRC) || v.doc.has_attr(n, base.atom.SRCSET)
-    if area.w < 4.0 || area.h < 4.0 { return }
+    let asked = layout.asks_picture(v.doc, n)
+    if area.w <= 2.0 || area.h <= 2.0 { return }
     save(mut p)
-    clip_rect(mut p, snap(area,v.scale))
+    // Nothing was ever there to fail, so it's the picture's own frame, which round corners cut.
+    let waits = label.is_empty() && !asked
+    if waits { clip_box(mut p, picture_shape(v, b, area)) } else { clip_rect(mut p, snap(area,v.scale)) }
     let x = area.x
     let y = area.y
-    if label.is_empty() && area.w > 16.0 && area.h > 16.0 {
-        // Nothing says what is missing, so a thin frame shows how big it is.
+    let s = style(v,b)
+    let sized = !(s.width is .Auto) && !(s.height is .Auto) || s.aspect_ratio > 0.0 && !(s.width is .Auto && s.height is .Auto)
+    let framed = (v.doc.quirks is .Yes || attr(v.doc,n,"alt").is_empty()) && (label.is_empty() || sized) && area.w >= FRAMED && area.h >= FRAMED
+    if waits || framed {
+        // A thin frame shows how big it is.
         paint_border(mut p,v.scale,[css.BorderSide { width:1.0,style:.Solid,color:rgb(192,192,192) };4],plain(area),base.Edges { t:1.0,r:1.0,b:1.0,l:1.0 })
         x += 2.0
         y += 2.0
+        area = inset(area,base.Edges { t:2.0,r:2.0,b:2.0,l:2.0 })
     }
-    if (asked || !label.is_empty()) && area.right() - x >= 16.0 && area.bottom() - y >= 16.0 {
+    if (asked || !label.is_empty()) && (framed || area.w >= 16.0 && area.h >= 16.0) {
         broken_icon(mut p, snap(rect(x, y, 16.0, 16.0), v.scale))
         x += 16.0
     }
     if !label.is_empty() {
         let ts = text_style(v, b)
         let m = primary_metrics(mut db, ts)
-        let height = match ts.line_height { .Normal => fonts.whole(m.ascent) + fonts.whole(m.descent), .Number(n) => n * ts.size, .Px(h) => h }
+        let height = match ts.line_height { .Normal => fonts.whole(m.ascent) + fonts.whole(m.descent), .Number(n) => n * ts.size * ts.zoom, .Px(h) => h * ts.zoom }
         let half = std.f32.floor((height - fonts.whole(m.ascent) - fonts.whole(m.descent)) / 2.0)
         // The lines break as layout broke them.
         let words: Vec<str> = []
@@ -286,7 +309,7 @@ pub fn Cache.prepare(mut cache: Cache,tree: layout.Tree,doc: dom.Document,styles
     if tree.boxes.is_empty() || images.items.is_empty() || !valid_links(tree,doc,styles) { return }
     let scene = build(tree,doc,styles)
     let scale = clamp3(o.scale,0.01,100.0)
-    let v = View { tree,doc,css: styles,images,scene,scale: 1.0,dots: scale }
+    let v = View { tree,doc,css: styles,images,shown: images,scene,scale: 1.0,dots: scale }
     let wanted: Vec<base.Size> = Vec.filled(images.items.len(),base.Size { w: 0.0,h: 0.0 })
     let todo: Vec<(u32,base.Affine,base.Rect)> = [(0,base.IDENTITY,o.clip)]
     while (try todo.pop()).ok() is .Some(job) {
@@ -343,7 +366,7 @@ pub fn picture_bitmap(mut db: fonts.FontDb, images: Images, ix: u32) -> Option<r
     match images.items[ix] {
         .Pixels(b) => return .Some(b.clone())
         .Encoded(e) => return e.decode(e.w.to_f32(), e.h.to_f32())
-        .Broken => return .None
+        .Page(_) | .Broken => return .None
         .Vector(_) => {}
     }
     let size = images.items[ix].natural()

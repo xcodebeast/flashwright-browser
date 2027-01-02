@@ -5,6 +5,9 @@ const page = (kind, name, o) => add(kind, name, `/${name}.html`, o);
 
 for (const n of ['text-latin', 'text-article', 'text-styles', 'text-colors', 'text-scripts', 'text-rtl', 'text-cjk', 'text-indic', 'text-emoji', 'webfonts']) page('text', n, { full: true });
 for (const n of ['borders', 'rounded', 'shadows', 'gradients', 'images', 'svg', 'transforms', 'effects', 'canvas', 'chart']) page('shapes', n, { full: true });
+// Frames inside a scale, as the trace viewer shows the page it recorded.
+for (const [s, o] of [['', {}], ['@2', { dsf: 2, device: true }]]) add('shapes', 'frames' + s, '/frames.html', { full: true, do: p => p.waitForSelector('body[data-done]'), ...o });
+for (const [s, o] of [['', {}], ['-dark', { dark: true }], ['-small', { size: [900, 600] }]]) add('shapes', 'trace' + s, '/trace/index.html?trace=/trace.zip', { do: async p => { await p.getByText('Click').first().click(); await p.frameLocator('iframe[name=snapshot]:visible').getByText('Orders').first().waitFor(); await p.waitForTimeout(300); }, ...o });
 for (const n of ['forms', 'forms-styled', 'table', 'layout', 'scroll', 'buttons']) page('native', n, { full: true });
 // The controls of loaded players show the time, so they need their files.
 const loaded = p => p.waitForFunction(() => [...document.querySelectorAll('audio[src], video[src]')].every(m => m.readyState === 4 && m.networkState === 1));
@@ -86,4 +89,93 @@ for (const n of ['tabler', 'patternfly', 'beer']) add('third', `${n}-dark`, `/${
 views('third', '/third.html', ['d3', 'mermaid', 'quill', 'leaflet', 'swiper', 'nivo', 'daypicker', 'grommet', 'bootstrap', 'tiptap', 'cytoscape', 'gantt', 'reveal'], { wait: 700 });
 for (const n of ['tabler.html', 'govuk.html', 'classless.html?css=simple']) add('third', n.split(/\W/)[0] + '-phone', '/' + n, { ...phone, device: true, wait: 300 });
 for (const n of ['patternfly.html', 'adminlte.html', 'third.html?view=d3']) add('third', n.split(/\W/)[0] + '@2', '/' + n, { dsf: 2, device: true, wait: 700 });
+// Pixel ratios that aren't whole: phones and laptops as Playwright's device list and Windows have them.
+for (const [ratio, o] of [['1.25', { size: [1536, 730] }], ['1.5', { size: [600, 900] }], ['2.625', { size: [412, 839], mobile: true }], ['2.75', { size: [393, 727], mobile: true }]])
+  for (const [n, url] of [['bootstrap', '/bootstrap.html'], ['forms-styled', '/forms-styled.html'], ['antd', '/antd.html?view=dashboard']]) add('ratios', `${n}@${ratio}`, url, { ...o, dsf: +ratio, device: true, wait: 400 });
+// The fourth and the fifth set were written at the same time and parted by lot, before anything was fixed for either. The fourth was
+// for finding causes, the fifth was drawn once at the end, to see how pages fare that nobody has looked at.
+const x2 = { dsf: 2, device: true }, at = (w, h, full = false) => ({ size: [w, h], full });
+const lots = (kind, list) => { for (const [n, url, o] of list) add(kind, n, url, { wait: 900, ...(o === phone ? { ...phone, device: true } : o), ...(/-dark$/.test(n) ? { dark: true } : {}) }); };
+lots('fourth', [
+  ['skeleton', '/skeleton.html', at(1024,768, true)],
+  ['coreui', '/coreui.html', at(1920,1080, true)],
+  ['latex', '/latex.html', at(1024,768, true)],
+  ['halfmoon', '/halfmoon.html', at(1024,768, true)],
+  ['system', '/system.html', at(1440,900, true)],
+  ['chota', '/chota.html', at(1920,1080, true)],
+  ['chat', '/chat.html', at(1920,1080, true)],
+  ['checkout', '/checkout.html', at(1280,720, true)],
+  ['arabic', '/arabic.html', at(1440,900, true)],
+  ['kanban', '/kanban.html', at(1024,768, true)],
+  ['boot-superhero', '/boot-superhero.html', at(1280,720, true)],
+  ['boot-darkly', '/boot-darkly.html', at(768,1024, true)],
+  ['less-magick', '/classless2.html?css=magick', at(768,1024, true)],
+  ['less-bamboo', '/classless2.html?css=bamboo', at(1280,720, true)],
+  ['less-holiday', '/classless2.html?css=holiday', at(1024,768, true)],
+  ['less-awsm', '/classless2.html?css=awsm', at(1280,720, true)],
+  ['less-missing', '/classless2.html?css=missing', at(1024,768, true)],
+  ['lightweight', '/more-lightweight.html', at(1920,1080)],
+  ['uplot', '/more-uplot.html', at(1280,720)],
+  ['toastui', '/more-toastui.html', at(768,1024)],
+  ['vistimeline', '/more-vistimeline.html', { ...at(1024,768), wait: 2500 }],
+  ['arco', '/more-arco.html', at(1440,900)],
+  ['ace', '/more-ace.html', at(1280,720)],
+  ['swagger', '/more-swagger.html', at(1920,1080)],
+  ['sweetalert', '/more-sweetalert.html', at(1440,900)],
+  ['gridjs', '/more-gridjs.html', at(1280,720)],
+  ['semi', '/more-semi.html', at(1280,720)],
+  ['choices', '/more-choices.html', at(1024,768)],
+  ['emojimart', '/more-emojimart.html', at(1280,720)],
+  ['easymde', '/more-easymde.html', at(1920,1080)],
+  ['jqueryui', '/more-jqueryui.html', at(1280,720)],
+  ['muigrid', '/more-muigrid.html', at(768,1024)],
+  ['antdmobile', '/more-antdmobile.html', phone],
+  ['vant', '/more-vant.html', phone],
+  ['chat-dark', '/chat.html?dark', at(1280, 720, true)],
+  ['vant-dark', '/more-vant.html?dark', phone],
+  ['less-missing-phone', '/classless2.html?css=missing', phone],
+  ['arabic-phone', '/arabic.html', phone],
+  ['less-bamboo@2', '/classless2.html?css=bamboo', x2],
+  ['emojimart@2', '/more-emojimart.html', x2]]);
+lots('fifth', [
+  ['infima', '/infima.html', at(1280,720, true)],
+  ['cirrus', '/cirrus.html', at(768,1024, true)],
+  ['mdc', '/mdc.html', at(768,1024, true)],
+  ['clarity', '/clarity.html', at(1280,720, true)],
+  ['seven', '/seven.html', at(1280,720, true)],
+  ['nhs', '/nhs.html', at(1280,720, true)],
+  ['paper', '/paper.html', at(1280,720, true)],
+  ['japanese', '/japanese.html', at(1024,768, true)],
+  ['mail', '/mail.html', at(1280,720, true)],
+  ['pricing', '/pricing.html', at(1280,720, true)],
+  ['wiki', '/wiki.html', at(1024,768, true)],
+  ['boot-quartz', '/boot-quartz.html', at(1280,720, true)],
+  ['boot-minty', '/boot-minty.html', at(768,1024, true)],
+  ['less-tacit', '/classless2.html?css=tacit', at(1440,900, true)],
+  ['less-terminal', '/classless2.html?css=terminal', at(1024,768, true)],
+  ['less-concrete', '/classless2.html?css=concrete', at(768,1024, true)],
+  ['less-marx', '/classless2.html?css=marx', at(1280,720, true)],
+  ['less-axist', '/classless2.html?css=axist', at(1440,900, true)],
+  ['tabulator', '/more-tabulator.html', at(1024,768)],
+  ['chartist', '/more-chartist.html', at(1280,720)],
+  ['rough', '/more-rough.html', at(768,1024)],
+  ['antdvue', '/more-antdvue.html', at(1920,1080)],
+  ['prism', '/more-prism.html', at(1440,900)],
+  ['billboard', '/more-billboard.html', at(768,1024)],
+  ['mathjax', '/more-mathjax.html', at(1280,720)],
+  ['rsuite', '/more-rsuite.html', at(1440,900)],
+  ['vega', '/more-vega.html', at(768,1024)],
+  ['calendar', '/more-calendar.html', at(1280,720)],
+  ['victory', '/more-victory.html', at(1920,1080)],
+  ['evergreen', '/more-evergreen.html', at(768,1024)],
+  ['tdesign', '/more-tdesign.html', at(1280,720)],
+  ['muidate', '/more-muidate.html', at(1440,900)],
+  ['ionic', '/more-ionic.html', phone],
+  ['framework7', '/more-framework7.html', phone],
+  ['vega-dark', '/more-vega.html?dark', at(1280, 720)],
+  ['tdesign-dark', '/more-tdesign.html?dark', at(1280, 720)],
+  ['japanese-phone', '/japanese.html', phone],
+  ['nhs-phone', '/nhs.html', phone],
+  ['less-terminal@2', '/classless2.html?css=terminal', x2],
+  ['wiki@2', '/wiki.html', x2]]);
 export default cases;

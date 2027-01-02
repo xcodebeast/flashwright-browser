@@ -22,7 +22,23 @@ struct Clip {
 }
 
 /// A mask that knows, for each row, the stretch where it's solid.
-struct ClipMask { m: Mask, solid: Vec<Run> }
+/// Flashwright: and the widest one where it's empty, for shadows that go around a box.
+struct ClipMask { m: Mask, solid: Vec<Run>, hole: Vec<Run> }
+
+/// Empty stretches that are shorter aren't worth a run.
+priv const HOLE: u32 = 32
+
+/// The widest stretch of `w` pixels that no run covers.
+fn widest_hole(runs: Vec<Run>, w: u32) -> Run {
+    let best = Run { x0: 0, x1: 0, v: 0 }
+    let at: u32 = 0
+    for r in runs {
+        if r.x0 > at && r.x0 - at > best.x1 - best.x0 { best.x0 = at; best.x1 = r.x0 }
+        if r.x1 > at { at = r.x1 }
+    }
+    if w > at && w - at > best.x1 - best.x0 { best.x0 = at; best.x1 = w }
+    if best.x1 - best.x0 < HOLE { Run { x0: 0, x1: 0, v: 0 } } else { best }
+}
 
 fn Clip.is_empty(c: Clip) -> bool { c.x1 <= c.x0 || c.y1 <= c.y0 }
 
@@ -138,10 +154,16 @@ fn clip_runs(mut s: Scan, c: Clip, masks: Vec<ClipMask>, y: i32) {
         s.clip.clear()
         if row >= 0 && row < k.m.h.to_i32() {
             let q = k.solid[row.to_u32()]
+            let e = k.hole[row.to_u32()]
             let dx = k.m.x - s.x
-            mask_run(mut s.clip, dx, dx + q.x0.to_i32(), FROM_COV, s.w)
-            mask_run(mut s.clip, dx + q.x0.to_i32(), dx + q.x1.to_i32(), 255, s.w)
-            mask_run(mut s.clip, dx + q.x1.to_i32(), dx + k.m.w.to_i32(), FROM_COV, s.w)
+            let from: u32 = 0
+            let parts: [Run; 2] = if e.x0 < q.x0 { [e, q] } else { [q, e] }
+            for r in parts {
+                mask_run(mut s.clip, dx + from.to_i32(), dx + r.x0.to_i32(), FROM_COV, s.w)
+                if r.v != 0 { mask_run(mut s.clip, dx + r.x0.to_i32(), dx + r.x1.to_i32(), r.v, s.w) }
+                if r.x1 > from { from = r.x1 }
+            }
+            mask_run(mut s.clip, dx + from.to_i32(), dx + k.m.w.to_i32(), FROM_COV, s.w)
             let at = row.to_u64() * k.m.w.to_u64()
             meet(mut s.runs, mut s.runs2, mut s.cov, s.clip, k.m.a[at..at + k.m.w.to_u64()], dx)
         } else {
