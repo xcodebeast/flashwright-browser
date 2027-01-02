@@ -336,8 +336,8 @@ priv fn paint_control(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32, nam
             area.y -= v.tree.boxes[b].scroll_y
         }
         if textarea {
-            draw_editor(mut p,mut db,v,hint,editor_case(hint,label),area,color,!is_word(attr(d,n,"wrap"),"off"),if empty { .None } else { mark })
-            if empty { draw_editor(mut p,mut db,v,ts,"",area,color,false,mark) }
+            draw_editor(mut p,mut db,v,hint,editor_case(hint,label),area,color,if empty { .None } else { mark })
+            if empty { draw_editor(mut p,mut db,v,ts,"",area,color,mark) }
         } else {
             let m = primary_metrics(mut db,ts)
             let letters = fonts.whole(m.ascent)+fonts.whole(m.descent)
@@ -365,11 +365,11 @@ priv fn paint_control(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32, nam
                 if v.shown.dates.get_view(n.ix) is .Some(d) && d.to > d.from { mark_date_part(mut p,mut db,run,x,y-fonts.whole(m.ascent)-1.0,letters+2.0,whole_line(y),(d.from,d.to),v.scale,ts.dark) }
             } else if mark.is_some() {
                 let top = y-fonts.whole(m.ascent)-((line-letters)*0.5).floor()
-                if empty && !label.is_empty() { paint_field_text(mut p,mut db,v,hint,layout.label_case(hint,label),area,whole_line(y),color) }
+                if empty && !label.is_empty() { paint_fitted(mut p,mut db,v,s,hint,label,true,area,whole_line(y),color) }
                 field_line(mut p,mut db,v,ts,if empty { "" } else { layout.label_case(ts,label) },0,true,area,top,line,y,color,mark)
             } else {
                 // Only the top of a name's line is on a whole pixel.
-                paint_field_text(mut p,mut db,v,hint,layout.label_case(hint,label),area,if name_line is .Some(at) { at } else { whole_line(y) },color)
+                paint_fitted(mut p,mut db,v,s,hint,label,input || select,area,if name_line is .Some(at) { at } else { whole_line(y) },color)
             }
         }
         p.field = NONE
@@ -498,6 +498,70 @@ priv fn paint_label(mut p: Painter, mut db: fonts.FontDb, ts: css.TextStyle, lin
         draw_label(mut p,mut db,runs[i],line[span.start..span.end],x,y,color)
         x += runs[i].width
     }
+}
+
+/// Flashwright: with `text-overflow`, a control shows as much of a line that's too long for it as fits with dots after it. Not a
+/// field while somebody types in it (TextControlElement::ValueForTextOverflow).
+priv fn fit_line(mut db: fonts.FontDb, s: css.ComputedStyle, ts: css.TextStyle, mut line: str, width: f32) -> bool {
+    if !s.text_overflow_ellipsis { return false }
+    let laid = lay_label(mut db,ts,line,rect(0.0,0.0,width,0.0))
+    if laid.w <= width+0.01 { return false }
+    let room = width-shape_line(mut db,ts,"…").width
+    // What's on the screen counts, from where the lines begin: of Hebrew in a line that goes to the right, the first words are cut.
+    let rtl = ts.direction is .Rtl
+    let kept: Vec<(u64, u64)> = []
+    let used: f32 = 0.0
+    let any = false
+    let n = laid.runs.len()
+    for k in 0..n {
+        let i = if rtl { n-1-k } else { k }
+        let span = laid.spans[i]
+        let from = span.end
+        let to = span.start
+        let cut = false
+        let m = laid.runs[i].glyphs.len()
+        let j: u64 = 0
+        while j < m {
+            let at = laid.runs[i].glyphs[if rtl { m-1-j } else { j }].cluster
+            let wide: f32 = 0.0
+            let next = j
+            while next < m {
+                let g = laid.runs[i].glyphs[if rtl { m-1-next } else { next }]
+                if g.cluster != at { break }
+                wide += g.advance
+                next += 1
+            }
+            // The first letter always shows, even if that leaves no room for the dots.
+            if any && used+wide > room+0.01 {
+                cut = true
+                if span.rtl == rtl { to = span.start+at.to_u64() }
+                break
+            }
+            any = true
+            used += wide
+            from = std.num.min(from,span.start+at.to_u64())
+            j = next
+        }
+        if !cut || span.rtl != rtl { to = span.end }
+        if from < to { kept.push((from,to)) }
+        if cut { break }
+    }
+    kept.sort_by { a, b => a.0.cmp(b.0) }
+    let shown: str = ""
+    for (a, b) in kept { shown.push(line[a..b]) }
+    shown.push("…")
+    line = move shown
+    true
+}
+
+/// The line of a control, cut by `fit_line` if `cuts`. What's left of it stays where the whole line began.
+priv fn paint_fitted(mut p: Painter, mut db: fonts.FontDb, v: View, s: css.ComputedStyle, ts: css.TextStyle, line: str, cuts: bool, area: base.Rect, y: f32, color: base.Color) {
+    let words = layout.label_case(ts,line)
+    if cuts && fit_line(mut db,s,ts,mut words,area.w) {
+        let own = ts.clone()
+        own.align = .Start
+        paint_field_text(mut p,mut db,v,own,words,area,y,color)
+    } else { paint_field_text(mut p,mut db,v,ts,words,area,y,color) }
 }
 
 /// Flashwright: a line of a control's text with the lines that `text-decoration` puts under, over and through it.
