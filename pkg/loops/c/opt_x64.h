@@ -25,10 +25,16 @@ static void go_in_(X *x) {
     Buf *b = &x->j.b; byte(b, 0x48); byte(b, 0x81); byte(b, 0xec); word(b, (uint32_t)x->frame); if (x->m->used[0] >> RBP & 1) put(b, (P){MEM, ON_STACK + x->home, 0, 0}, RBP);
     put(b, r_(RBX), R12); in(b, 0, 1, 0, 0x89, RDI, q_(Q_FRAME));
 }
+static void for_template(X *x) {
+    Buf *b = &x->j.b; put(b, r_(R12), RBX); get(b, RDI, q_(Q_FRAME)); get(b, R15, q_(Q_SITES)); byte(b, 0x49); byte(b, 0x81); byte(b, 0xc7); word(b, x->m->f->first_site * (u32)sizeof(Site));
+}
 static void go_out(X *x) {
     Buf *b = &x->j.b; if (x->m->used[0] >> RBP & 1) get(b, RBP, (P){MEM, ON_STACK + x->home, 0, 0});
-    byte(b, 0x48); byte(b, 0x81); byte(b, 0xc4); word(b, (uint32_t)x->frame); put(b, r_(R12), RBX); get(b, RDI, q_(Q_FRAME)); get(b, R15, q_(Q_SITES)); byte(b, 0x49); byte(b, 0x81); byte(b, 0xc7); word(b, x->m->f->first_site * (u32)sizeof(Site));
+    byte(b, 0x48); byte(b, 0x81); byte(b, 0xc4); word(b, (uint32_t)x->frame); for_template(x);
 }
+/* The same for a piece that comes back right here: what waits on the stack has to stay there. */
+static void step_out(X *x) { Buf *b = &x->j.b; byte(b, 0x48); byte(b, 0x83); byte(b, 0xec); byte(b, 8); for_template(x); }
+static void step_in(X *x) { Buf *b = &x->j.b; byte(b, 0x48); byte(b, 0x83); byte(b, 0xc4); byte(b, 8); put(b, r_(RBX), R12); }
 static void jump_if(X *x, int cc, int to) { jcc(&x->j, cc, to); }
 /* Leaves zero or not in the flags: whether the value in rax counts as true. Once for all, out of line. */
 static void truth_code(X *x) {
@@ -120,10 +126,10 @@ static void node_here(X *x, int i) {
             byte(b, 0x48); byte(b, 0x83); byte(b, 0xee); byte(b, 1); byte(b, 0x0f); byte(b, 0x80 | C_LE); if (!n->kind) { fix(j, TO_EXIT(s)); word(b, 0); return; }
             { size_t to = b->n; word(b, 0); int f = x->fn_; PUSH(x->fuel, x->fn_, x->fcap); x->fuel[f].from = to; x->fuel[f].back = b->n; x->fuel[f].exit = s; return; }
         case N_LEAVE: to_exit(x, -1, s); return;
-        case N_PIECE: go_out(x); piece_here(x, n->x, true, (u32)n->k, s); return;
-        case N_NATIVE: /* native_help(q, window, argc, 0) */
+        case N_PIECE: if (n->k) go_out(x); else step_out(x); piece_here(x, n->x, true, (u32)n->k, s); return;
+        case N_NATIVE: /* native_help(q, window, argc, 0). A test may not have it fail: it has done its work by then. */
             put(b, (P){MEM, ON_STACK + x->saves, 0, 0}, RSI); get(b, RDI, r_(R14)); head(b, 0, 1, 0, 0x8d, RSI, 0, RBX); byte(b, 0x80 | (RSI & 7) << 3 | RBX); word(b, n->x * 8); get(b, RDX, (P){IMM, 0, (uint32_t)n->k, 0}); in(b, 0, 0, 0, 0xff, 2, q_(Q_NATIVE));
-            get(b, RSI, (P){MEM, ON_STACK + x->saves, 0, 0}); imm64(b, RCX, EMPTY); in(b, 0, 1, 0, 0x3b, RAX, r_(RCX)); to_exit(x, C_E, s); put(b, (P){MEM, (int)(n->k >> 32), 0, 0}, RAX); return;
+            get(b, RSI, (P){MEM, ON_STACK + x->saves, 0, 0}); imm64(b, RCX, EMPTY); in(b, 0, 1, 0, 0x3b, RAX, r_(RCX)); jcc(j, C_E, TO_EXIT(s)); put(b, (P){MEM, (int)(n->k >> 32), 0, 0}, RAX); return;
         case N_CALL: go_out(x); to_template(x, n->x); *PUSH(x->out.places, x->out.places_n, x->out.pcap) = (Resume){(u32)n->k, (u32)b->n}; go_in_(x); return;
     }
     j->failed = true;

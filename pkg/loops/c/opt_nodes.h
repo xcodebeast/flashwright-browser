@@ -42,8 +42,8 @@ typedef struct {
 typedef struct { u32 at; const uint8_t *to; } Outer;
 typedef struct { u32 pc, at; } Resume;
 typedef struct { uint8_t *p; size_t n; Outer *outer; int on, ocap; Resume *places; int places_n, pcap; u32 start; bool failed; } Made_code;
-/* Registers for values, up to -1. None when there's no optimizer for this processor. */
-extern const int8_t opt_whole[], opt_real[];
+/* As opt_whole, for doubles. */
+extern const int8_t opt_real[];
 /* Those that a C function leaves alone. */
 extern const u32 opt_kept;
 Made_code opt_emit(Made *m);

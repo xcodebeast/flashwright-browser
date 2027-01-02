@@ -134,6 +134,9 @@ static uint32_t run(uint64_t session, uint32_t id, uint64_t *frame) {
     return UINT32_MAX;
 }
 uint64_t fwlp_job(uint64_t *j) {
+#ifdef OPT_SAY
+    return UINT32_MAX;
+#endif
     if (!j[JOB_FRAME_N]) { session_close(j[JOB_SESSION]); return 0; }
     if (!j[JOB_SESSION] && !(j[JOB_SESSION] = session_open())) return UINT32_MAX;
     if (j[JOB_PROGRAM_N]) j[JOB_CODE] = compile(j[JOB_SESSION], (const uint32_t *)(uintptr_t)j[JOB_PROGRAM], j[JOB_PROGRAM_N]);

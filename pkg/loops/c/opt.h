@@ -27,6 +27,7 @@ extern const u32 opt_text_flags;
 void opt_now(u64 *q, const Frame *f, const u32 *ip);
 static inline const uint8_t *opt_template(const Opt *o, u32 pc) { return (const uint8_t *)(uintptr_t)(o->code + o->pos[pc - o->from]); }
 /* Fuel that runs out this often makes a function worth it. fwlp_opt(0), for tests: each is, at once, after a short look. */
+extern const int8_t opt_whole[]; /* Registers for values, up to -1. None when there is no optimizer for this processor. */
 extern u32 opt_heat;
 /* For tests: every n-th check that the compiler writes fails. */
 extern u32 opt_fail;

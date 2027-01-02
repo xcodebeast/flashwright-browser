@@ -22,7 +22,7 @@ uint64_t fwlp_quick(uint64_t *q, uint64_t words) {
     Frame *f = (Frame *)q[Q_FRAMES] + q[Q_FRAMES_N] - 1; const u32 *ip = code + q[Q_PC]; u64 *S = stack + f->base; const Site *sites = (const Site *)q[Q_SITES] + f->first_site;
     int32_t fuel = (int32_t)q[Q_FUEL]; const u32 epoch = (u32)q[Q_EPOCH]; u32 ins, place; u64 v;
     /* Machine code of the function that runs, or NULL, and how many turns are left until somebody looks whether it should have some. */
-    Entry *mine; const u32 *pos; int32_t heat = (int32_t)q[Q_HEAT]; const u64 *const marks = (const u64 *)q[Q_MARKS];
+    Entry *mine; const u32 *pos; int32_t heat = (int32_t)q[Q_HEAT]; const u64 *const marks = opt_whole[0] >= 0 ? NULL : (const u64 *)q[Q_MARKS];
 #define KNOWN(n) do { mine = (n) < q[Q_ENTRIES_N] ? (Entry *)q[Q_ENTRIES] + (n) : NULL; pos = mine ? mine->pos : NULL; } while (0)
 #define ALL_OF_THEM(X) \
     X(O_MOV, MOV) X(O_LOAD, LOAD) X(2, ADD) X(3, SUB) X(4, MUL) X(5, DIV) X(6, MOD) X(8, SHL) X(9, SAR) X(10, SHR) X(11, AND) X(12, OR) X(13, XOR) X(14, EQ) X(15, NE) X(16, SEQ) X(17, SNE) \

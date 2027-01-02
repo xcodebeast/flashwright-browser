@@ -102,7 +102,7 @@ static int instruction(Draft *d, const u64 *q, const u32 *code, const u64 *K, u3
     static const uint8_t binary[] = {P_add_r, P_sub_r, P_mul_r, P_div_r, P_mod_r, 0, P_shl_r, P_sar_r, P_shr_r, P_and_r, P_or_r, P_xor_r};
     static const uint8_t compares[] = {P_eq_r, P_ne_r, P_seq_r, P_sne_r, P_lt_r, P_le_r, P_gt_r, P_ge_r};
     /* quick.c knows what to do with these. */
-    if (q[Q_MARKS] && marked((const u64 *)q[Q_MARKS], pc)) return 0;
+    if (opt_whole[0] < 0 && q[Q_MARKS] && marked((const u64 *)q[Q_MARKS], pc)) return 0;
 #define JUMPS(name) piece(d, back ? P_##name##_back : P_##name); return 1
     switch (op) {
         case O_MOV: if (a != b) piece(d, P_mov); return 1;

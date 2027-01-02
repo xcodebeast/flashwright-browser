@@ -263,7 +263,7 @@ static int as_number(Made *m, int v, uint8_t noted) { uint8_t k = likely(m, v, n
 
 /* Everything that later code needs goes to the frame, for somebody else to go on, and what comes back is there. */
 static void flush(Made *m, u32 pc) {
-    for (u32 i = 0; i < m->regs; i++) if (m->r[i].v >= 0 && !m->r[i].clean && alive(m, pc, i)) { plain(m, (Node){.op = N_KEEP, .a = m->r[i].v, .b = -1, .c = -1, .x = i}); m->r[i].clean = true; }
+    for (u32 i = 0; i < m->regs; i++) if (m->r[i].v >= 0 && !m->r[i].clean && alive(m, pc, i)) { plain(m, (Node){.op = N_KEEP, .a = m->r[i].v, .b = -1, .c = -1, .x = i}); m->r[i].clean = true; m->mem[M_STACK] = ++m->next; }
 }
 static void forget(Made *m, bool keep) {
     for (u32 i = 0; i < m->regs; i++) { Reg *r = m->r + i; *r = (Reg){-1, true, keep && r->clean ? r->v >= 0 ? seen_of(m, r->v) : r->known : 0}; }
@@ -664,7 +664,7 @@ static int method(Made *m, const Note *n, const Step *s, int o) {
     if (is == SEEN_STRING) { if (site->inherited != OF_STRING || site->epoch != (u32)m->q[Q_EPOCH] || !site->holder) return -1; if (N(o)->op != N_TEXT) { if (N(o)->t != BOXV || is_const(m, o)) return -1; better(m, o, check(m, N_TEXT, CELL, o, 0, 0, -1, M_NEVER)); } return load(m, N_LOAD, BOXV, cell(m, site->holder), 0, epoch_check(m), M_ANY); }
     return is != SEEN_OBJECT || (o = object(m, o)) < 0 || ways_of(m, site, false, w) != 1 ? -1 : way_value(m, o, w);
 }
-static void keep(Made *m, u32 r) { Reg *x = m->r + r; if (x->v >= 0 && !x->clean) { plain(m, (Node){.op = N_KEEP, .a = x->v, .b = -1, .c = -1, .x = r}); x->clean = true; } }
+static void keep(Made *m, u32 r) { Reg *x = m->r + r; if (x->v >= 0 && !x->clean) { plain(m, (Node){.op = N_KEEP, .a = x->v, .b = -1, .c = -1, .x = r}); x->clean = true; m->mem[M_STACK] = ++m->next; } }
 /* An instruction that is `quiet`. */
 static bool keeps(Made *m, const Note *n, const Step *s, const u64 *reads, const u64 *writes, u64 parts) {
     int i; bool call = s->op == O_CALL || s->op == O_INVOKE; u32 window = s->b, argc = 0;

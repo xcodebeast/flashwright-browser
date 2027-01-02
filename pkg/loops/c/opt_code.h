@@ -36,7 +36,7 @@ static void piece_here(X *x, u32 pc, bool next, u32 after, int state) {
     Buf *b = &x->j.b; uint8_t *code = NULL; size_t n = 0; Jump *jumps = NULL; u32 jn = 0; if (!machine_piece(x->m->q, x->m->f, pc, &code, &n, &jumps, &jn)) { x->j.failed = true; return; }
     size_t at = b->n, leave = 0; for (size_t i = 0; i < n; i++) byte(b, code[i]);
     if (!next) { if (after) { leap(b); outer(x, opt_template(x->m->o, after)); } leave = b->n; get(b, LEAVES_AT, (P){IMM, 0, pc, 0}); leap(b); outer(x, machine_way(x->m->q, machine_leave())); }
-    if (next) { if (after) *PUSH(x->out.places, x->out.places_n, x->out.pcap) = (Resume){after, (u32)b->n}; go_in_(x); leap(b); size_t over = b->n; word(b, LEAP); leave = b->n; go_in_(x); to_exit_now(x, state); patch(b, over, b->n); }
+    if (next) { if (after) *PUSH(x->out.places, x->out.places_n, x->out.pcap) = (Resume){after, (u32)b->n}; if (after) go_in_(x); else step_in(x); leap(b); size_t over = b->n; word(b, LEAP); leave = b->n; if (after) go_in_(x); else step_in(x); to_exit_now(x, state); patch(b, over, b->n); }
     for (u32 i = 0; i < jn; i++) {
         size_t end = b->n; b->n = at + jumps[i].at; int how = machine_goes(jumps[i].what);
         if (how == GOES_SHARED || (how == GOES_OUT && jumps[i].to == NOWHERE && !next)) outer(x, machine_way(x->m->q, jumps[i].what));

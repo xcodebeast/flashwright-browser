@@ -28,6 +28,9 @@ static void frame_of(X *x) { x->saves = x->m->spills; x->home = x->saves + ASIDE
 /* In from a template, or from this code to one. */
 static void go_in_(X *x) { Buf *b = &x->j.b; word(b, 0xd10003ffu | ((u32)x->frame & 4095) << 10); put(b, (P){MEM, ON_STACK + x->home, 0, 0}, LINK); }
 static void go_out(X *x) { Buf *b = &x->j.b; get(b, LINK, (P){MEM, ON_STACK + x->home, 0, 0}); word(b, 0x910003ffu | ((u32)x->frame & 4095) << 10); }
+/* The same for a piece that comes back right here: what waits on the stack has to stay there. */
+static void step_out(X *x) { get(&x->j.b, LINK, (P){MEM, ON_STACK + x->home, 0, 0}); }
+static void step_in(X *x) { (void)x; }
 /* Leaves NE in the flags if the value in S0 counts as true. Once for all, out of line. */
 static void truth_code(X *x) {
     Buf *b = &x->j.b; const u32 ret = 0xd65f03c0; size_t at = b->n, other; for (int i = 0; i < x->cn; i++) { u32 d = (u32)((at - x->calls[i].at) / 4); u32 bl = 0x94000000u | d; memcpy(b->p + x->calls[i].at, &bl, 4); }
@@ -115,10 +118,10 @@ static void node_here(X *x, int i) {
             op2(b, 0xf1000400, FUEL, FUEL); if (!n->kind) { jcc(j, C_LE, TO_EXIT(s)); return; }
             { int f = x->fn_; PUSH(x->fuel, x->fn_, x->fcap); x->fuel[f].from = hop(b, C_LE); x->fuel[f].back = b->n; x->fuel[f].exit = s; return; }
         case N_LEAVE: to_exit(x, -1, s); return;
-        case N_PIECE: go_out(x); piece_here(x, n->x, true, (u32)n->k, s); return;
-        case N_NATIVE: /* native_help(q, window, argc, 0) */
+        case N_PIECE: if (n->k) go_out(x); else step_out(x); piece_here(x, n->x, true, (u32)n->k, s); return;
+        case N_NATIVE: /* native_help(q, window, argc, 0). A test may not have it fail: it has done its work by then. */
             get(b, 0, r_(THE_STATE)); word(b, 0x91000000u | (n->x * 8 & 4095) << 10 | FRAME << 5 | 1); imm64(b, 2, (u32)n->k); get(b, S0, q_(Q_NATIVE)); op2(b, 0xd63f0000, 0, S0);
-            cmp_bits(b, 0, EMPTY, S1); to_exit(x, C_EQ, s); put(b, (P){MEM, (int)(n->k >> 32), 0, 0}, 0); return;
+            cmp_bits(b, 0, EMPTY, S1); jcc(j, C_EQ, TO_EXIT(s)); put(b, (P){MEM, (int)(n->k >> 32), 0, 0}, 0); return;
         case N_CALL: go_out(x); to_template(x, n->x); *PUSH(x->out.places, x->out.places_n, x->out.pcap) = (Resume){(u32)n->k, (u32)b->n}; go_in_(x); return;
     }
     j->failed = true;
