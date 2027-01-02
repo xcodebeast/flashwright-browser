@@ -1,6 +1,6 @@
 // run.mjs NAME SHARD DIR PROGRAM OUT: a project's Playwright suite in Chromium's headless shell and in PROGRAM, and what differs.
 // Both run with the project's own Playwright: PROGRAM takes the place of the headless shell in a copy of its browsers.
-// TRACE="FILE:LINE …" runs only these tests, with traces.
+// TRACE="FILE:LINE …" runs only these tests, with traces. With x60 among them, 60 times each, and only failures leave a trace.
 import { spawn, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -134,11 +134,13 @@ function repeat(playwright, ids, runs, label) {
 
 function asFilter(place) { return place.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
 
-function traceTests(playwright, places) {
+function traceTests(playwright, words) {
+  const places = words.filter(word => !/^x\d+$/.test(word)), times = words.find(word => /^x\d+$/.test(word))?.slice(1);
+  const how = times ? ['--trace=retain-on-failure', `--repeat-each=${times}`] : ['--trace=on', '--workers=1'];
   for (const browser of ['chromium', 'ours']) {
     env.EVENTS = path.join(out, `events-${browser}.txt`);
     env.NODE_OPTIONS = `${process.env.NODE_OPTIONS ?? ''} --require=${fileURLToPath(new URL('events.cjs', import.meta.url))}`;
-    runSuite(playwright, browser, `trace-${browser}`, [...places.map(asFilter), '--trace=on', '--workers=1']);
+    runSuite(playwright, browser, `trace-${browser}`, [...places.map(asFilter), ...how]);
     fs.cpSync(path.join(temp, `output-trace-${browser}`), path.join(out, `trace-${browser}`), { recursive: true });
   }
 }

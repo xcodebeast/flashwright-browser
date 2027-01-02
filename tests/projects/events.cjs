@@ -3,14 +3,15 @@
 const Module = require('node:module');
 const fs = require('node:fs');
 const MARK = '§event ';
+let pages = 0;
 
 function watch(mark) {
   const say = text => console.debug(mark + text);
-  const name = node => !node ? String(node) : node.nodeType === 3 ? `"${node.data.slice(0, 20)}"` : node.nodeType === 9 ? 'document' : node.localName + (node.id ? '#' + node.id : '') + (node.className && typeof node.className === 'string' ? '.' + node.className.split(' ')[0] : '');
+  const name = node => !node ? String(node) : node.nodeType === 3 ? `"${node.data.slice(0, 20)}"` : node.nodeType === 9 ? 'document' : (node.role === 'option' ? `(${node.textContent})` : '') + node.localName + (node.id ? '#' + node.id : '') + (node.className && typeof node.className === 'string' ? '.' + node.className.split(' ')[0] : '');
   const place = (node, offset) => node ? `${name(node)}<${name(node.parentNode)}:${offset}` : 'nowhere';
   const selection = () => { const s = getSelection(); return s && s.rangeCount ? `${place(s.anchorNode, s.anchorOffset)}${s.isCollapsed ? '' : ' to ' + place(s.focusNode, s.focusOffset)}` : 'none'; };
   const ranges = event => event.getTargetRanges ? ' ranges ' + event.getTargetRanges().map(r => `${place(r.startContainer, r.startOffset)} to ${place(r.endContainer, r.endOffset)}`).join('; ') : '';
-  for (const type of ['keydown', 'keypress', 'keyup', 'beforeinput', 'input', 'compositionstart', 'compositionupdate', 'compositionend', 'focusin', 'focusout', 'pointerdown', 'mousedown', 'mouseup', 'click', 'selectstart', 'selectionchange', 'copy', 'cut', 'paste', 'dragstart', 'drop']) {
+  for (const type of ['keydown', 'keypress', 'keyup', 'beforeinput', 'input', 'compositionstart', 'compositionupdate', 'compositionend', 'focusin', 'focusout', 'pointerover', 'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'scroll', 'click', 'selectstart', 'selectionchange', 'copy', 'cut', 'paste', 'dragstart', 'drop']) {
     addEventListener(type, event => say([type, event.key ?? event.inputType ?? '', event.data ?? '', 'on', name(event.target), event.relatedTarget ? 'from ' + name(event.relatedTarget) : '', 'selection', selection(), 'active', name(document.activeElement)].filter(Boolean).join(' ') + (type === 'beforeinput' ? ranges(event) : '')), true);
     addEventListener(type, event => { if (event.defaultPrevented) say(`${type} prevented`); });
   }
@@ -31,8 +32,9 @@ function follow(browserType) {
       const context = await newContext.apply(this, options);
       await context.addInitScript(watch, MARK);
       context.on('page', page => {
-        fs.appendFileSync(process.env.EVENTS, '\n=== page\n');
-        page.on('console', message => { if (message.text().startsWith(MARK)) fs.appendFileSync(process.env.EVENTS, message.text().slice(MARK.length) + '\n'); });
+        const number = `${process.pid}.${++pages} `;
+        fs.appendFileSync(process.env.EVENTS, `\n=== page ${number}\n`);
+        page.on('console', message => { if (message.text().startsWith(MARK)) fs.appendFileSync(process.env.EVENTS, number + message.text().slice(MARK.length) + '\n'); });
       });
       return context;
     };
