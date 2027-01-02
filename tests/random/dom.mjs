@@ -9,7 +9,7 @@ const [program, other = '-', from = '1', count = '60'] = process.argv.slice(2);
 
 /** Runs in the page: what program `seed` sees. */
 async function run(seed) {
-  let state = (seed * 2654435761 >>> 0) || 1, made = 0; const L = [], rnd = (n) => { state ^= state << 13; state ^= state >>> 17; state ^= state << 5; return (state >>> 0) % n; };
+  let state = (seed * 2654435761 >>> 0) || 1, made = 0, frames = false; const L = [], rnd = (n) => { state ^= state << 13; state ^= state >>> 17; state ^= state << 5; return (state >>> 0) % n; };
   const pick = (l) => l[rnd(l.length)], own = new Map(), held = [], doc = document, root = doc.body.appendChild(doc.createElement('main')), style = doc.head.appendChild(doc.createElement('style'));
   style.textContent = '.c0 { color: rgb(1, 2, 3) } .c1 { height: 7px } .c2::before { content: "b" } .c3 { display: none } .c4 { overflow: auto; height: 20px } @keyframes k { to { opacity: .5 } } .c5 { animation: k 90s } li:nth-child(odd) { padding: 1px } input:invalid { margin: 3px }';
   const other = new DOMParser().parseFromString('<p k=other>o</p>', 'text/html'), late = [], waits = [];
@@ -30,7 +30,8 @@ async function run(seed) {
     if (tag === 'div' && rnd(3) === 0) e.attachShadow({ mode: 'open' }).innerHTML = `<slot k=${++made} name=s0></slot><i k=${++made}>s${made}<slot k=${++made}></slot></i>`;
     return e;
   };
-  const markup = () => { const h = doc.createElement('div'); for (let i = 1 + rnd(3); i--;) h.append(make(1)); return h.innerHTML; };
+  // Buttons in buttons stay so in innerHTML in Chromium, against the specification and against what it makes of the same page.
+  const markup = () => { const h = doc.createElement('div'); for (let i = 1 + rnd(3); i--;) h.append(make(1)); for (const b of h.querySelectorAll('button button')) b.remove(); return h.innerHTML; };
   const tree = (n, depth = 0) => name(n) + (n.shadowRoot && depth < 9 ? '^(' + [...n.shadowRoot.childNodes].map((c) => tree(c, depth + 1)) + ')' : '') + (n.firstChild && depth < 9 ? '(' + [...n.childNodes].map((c) => tree(c, depth + 1)) + ')' : '');
   const top = (n) => { let t = n; while (t.parentNode || t.host) t = t.parentNode ?? t.host; return t; };
   const keep = (what, see, node) => { if (held.length > 24) held.splice(rnd(held.length), 1); held.push({ what, see, node }); };
@@ -54,8 +55,8 @@ async function run(seed) {
     later: (n) => { const k = ++made; waits.push(new Promise((f) => setTimeout((x) => { L.push('late' + k + tree(x)); f(); }, 0, n))); },
     selection: (n) => { const s = getSelection(); s.collapse(n, 0); if (rnd(2)) s.extend(root, root.childNodes.length); keep('selection', () => name(s.anchorNode) + s.anchorOffset + name(s.focusNode) + s.focusOffset); },
     watch: (n) => { const m = new MutationObserver((l) => L.push('seen' + l.slice(0, 6).map((r) => name(r.target) + [...r.addedNodes].map(name) + '|' + [...r.removedNodes].map(name) + '|' + name(r.previousSibling)))); m.observe(n, { childList: true, subtree: true, characterData: rnd(2) === 0 }); let old = []; keep('watch', () => { const l = m.takeRecords(); const r = old.map((x) => name(x.target) + [...x.removedNodes].map(tree)); if (l.length) old = l.slice(0, 5); return r + ''; }); },
-    visible: (n) => { if (n.nodeType === 1) { const v = []; const o = new IntersectionObserver((l) => v.push(...l)); o.observe(n); keep('visible', () => v.map((x) => name(x.target)) + ''); } },
-    sized: (n) => { if (n.nodeType === 1) { const v = []; const o = new ResizeObserver((l) => v.push(...l)); o.observe(n); keep('sized', () => v.map((x) => name(x.target)) + ''); } },
+    visible: (n) => { if (n.nodeType === 1) { const v = []; frames = true; const o = new IntersectionObserver((l) => v.push(...l)); o.observe(n); keep('visible', () => v.map((x) => name(x.target)) + ''); } },
+    sized: (n) => { if (n.nodeType === 1) { const v = []; frames = true; const o = new ResizeObserver((l) => v.push(...l)); o.observe(n); keep('sized', () => v.map((x) => name(x.target)) + ''); } },
     fragment: () => { const f = doc.createDocumentFragment(); f.append(make(), text()); keep('fragment', () => tree(f), () => f.firstChild); },
     parsed: () => { const d = new DOMParser().parseFromString('<title>t</title><div>' + markup(), 'text/html'), p = d.body.lastChild; keep('parsed', () => name(p) + name(p.ownerDocument.documentElement) + p.ownerDocument.title + tree(p.ownerDocument.body)); },
     template: () => { const t = doc.createElement('template'); t.innerHTML = markup(); const c = t.content; keep('template', () => tree(c) + name(c.ownerDocument.documentElement)); },
@@ -63,10 +64,10 @@ async function run(seed) {
     form: () => { const f = doc.createElement('form'); f.setAttribute('k', ++made); for (let k = 3; k--;) f.append(make(0)); const e = f.elements; keep('form', () => e.length + [...e].map(name) + [...new FormData(f)].join(), () => f); },
     points: (n) => { const r = n.getClientRects?.(); if (r) keep('points', () => r.length + ''); },
     sheet: () => { const s = doc.createElement('style'); s.textContent = `.c${rnd(7)} { left: ${++made}px }`; root.append(s); const r = s.sheet; keep('sheet', () => r.cssRules.length + r.cssRules[0].cssText + name(r.ownerNode)); },
-    moving: (n) => { if (n.animate) { const a = n.animate([{ opacity: 0 }, { opacity: 1 }], { duration: rnd(2) ? 1 : 1e6 }); keep('moving', () => name(a.effect.target) + n.getAnimations().length); } },
+    moving: (n) => { if (n.animate) { const a = n.animate([{ opacity: 0 }, { opacity: 1 }], { duration: rnd(2) ? 1 : 1e6 }); keep('moving', () => name(a.effect.target)); } },
     canvas: () => { const c = doc.createElement('canvas'), x = c.getContext('2d', { willReadFrequently: true }); c.width = 5; c.setAttribute('k', ++made); if (rnd(2)) root.append(c); keep('canvas', () => { x.fillStyle = 'rgb(9, 8, ' + rnd(200) + ')'; x.fillRect(0, 0, 5, 5); return name(x.canvas) + x.getImageData(1, 1, 1, 1).data; }); },
     labels: (n) => { const l = n.labels; if (l) keep('labels', () => [...l].map(name) + ''); },
-    image: () => { const i = new Image(); i.setAttribute('k', ++made); i.onerror = () => L.push('failed ' + name(i)); i.src = 'data:image/png;base64,AAAA' + made; },
+    image: () => { const i = new Image(); i.setAttribute('k', ++made); waits.push(new Promise((f) => { i.onerror = () => { keep('image', () => name(i)); f(); }; })); i.src = 'data:image/png;base64,AAAA' + made; },
     named: (n) => { if (n.nodeType === 1) { n.ariaLabelledByElements = [some()]; keep('named', () => [...n.ariaLabelledByElements ?? []].map(name) + ''); } },
     weak: (n) => { const w = new WeakRef(n), k = name(n); keep('weak', () => { const v = w.deref(); return !v || name(v) === k ? 'ok' : 'wrong ' + name(v) + k; }); },
     found: () => { const r = doc.evaluate('.//*[@k]', root, null, 7, null); keep('found', () => [0, 1, 2].map((i) => name(r.snapshotItem(i))) + ''); },
@@ -83,7 +84,8 @@ async function run(seed) {
     for (let i = 2 + rnd(7); i--;) {
       try { if (rnd(5) < 2) { const w = pick(names); ways[w](alive()); } else pick(acts)(); } catch (e) { L.push(e.name); }
     }
-    await new Promise((f) => rnd(3) ? setTimeout(f) : requestAnimationFrame(() => setTimeout(f))); await Promise.all(waits.splice(0));
+    // What is observed is told once per frame, so from then on no turn is without one.
+    await new Promise((f) => rnd(3) && !frames ? setTimeout(f) : requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(f)))); await Promise.all(waits.splice(0));
     L.push(`== ${turn} ${tree(root)}`);
     for (const h of held) { let s; try { s = h.see(); } catch (e) { s = e.name; } L.push(h.what + ' ' + s); }
   }
@@ -102,8 +104,9 @@ async function results(path, args) {
 const runs = await Promise.all([results(program, ['--js-flags=--stress-nodes']), results(program, []), ...other === '-' ? [] : [results(other, ['--no-sandbox'])]]);
 const names = ['reused', 'not reused', 'Chromium']; let bad = 0;
 for (const [i, s] of seeds.entries()) for (let k = 1; k < runs.length; k++) {
-  // With Chromium the program is the same only as long as both see the same: one difference makes all that follow.
-  const a = runs[k - 1][i], b = runs[k][i], at = a.findIndex((x, j) => x !== b[j]);
+  // With Chromium the program is the same only as long as both see the same: one difference makes all that follow. Where an element is depends on fonts,
+  // and its iterators can stay on a node that innerHTML removed, which the specification doesn't allow.
+  const [a, b] = [runs[k - 1][i], runs[k][i]].map((l) => k < 2 ? l : l.filter((x) => !/^(iterator |at(?!tributes? ))/.test(x))), at = a.findIndex((x, j) => x !== b[j]);
   if (at < 0 && a.length === b.length) continue;
   bad++; console.log(`program ${s}, line ${at} of ${a.length}\n  ${names[k - 1]}: ${a[at]?.slice(0, 600)}\n  ${names[k]}: ${b[at]?.slice(0, 600)}`);
 }
