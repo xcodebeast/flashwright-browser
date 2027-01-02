@@ -1,0 +1,61 @@
+/// Flashwright: long scripts that a client sends once and then runs by their key. The front process alone decides which are kept. It tells
+/// the client so, and hands each to every page's process right ahead of the first command that wants it. So commands run in
+/// the order they were sent, whichever process a page has.
+namespace app
+
+priv const MAX_KEYED: u64 = 16
+priv const LONGEST_KEYED: u64 = 2 * 1024 * 1024
+/// A command below this has no script of its own, only the key.
+priv const LEAST_KEYED: u64 = 4096
+
+priv struct KeyedScript { key: str, source: str }
+
+/// The only key that a script can have, so that no client can put another script in its place.
+priv fn key_of(source: str) -> str { std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(source)), .StandardNoPad) }
+
+/// The key in a command as it came, or "". Within a string the quotes would have backslashes.
+priv fn script_key(body: [u8]) -> str {
+    let mark = std.bytes.of_str("\"scriptKey\":\"")
+    let from = std.bytes.find(body, 0, body.len(), mark) + mark.len()
+    if from >= body.len() { return "" }
+    let to = from
+    while to < body.len() && body[to] != '"' { to += 1 }
+    std.text.from_utf8_lossy(body[from..to])
+}
+
+/// See to it that the process of `t` has the script that the command of `s` runs by its key, or keep the one it brings along.
+priv fn ready_script(mut f: Front, t: u64, s: u32, body: [u8]) needs { std.sys.Poll, Sys } {
+    let key = script_key(body)
+    if key == "" { return }
+    let at = host_of(f, t)
+    let known = f.scripts.find_index({ x => x.key == key })
+    if body.len() >= LEAST_KEYED {
+        let source = j_str(j_at(std.json.decode_value_bytes(body, 512) ?? .Null, "params"), "expression")
+        if known.is_none() && f.scripts.len() >= MAX_KEYED || source.len() > LONGEST_KEYED || key_of(source) != key { return }
+        if known.is_none() { f.scripts.push(KeyedScript { key: key.clone(), source }) }
+        tell(mut f, s, "Runtime.scriptKept", "{\"scriptKey\":${q(key)}}")
+        if f.targets[at].scripts.contains(key) { return }
+        control(mut f, t, "{\"op\":\"script\",\"key\":${q(key)}}")
+        f.targets[at].scripts.push(key)
+    } else if known is .Some(i) && !f.targets[at].scripts.contains(key) {
+        // Which process it gets isn't known yet, and that one may have the script.
+        if f.targets[at].waiting { if !f.targets[at].wanted.contains(key) { f.targets[at].wanted.push(key) }; return }
+        control(mut f, t, script_message(f.scripts[i]))
+        f.targets[at].scripts.push(key)
+    }
+}
+
+priv fn script_message(s: KeyedScript) -> str { "{\"op\":\"script\",\"key\":${q(s.key)},\"source\":${q(s.source)}}" }
+
+/// `t` has its process now: give it what its commands want and it doesn't have, behind the frame that opens the page.
+priv fn hand_scripts(mut f: Front, t: u64) {
+    let wanted = std.mem.take(mut f.targets[t].wanted)
+    wanted.retain { k => !f.targets[t].scripts.contains(k) }
+    if wanted.is_empty() || f.targets[t].tx.is_empty() { return }
+    let waiting = std.mem.replace(mut f.targets[t].tx, std.bytes.Bytes.new())
+    let opened = std.bytes.load_u32_le(waiting, 0).to_u64() + 4
+    f.targets[t].tx.push_bytes(waiting.view_range(0, opened))
+    for s in f.scripts { if wanted.contains(s.key) { push_frame(mut f.targets[t].tx, FRAME_CTL, f.targets[t].win, std.bytes.of_str(script_message(s))) } }
+    f.targets[t].tx.push_bytes(waiting.view_range(opened, waiting.len()))
+    for k in move wanted { f.targets[t].scripts.push(k) }
+}

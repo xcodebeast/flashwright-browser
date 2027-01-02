@@ -15,7 +15,7 @@ Pages get 60 frames a second, as on a screen. Tests that wait for frames, like P
 
 ## Scripts by key
 
-Test runners evaluate the same long helper script in every document. `Runtime.evaluate` takes a `scriptKey` next to `expression` for that: the page's process keeps the script under this key, also for its next pages. After that, an empty `expression` with the same `scriptKey` runs it. A process that doesn't know the key answers with the error `No script has this key`, and nothing has run then, so send the script once more. A key always has to stand for the same text: make it from a hash of it. Up to 16 scripts of at most 2 MB each are kept.
+Test runners evaluate the same long helper script in every document. `Runtime.evaluate` takes a `scriptKey` next to `expression` for that, which is the SHA-256 of the script in Base64 without the `=` at the end. If the browser keeps the script, the event `Runtime.scriptKept` with this `scriptKey` comes ahead of the answer. From then on, an empty `expression` with the same `scriptKey` runs the script in every page and frame of this browser. Until the event comes, always send the script. The browser keeps the first 16 scripts that have 4 KB to 2 MB of text. Any other, one with a wrong key and one for a worker run as if they had no key.
 
 ## PDF headers and footers
 

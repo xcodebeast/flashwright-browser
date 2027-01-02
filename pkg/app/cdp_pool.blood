@@ -23,6 +23,8 @@ priv struct Spare {
     folder: str = ""
     /// The only context it may serve, or nothing if it has seen none.
     ctx: str = ""
+    /// Flashwright: the keys of the scripts it has: cdp_scripts.blood.
+    scripts: Vec<str> = []
 }
 
 priv fn discard_spare(mut f: Front, i: u64) needs { std.sys.Fs, std.sys.Poll, std.sys.ProcSys, Sys } {
@@ -68,7 +70,7 @@ priv fn park_page(mut f: Front, t: u64) -> bool needs { std.sys.Poll, Sys } {
     if put(fd,b,false) != b.len().to_i64() { return false }
     let token = std.sys.Token { raw: ticket | TAG_SPARE }
     std.sys.Poll.modify(mut f.poller, fd, token, std.sys.Interest.of(.Readable)) ?? return false
-    f.spares.push(Spare { pid, fd, ticket, until: std.perf.now_ns() + CLEANUP_NS, home, door: take_door(mut f, t), ctx: if f.cfg.sandbox { f.targets[t].ctx.clone() } else { "" } })
+    f.spares.push(Spare { pid, fd, ticket, until: std.perf.now_ns() + CLEANUP_NS, home, door: take_door(mut f, t), ctx: if f.cfg.sandbox { f.targets[t].ctx.clone() } else { "" }, scripts: std.mem.take(mut f.targets[t].scripts) })
     f.homes.page_gone(t.to_u32(), f.targets[t].ctx)
     f.targets[t].pid = 0
     f.targets[t].fd = -1
@@ -117,7 +119,7 @@ priv fn spare_for(f: Front, home: bool, may_wait: bool) -> Option<u64> {
     if soon && may_wait { .None } else { other }
 }
 
-priv fn take_spare(mut f: Front, tag: u64, home: bool, may_wait: bool) -> Option<(i32, i32)> needs { std.sys.Fs, std.sys.Poll, std.sys.ProcSys, Sys } {
+priv fn take_spare(mut f: Front, tag: u64, home: bool, may_wait: bool) -> Option<Spare> needs { std.sys.Fs, std.sys.Poll, std.sys.ProcSys, Sys } {
     expire_spares(mut f)
     while spare_for(f, home, may_wait) is .Some(i) {
         let fd = f.spares[i].fd
@@ -126,7 +128,7 @@ priv fn take_spare(mut f: Front, tag: u64, home: bool, may_wait: bool) -> Option
             continue
         }
         let s = f.spares.swap_remove(i) ?? return .None
-        return .Some((s.pid,s.fd))
+        return .Some(move s)
     }
     .None
 }
@@ -146,6 +148,7 @@ priv fn assign_waiters(mut f: Front) needs { std.sys.Host, std.os.Libc, std.sys.
         f.targets[t].waiting = false
         if !f.targets[t].live { continue }
         if (try assign_page(mut f,t,false)).is_err() { page_crashed(mut f,t); continue }
+        hand_scripts(mut f, t)
         flush_page(mut f,t)
     }
 }
