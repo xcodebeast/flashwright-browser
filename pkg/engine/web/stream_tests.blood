@@ -94,13 +94,13 @@ test "tee of an idle byte stream does not pull ahead" {
         ""","idle")?
 }
 
-test "structured cloned transform proxies both sides and locks the original" {
+test "structured cloned transform proxies both sides and locks the original until the end" {
     let p = Page.open(net.Handle.offline()?,PageOptions { scripts:true, visuals:false })
     defer p.close()
     let _ = p.set_content("<p>x","https://example.test/a")
     let _ = p.evaluate("""
         var t=new TransformStream({transform(x,c){c.enqueue(x+2)}});
-        var r=structuredClone(t,{transfer:[t]}), log='';
+        var r=structuredClone(t,{transfer:[t]}), log='', used=t.readable.locked && t.writable.locked;
         var w=r.writable.getWriter();
         w.write(5);w.close();
         var reader=r.readable.getReader();
@@ -108,7 +108,8 @@ test "structured cloned transform proxies both sides and locks the original" {
         reader.read().then(x=>log+=x.done);
         """)?
     p.wait(.Function("log==='7true'"),1000)?
-    assert p.evaluate("t.readable.locked && t.writable.locked")? == "true"
+    // As in Chromium: locked while they're used, and free once they have ended.
+    assert p.evaluate("used && !t.readable.locked && !t.writable.locked")? == "true"
 }
 
 test "transfer validation after getters does not partially lock streams" {
@@ -129,9 +130,11 @@ test "worker stream transfer routes reads and cancellation to the owner" {
         var worker=new Worker(url);
         var stream=new ReadableStream({start(c){c.enqueue(new Uint8Array([9]))},cancel(v){log+=v}});
         worker.postMessage(stream,[stream]);
+        var used=stream.locked;
         """)?
     p.wait(.Function("log==='9'"),1000)?
-    assert p.evaluate("stream.locked")? == "true"
+    p.wait(.Function("!stream.locked"),1000)?
+    assert p.evaluate("used")? == "true"
 }
 
 test "pipe observes closing destinations and waits for cancel rejection" {

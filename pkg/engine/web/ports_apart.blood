@@ -1,0 +1,234 @@
+/// Flashwright: ports and transferred streams whose other end is in another process. The front process passes their messages
+/// on (cdp_ports.blood). Each end that is here has a name that counts only between this process and the front: the front's,
+/// if it came from another process, or our own, if the other end left from here.
+namespace web
+
+/// In a list of ports: this is the end we had under that name. Without it, the other end of the one we keep under it.
+pub const PORT_SELF: u64 = 1u64 << 63
+
+/// What a message of a port begins with: what it is, which request a stream answers, and the number of that.
+priv const PORT_HEAD: u64 = 6
+
+/// Reads the files in a message. Another process can't open them, and mustn't have to believe an address of one. False if one
+/// can't be read, or all of it is too much.
+priv fn gather_files(mut h: Host, mut graph: WireGraph) -> bool {
+    let all = graph.bytes
+    for node in mut graph.nodes {
+        if node.parts.is_empty() { continue }
+        let b = fresh_blob(mut h, Blob { parts: std.mem.take(mut node.parts), disk: node.whole })
+        all += blob_len(b)
+        if b.gone || all > WIRE_LIMIT { return false }
+        let .Ok(bytes) = move (try read_pieces(mut h, b.parts)) else { return false }
+        node.data = move bytes
+        node.whole = false
+    }
+    graph.bytes = all
+    true
+}
+
+/// The bytes of a message for another process: its list of ports, `head`, how many of them are ports rather than streams,
+/// and the message. Its ports are `AWAY` already.
+priv fn sealed(mut h: Host, head: [u8], mut graph: WireGraph) -> Vec<u8> {
+    let list: Vec<u64> = []
+    for id in graph.routes { list.push(route_entry(mut h, id)) }
+    let ports = list.len()
+    for tag in graph.transfers.keys() {
+        let t = graph.transfers.lookup(tag) ?? continue
+        let at = StreamTicket {}
+        if t.read != NO_SLOT { at.read = list.len().to_u32(); list.push(link_entry(mut h, t.read)) }
+        if t.write != NO_SLOT { at.write = list.len().to_u32(); list.push(link_entry(mut h, t.write)) }
+        graph.transfers.insert(tag, at)
+    }
+    let bytes = if gather_files(mut h, mut graph) { message_bytes(graph) } else { [] }
+    let b = std.bytes.Bytes.with_capacity(bytes.len() + head.len() + list.len() * 8 + 8)
+    b.push_u32_le(list.len().to_u32())
+    for entry in list { b.push_u64_le(entry) }
+    b.push_bytes(head)
+    b.push_u32_le(ports.to_u32())
+    b.push_bytes(bytes)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// A message of `rt` for another process. Send it, then call `settle_moves`.
+priv fn sealed_message(mut rt: js.Runtime, head: [u8], value: js.Value, transfer: [js.Value]) -> Vec<u8> fails { js.Throw } {
+    let graph = prepare_graph(mut rt, value, transfer)?
+    if stays_here(graph) is .Some(name) { fail dom_error(mut rt, "DataCloneError", "$name can't be sent to another process") }
+    if !gather_files(mut rt.host, mut graph) { fail dom_error(mut rt, "DataCloneError", "A file in the message can't be read") }
+    commit_graph(mut rt, AWAY, transfer, mut graph)?
+    sealed(mut rt.host, head, mut graph)
+}
+
+priv fn fresh_name(mut h: Host) -> u64 { h.services.name += 1; h.services.name }
+
+/// End `id` leaves this process: how the front learns which one it is. 0 when its other end is closed.
+priv fn route_entry(mut h: Host, id: u32) -> u64 {
+    let entry: u64 = 0
+    let name = h.platform.routes[id].name
+    if name != 0 {
+        entry = name | PORT_SELF
+        let _ = h.services.names.remove(name)
+    } else if h.platform.routes[id ^ 1].doc != NO_SLOT {
+        entry = fresh_name(mut h)
+        h.platform.routes[id ^ 1].name = entry
+        h.services.names.insert(entry, id ^ 1)
+    }
+    let turn = h.platform.routes[id].turn
+    h.platform.routes[id] = PortRoute { turn }
+    for m in mut h.platform.moves { if m.id == id && m.doc == AWAY { m.entry = entry } }
+    entry
+}
+priv fn link_entry(mut h: Host, id: u32) -> u64 {
+    let name = fresh_name(mut h)
+    if h.network.links.index_of_opt(id) is .Some(i) { h.network.links.with_value_mut(i, { mut link => link.name = name }) }
+    h.services.link_names.insert(name, id)
+    name
+}
+
+/// What had come for a port that left goes after it: as sent by its other end, if we have that, or back to the front.
+priv fn send_late(mut h: Host, entry: u64, mut letters: Vec<WorkerMail>) {
+    if entry == 0 { return }
+    let back = entry & PORT_SELF != 0
+    let name = entry & ~PORT_SELF
+    for letter in mut letters {
+        let op = if letter.kind is .Shut { SW_PORT_SHUT } else { SW_PORT }
+        let rest = if op == SW_PORT { sealed(mut h, [0, 0, 0, 0, 0, 0], mut letter.graph) } else { [] }
+        h.services.out.push(if back { came_back(name, op, rest) } else { service_call(op, 0, name, rest) })
+    }
+}
+priv fn came_back(name: u64, op: u8, rest: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(rest.len() + 1)
+    b.push_byte(op)
+    b.push_bytes(rest)
+    service_call(SW_PORT_BACK, 0, name, b)
+}
+
+priv fn close_name(mut h: Host, id: u32) {
+    let name = h.platform.routes[id].name
+    h.platform.routes[id].name = 0
+    let _ = h.services.names.remove(name)
+    h.services.out.push(service_call(SW_PORT_CLOSE, 0, name, []))
+}
+
+/// A document is no more, and with it its ends. Only those with a name matter: nobody else can have the other end.
+priv fn drop_ports(mut h: Host, doc: u32) {
+    if h.services.names.is_empty() && h.services.link_names.is_empty() { return }
+    for name in h.services.names.keys() {
+        let id = h.services.names.lookup(name) ?? continue
+        if h.platform.routes[id].doc != doc { continue }
+        h.platform.routes[id].doc = NO_SLOT
+        h.platform.routes[id].root = NO_SLOT
+        close_name(mut h, id)
+        free_route(mut h.platform, id)
+    }
+    for name in h.services.link_names.keys() {
+        let id = h.services.link_names.lookup(name) ?? continue
+        if h.network.links.lookup(id) is .Some(link) && link.doc == doc { drop_link(mut h, id, name) }
+    }
+}
+priv fn drop_link(mut h: Host, id: u32, name: u64) {
+    let _ = h.network.links.remove(id)
+    let _ = h.services.link_names.remove(name)
+    h.services.out.push(service_call(SW_PORT_CLOSE, 0, name, []))
+}
+/// All documents go.
+priv fn drop_all_ports(mut state: ServiceState) {
+    for name in state.names.keys() { state.out.push(service_call(SW_PORT_CLOSE, 0, name, [])) }
+    for name in state.link_names.keys() { state.out.push(service_call(SW_PORT_CLOSE, 0, name, [])) }
+    state.names = Map.new()
+    state.link_names = Map.new()
+}
+
+/// The ports in front of a message, and where what follows begins.
+priv fn read_list(rest: [u8]) -> Option<(Vec<u64>, u64)> {
+    if rest.len() < 4 { return .None }
+    let n = std.bytes.load_u32_le(rest, 0).to_u64()
+    if n > (rest.len() - 4) / 8 { return .None }
+    let list: Vec<u64> = []
+    for i in 0..n { list.push(std.bytes.load_u64_le(rest, 4 + i * 8)) }
+    .Some((list, 4 + n * 8))
+}
+/// Nobody here takes this message.
+priv fn turn_away(mut h: Host, rest: [u8]) {
+    let .Some(read) = read_list(rest) else { return }
+    for name in read.0 { if name != 0 { h.services.out.push(service_call(SW_PORT_CLOSE, 0, name, [])) } }
+}
+
+/// The head of a message from another process and the message, whose ports are for document `doc` now.
+priv fn opened(mut h: Host, doc: u32, rest: [u8], head: u64) -> Option<(Vec<u8>, WireGraph)> {
+    let (list, at) = read_list(rest)?
+    if rest.len() < at + head + 4 { return .None }
+    let first = std.slice.to_vec(rest[at..at + head])
+    let ports = std.num.min(std.bytes.load_u32_le(rest, at + head).to_u64(), list.len())
+    let graph = message_graph(std.slice.to_vec(rest[at + head + 4..]), ports) ?? WireGraph { lost: true }
+    let streams = list.len() - ports
+    if !graph.lost && !tickets_fit(graph, ports, streams) { graph = WireGraph { lost: true } }
+    if graph.lost || h.platform.routes.len() + 2 * ports > 65536 { turn_away(mut h, rest); return .Some((move first, WireGraph { lost: true })) }
+    for i in 0..ports {
+        let id = add_route(mut h.platform)
+        let turn = h.platform.routes[id].turn
+        h.platform.routes[id] = PortRoute { doc, name: list[i], turn }
+        if list[i] != 0 { h.services.names.insert(list[i], id) }
+        graph.routes.push(id)
+    }
+    for tag in graph.transfers.keys() {
+        let t = graph.transfers.lookup(tag) ?? continue
+        if t.read != NO_SLOT { t.read = far_link(mut h, doc, list[t.read], true) }
+        if t.write != NO_SLOT { t.write = far_link(mut h, doc, list[t.write], false) }
+        graph.transfers.insert(tag, t)
+    }
+    .Some((move first, move graph))
+}
+/// Every stream of a message has names of its own.
+priv fn tickets_fit(graph: WireGraph, ports: u64, streams: u64) -> bool {
+    let used: Set<u32> = Set.new()
+    let fine = true
+    graph.transfers.for_each { _, t =>
+        for at in [t.read, t.write] { if at != NO_SLOT && (at < ports || at >= ports + streams || !used.insert(at)) { fine = false } }
+        if t.read == NO_SLOT && t.write == NO_SLOT { fine = false }
+    }
+    fine && used.len() == streams
+}
+priv fn far_link(mut h: Host, doc: u32, name: u64, readable: bool) -> u32 {
+    let id = h.network.next_link
+    h.network.next_link += 1
+    h.network.links.insert(id, StreamLink { doc, root: js.Root { ix: NO_SLOT }, readable, name, far: true })
+    h.services.link_names.insert(name, id)
+    id
+}
+
+/// What the front process says of a port or stream.
+priv fn port_frame(mut h: Host, c: ServiceCall) {
+    if c.op == SW_PORT_LEFT { h.services.out.push(service_call(SW_PORT_DONE, 0, c.call, [])); return }
+    if h.services.names.lookup(c.call) is .Some(target) {
+        let PortRoute { doc, turn, .. } = h.platform.routes[target]
+        let before = turn.to_u64()
+        if c.op == SW_PORT_SHUT { post_worker(mut h, doc, WorkerMail { kind: .Shut, worker: NO_SLOT, target, before }); return }
+        let .Some(mail) = opened(mut h, doc, c.rest, PORT_HEAD) else { return }
+        post_worker(mut h, doc, WorkerMail { kind: .Routed, worker: NO_SLOT, target, before, graph: mail.1.clone() })
+        return
+    }
+    if h.services.link_names.lookup(c.call) is .Some(id) { link_frame(mut h, id, c); return }
+    // It left while this was on its way.
+    h.services.out.push(came_back(c.call, c.op, c.rest))
+}
+
+priv fn link_frame(mut h: Host, id: u32, c: ServiceCall) {
+    let .Some(link) = h.network.links.lookup(id) else { return }
+    if c.op == SW_PORT_SHUT { drop_link(mut h, id, c.call); return }
+    let .Some(mail) = opened(mut h, link.doc, c.rest, PORT_HEAD) else { return }
+    let op = mail.0[0].to_u32()
+    let asked = mail.0[1].to_u32()
+    let fits = if link.far { op >= 86 && op <= 88 && asked >= 80 && asked <= 84 } else { op >= 80 && op <= 84 && link.readable == (op <= 81) }
+    if !fits { return }
+    let flight = StreamFlight { id, op, sender: if link.far { asked } else { AWAY }, reply: std.bytes.load_u32_le(mail.0, 2) }
+    post_worker(mut h, link.doc, WorkerMail { kind: .Stream(flight), worker: NO_SLOT, graph: mail.1.clone() })
+}
+/// A request to the owner of a stream in another process, or its answer.
+priv fn link_send(mut h: Host, name: u64, op: u32, asked: u32, reply: u32, mut graph: WireGraph) {
+    let head = std.bytes.Bytes.new()
+    head.push_byte(op.to_u8())
+    head.push_byte(asked.to_u8())
+    head.push_u32_le(reply)
+    let body = sealed(mut h, head, mut graph)
+    h.services.out.push(service_call(SW_PORT, 0, name, body))
+}

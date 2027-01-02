@@ -1,0 +1,255 @@
+/// Flashwright: ports, transferred streams and channels between processes, as a part of `Homes`. A pair of ends that are in
+/// two processes is here, and every message goes through here. Who holds an end is the number of a page's target, or of a
+/// home. What a process calls an end counts only together with who says it.
+namespace app
+
+/// How much may wait for processes that don't hand over what they had, and how many ends and listeners there may be.
+priv const PORT_WAIT: u64 = 268_435_456
+priv const MAX_ENDS: u64 = 262_144
+priv const MAX_CASTS: u64 = 65_536
+/// Not 0, which is the first page.
+priv const NOBODY: u64 = std.u64.MAX
+
+priv struct PortEnd {
+    /// 0: closed.
+    peer: u64
+    /// `NOBODY`: on its way in a message.
+    holder: u64 = NOBODY
+    name: u64 = 0
+    /// Who had it before and may still have messages for it. What the last one gives back is the oldest.
+    left: Vec<PortLeft> = []
+    /// What came since then. It waits until all of them are done, and somebody has the end.
+    held: Vec<Letter> = []
+}
+/// `kept`: what this one gave back while a later holder wasn't done.
+priv struct PortLeft { holder: u64, name: u64, over: bool = false, kept: Vec<Letter> = [] }
+/// A message with its ports by our own numbers.
+priv struct Letter { op: u8, ports: Vec<u64> = [], rest: Vec<u8> = [] }
+/// What it counts as while it waits.
+priv fn Letter.cost(x: Letter) -> u64 { x.rest.len() + x.ports.len() * 8 + 64 }
+
+pub struct Ports {
+    ends: Map<u64, PortEnd> = Map.new()
+    /// By who says it and how.
+    names: Map<(u64, u64), u64> = Map.new()
+    waiting: u64 = 0
+    /// Who listens to a channel of a context.
+    casts: Map<(str, str), Vec<u64>> = Map.new()
+}
+
+/// Bytes for a process, whoever it is.
+pub fn Homes.tell(mut h: Homes, holder: u64, move body: Vec<u8>) {
+    if holder < FIRST_NUMBER { h.acts.push(.ToPage { t: holder.to_u32(), body: move body }); return }
+    if h.at(holder) is .Some(i) { h.to_home(i, move body) }
+}
+
+pub fn Homes.change_end(mut h: Homes, id: u64, change: (mut PortEnd) -> () from { change }) {
+    if h.ports.ends.index_of_opt(id) is .Some(i) { h.ports.ends.with_value_mut(i, { mut e => change(mut e) }) }
+}
+
+/// What `from` sends, with the ports that go along. They're nobody's until it arrives. `None` if it can't be meant.
+pub fn Homes.letter(mut h: Homes, from: u64, op: u8, rest: [u8]) -> Option<Letter> {
+    if rest.len() < 4 { return .None }
+    let n = std.bytes.load_u32_le(rest, 0).to_u64()
+    if n > (rest.len() - 4) / 8 { return .None }
+    let ports: Vec<u64> = []
+    for i in 0..n {
+        let entry = std.bytes.load_u64_le(rest, 4 + i * 8)
+        let name = entry & ~web.PORT_SELF
+        if entry == 0 { ports.push(0); continue }
+        let known = h.ports.names.lookup((from, name))
+        if entry & web.PORT_SELF != 0 {
+            // It may have been closed from here while this was on its way.
+            let id = known ?? { ports.push(0); continue }
+            if h.ports.ends.get_view(id) is .Some(e) && (e.holder != from || e.name != name) { return .None }
+            h.change_end(id) { mut e =>
+                e.holder = NOBODY
+                e.name = 0
+                e.left.push(PortLeft { holder: from, name })
+            }
+            h.tell(from, web.service_call(web.SW_PORT_LEFT, 0, name, []))
+            ports.push(id)
+            continue
+        }
+        if known.is_some() || name >= PAGE_CALLS { return .None }
+        if h.ports.ends.len() + 2 > MAX_ENDS { ports.push(0); continue }
+        let stays = h.fresh()
+        let goes = h.fresh()
+        h.ports.ends.insert(stays, PortEnd { peer: goes, holder: from, name })
+        h.ports.ends.insert(goes, PortEnd { peer: stays })
+        h.ports.names.insert((from, name), stays)
+        ports.push(goes)
+    }
+    .Some(Letter { op, ports: move ports, rest: std.slice.to_vec(rest[4 + n * 8..]) })
+}
+
+/// The bytes of a letter for `to`, who has its ports from now on. Send them, and then `hand_over` each of the ports.
+pub fn Homes.addressed(mut h: Homes, letter: Letter, to: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(letter.rest.len() + letter.ports.len() * 8 + 4)
+    b.push_u32_le(letter.ports.len().to_u32())
+    for id in letter.ports {
+        if !h.ports.ends.contains(id) { b.push_u64_le(0); continue }
+        let name = h.fresh()
+        h.change_end(id) { mut e => e.holder = to; e.name = name }
+        h.ports.names.insert((to, name), id)
+        b.push_u64_le(name)
+    }
+    b.push_bytes(letter.rest)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// A message of `from` with an address that isn't a port, as `to` gets it. `None` if it can't be meant.
+pub fn Homes.carried(mut h: Homes, from: u64, to: u64, rest: [u8]) -> Option<(Vec<u8>, Vec<u64>)> {
+    let letter = h.letter(from, 0, rest)?
+    let body = h.addressed(letter, to)
+    .Some((move body, letter.ports.clone()))
+}
+/// Nobody gets it, nor the ports in it.
+pub fn Homes.lost(mut h: Homes, letter: Letter) { for id in letter.ports { h.close_end(id) } }
+
+/// Something for end `id` that came after all its former holders let it go.
+pub fn Homes.arrives(mut h: Homes, id: u64, move letter: Letter) {
+    let waits = if h.ports.ends.get_view(id) is .Some(e) { e.holder == NOBODY || !e.left.is_empty() } else { h.lost(letter); return }
+    if !waits { h.give(id, letter); return }
+    // That the other end closed is said once, so it always fits.
+    if letter.op == web.SW_PORT && h.ports.waiting + letter.cost() > PORT_WAIT { h.lost(letter); h.close_end(id); return }
+    h.ports.waiting += letter.cost()
+    let one: Vec<Letter> = []
+    one.push(move letter)
+    h.change_end(id) { mut e => e.held.append_move(std.mem.take(mut one)) }
+}
+/// Send it to who has the end.
+pub fn Homes.give(mut h: Homes, id: u64, letter: Letter) {
+    let to: u64 = 0
+    let name: u64 = 0
+    h.change_end(id) { mut e => to = e.holder; name = e.name }
+    let body = h.addressed(letter, to)
+    h.tell(to, web.service_call(letter.op, 0, name, body))
+    for port in letter.ports { h.hand_over(port) }
+}
+/// Send what waits for end `id`, as far as its order is known.
+pub fn Homes.hand_over(mut h: Homes, id: u64) {
+    loop {
+        let next: Vec<Letter> = []
+        let more = false
+        h.change_end(id) { mut e =>
+            let n = e.left.len()
+            if e.holder != NOBODY && n == 0 { next = std.mem.take(mut e.held) }
+            if e.holder != NOBODY && n != 0 {
+                next = std.mem.take(mut e.left[n - 1].kept)
+                more = e.left[n - 1].over
+                if more { let _ = e.left.try_pop() }
+            }
+        }
+        for letter in next {
+            h.ports.waiting -= letter.cost()
+            h.give(id, letter)
+        }
+        if !more { return }
+    }
+}
+
+pub fn Homes.close_end(mut h: Homes, id: u64) {
+    let .Some(e) = h.ports.ends.remove(id) else { return }
+    if e.holder != NOBODY { let _ = h.ports.names.remove((e.holder, e.name)) }
+    for x in e.left {
+        let _ = h.ports.names.remove((x.holder, x.name))
+        for letter in x.kept { h.ports.waiting -= letter.cost(); h.lost(letter) }
+    }
+    for letter in e.held { h.ports.waiting -= letter.cost(); h.lost(letter) }
+    if !h.ports.ends.contains(e.peer) { return }
+    h.change_end(e.peer) { mut other => other.peer = 0 }
+    h.arrives(e.peer, Letter { op: web.SW_PORT_SHUT })
+}
+
+/// A process says something of its ports or channels. False if it can't be meant.
+pub fn Homes.port_says(mut h: Homes, from: u64, ctx: str, c: web.ServiceCall) -> bool {
+    let known = h.ports.names.lookup((from, c.call))
+    match c.op {
+        web.SW_PORT => {
+            let letter = h.letter(from, web.SW_PORT, c.rest) ?? return false
+            // The other end may have been closed meanwhile.
+            let peer = if known is .Some(id) && h.ports.ends.get_view(id) is .Some(e) && e.holder == from && e.name == c.call { e.peer } else { 0 }
+            if peer == 0 { h.lost(letter) } else { h.arrives(peer, move letter) }
+            true
+        }
+        web.SW_PORT_BACK => {
+            if c.rest.is_empty() || !(c.rest[0] is web.SW_PORT | web.SW_PORT_SHUT) { return false }
+            let letter = if c.rest[0] == web.SW_PORT { h.letter(from, web.SW_PORT, c.rest[1..]) ?? return false } else { Letter { op: web.SW_PORT_SHUT } }
+            let id = known ?? { h.lost(letter); return true }
+            let at = h.left_by(id, from, c.call) ?? { h.lost(letter); return true }
+            let last = if h.ports.ends.get_view(id) is .Some(e) { e.holder != NOBODY && at + 1 == e.left.len() } else { false }
+            if last { h.give(id, letter); return true }
+            if h.ports.waiting + letter.cost() > PORT_WAIT { h.lost(letter); h.close_end(id); return true }
+            h.ports.waiting += letter.cost()
+            let one: Vec<Letter> = []
+            one.push(move letter)
+            h.change_end(id) { mut e => e.left[at].kept.append_move(std.mem.take(mut one)) }
+            true
+        }
+        web.SW_PORT_DONE => {
+            let id = known ?? return true
+            let at = h.left_by(id, from, c.call) ?? return false
+            let _ = h.ports.names.remove((from, c.call))
+            h.change_end(id) { mut e => e.left[at].over = true }
+            h.hand_over(id)
+            true
+        }
+        web.SW_PORT_CLOSE => {
+            if known is .Some(id) && h.left_by(id, from, c.call).is_none() { h.close_end(id) }
+            true
+        }
+        web.SW_CHANNEL => {
+            let key = std.text.from_utf8_lossy(c.rest)
+            if key.len() > 65536 || h.ports.casts.len() >= MAX_CASTS { return false }
+            let all = h.ports.casts.get_cloned((base.own(ctx), key.clone())) ?? []
+            if !all.contains(from) { all.push(from) }
+            h.ports.casts.insert((base.own(ctx), move key), move all)
+            true
+        }
+        web.SW_DEAF => { h.deaf(from, ctx, std.text.from_utf8_lossy(c.rest)); true }
+        web.SW_CAST => {
+            let key = channel_of(c) ?? return false
+            let all = h.ports.casts.get_cloned((base.own(ctx), move key)) ?? return true
+            for to in all { if to != from { h.tell(to, web.service_call(web.SW_CAST, 0, 0, c.rest)) } }
+            true
+        }
+        _ => false
+    }
+}
+/// The channel that something is about.
+priv fn channel_of(c: web.ServiceCall) -> Option<str> {
+    if c.op != web.SW_CAST { return .Some(std.text.from_utf8_lossy(c.rest)) }
+    if c.rest.len() < 4 { return .None }
+    let end = 4 + std.bytes.load_u32_le(c.rest, 0).to_u64()
+    if end > c.rest.len() { .None } else { .Some(std.text.from_utf8_lossy(c.rest[4..end])) }
+}
+/// Which of the former holders of end `id` this is.
+pub fn Homes.left_by(h: Homes, id: u64, holder: u64, name: u64) -> Option<u64> {
+    let e = h.ports.ends.get_view(id)?
+    e.left.find_index({ x => x.holder == holder && x.name == name && !x.over })
+}
+pub fn Homes.deaf(mut h: Homes, holder: u64, ctx: str, key: str) {
+    let at = (base.own(ctx), base.own(key))
+    let all = h.ports.casts.get_cloned(at) ?? return
+    all.retain { x => x != holder }
+    if all.is_empty() { let _ = h.ports.casts.remove(at) } else { h.ports.casts.insert(at, move all) }
+}
+
+/// A process is no more. Its ends close, and nothing it had for others comes any more.
+pub fn Homes.holder_gone(mut h: Homes, holder: u64) {
+    if h.ports.casts.len() != 0 {
+        for at in h.ports.casts.keys() { h.deaf(holder, at.0, at.1) }
+    }
+    if h.ports.ends.is_empty() { return }
+    for id in h.ports.ends.keys() {
+        let has = false
+        let left = false
+        h.change_end(id) { mut e =>
+            has = e.holder == holder
+            for x in mut e.left { if x.holder == holder && !x.over { x.over = true; left = true } }
+        }
+        if has { h.close_end(id) } else if left { h.hand_over(id) }
+    }
+    for at in h.ports.names.keys() { if at.0 == holder { let _ = h.ports.names.remove(at) } }
+}

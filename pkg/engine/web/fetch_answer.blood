@@ -1,0 +1,46 @@
+/// Flashwright: which answers of a service worker a page may have, and what it learns of them. The kind of an answer says what
+/// scripts may read, and its address doesn't: a worker can answer for any address with anything.
+namespace web
+
+/// By what a file's reader is judged.
+@derive(Copy, Eq)
+pub enum Reading {
+    /// Its address, and how it was asked for.
+    Address
+    /// A service worker gave it: scripts may read it, or not.
+    Open
+    Hidden
+}
+
+priv fn by_worker(head: net.Head) -> bool { head.protocol == "serviceworker" }
+priv fn reading_of(head: net.Head) -> Reading { if !by_worker(head) { .Address } else if head.opaque { .Hidden } else { .Open } }
+
+/// Whether a request may have an answer of this kind, by the rules of Fetch. Both ends ask: the worker that gives it, and the
+/// page, which doesn't rely on that.
+priv fn answer_fits(req: net.Request, kind: ResponseType, redirected: bool) -> bool {
+    let nav = req.dest is .Document | .Frame
+    if redirected && (nav || req.redirect != .Follow) { return false }
+    match kind {
+        .Error => false
+        .Opaque => req.mode == .NoCors && !nav
+        .Opaqueredirect => nav || req.redirect == .Manual
+        .Cors => req.mode != .SameOrigin
+        .Basic | .Default => true
+    }
+}
+
+/// A redirect says where to go from its own address, which needn't be the one that was asked for.
+priv fn settle_location(mut r: SavedResponse) {
+    if !(r.status is 301 | 302 | 303 | 307 | 308) || r.url.is_empty() { return }
+    for field in mut r.fields {
+        if !std.text.eq_ignore_ascii_case(field.name, "location") || field.value.is_empty() { continue }
+        if (try std.url.resolve(r.url, field.value)).ok() is .Some(u) { field.value = u.text.clone() }
+    }
+}
+
+/// The head of an answer for `req`. A document keeps the address it was asked for.
+priv fn worker_head(req: net.Request, r: SavedResponse) -> net.Head {
+    let nav = req.dest is .Document | .Frame
+    net.Head { status: r.status, status_text: r.text.clone(), url: strip_fragment(if nav || r.url.is_empty() { req.url } else { r.url }), headers: r.fields.clone()
+        redirected: req.chain.hops > 0 || r.redirected, protocol: "serviceworker", opaque: r.kind is .Opaque, cors: r.kind is .Cors }
+}

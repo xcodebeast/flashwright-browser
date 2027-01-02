@@ -2,13 +2,27 @@ namespace web
 
 priv fn service_client(mut rt:js.Runtime, reg:u32, doc:u32) -> js.Value {
     let number = client_number(mut rt.host,doc)
-    let h = add_client(mut rt,Client {reg,doc,number})
+    let (top,hidden,focus) = seen_as(rt.host,doc)
+    let h = rt.host.slots.client.add(Client {reg,doc,number,top,hidden,focus},CLS_WINDOW_CLIENT)
     wrap_client(mut rt,h)
+}
+/// Whether a document is a tab's or a frame's, is hidden, and has the focus.
+priv fn seen_as(h:Host, doc:u32) -> (bool,bool,bool) {
+    let v = frame_view(h,doc)
+    let away = h.tools.minimized && !h.tools.force_focus
+    let focus = !away
+    let at = doc
+    while focus && at < h.documents() && frame_view(h,at).parent != NO_SLOT {
+        let parent = frame_view(h,at).parent
+        focus = h.html_api.focused.lookup(parent) == .Some(frame_view(h,at).owner)
+        at = parent
+    }
+    (v.parent == NO_SLOT,v.hidden || away,focus)
 }
 priv fn client_number(mut h:Host, doc:u32) -> u64 {
     let known = if doc == h.at { h.view.client } else { h.parked[doc].view.client }
     if known != 0 { return known }
-    let made = h.io.fresh_id().raw
+    let made = if h.services.apart { h.services.seat += 1; h.services.seat } else { h.io.fresh_id().raw }
     if doc == h.at { h.view.client = made } else { h.parked[doc].view.client = made }
     made
 }
@@ -21,17 +35,56 @@ priv fn client_name(number:u64) -> str {
     }
     out
 }
+/// A document of another process, as its worker sees it.
+priv fn visitor_client(mut rt:js.Runtime, reg:u32, x:HomeVisitor) -> js.Value {
+    let h = rt.host.slots.client.add(Client {reg,number:x.n,url:x.url.clone(),top:x.top,hidden:x.hidden,focus:x.focus},CLS_WINDOW_CLIENT)
+    wrap_client(mut rt,h)
+}
 /// The document a client object stands for, unless another one took its place.
 priv fn client_doc(h:Host, client:Client) -> u32 {
     if client.doc >= h.documents() || client.doc == h.at || h.parked[client.doc].view.client != client.number { NO_SLOT } else { client.doc }
 }
 pub fn Client_url(rt:js.Runtime, this:Handle) -> str {
+    if rt.host.services.home {
+        let c:view Client = rt.host.slots.client.at[this.ix]
+        for x in rt.host.services.visitors { if x.n == c.number { return x.url.clone() } }
+        return c.url.clone()
+    }
     let doc = client_doc(rt.host,rt.host.slots.client.at[this.ix])
     if doc == NO_SLOT { return "" }
     rt.host.parked[doc].doc.url.clone()
 }
 pub fn Client_id(rt:js.Runtime, this:Handle) -> str { client_name(rt.host.slots.client.at[this.ix].number) }
 pub fn Client_type() -> str { "window" }
+pub fn Client_frame_type(rt:js.Runtime, this:Handle) -> str { if rt.host.slots.client.at[this.ix].top { "top-level" } else { "nested" } }
+pub fn WindowClient_visibility_state(rt:js.Runtime, this:Handle) -> str { if rt.host.slots.client.at[this.ix].hidden { "hidden" } else { "visible" } }
+pub fn WindowClient_focused(rt:js.Runtime, this:Handle) -> bool { rt.host.slots.client.at[this.ix].focus }
+/// Only a click on a notification lets a worker do this, and there are none here.
+pub fn WindowClient_focus(mut rt:js.Runtime) -> js.Value fails { js.Throw } { fail dom_error(mut rt,"InvalidAccessError","Not allowed to focus a window.") }
+pub fn Clients_open_window(mut rt:js.Runtime, url:str) -> js.Value fails { js.Throw } {
+    let _ = client_address(mut rt,url)?
+    fail dom_error(mut rt,"InvalidAccessError","Not allowed to open a window.")
+}
+priv fn client_address(mut rt:js.Runtime, url:str) -> str fails { js.Throw } {
+    let full = rt.host.resolve(url) ?? ""
+    if full.is_empty() || full.starts_with("about:") { fail rt.type_error("'$url' is not a valid URL.") }
+    full
+}
+/// Flashwright: the page does it, and answers when the next document is there. The worker has to control this one.
+pub fn WindowClient_navigate(mut rt:js.Runtime, this:Handle, url:str) -> js.Value fails { js.Throw } {
+    // Chromium's errors have no function's name in front here.
+    let full = client_address(mut rt,url) catch { js.Throw { v } => return rejection(mut rt,v) }
+    let number = rt.host.slots.client.at[this.ix].number
+    if !rt.host.services.home || !rt.host.services.visitors.any({ x => x.n == number && x.mine }) { let e = rt.type_error("This service worker is not the client's active service worker."); return rejection(mut rt,e.v) }
+    let promise = rt.new_promise()
+    let root = rt.root(promise)
+    let doc = rt.host.at
+    rt.host.services.call += 1
+    let call = rt.host.services.call
+    rt.host.services.questions.insert(call,HomeQuestion {doc,root})
+    rt.host.services.out.push(service_call(SW_NAVIGATE,0,number,numbered(call,std.bytes.of_str(full))))
+    promise
+}
 priv fn client_visible(h:Host, reg:u32, doc:u32, all:bool) -> bool {
     if reg >= h.services.registrations.len() || doc >= h.documents() || doc == h.at { return false }
     if h.parked[doc].view.retired || h.parked[doc].view.opaque_origin || h.parked[doc].view.phase is .Empty { return false }
@@ -40,6 +93,11 @@ priv fn client_visible(h:Host, reg:u32, doc:u32, all:bool) -> bool {
 }
 pub fn Clients_get(mut rt:js.Runtime, id:str) -> js.Value {
     let reg = service_current(rt.host)
+    if rt.host.services.home {
+        let found = rt.host.services.visitors.find_index({ x => client_name(x.n) == id }) ?? return js.UNDEFINED
+        let x = rt.host.services.visitors[found].clone()
+        return visitor_client(mut rt,reg,x)
+    }
     for doc in 0u32..rt.host.documents() {
         if doc == rt.host.at || rt.host.parked[doc].view.client == 0 || client_name(rt.host.parked[doc].view.client) != id { continue }
         if client_visible(rt.host,reg,doc,true) { return service_client(mut rt,reg,doc) }
@@ -50,6 +108,14 @@ pub fn Clients_match_all(mut rt:js.Runtime, opts:js.Value) -> js.Value fails { j
     let all = if opts.is_object() { let x = rt.get_str(opts,"includeUncontrolled")?;rt.truthy(x) } else { false }
     let reg = service_current(rt.host)
     let list = rt.new_array([])
+    if rt.host.services.home {
+        for x in rt.host.services.visitors.clone() {
+            if !all && !x.mine { continue }
+            let client = visitor_client(mut rt,reg,x)
+            rt.array_push(list,client)
+        }
+        return list
+    }
     for doc in 0u32..rt.host.documents() {
         if client_visible(rt.host,reg,doc,all) {
             let client = service_client(mut rt,reg,doc)
@@ -60,6 +126,15 @@ pub fn Clients_match_all(mut rt:js.Runtime, opts:js.Value) -> js.Value fails { j
 }
 pub fn ServiceWorker_post_message(mut rt:js.Runtime, this:Handle, value:js.Value, transfer:js.Value) fails { js.Throw } {
     let reg = rt.host.slots.service_worker.at[this.ix].reg
+    if rt.host.services.apart {
+        if rt.host.services.registrations[reg].phase == "redundant" { fail dom_error(mut rt,"InvalidStateError","Worker is redundant") }
+        let stamp = rt.host.services.registrations[reg].stamp.clone()
+        let doc = rt.host.at
+        let from = client_number(mut rt.host,doc)
+        let home = rt.host.services.registrations[reg].remote
+        service_mail(mut rt,SW_MESSAGE,home,from,stamp,value,transfer)?
+        return
+    }
     if rt.host.services.registrations[reg].phase == "redundant" || !service_boot(mut rt.host,reg) {
         fail dom_error(mut rt,"InvalidStateError","Worker is redundant")
     }
@@ -67,28 +142,38 @@ pub fn ServiceWorker_post_message(mut rt:js.Runtime, this:Handle, value:js.Value
     service_send(mut rt,reg,target,value,transfer,7)?
 }
 pub fn Client_post_message(mut rt:js.Runtime, this:Handle, value:js.Value, transfer:js.Value) fails { js.Throw } {
-    let client = client_doc(rt.host,rt.host.slots.client.at[this.ix])
     let reg = rt.host.slots.client.at[this.ix].reg
+    if rt.host.services.home {
+        let stamp = rt.host.services.registrations[reg].stamp.clone()
+        let to = rt.host.slots.client.at[this.ix].number
+        service_mail(mut rt,SW_POST,0,to,stamp,value,transfer)?
+        return
+    }
+    let client = client_doc(rt.host,rt.host.slots.client.at[this.ix])
     if client_visible(rt.host,reg,client,true) { service_send(mut rt,reg,client,value,transfer,10)? }
 }
 
 priv fn service_send(mut rt:js.Runtime, reg:u32, target:u32, value:js.Value, transfer:js.Value, op:u32) fails { js.Throw } {
-    let items = if !transfer.is_object() || rt.class_of(transfer)==js.CLASS_ARRAY { transfer } else { rt.get_str(transfer,"transfer")? }
-    let list = if items.is_object() { rt.iterate_to_vec(items)? } else { Vec.new<js.Value>() }
+    let list = transfer_list(mut rt,transfer)?
     let graph = worker_graph(mut rt,target,value,list)?
     let client = rt.host.at
     service_post(mut rt.host,target,ServiceJob {reg,op,client,graph:move graph})
+    settle_moves(mut rt)
 }
 priv fn service_message(mut rt:js.Runtime, task:ServiceJob) fails { js.Throw } {
     let graph = task.graph.clone()
-    let (data,ports) = unpack_fields(mut rt,mut graph)?
+    let (data,ports) = if graph.lost { (js.NULL,rt.new_array([])) } else { unpack_fields(mut rt,mut graph)? }
     let origin = rt.str(rt.host.services.registrations[task.reg].origin)
     let to_worker = task.op == 7
-    let source = if to_worker { service_client(mut rt,task.reg,task.client) } else { service_wrapper(mut rt,task.reg,true) }
+    let source = if to_worker && task.request != 0 {
+        let at = rt.host.services.visitors.find_index({ x => x.n == task.request })
+        let x = if at is .Some(i) { rt.host.services.visitors[i].clone() } else { HomeVisitor {n:task.request,url:""} }
+        visitor_client(mut rt,task.reg,x)
+    } else if to_worker { service_client(mut rt,task.reg,task.client) } else { service_wrapper(mut rt,task.reg,true) }
     let receiver = if to_worker { rt.global() } else { Navigator_service_worker(mut rt) }
     let target = unwrap(rt,receiver)
-    let h = new_event(mut rt,if to_worker { CLS_EXTENDABLE_MESSAGE_EVENT } else { CLS_MESSAGE_EVENT },"message",EventInit {})
-    event_field(mut rt,h,"pending",js.Value.int(1))
+    let h = new_event(mut rt,if to_worker { CLS_EXTENDABLE_MESSAGE_EVENT } else { CLS_MESSAGE_EVENT },if graph.lost { "messageerror" } else { "message" },EventInit {})
+    lifetime_begin(mut rt,h)
     event_field(mut rt,h,"source",source)
     event_field(mut rt,h,"origin",origin)
     event_field(mut rt,h,"data",data)
