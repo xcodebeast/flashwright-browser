@@ -1,0 +1,95 @@
+/// Flashwright: what a drag brings along by itself, and editors and text fields that take it without the page's help.
+namespace web
+
+/// A picture and a link have their address and their markup with them, whatever around them is dragged.
+priv fn fill_drag(mut rt: js.Runtime, store: Handle, pressed: base.NodeId) {
+    let link = pressed
+    while link.is_some() && !(html_tag(rt.host.doc, link) == "a" && rt.host.doc.has_attr(link, base.atom.HREF)) { link = rt.host.doc.at(link).parent }
+    let picture = html_tag(rt.host.doc, pressed) == "img" && ha(rt.host.doc, pressed, "src") != ""
+    if link.is_none() && !picture { return }
+    let address = resolve_url(mut rt, pressed, if link.is_some() { ha(rt.host.doc, link, "href") } else { ha(rt.host.doc, pressed, "src") })
+    let data: Vec<(str, str)> = [("text/uri-list", address.clone())]
+    if !picture { data.push(("text/plain", address)) }
+    data.push(("text/html", lone_markup(rt.host, if picture { pressed } else { link })))
+    for x in data { DataTransfer_set_data(mut rt, store, x.0, x.1) catch { js.Throw { .. } => {} } }
+}
+
+/// What is dropped lists its types in this order, whoever put them in.
+priv fn order_drag(mut rt: js.Runtime, store: Handle) {
+    let list = DataTransfer_items(rt, store)
+    let old = rt.host.slots.data_transfer_item_list.at[list.ix].entries.clone()
+    let first: Vec<js.Value> = []
+    for mime in ["text/plain", "text/uri-list", "text/html"] {
+        if transfer_find(rt, list, mime) is .Some((i, _)) { first.push(old[i.to_u64()]) }
+    }
+    if first.is_empty() { return }
+    for v in old { if !first.contains(v) { first.push(v) } }
+    rt.host.slots.data_transfer_item_list.at[list.ix].entries = first
+    rt.host.slots.data_transfer_item_list.at[list.ix].types = js.UNDEFINED
+}
+
+/// The effect of a drop when the page doesn't choose one.
+priv fn usual_effect(mask: u32) -> str {
+    if mask == 19 { "copy" } else if mask & 16 != 0 { "move" } else if mask & 1 != 0 { "copy" } else if mask & 2 != 0 { "link" } else { "none" }
+}
+
+/// Tells what is under a drag. There `effectAllowed` says what a source that didn't choose allows.
+priv fn tell_target(mut rt: js.Runtime, n: base.NodeId, name: str, related: base.NodeId, effect: str) -> bool {
+    let ix = rt.host.events.input.transfer.ix
+    let free = rt.host.slots.data_transfer.at[ix].allowed == "uninitialized"
+    if free { rt.host.slots.data_transfer.at[ix].allowed = "all" }
+    rt.host.slots.data_transfer.at[ix].effect = base.own(effect)
+    let go = mouse_notify(mut rt, n, name, 0, related)
+    if free { rt.host.slots.data_transfer.at[ix].allowed = "uninitialized" }
+    go
+}
+
+/// Whether `n` is in something a person can type into, and it can take what is dragged.
+priv fn takes_drops(rt: js.Runtime, n: base.NodeId) -> bool {
+    if n.is_none() { return false }
+    let field = focus_text_control(rt.host.doc, n)
+    if field && (has_html(rt.host.doc, n, "readonly") || control_disabled(rt.host.doc, n)) { return false }
+    if !field && editing_host(rt.host.doc, n).is_none() { return false }
+    let list = DataTransfer_items(rt, rt.host.events.input.transfer)
+    for mime in ["text/plain", "text/html", "text/uri-list"] { if transfer_find(rt, list, mime).is_some() { return true } }
+    false
+}
+
+/// What an editor or a field does with a drop that the page leaves to it.
+priv fn take_drop(mut rt: js.Runtime, n: base.NodeId, store: Handle) {
+    if n.is_none() || !connected(rt.host.doc, n) { return }
+    let text = DataTransfer_get_data(rt, store, "text/plain")
+    let p = rt.host.events.input.point
+    let into = n
+    if focus_text_control(rt.host.doc, n) {
+        if text == "" { return }
+        let at = field_place(mut rt, n, p)
+        input_focus(mut rt, n)
+        let _ = edit_set(mut rt.host, n, at, at)
+    } else {
+        let top = editing_host(rt.host.doc, n)
+        if top.is_none() { return }
+        let .Some(at) = place_at(mut rt.host, n, p) else { return }
+        input_focus(mut rt, top)
+        select_between(mut rt, at, at)
+        into = top
+    }
+    let markup = DataTransfer_get_data(rt, store, "text/html")
+    let effect = std.mem.replace(mut rt.host.slots.data_transfer.at[store.ix].effect, "none")
+    if markup == "" && !is_field(rt.host.doc, into) { text = apart_from_words(rt, text) }
+    let allowed = rt.host.slots.data_transfer.at[store.ix].allowed.clone()
+    if allowed == "uninitialized" { rt.host.slots.data_transfer.at[store.ix].allowed = "all" }
+    if put_carried(mut rt, into, "insertFromDrop", store, text, if markup != "" { .Some(markup) } else { .None }, true) { show_caret(mut rt, into) }
+    rt.host.slots.data_transfer.at[store.ix].effect = effect
+    rt.host.slots.data_transfer.at[store.ix].allowed = allowed
+}
+
+/// Text that lands in a word gets a space on each side.
+priv fn apart_from_words(rt: js.Runtime, text: str) -> str {
+    let at = ends(rt, false)
+    if text == "" || !text_node(rt.host.doc, at.node) { return base.own(text) }
+    let all = rt.host.doc.at(at.node).text.clone()
+    let before = if at.at > 0 { units_slice(all, at.at - 1, at.at) } else { " " }
+    let behind = if at.at < html_units(all) { units_slice(all, at.at, at.at + 1) } else { " " }
+    "${if in_one_piece(before) { " " } else { "" }}$text${if in_one_piece(behind) { " " } else { "" }}"
+}

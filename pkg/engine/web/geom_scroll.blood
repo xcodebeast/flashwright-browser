@@ -88,7 +88,7 @@ pub fn scroll_offset(h: Host, s: Scroller) -> base.Point {
 }
 /// Scroll to an offset, kept inside the content. A `scroll` event follows in the next frame.
 pub fn scroll_to(mut h: Host, s: Scroller, to: base.Point) -> bool {
-    if s is .Viewport { h.view.scroll_pending = .None }
+    if s is .Viewport { h.view.fragment_at = base.NO_NODE; h.view.text_at = .None }
     let p = within_range(h, s, base.Point { x: if to.x.is_finite() { to.x } else { 0.0 }, y: if to.y.is_finite() { to.y } else { 0.0 } })
     let x = p.x
     let y = p.y
@@ -119,7 +119,7 @@ pub fn scroll_to(mut h: Host, s: Scroller, to: base.Point) -> bool {
 pub fn restore_scroll(mut h: Host) {
     put_back(mut h)
     snap_again(mut h)
-    if h.view.scroll_pending is .Some(to) { apply_reload_scroll(mut h, to) }
+    hold_arrival(mut h)
 }
 priv fn put_back(mut h: Host) {
     h.cssom.moves += 1
@@ -167,27 +167,38 @@ priv fn scroller_of(mut h: Host, n: base.NodeId) -> Option<Scroller> {
 /// offset from zero, except by snapping or a pending reload. Avoid flushing the entire document for every element
 /// during a DOM snapshot, even if the script dirties styles between reads.
 priv fn at_scroll_origin(h: Host) -> bool {
-    h.view.scroll_pending.is_none() && h.view.scroll.x == 0.0 && h.view.scroll.y == 0.0 && h.cssom.scrolls.is_empty() && h.view.snaps.ports.is_empty()
+    h.view.scroll_pending.is_none() && h.view.fragment_at.is_none() && h.view.text_at.is_none() && h.view.scroll.x == 0.0 && h.view.scroll.y == 0.0 && h.cssom.scrolls.is_empty() && h.view.snaps.ports.is_empty()
+}
+
+/// Flashwright: scripts count in the scroller's own pixels, which CSS `zoom` makes bigger or smaller.
+priv fn scroller_zoom(h: Host, s: Scroller) -> f32 { match s { .Viewport => 1.0, .Box(n) => local_zoom(h, n) } }
+priv fn unzoomed(h: Host, s: Scroller, p: base.Point) -> base.Point {
+    let z = scroller_zoom(h, s)
+    base.Point { x: p.x / z, y: p.y / z }
+}
+priv fn zoomed(h: Host, s: Scroller, v: f32) -> f32 {
+    let z = scroller_zoom(h, s)
+    if z == 1.0 { v } else { (v * z).round() }
 }
 
 pub fn Element_scroll_top(mut rt: js.Runtime, this: base.NodeId) -> f64 {
     if at_scroll_origin(rt.host) { return 0.0 }
-    if scroller_of(mut rt.host, this) is .Some(s) { scroll_offset(rt.host, s).y.to_f64() } else { 0.0 }
+    if scroller_of(mut rt.host, this) is .Some(s) { unzoomed(rt.host, s, scroll_offset(rt.host, s)).y.to_f64() } else { 0.0 }
 }
 pub fn Element_scroll_left(mut rt: js.Runtime, this: base.NodeId) -> f64 {
     if at_scroll_origin(rt.host) { return 0.0 }
-    if scroller_of(mut rt.host, this) is .Some(s) { scroll_offset(rt.host, s).x.to_f64() } else { 0.0 }
+    if scroller_of(mut rt.host, this) is .Some(s) { unzoomed(rt.host, s, scroll_offset(rt.host, s)).x.to_f64() } else { 0.0 }
 }
 pub fn Element_set_scroll_top(mut rt: js.Runtime, this: base.NodeId, v: f64) {
     if scroller_of(mut rt.host, this) is .Some(s) {
         let p = scroll_offset(rt.host, s)
-        set_offset(mut rt, s, base.Point { x: p.x, y: finite(v) })
+        set_offset(mut rt, s, base.Point { x: p.x, y: zoomed(rt.host, s, finite(v)) })
     }
 }
 pub fn Element_set_scroll_left(mut rt: js.Runtime, this: base.NodeId, v: f64) {
     if scroller_of(mut rt.host, this) is .Some(s) {
         let p = scroll_offset(rt.host, s)
-        set_offset(mut rt, s, base.Point { x: finite(v), y: p.y })
+        set_offset(mut rt, s, base.Point { x: zoomed(rt.host, s, finite(v)), y: p.y })
     }
 }
 /// The properties return no promise. Avoid a promise on ordinary writes
@@ -210,6 +221,7 @@ priv fn scroll_size(mut h: Host, n: base.NodeId) -> (i32, i32) {
         let (all, _) = size_of(h, .Viewport)
         return (whole(all.w), whole(all.h))
     }
+    if b == layout.NONE && enter_foreign(mut h, n) { let out = scroll_size(mut h, n); leave_foreign(mut h); return out }
     if !has_padding_box(h, b) { return (0, 0) }
     let x: view layout.LBox = h.view.tree.boxes[b]
     let z = local_zoom(h,n)
@@ -220,8 +232,8 @@ priv fn scroll_size(mut h: Host, n: base.NodeId) -> (i32, i32) {
 priv fn scroll_by_options(mut rt: js.Runtime, s: Scroller, o: ScrollToOptions, by: bool) -> js.Value {
     let p = scroll_offset(rt.host, s)
     let to = p
-    if o.left is .Some(x) { to.x = if by { p.x + finite(x) } else { finite(x) } }
-    if o.top is .Some(y) { to.y = if by { p.y + finite(y) } else { finite(y) } }
+    if o.left is .Some(x) { to.x = (if by { p.x } else { 0.0 }) + zoomed(rt.host, s, finite(x)) }
+    if o.top is .Some(y) { to.y = (if by { p.y } else { 0.0 }) + zoomed(rt.host, s, finite(y)) }
     if by { to = snapped_end(mut rt.host, s, to, true) }
     start_scroll(mut rt, [(s, to)], o.base.behavior)
 }
@@ -276,9 +288,10 @@ priv fn gentler(from: f32, to: f32, port: f32, now: f32, how: ScrollLogicalPosit
 pub fn scroll_into_view(mut h: Host, n: base.NodeId, block: ScrollLogicalPosition, inline: ScrollLogicalPosition, nearest_only: bool) {
     scroll_to_show(mut h, n, .None, block, inline, nearest_only, false)
 }
-/// `part` of it is a rectangle of the document in frame element `n`, all of `n` otherwise.
+/// `part` of it is a rectangle of the document in frame element `n`, or of this one if that's no frame. All of `n` otherwise.
 priv fn target_rect(mut h: Host, n: base.NodeId, part: Option<base.Rect>) -> base.Rect {
     let .Some(p) = part else { return bounding_rect(mut h, n) }
+    if h.view.frames.lookup(n.ix).is_none() { return p }
     let m = frame_matrix(mut h, n) ?? return bounding_rect(mut h, n)
     map_bounds(m, p)
 }
@@ -288,10 +301,10 @@ priv fn scroll_to_show(mut h: Host, n: base.NodeId, part: Option<base.Rect>, blo
         let _ = scroll_to(mut h, step.0, end)
     }
 }
-/// Show in every page around this frame the part of it that `n` is in.
-priv fn scroll_frames(mut h: Host, n: base.NodeId, block: ScrollLogicalPosition, inline: ScrollLogicalPosition) {
+/// Show in every page around this frame the part of it that `n` is in, or `only`.
+priv fn scroll_frames(mut h: Host, n: base.NodeId, block: ScrollLogicalPosition, inline: ScrollLogicalPosition, only: Option<base.Rect> = .None) {
     let back = h.at
-    let part = bounding_rect(mut h, n)
+    let part = only ?? bounding_rect(mut h, n)
     for _i in 0..32 {
         let up = h.view.parent
         let owner = h.view.owner
@@ -304,13 +317,23 @@ priv fn scroll_frames(mut h: Host, n: base.NodeId, block: ScrollLogicalPosition,
     h.enter(back)
 }
 
+/// Flashwright: what has a box of its own, for an element that shows: itself, or the drawing it's in.
+priv fn box_holder(mut h: Host, n: base.NodeId) -> base.NodeId {
+    if fresh_box(mut h, n) != layout.NONE { return n }
+    if !(in_foreign(mut h, n) || inside_rect(mut h, n).is_some()) { return base.NO_NODE }
+    let at = flat_parent(h.doc, n)
+    while at.is_some() && h.view.tree.of_node[at.ix] == layout.NONE { at = flat_parent(h.doc, at) }
+    at
+}
+
 /// Compute inner destinations before outer ones, without exposing transient
 /// offsets or scroll events when the caller wants a smooth scroll.
 /// With `needed`, a port that shows all of it stays, one that shows a part scrolls to its nearer edge,
 /// and only one that shows nothing puts it where asked.
 priv fn scroll_plan(mut h: Host, n: base.NodeId, part: Option<base.Rect>, block: ScrollLogicalPosition, inline: ScrollLogicalPosition, nearest_only: bool, needed: bool) -> Vec<(Scroller, base.Point)> {
     let plan: Vec<(Scroller, base.Point)> = []
-    if fresh_box(mut h, n) == layout.NONE { return plan }
+    let holder = box_holder(mut h, n)
+    if holder.is_none() { return plan }
     let id = style_of(h, n)
     let (across, down) = physical_ends(h, id, block, inline)
     let margin = base.Edges { t: 0.0, r: 0.0, b: 0.0, l: 0.0 }
@@ -325,7 +348,7 @@ priv fn scroll_plan(mut h: Host, n: base.NodeId, part: Option<base.Rect>, block:
     // Flashwright: a pixel of something without a width or height has to show (Chromium's AdjustRectToNotEmpty).
     if r.w <= 0.0 { r.w = 1.0 }
     if r.h <= 0.0 { r.h = 1.0 }
-    let b = h.view.tree.of_node[n.ix]
+    let b = h.view.tree.of_node[holder.ix]
     if b == layout.NONE { return plan }
     let at = if h.view.tree.boxes[b].kind is .Inline { line_owner(h, b) } else { h.view.tree.boxes[b].origin }
     let fixed = is_fixed(h, b)

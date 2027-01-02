@@ -1,0 +1,170 @@
+/// Tables in editors. A caret can be in front of a table and behind it, and no deletion joins what is in two cells.
+namespace web
+
+/// What an edge between two blocks has to do with a table.
+@derive(Copy, Eq)
+priv enum Gate {
+    None
+    /// From the place in front of a table into it, and from it to the place behind.
+    In, Out
+    /// From what is before a table to the place in front of it.
+    Near
+    /// From the place behind a table to what follows: a block beside the table, which begins at the same place for most keys, or something else.
+    Joined, Apart
+}
+
+/// A place beside a table that the next edge starts from.
+@derive(Copy)
+priv struct BesideTable { at: Option<Bound> = .None, gate: Gate = .None }
+
+priv fn is_table(d: dom.Document, n: base.NodeId) -> bool { n.is_some() && html_tag(d, n) == "table" }
+
+/// The cell of a table, or its caption, that `n` is in.
+priv fn cell_of(d: dom.Document, n: base.NodeId, top: base.NodeId) -> base.NodeId {
+    let at = n
+    while at.is_some() && at != top {
+        if html_tag(d, at) is "td" | "th" | "caption" { return at }
+        at = d.at(at).parent
+    }
+    base.NO_NODE
+}
+
+priv fn before_table(mut out: Vec<Spot>, mut beside: BesideTable, here: Bound) {
+    // Between two tables is one place only.
+    let same = match beside.at { .Some(at) => at == here, .None => false }
+    if !same { add_edge(mut out, mut beside, here, .Near) }
+    beside = BesideTable { at: .Some(here), gate: .In }
+}
+
+/// Text right behind a table begins where the table ends, so there is no other place.
+priv fn after_table(d: dom.Document, mut out: Vec<Spot>, mut beside: BesideTable, table: base.NodeId) {
+    let next = d.at(table).next
+    while next.is_some() && !(d.at(next).kind is .Element) && (!text_node(d, next) || d.at(next).text.trim_view().is_empty()) { next = d.at(next).next }
+    if next.is_some() && !(d.at(next).kind is .Element && edit_block(d, next)) { return }
+    let here = place_beside(d, table, true)
+    add_edge(mut out, mut beside, here, .Out)
+    beside = BesideTable { at: .Some(here), gate: if next.is_some() { .Joined } else { .Apart } }
+}
+
+/// Whether position `k` is in front of a table or behind one.
+priv fn beside_table(c: Spots, k: u64) -> bool { k < c.list.len() && c.list[k].gate is .In || k > 0 && c.list[k - 1].gate is .Out }
+
+/// Whether a deletion from `from` to `to` would go into a cell, out of one, or past a place beside a table.
+priv fn passes_cell(d: dom.Document, top: base.NodeId, c: Spots, from: u64, to: u64) -> bool {
+    for i in from..to {
+        let s = c.list[i]
+        if s.kind is .Edge && (!(s.gate is .None) || cell_of(d, s.at.node, top) != cell_of(d, s.end.node, top)) { return true }
+    }
+    false
+}
+
+/// Whether `b` is between a table and a block that isn't one.
+priv fn after_joined_table(d: dom.Document, b: Bound) -> bool {
+    if b.at == 0 || text_node(d, b.node) || !is_table(d, d.child_at(b.node, b.at - 1)) { return false }
+    let next = d.child_at(b.node, b.at)
+    next.is_some() && d.at(next).kind is .Element && edit_block(d, next) && !is_table(d, next)
+}
+
+/// A new line beside a table is a break.
+priv fn break_by_table(mut rt: js.Runtime, top: base.NodeId, b: Bound) -> bool {
+    if text_node(rt.host.doc, b.node) { return false }
+    let next = rt.host.doc.child_at(b.node, b.at)
+    let ahead = is_table(rt.host.doc, next)
+    if !ahead && (b.at == 0 || !is_table(rt.host.doc, rt.host.doc.child_at(b.node, b.at - 1))) { return false }
+    let br = new_break(mut rt, top)
+    insert_node(mut rt, b.node, br, next)
+    let at = Bound { node: b.node, at: b.at + if ahead { 1u32 } else { 0 } }
+    select_between(mut rt, at, at)
+    true
+}
+
+/// The table that edge `s` leads into, or to the front of.
+priv fn table_ahead(d: dom.Document, s: Spot) -> base.NodeId {
+    if s.gate is .Near { return d.child_at(s.end.node, s.end.at) }
+    let found = base.NO_NODE
+    let at = s.end.node
+    while at.is_some() && !d.is_inclusive_ancestor(at, s.at.node) {
+        if is_table(d, at) { found = at }
+        at = d.at(at).parent
+    }
+    found
+}
+
+/// Backspace or Delete where it would meet a table or the end of a cell. A table is selected first, for the next press to delete. True when
+/// something changed.
+priv fn delete_by_table(mut rt: js.Runtime, top: base.NodeId, at: Bound, forward: bool) -> bool fails { js.Throw } {
+    let c = caret_spots(mut rt.host, top)
+    let k = key_index(rt, c, at)
+    if forward {
+        if k >= c.list.len() { return false }
+        let s = c.list[k]
+        if s.gate is .Joined | .Apart {
+            if drop_blank(mut rt, top, s.end.node) { select_between(mut rt, s.at, s.at); return true }
+            if s.gate is .Apart { return false }
+            select_between(mut rt, s.end, s.end)
+            return rich_edit(mut rt, top, "deleteContentForward", "")?
+        }
+        let table = table_ahead(rt.host.doc, s)
+        if table.is_some() { let end = place_beside(rt.host.doc, table, true); select_between(mut rt, at, end) }
+        return false
+    }
+    if k == 0 { return false }
+    let s = c.list[k - 1]
+    if s.gate is .Joined | .Apart {
+        if !drop_blank(mut rt, top, s.end.node) && !(s.gate is .Joined && unwrap_block(mut rt, top, s.end.node)) { return false }
+        select_between(mut rt, s.at, s.at)
+        return true
+    }
+    if s.gate is .Out {
+        if k < c.list.len() && c.list[k].gate is .Joined { let next = c.list[k].end; return delete_by_table(mut rt, top, next, false)? }
+        if k < c.list.len() && c.list[k].gate is .In { return false }
+        select_between(mut rt, Bound { node: s.end.node, at: s.end.at - 1 }, s.end)
+        return false
+    }
+    if s.gate is .Near {
+        let table = table_ahead(rt.host.doc, s)
+        let gone = drop_blank(mut rt, top, s.at.node)
+        let to = if gone { place_beside(rt.host.doc, table, false) } else { caret_place(c, k - 1) }
+        select_between(mut rt, to, to)
+        return gone
+    }
+    false
+}
+
+/// Remove the block `n` is in, if it shows nothing.
+priv fn drop_blank(mut rt: js.Runtime, top: base.NodeId, n: base.NodeId) -> bool {
+    let block = block_of(rt.host.doc, n, top)
+    if block == top || cell_of(rt.host.doc, block, top) == block || !caret_spots(mut rt.host, block).list.is_empty() { return false }
+    remove_node(mut rt, block)
+    true
+}
+
+/// What is in the paragraph `n` is in takes its place.
+priv fn unwrap_block(mut rt: js.Runtime, top: base.NodeId, n: base.NodeId) -> bool {
+    let block = block_of(rt.host.doc, n, top)
+    if block == top || !(html_tag(rt.host.doc, block) is "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "pre") { return false }
+    let parent = rt.host.doc.nodes[block.ix].parent
+    while rt.host.doc.nodes[block.ix].first.is_some() { let x = rt.host.doc.nodes[block.ix].first; insert_node(mut rt, parent, x, block) }
+    remove_node(mut rt, block)
+    true
+}
+
+/// Delete what is from `a` to `b`, which are in different cells. Those cells stay, and so does every one between them.
+priv fn delete_over_cells(mut rt: js.Runtime, top: base.NodeId, a: Bound, b: Bound) -> Bound fails { js.Throw } {
+    let start = new_range(mut rt, a, a)
+    let end = new_range(mut rt, b, b)
+    let gone: Vec<base.NodeId> = []
+    let n = if text_node(rt.host.doc, a.node) { rt.host.doc.next_skipping(a.node, top) } else { after_bound(rt.host.doc, a, top) }
+    while n.is_some() && compare_bounds(rt.host.doc, place_beside(rt.host.doc, n, false), b) < 0 {
+        let whole = compare_bounds(rt.host.doc, place_beside(rt.host.doc, n, true), b) <= 0
+        let part = html_tag(rt.host.doc, n) is "td" | "th" | "tr" | "tbody" | "thead" | "tfoot" | "caption" | "colgroup" | "col"
+        if whole && !part { gone.push(n); n = rt.host.doc.next_skipping(n, top) } else { n = rt.host.doc.next_in(n, top) }
+    }
+    if text_node(rt.host.doc, a.node) { let len = node_length(rt.host.doc, a.node); replace_data(mut rt, a.node, a.at, len - a.at, "")? }
+    if text_node(rt.host.doc, b.node) { replace_data(mut rt, b.node, 0, b.at, "")? }
+    for x in gone { remove_node(mut rt, x) }
+    let last = tidy(mut rt, top, range_at(rt, end).start)
+    let _ = drop_blank(mut rt, top, last.node)
+    let first = range_at(rt, start).start
+    tidy(mut rt, top, first, true)
+}
