@@ -20,9 +20,11 @@ pub struct Decoding {
     priv limit: u64
     /// Flashwright: DEFLATE without gzip's head, which goes to the gzip decoder first once it's known whether zlib's is there.
     priv bare: bool = false
-    /// Flashwright: zlib's checksum so far, and the last bytes that came, which are to be it. Zlib streams only.
+    /// Flashwright: zlib's checksum so far, and the last bytes that came, which are to have it. Zlib streams only.
     priv sum: Option<u32> = .None
-    priv tail: u32 = 0
+    priv tail: Vec<u8> = []
+    /// Flashwright: a DEFLATE stream has ended. What still comes is junk.
+    priv over: bool = false
     /// Flashwright: the last call gave as much as it was asked for, so there may be more.
     pub full: bool = false
 }
@@ -62,7 +64,9 @@ pub fn Decoding.take_waiting(mut d: Decoding) -> Vec<u8> { if d.waits() { std.me
 
 /// With `most` it stops after about as many bytes and is `full`. Another call gives more.
 pub fn Decoding.feed(mut d: Decoding, bytes: [u8], mut out: Vec<u8>, most: u64 = 0) fails { DecodeError } {
+    let behind = d.full
     d.full = false
+    if d.over { return }
     if d.bare {
         d.held.push_bytes(bytes)
         if d.held.len() < 2 { return }
@@ -75,7 +79,11 @@ pub fn Decoding.feed(mut d: Decoding, bytes: [u8], mut out: Vec<u8>, most: u64 =
         d.feed(all[if zlib { 2u64 } else { 0u64 }..], mut out, most)?
         return
     }
-    if d.sum.is_some() { for i in bytes.len() - std.num.min(4, bytes.len())..bytes.len() { d.tail = (d.tail << 8) | bytes[i].to_u32() } }
+    if d.sum.is_some() && !bytes.is_empty() {
+        // The decoder keeps back up to 512 bytes, and more while it's behind, so the checksum may have come before these.
+        if !behind && d.tail.len() > 1024 { d.tail = std.slice.to_vec(d.tail[d.tail.len() - 1024..]) }
+        d.tail.push_bytes(bytes)
+    }
     if d.gzip.is_empty() {
         if d.held.len() + bytes.len() > d.limit { fail DecodeError.TooLarge }
         d.held.push_bytes(bytes)
@@ -103,7 +111,7 @@ pub fn Decoding.feed(mut d: Decoding, bytes: [u8], mut out: Vec<u8>, most: u64 =
 /// doesn't start on a block before it has 512 bytes or the end, which keeps back the last words
 /// of a slow stream. A copy that is told this is the end gives them.
 pub fn Decoding.flush(mut d: Decoding, mut out: Vec<u8>) {
-    if d.gzip.is_empty() || d.gzip[0].is_finished() { return }
+    if d.gzip.is_empty() || d.over || d.gzip[0].is_finished() { return }
     let copy = d.gzip[0].clone()
     let rest: Vec<u8> = []
     // An error is for `feed` or `finish` to report, when no more bytes can mend it.
@@ -116,11 +124,14 @@ pub fn Decoding.flush(mut d: Decoding, mut out: Vec<u8>) {
 
 priv fn Decoding.add_up(mut d: Decoding, bytes: [u8]) { if d.sum is .Some(s) { d.sum = .Some(std.compress.deflate.adler32_from(s, bytes)) } }
 
-/// Flashwright: the gzip decoder takes zlib's checksum for the one of gzip, which it never is. Whether it's the right one.
+/// Flashwright: a stream has ended, and the gzip decoder took zlib's checksum for the one of gzip, which it never is. Whether the right one came.
+/// It doesn't say where the stream ended, and a server may append junk, which browsers ignore.
 priv fn Decoding.zlib_right(mut d: Decoding) -> bool {
+    d.over = d.codings[0] == .Deflate
     let .Some(s) = d.sum else { return true }
     d.sum = .None
-    s == d.tail
+    let tail = std.mem.take(mut d.tail)
+    std.bytes.find(tail, 0, tail.len(), [(s >> 24).to_u8(), (s >> 16 & 255).to_u8(), (s >> 8 & 255).to_u8(), (s & 255).to_u8()]) < tail.len()
 }
 
 /// Take out of `out`, from `from` on, what `flush` gave before.
@@ -135,6 +146,7 @@ priv fn Decoding.skip_flushed(mut d: Decoding, from: u64, mut out: Vec<u8>) {
 /// The body is complete (or `cut`, when what can be decoded is wanted anyway).
 pub fn Decoding.finish(mut d: Decoding, mut out: Vec<u8>, most: u64 = 0) fails { DecodeError } {
     d.full = false
+    if d.over { return }
     if !d.gzip.is_empty() {
         // A stream cut short, or one without its trailer, still showed what it had.
         if d.gzip[0].is_finished() { return }
