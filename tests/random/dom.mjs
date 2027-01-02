@@ -10,6 +10,8 @@ const [program, other = '-', from = '1', count = '60'] = process.argv.slice(2);
 /** Runs in the page: what program `seed` sees. */
 async function run(seed) {
   let state = (seed * 2654435761 >>> 0) || 1, made = 0, frames = false; const L = [], rnd = (n) => { state ^= state << 13; state ^= state >>> 17; state ^= state << 5; return (state >>> 0) % n; };
+  // The program before may have replaced these.
+  for (const [n, where] of [['head', 'prepend'], ['body', 'append']]) if (!document[n]) document.documentElement[where](document.createElement(n));
   const pick = (l) => l[rnd(l.length)], own = new Map(), held = [], doc = document, root = doc.body.appendChild(doc.createElement('main')), style = doc.head.appendChild(doc.createElement('style'));
   style.textContent = '.c0 { color: rgb(1, 2, 3) } .c1 { height: 7px } .c2::before { content: "b" } .c3 { display: none } .c4 { overflow: auto; height: 20px } @keyframes k { to { opacity: .5 } } .c5 { animation: k 90s } li:nth-child(odd) { padding: 1px } input:invalid { margin: 3px }';
   const other = new DOMParser().parseFromString('<p k=other>o</p>', 'text/html'), late = [], waits = [];
