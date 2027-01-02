@@ -200,18 +200,37 @@ priv fn gradient_args(s: Src, k: u16, mut at: u32, end: u32, d: u32) -> Option<V
     }
     if shape == kw.CIRCLE && (sizes.len() > 1 || (sizes.len() == 1 && sizes[0] is .Dim { u: .Pct, .. })) { return .None }
     if (shape == kw.ELLIPSE || sizes.len() == 1 && sizes[0] is .Dim { u: .Pct, .. }) && sizes.len() == 1 && !(sizes[0] is .Kw(_)) { return .None }
-    if shape != 0 { head.push(.Kw(shape)) }
-    for z in sizes { head.push(z.clone()) }
-    if place is .Some(p) {
-        head.push(.Kw(kw.AT))
-        head.push(p.clone())
+    let given = at > start
+    if old_radial {
+        if place is .Some(p) {
+            args.push(.Seq([p.clone()]))
+            args.push(.Comma)
+        }
+        if shape != 0 || !sizes.is_empty() {
+            if shape != 0 || sizes[0] is .Kw(_) { head.push(.Kw(if shape == 0 { kw.ELLIPSE } else { shape })) }
+            if sizes.is_empty() { head.push(.Kw(kw.COVER)) }
+        }
+        for z in sizes { head.push(z.clone()) }
+    } else {
+        // What would be there anyway isn't said, as in Chromium.
+        if !head.is_empty() {
+            let usual = if conic { turned(head[1], 0.0) } else if radial || old { false }
+                else if head.len() == 1 { turned(head[0], 180.0) } else { head.len() == 2 && key(head[1]) == kw.BOTTOM }
+            if usual { head.clear() }
+        }
+        if shape == kw.CIRCLE && !(sizes.len() == 1 && !(sizes[0] is .Kw(_))) { head.push(.Kw(shape)) }
+        for z in sizes { if key(z) != kw.FARTHEST_CORNER { head.push(z.clone()) } }
+        if place is .Some(p) && !(half_way(pick(p,0)) && half_way(pick(p,1))) {
+            head.push(.Kw(kw.AT))
+            head.push(p.clone())
+        }
     }
     if space is .Some(p) { head.push(p.clone()) }
+    if given && !eat_comma(s, mut at, end) { return .None }
     if !head.is_empty() {
-        if !eat_comma(s, mut at, end) { return .None }
         args.push(.Seq(move head))
         args.push(.Comma)
-    } else { at = start }
+    }
     let stops: u64 = 0
     let last_hint = true
     loop {
@@ -237,7 +256,12 @@ priv fn gradient_args(s: Src, k: u16, mut at: u32, end: u32, d: u32) -> Option<V
             if at >= end || s.toks[at].kind is .Comma { break }
             one.push(stop_place(s, mut at, end, conic, d)?)
         }
-        args.push(.Seq(move one))
+        // Two places are two stops.
+        if one.len() == 3 {
+            args.push(.Seq([one[0].clone(), one[1].clone()]))
+            args.push(.Comma)
+            args.push(.Seq([one[0].clone(), one[2].clone()]))
+        } else { args.push(.Seq(move one)) }
         stops += 1
         last_hint = false
         if !eat_comma(s, mut at, end) { break }
@@ -245,6 +269,36 @@ priv fn gradient_args(s: Src, k: u16, mut at: u32, end: u32, d: u32) -> Option<V
     }
     if stops < 1 { return .None }
     .Some(move args)
+}
+
+/// Whether a place along one axis is the middle, which a gradient has without being told.
+priv fn half_way(v: Val) -> bool {
+    if v is .Dim { v: n, u: .Pct } { return n == 50.0 }
+    v is .Kw(kw.CENTER)
+}
+
+priv fn turned(v: Val, degrees: f64) -> bool {
+    let .Dim { v: n, u } = v else { return false }
+    let .Some(d) = canonical(n,u) else { return false }
+    d.1 is .Deg && d.0 == degrees
+}
+
+/// A gradient's value as scripts read it: its centre in lengths and percentages.
+priv fn told_gradient(args: [Val]) -> Vec<Val> {
+    let out: Vec<Val> = []
+    for arg in args {
+        let .Seq(xs) = arg else {
+            out.push(arg.clone())
+            continue
+        }
+        let line: Vec<Val> = []
+        for i in 0..xs.len() {
+            let centre = xs[i] is .Seq(_) && key(xs[i]) != kw.IN && (xs.len() == 1 || i > 0 && key(xs[i - 1]) == kw.AT)
+            line.push(if centre { Val.Seq([Val.Raw(axis_text(pick(xs[i],0))), Val.Raw(axis_text(pick(xs[i],1)))]) } else { xs[i].clone() })
+        }
+        out.push(.Seq(move line))
+    }
+    out
 }
 
 priv fn stop_place(s: Src, mut at: u32, end: u32, conic: bool, d: u32) -> Option<Val> {

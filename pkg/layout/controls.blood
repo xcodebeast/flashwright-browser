@@ -20,7 +20,7 @@ priv fn bitmap_side(doc:dom.Document,n:base.NodeId,name:base.Atom,usual:u32) -> 
 /// hasn't attempted a load and keeps its ordinary CSS dimensions.
 priv fn missing_image(mut c:Ctx,doc:dom.Document,n:base.NodeId,b:u32) {
     let label = !missing_label(doc,n).is_empty()
-    if !label && !doc.has_attr(n,base.atom.SRC) && !doc.has_attr(n,base.atom.SRCSET) { return }
+    if !label && !asks_picture(doc,n) { return }
     let i = c.w[b].ls
     let has_w = c.ls[i].width is .Len(_)
     let has_h = c.ls[i].height is .Len(_)
@@ -43,7 +43,7 @@ priv fn missing_image(mut c:Ctx,doc:dom.Document,n:base.NodeId,b:u32) {
     // A label or the icon is content with sizes of its own (`missing_size`).
     if label || c.w[b].nat.w == ICON {
         c.set(b,W_ALT)
-        if !label && !doc.has_attr(n,base.atom.ALT) { c.set(b,W_TITLE) }
+        if !doc.has_attr(n,base.atom.ALT) && (whole || !label) { c.set(b,W_TITLE) }
         return
     }
     if whole { return }
@@ -74,7 +74,7 @@ priv fn control_size(doc: dom.Document, n: base.NodeId, size: f32) -> Replaced {
     if a == base.atom.IMG {
         // An explicitly empty alt suppresses the broken image icon.
         let source = doc.attr(n,base.atom.SRC) is .Some(url) && !url.trim_view().is_empty()
-        let icon = !doc.has_attr(n,base.atom.ALT) && (source || doc.has_attr(n,base.atom.SRCSET))
+        let icon = !doc.has_attr(n,base.atom.ALT) && (source || doc.has_attr(n,base.atom.SRCSET)) && asks_picture(doc,n)
         w = if icon { ICON } else { 0.0 }
         h = w
     } else if a == base.atom.PROGRESS || a == base.atom.METER {
@@ -104,6 +104,11 @@ pub fn Ctx.control_baseline(c: Ctx, b: u32) -> f32 {
         let t = c.tx(b)
         return c.top_edge(b) + t.ascent + ((c.w[b].nat.h - t.ascent - t.descent) / 2.0).floor()
     }
+    // But one that isn't in a line, as in a flex row, has the baseline of its first line.
+    if c.w[b].sign == WRITES && !c.t.boxes[b].inline_level {
+        let t = c.tx(b)
+        return c.top_edge(b) + ((t.line_height - t.ascent - t.descent) / 2.0).floor() + t.ascent
+    }
     if !c.has(b, W_SCROLLER_TEXT) { return std.f32.NAN }
     let t = c.tx(b)
     let box = c.t.boxes[b]
@@ -124,11 +129,18 @@ pub fn Ctx.control_baseline(c: Ctx, b: u32) -> f32 {
     top + half(above) + ((line - t.ascent - t.descent) / 2.0).floor() + t.ascent
 }
 
+/// `Work.sign` of a marker that is a picture, and how far that is from the text (`kCMarkerPaddingPx`).
+pub const PICTURE_SIGN: u8 = 3
+const PICTURE_GAP: f32 = 7.0
+/// The item in `Options.generated` that is the picture of a list and not one of `content`.
+pub const LIST_PICTURE: u32 = 4294967295
+
 priv fn marker_width(c: Ctx, b: u32) -> f32 {
     let q = c.ifcs[c.w[b].ifc]
     let w: f32 = 0.0
     for i in q.from..q.to { w += c.runs[c.items[i].run].width }
     if c.w[b].sign == 0 { return up64(w) }
+    if c.w[b].sign == PICTURE_SIGN { return marker_picture(c,b).0 + (if c.has(b,W_MARKER_OUT) { 0.0 } else { PICTURE_GAP }) }
     let size = c.tx(b).size
     // Flashwright: the triangle and the gap, each in whole 64ths.
     if c.w[b].sign == 2 { return ((0.66 * size * 64.0).floor() + (0.4 * size * 64.0).floor()) / 64.0 }
@@ -141,10 +153,22 @@ priv fn marker_width(c: Ctx, b: u32) -> f32 {
     fmax(w,size)
 }
 
+/// The size of a picture that stands for a bullet. One without a size of its own gets half of the font's ascent.
+priv fn marker_picture(c: Ctx, b: u32) -> (f32,f32) {
+    let own = c.w[b].nat
+    if own.w > 0.0 && own.h > 0.0 { return (own.w,own.h) }
+    let side = (c.tx(b).ascent * 32.0).floor() / 64.0
+    if !(own.ratio > 0.0) { return (side,side) }
+    if own.ratio > 1.0 { (side,side / own.ratio) } else { (side * own.ratio,side) }
+}
+
 pub fn Ctx.layout_marker(mut c: Ctx, b: u32) -> f32 {
     let q = c.ifcs[c.w[b].ifc]
     let t = c.ts[c.st(b).text]
-    let baseline = t.ascent + ((t.line_height - t.ascent - t.descent) * 0.5).floor()
+    let usual = t.ascent + ((t.line_height - t.ascent - t.descent) * 0.5).floor()
+    // A picture stands on the line.
+    let baseline = if c.w[b].sign == PICTURE_SIGN { fmax(usual,marker_picture(c,b).1) } else { usual }
+    let height = t.line_height + baseline - usual
     let from = c.t.frags.len().to_u32()
     let x: f32 = 0.0
     glyphs_back(mut c,b)
@@ -172,11 +196,11 @@ pub fn Ctx.layout_marker(mut c: Ctx, b: u32) -> f32 {
         }
     }
     c.t.boxes[b].lines_from = c.t.lines.len().to_u32()
-    c.t.lines.push(Line { x:0.0,y:0.0,w:x,h:t.line_height,baseline,from,to:c.t.frags.len().to_u32() })
+    c.t.lines.push(Line { x:0.0,y:0.0,w:x,h:height,baseline,from,to:c.t.frags.len().to_u32() })
     c.t.boxes[b].lines_to = c.t.lines.len().to_u32()
     c.t.boxes[b].baseline = baseline
     c.t.boxes[b].last_baseline = baseline
-    t.line_height
+    height
 }
 
 pub fn Ctx.place_marker(mut c: Ctx, mut f: Bfc, mut k: Cont, b: u32) {
@@ -214,8 +238,16 @@ pub fn Ctx.place_marker(mut c: Ctx, mut f: Bfc, mut k: Cont, b: u32) {
             y = c.t.boxes[next].y + c.t.boxes[next].baseline - c.t.boxes[b].baseline
         }
     }
-    c.t.boxes[b].x = if c.tx(k.b).rtl { k.w + k.x - k.bx } else { k.x - k.bx - w }
+    // Flashwright: it's beside the border box, whatever the padding, and moves with the content when floats push that in.
+    // From right to left Chromium looks from its left edge and the right padding on (UnpositionedListMarker::ComputeIntrudedFloatOffset).
+    let (pad,edge) = (c.t.boxes[k.b].padding,c.t.boxes[k.b].border)
+    let from = if c.tx(k.b).rtl { k.x + pad.r + edge.r - pad.l - edge.l } else { k.x }
+    let (left,right) = f.between(y,y,from,from + k.w)
+    if right < left { left = from; right = from + k.w }
+    c.t.boxes[b].x = if c.turned(k.b) { if c.tx(k.b).rtl { k.w + k.x - k.bx } else { k.x - k.bx - w } }
+        else if c.tx(k.b).rtl { k.w + c.bp_x(k.b) - (from + k.w - right) } else { left - k.x - w }
     c.t.boxes[b].y = y - k.top
+    if c.w[b].sign == PICTURE_SIGN { c.t.boxes[b].x += if c.tx(k.b).rtl { PICTURE_GAP } else { -PICTURE_GAP } }
     c.set(b,W_Y_DONE)
     if !aligned { f.y = fmax(f.y,top + c.t.boxes[b].h) }
 }
@@ -282,8 +314,10 @@ priv fn number_digits(doc: dom.Document, n: base.NodeId) -> f32 {
 /// counts, even one the letters stick out of, but not where the page gives the field a height above it. `size` is that height,
 /// NaN for a share of another.
 pub fn field_line(height: css.Dim, size: f32, line: f32, usual: f32, font: f32) -> f32 {
-    let given = height is .Len(_) && !(size <= line)
-    if line > font && !given { line } else { usual }
+    // Chromium compares it without its fraction (TextControlInnerEditor::CreateInnerEditorStyle).
+    let whole = line.trunc()
+    let given = height is .Len(_) && !(size <= whole)
+    if whole > font && !given { line } else { usual }
 }
 
 /// Resolve widget content sizes after font matching, before intrinsic layout.
@@ -295,6 +329,7 @@ priv fn measure_control(mut c: Ctx, mut p: Prep, doc: dom.Document, s: css.Style
     let letters = normal + fonts.whole(fmax(sane(db.metrics(t.face,t.size).line_gap),0.0))
     let line = if t.normal_lh || t.line_height > t.size { t.line_height } else { letters }
     let ix = c.t.boxes[b].style
+    let zoom = text_at(c,s,c.st(b).text).zoom
     let own = s.pool[ix].height
     // Unlike a textarea, the intrinsic single-line editor measures the
     // font, not the surrounding block strut. A specified line-height
@@ -312,41 +347,43 @@ priv fn measure_control(mut c: Ctx, mut p: Prep, doc: dom.Document, s: css.Style
         h = positive(doc,n,base.atom.ROWS,2).to_f32() * t.line_height
         // Textareas align on the bottom margin edge.
         c.w[b].flags &= ~W_SCROLLER_TEXT
+        c.w[b].sign = WRITES
     } else if doc.is_element(n,base.atom.SELECT) {
         let rows = positive(doc,n,base.atom.SIZE,if doc.has_attr(n,base.atom.MULTIPLE) { 4 } else { 1 })
         let native = !s.pool[ix].appearance_none
         let list = rows > 1 || doc.has_attr(n,base.atom.MULTIPLE)
         let extra: f32 = if native { 2.0 } else { 0.0 }
         if list { c.set(b,W_LISTBOX) } else { c.w[b].sign = if native { MENU } else { PICKS } }
-        let (widest,row) = option_width(mut c,mut p,s,doc,n,mut db,c.st(b).text,if list { 18.0 } else { normal },list)
+        let (widest,row) = option_width(mut c,mut p,s,doc,n,mut db,c.st(b).text,list)
         // A single-line menu without native appearance uses the author
         // line box, even when it is shorter than the font metrics.
         // Every row of a list is as high as its highest, at least 1.2 times the font size, and a pixel more.
-        h = if list { ((if row > 0.0 { fmax(row,(t.size * 1.2 * 64.0).round() / 64.0) } else { normal }) + 1.0) * rows.to_f32() }
+        h = if list { ((if row > 0.0 { fmax(row,(t.size * 1.2 * 64.0).round() / 64.0) } else { normal }) + zoom) * rows.to_f32() }
             else if !native && !t.normal_lh { t.line_height }
             else { (normal + extra) * rows.to_f32() }
         // List boxes reserve only the option insets; menus also have
         // a picker arrow. Round menus after measuring all option labels.
-        w = if list { if row > 0.0 { widest + 4.0 } else { 0.0 } } else { widest.ceil() + (if native { 20.0 } else { 0.0 }) }
+        w = if list { if row > 0.0 { widest + 4.0 * zoom } else { 0.0 } } else { widest.ceil() + (if native { 20.0 * zoom } else { 0.0 }) }
     } else if doc.attr(n,base.atom.TYPE) is .Some(kind) {
         let k = std.text.ascii_lower_str(base.own(kind))
         match k {
             // Without the system's looks there is nothing to them.
             "radio" | "checkbox" => if s.pool[ix].appearance_none { w = 0.0; h = 0.0; c.w[b].flags &= ~W_SCROLLER_TEXT }
-                else { w = 13.0; h = 13.0; c.set(b,W_TICK) }
+                else { w = 13.0 * zoom; h = w; c.set(b,W_TICK) }
             "number" => {
                 // Its width comes from the numbers it takes, once all three attributes are there.
                 let digits = number_digits(doc,n)
                 w = db.field_width(t.face,t.size,t.zero,if digits > 0.0 { digits } else { 20.0 }) ?? w
-                if digits > 0.0 { w += 15.0 }
+                if digits > 0.0 { w += 15.0 * zoom }
             }
             "range" => {
-                w = 129.0
+                w = 129.0 * zoom
                 h = s.slider_track(n,std.f32.NAN)
+                if s.part(n,.SliderTrack).is_none() && s.thumb_part(n).is_none() { h *= zoom }
                 if s.part(n,.SliderTrack) is .Some(id) { h += s.part_margin(id,0,0.0) + s.part_margin(id,2,0.0) }
                 c.set(b,W_TICK)
             }
-            "color" => { w = 44.0; h = 23.0; c.set(b,W_SWATCH) }
+            "color" => { w = 44.0 * zoom; h = 23.0 * zoom; c.set(b,W_SWATCH) }
             "submit" | "button" | "reset" => {
                 let text = if doc.attr(n,base.atom.VALUE) is .Some(v) { base.own(v) }
                     else if k == "submit" { "Submit" } else if k == "reset" { "Reset" } else { "" }
@@ -386,9 +423,10 @@ priv fn measure_control(mut c: Ctx, mut p: Prep, doc: dom.Document, s: css.Style
                 // layout units first. The whole takes up whole pixels.
                 let tx = c.st(b).text
                 let fine = if t.size > 0.0 { (t.size*64.0).floor()/64.0 / t.size } else { 0.0 }
-                let text = segments_width(mut c,mut p,s,mut db,tx,k,fine)
+                let more = time_parts(doc,n,doc.attr(n,base.atom.VALUE) ?? "")
+                let text = segments_width(mut c,mut p,s,mut db,tx,k,more,fine)
                 let picker = s.picker(n,k == "time",s.texts[tx].size * s.texts[tx].zoom)
-                let parts: f32 = match k { "month" | "week" => 2.0, "datetime-local" => 6.0, _ => 3.0 }
+                let parts: f32 = match k { "month" | "week" => 2.0, "datetime-local" => 6.0, _ => 3.0 } + (if more.0 { 1.0 } else { 0.0 }) + (if more.1 { 1.0 } else { 0.0 })
                 w = (text + parts*2.0*c.scale - 0.001).ceil() + picker.before + picker.w
                 h = fmax(t.line_height + 2.0,picker.h)
                 c.w[b].sign = YIELDS
@@ -401,7 +439,7 @@ priv fn measure_control(mut c: Ctx, mut p: Prep, doc: dom.Document, s: css.Style
 }
 
 /// The text of a date or time field: each editing segment has room for its widest value, a year for six digits.
-priv fn segments_width(mut c: Ctx, mut p: Prep, s: css.Styles, mut db: fonts.FontDb, tx: u32, kind: str, fine: f32) -> f32 {
+priv fn segments_width(mut c: Ctx, mut p: Prep, s: css.Styles, mut db: fonts.FontDb, tx: u32, kind: str, more: (bool, bool), fine: f32) -> f32 {
     let month = ["---------","January","February","March","April","May","June","July","August","September","October","November","December"]
     let sum: f32 = 0.0
     if kind == "month" { sum += widest(mut c,mut p,s,mut db,tx,month,fine) + widest(mut c,mut p,s,mut db,tx,[" "],fine) }
@@ -413,8 +451,31 @@ priv fn segments_width(mut c: Ctx, mut p: Prep, s: css.Styles, mut db: fonts.Fon
         sum += 2.0 * widest(mut c,mut p,s,mut db,tx,["--","00"],fine) + widest(mut c,mut p,s,mut db,tx,["AM","PM"],fine)
         // A narrow space goes before AM and PM.
         sum += widest(mut c,mut p,s,mut db,tx,[":"],fine) + widest(mut c,mut p,s,mut db,tx,["\u{202f}"],fine)
+        if more.0 { sum += widest(mut c,mut p,s,mut db,tx,[":"],fine) + widest(mut c,mut p,s,mut db,tx,["--","00"],fine) }
+        if more.1 { sum += widest(mut c,mut p,s,mut db,tx,["."],fine) + widest(mut c,mut p,s,mut db,tx,["---","000"],fine) }
     }
     sum
+}
+
+/// Whether a field for a time shows seconds, and thousandths of them: when its value, `min` or `step` has some
+/// (BaseTemporalInputType::ShouldHaveSecondField).
+pub fn time_parts(d: dom.Document, n: base.NodeId, value: str) -> (bool, bool) {
+    let kind: view str = d.attr(n,base.atom.TYPE) ?? ""
+    let local = std.text.eq_ignore_ascii_case(kind,"datetime-local")
+    if !local && !std.text.eq_ignore_ascii_case(kind,"time") { return (false,false) }
+    let asked = std.num.parse_f64(d.attr(n,base.atom.STEP) ?? "") ?? 60.0
+    let step = if asked > 0.0 && asked < 1e12 { std.num.max((asked*1000.0).round().to_i64(),1) } else { 60000 }
+    let (a,b) = (past_minute(value,local),past_minute(d.attr(n,base.atom.MIN) ?? "",local))
+    let ms = a % 1000 != 0 || b % 1000 != 0 || step % 1000 != 0
+    (ms || a != 0 || b != 0 || step % 60000 != 0,ms)
+}
+
+/// The thousandths of a second in a time after its last whole minute.
+priv fn past_minute(s: str, local: bool) -> i64 {
+    let at: u64 = if local { (s.find("T") ?? (s.find(" ") ?? s.len())) + 1 } else { 0 }
+    if s.len() < at + 8 || s.byte(at + 2) != ':' || s.byte(at + 5) != ':' { return 0 }
+    for i in at..s.len() { if s.byte(i) >= 128 { return 0 } }
+    ((std.num.parse_f64(s[at + 6..]) ?? 0.0) * 1000.0).round().to_i64()
 }
 
 priv fn widest(mut c: Ctx, mut p: Prep, s: css.Styles, mut db: fonts.FontDb, tx: u32, words: [str], fine: f32) -> f32 {

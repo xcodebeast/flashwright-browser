@@ -25,9 +25,22 @@ priv struct PageLayer {
     group: u64
     text: bool = false
     grey: bool = false
+    /// The part with text that isn't sure of its ground, when that's only in boxes that clip.
+    unsure: base.Rect = EMPTY
     /// It's said to move soon, and text that moves is grey whatever is behind it.
     moves: bool = false
+    /// The box it's in or under whose `transform` is animated, and how far that is allowed to get. Chromium doesn't work out
+    /// where such a box goes (GeometryMapper::MightOverlapForCompositing).
+    roams: u32 = NONE
+    range: base.Rect = EMPTY
+    /// See `begin_effect`.
+    effect: u32 = 0
     surface: bool = false
+    /// Its first chunk is something opaque under all there is to scroll to: whatever joins it has that under it
+    /// (PendingLayer::CanMerge looks no further then).
+    full: bool = false
+    /// When a chunk last came into it, as `LayerPlan.chunk`.
+    touched: u32 = 0
 }
 
 priv struct LayerPlan {
@@ -42,7 +55,22 @@ priv struct LayerPlan {
     caret: Option<Blinking>
     moving: Map<u32,base.Rect>
     late: Vec<u32> = []
+    /// The pieces of text of a box as an index of `pieces`, each with the block that has its line.
+    writes: Map<u32,u32> = Map.new()
+    pieces: Vec<Vec<(u32,u32)>> = []
+    /// Boxes whose text was held against what its chunk had under it.
+    judged: Map<u32,bool> = Map.new()
     last: Stretch = Stretch {}
+    /// The layer the last chunk went to.
+    last_at: u64 = 0
+    /// How many chunks there are so far, and how many there were when the colour of a scrolled box was painted.
+    chunk: u32 = 0
+    begun: Map<u32,u32> = Map.new()
+    /// The scrolled boxes whose letters don't lie right on their colour: `sink_letters`.
+    sunk: Vec<u32> = []
+    effects: u32 = 0
+    /// The last effect that makes the text before it grey.
+    fringed: u32 = 0
 }
 
 /// Whether the page's background is in a layer that doesn't scroll, with the page see-through above it
@@ -70,16 +98,15 @@ priv fn ground_scrolls(v: View, b: u32) -> bool {
     !(resolved(v.css,ix,css.prop.BORDER_IMAGE_SOURCE) is .Some(.Url(_)) | .Some(.Fn { .. }))
 }
 
-/// `bare`: the page has nothing opaque of its own under it, like one that a dark scheme is asked of but that neither takes it
-/// nor has a background.
+/// `bare`: the page has nothing opaque of its own under it.
 priv fn plan_text_layers(mut db: fonts.FontDb, v: View, ratio: f32, dense: bool, bare: bool, focus: Option<Caret>) -> TextLayers {
     let caret: Option<Blinking> = if focus is .Some(c) { blinking(mut db,v,c) } else { .None }
-    let rolls = v.tree.page.h > v.tree.viewport.h + 0.5 || v.tree.page.w > v.tree.viewport.w + 0.5
+    let rolls = page_rolls(v)
     let moving = moving_pictures(v)
     let any = bare || v.scene.page_blends || caret.is_some() || !moving.is_empty()
     for i in 1..v.scene.items.len() { if any { break }; any = moves_alone(v,i.to_u32(),rolls) }
     let ports = false
-    for b in v.scene.order { if any && ports { break }; if port_of(v,b,dense) { ports = true; any = true } }
+    for b in v.scene.order { if any && ports { break }; if port_of(v,b,dense) || editor_port(mut db,v,b,dense) { ports = true; any = true } }
     if !any { return TextLayers {} }
     let everything = rect(0.0-FAR,0.0-FAR,2.0*FAR,2.0*FAR)
     let plan = LayerPlan {
@@ -89,10 +116,11 @@ priv fn plan_text_layers(mut db: fonts.FontDb, v: View, ratio: f32, dense: bool,
     for b in v.scene.order { if v.scene.layer[b] != NONE { plan.boxes[v.scene.layer[b]].push(b) } }
     plan_item(mut plan,mut db,v,0,0,0)
     for b in v.scene.order {
-        if v.scene.layer[b] == NONE || !writes_itself(v,b) { continue }
+        if v.scene.layer[b] == NONE || plan.judged.contains(b) || !writes_itself(v,b) { continue }
         let k = plan.of[b].to_u64()
-        if !within(content_box(v,b),grow(plan.layers[k].solid,0.01)) { plan.layers[k].grey = true }
+        if !plan.layers[k].full && !within(if v.doc.is_element(v.tree.boxes[b].node,base.atom.TEXTAREA) { padding_box(v,b) } else { content_box(v,b) },grow(plan.layers[k].solid,0.01)) { plan.layers[k].grey = true }
     }
+    for i in 0..plan.layers.len() { if plan.layers[i].effect < plan.fringed { plan.layers[i].grey = true } }
     let out = TextLayers {}
     for b in v.scene.order { if takes_surface(v,b) { plan.layers[plan.of[b]].surface = true } }
     for x in v.scene.items { out.surfaces.push(plan.layers[plan.of[x.box]].surface) }
@@ -111,27 +139,38 @@ priv fn writes_itself(v: View, b: u32) -> bool {
     let n = v.tree.boxes[b].node
     if n.is_none() || n.ix >= v.doc.nodes.len() || !visible(text_style(v,b)) { return false }
     if types_text(v,b) { return true }
-    let shown = v.images.by_node.lookup(n.ix) is .Some(i) && i < v.images.items.len() && !(v.images.items[i] is .Broken)
+    let shown = v.shown.by_node.lookup(n.ix) is .Some(i) && i < v.images.items.len() && !(v.images.items[i] is .Broken)
     !shown && v.doc.is_element(n,base.atom.IMG)
 }
 
 priv fn plan_item(mut plan: LayerPlan, mut db: fonts.FontDb, v: View, ix: u32, under: u64, depth: u32) {
     if depth >= MAX_DEPTH { return }
     let b = v.scene.items[ix].box
+    let first = plan.layers.len()
+    let effect = begin_effect(mut plan,v,ix)
     let at = under
     if ix != 0 {
-        let reach = drawn_part(plan,v,ix,true)
+        let reach = shown_part(v,b,drawn_part(plan,v,ix,true))
         if moves_alone(v,ix,plan.rolls) {
             at = plan.layers.len()
             let pinned = plan.layers[under].pinned || plan.rolls && style(v,b).position is .Fixed | .Sticky
-            plan.layers.push(PageLayer { area: reach, pinned, group: at, moves: hints_transform(v,b) })
+            let roams = plan.layers[under].roams
+            let range = plan.layers[under].range
+            // Where something sticky gets to isn't worked out either (GeometryMapper::LocalToAncestorVisualRectInternal).
+            if layer_bits(v.tree,v.css,b) & css.LAYER_ROAMS != 0 || style(v,b).position is .Sticky { roams = b; range = shown_part(v,b,plan.layers[0].area) }
+            plan.layers.push(PageLayer { area: reach, pinned, group: at, moves: hints_transform(v,b) || plan.layers[under].moves || in_perspective(v,b), roams, range })
         } else {
-            let own = part_alone(plan,mut db,v,ix,reach)
-            at = layer_above(mut plan,v,under,own)
+            let own = if plan.dense || judged_whole(plan,v,ix) { part_alone(plan,mut db,v,ix,reach) } else { first_chunk(mut plan,mut db,v,ix) }
+            let goes_on = !plan.dense && plan.last_at > under && plan.last_at < plan.layers.len() && plan.layers[plan.last_at].group == plan.layers[under].group && !starts_chunk(plan,v,ix,reach)
+            if goes_on {
+                // It belongs to the chunk before it, wherever that went.
+                at = plan.last_at
+                plan.layers[at].area = join(plan.layers[at].area,own.area)
+            } else { at = layer_above(mut plan,v,under,own) }
             // What needn't be painted together with the layer can stay out of it.
             if at == under && spoils_text(plan,plan.layers[under],own) && starts_chunk(plan,v,ix,reach) {
                 at = plan.layers.len()
-                plan.layers.push(PageLayer { area: reach, pinned: plan.layers[under].pinned, group: plan.layers[under].group, moves: plan.layers[under].moves })
+                plan.layers.push(atop(plan.layers[under],own.area))
             }
         }
     }
@@ -145,30 +184,48 @@ priv fn plan_item(mut plan: LayerPlan, mut db: fonts.FontDb, v: View, ix: u32, u
         note_solid(mut plan.layers[at],v,b)
         let known = plan.layers.len()
         for i in 0..below { plan_item(mut plan,mut db,v,kids[i],at,depth + 1) }
-        if plan.layers.len() > known { at = layer_above(mut plan,v,at,PageLayer { area: drawn_part(plan,v,ix,false), group: 0 }) }
+        if plan.layers.len() > known { at = layer_above(mut plan,v,at,PageLayer { area: shown_part(v,b,drawn_part(plan,v,ix,false)), group: 0 }) }
         plan.of[b] = at.to_u32()
     }
-    // On dense screens nothing is kept apart for its text.
-    let own = plan.caret is .Some(c) && v.scene.layer[c.box] == ix || plan.moving.keys_view().any({ m => v.scene.layer[m] == ix })
-    let whole = plan.dense || own
+    // On dense screens nothing is kept apart for its text, only what follows a scrolled box.
+    let own = judged_whole(plan,v,ix)
+    let ported = false
     for i in 0..count {
         let k = plan.boxes[ix][i]
         let up = v.tree.boxes[k].parent
         let into = if k == b || up == NONE || v.scene.layer[up] != ix { at } else { plan.of[up].to_u64() }
-        let port = port_of(v,k,plan.dense)
+        let area = EMPTY
+        if port_of(v,k,plan.dense) || editor_port(mut db,v,k,plan.dense) { area = shown_part(v,k,border_box(v,k)) }
+        let port = !area.is_empty()
         if port {
+            ported = true
             into = plan.layers.len()
-            plan.layers.push(PageLayer { area: border_box(v,k), pinned: plan.layers[at].pinned, group: into })
+            let scrolled = atop(plan.layers[at],area)
+            scrolled.group = into
+            plan.layers.push(scrolled)
             plan.ports.push(k)
         }
         plan.of[k] = into.to_u32()
         if port {
             // Its colour is under all that scrolls: round corners only cut what shows.
-            if scrolls(v,k) && style(v,k).background.a == 255 && ground_scrolls(v,k) { plan.layers[into].solid = border_box(v,k) }
-        } else if (below == 0 || k != b) && (whole || into != at) { note_solid(mut plan.layers[into],v,k) }
+            if k != v.scene.canvas_bg && (scrolls(v,k) || types_text(v,k)) && style(v,k).background.a == 255 && ground_scrolls(v,k) && !native_frame(v,k) {
+                plan.layers[into].solid = scrolled_ground(v,k)
+                plan.layers[into].full = true
+            }
+        } else if (below == 0 || k != b) && into != at { note_solid(mut plan.layers[into],v,k) }
     }
-    if whole {
-        if own { plan_after_own(mut plan,v,ix,at) }
+    if own && ported {
+        // What follows the caret is found in another way, so the chunks are only asked which letters they keep off their ground.
+        let trial = plan.clone()
+        plan_chunks(mut trial,mut db,v,ix,at)
+        for k in trial.sunk { if !plan.sunk.contains(k) { lift_letters(mut plan,v,k) } }
+    }
+    if own || plan.dense && !ported {
+        for i in 0..count {
+            let k = plan.boxes[ix][i]
+            if (below == 0 || k != b) && plan.of[k] == at.to_u32() { note_solid(mut plan.layers[at],v,k) }
+        }
+        if own { plan_after_own(mut plan,mut db,v,ix,at) }
         for i in 0..count { note_text(mut plan,mut db,v,plan.boxes[ix][i]) }
     } else { plan_chunks(mut plan,mut db,v,ix,at) }
     for i in below..kids.len() {
@@ -179,32 +236,71 @@ priv fn plan_item(mut plan: LayerPlan, mut db: fonts.FontDb, v: View, ix: u32, u
         if style(v,v.scene.items[k].box).blend != 0 && (ix == 0 || moves_alone(v,ix,plan.rolls)) {
             let l = plan.of[v.scene.items[k].box]
             plan.layers[l].solid = EMPTY
+            plan.layers[l].full = false
             plan.layers[l].grey = true
         }
     }
+    end_effect(mut plan,effect,first)
+}
+
+/// Whether something in the item has a layer of its own for other reasons than its text.
+priv fn judged_whole(plan: LayerPlan, v: View, ix: u32) -> bool {
+    plan.caret is .Some(c) && v.scene.layer[c.box] == ix || plan.moving.keys_view().any({ m => v.scene.layer[m] == ix })
 }
 
 /// An item without those in it, as a layer of its own.
 priv fn part_alone(plan: LayerPlan, mut db: fonts.FontDb, v: View, ix: u32, reach: base.Rect) -> PageLayer {
     let own = PageLayer { area: reach, group: 0 }
     if plan.dense { return own }
-    for k in plan.boxes[ix] { note_solid(mut own,v,k) }
+    let b = v.scene.items[ix].box
+    let clipped: Vec<u32> = []
+    for k in plan.boxes[ix] { note_solid(mut own,v,k); if clips(v,k) { clipped.push(k) } }
+    let inner: Vec<PageLayer> = [PageLayer { group: 0 } for _ in 0..clipped.len()]
+    if !clipped.is_empty() {
+        for k in plan.boxes[ix] {
+            let at = if k == b { NONE } else { place_of(clipped,clipped_by(v,ix,k)) }
+            if at != NONE {
+                note_solid(mut inner[at],v,k)
+                if decorated(v,k) && visible(text_style(v,k)) { inner[at].area = join(inner[at].area,shown_part(v,k,own_ink(style(v,k),border_box(v,k)))) }
+            }
+        }
+    }
     for k in plan.boxes[ix] {
         let box = v.tree.boxes[k]
+        // What a box clips is a chunk of its own. Whether that has something opaque under it, it doesn't know from the one before.
+        let at = if clipped.is_empty() || box.lines_from == box.lines_to { NONE } else { place_of(clipped,if clips(v,k) { k } else { clipped_by(v,ix,k) }) }
         for l in box.lines_from..box.lines_to { for f in v.tree.lines[l].from..v.tree.lines[l].to {
-            if v.scene.layer[v.tree.frags[f].box] == ix { note_letters(mut own,mut db,v,k,f) }
+            if v.scene.layer[v.tree.frags[f].box] != ix { continue }
+            if at == NONE { note_letters(mut own,mut db,v,k,f); continue }
+            note_letters(mut inner[at],mut db,v,k,f)
+            let r = text_spot(v,k,f)
+            inner[at].area = join(inner[at].area,shown_part(v,k,if clips(v,k) { r.intersect(padding_box(v,k)) } else { r }))
         } }
     }
+    let sure = !own.grey
+    for l in inner {
+        own.text = own.text || l.text
+        own.grey = own.grey || l.grey
+        if sure && l.grey { own.unsure = join(own.unsure,l.area) }
+    }
     own
+}
+
+priv fn place_of(of: [u32], b: u32) -> u32 {
+    for i in 0..of.len() { if of[i] == b { return i.to_u32() } }
+    NONE
 }
 
 /// Whether text would lose its subpixels if `own` were painted into `l`. Chromium avoids that on screens with few pixels
 /// (PendingLayer::CanMerge).
 priv fn spoils_text(plan: LayerPlan, l: PageLayer, own: PageLayer) -> bool {
-    if plan.dense || l.grey == own.grey { return false }
+    if plan.dense || l.full || l.grey == own.grey { return false }
     let solid = most_covered(l.solid,own.solid)
-    if l.grey { own.text && !within(l.area,solid) } else { l.text && !within(own.area,solid) }
+    if l.grey { own.text && !within(l.area,solid) } else { l.text && !within(if own.unsure.is_empty() { own.area } else { own.unsure },solid) }
 }
+
+/// Another layer that moves with `l`.
+priv fn atop(l: PageLayer, area: base.Rect) -> PageLayer { PageLayer { area, pinned: l.pinned, group: l.group, moves: l.moves, roams: l.roams, range: l.range } }
 
 /// The layer for something that moves with layer `under` and is painted now: the topmost of those near it, or a new one above
 /// what it overlaps.
@@ -213,12 +309,15 @@ priv fn layer_above(mut plan: LayerPlan, v: View, under: u64, own: PageLayer) ->
     if reach.is_empty() { return under }
     let k = plan.layers.len()
     let pinned = plan.layers[under].pinned
+    let own_roams = plan.layers[under].roams
+    let own_range = plan.layers[under].range
     while k > under + 1 {
         k -= 1
         let l: view PageLayer = plan.layers[k]
         // Of two that scroll apart, the pinned one can come to lie on what's further down.
-        let there = if l.pinned && !pinned { over_scroll(v,l.area) } else { l.area }
-        let here = if pinned && !l.pinned { over_scroll(v,reach) } else { reach }
+        let apart = l.roams != own_roams
+        let there = if apart && l.roams != NONE && !l.area.is_empty() { l.range } else if l.pinned && !pinned { over_scroll(v,l.area) } else { l.area }
+        let here = if apart && own_roams != NONE { own_range } else if pinned && !l.pinned { over_scroll(v,reach) } else { reach }
         let group = plan.layers[under].group
         let both = l.area.union(reach)
         if !spoils_text(plan,l,own) && l.group == group && k != group && both.w * both.h - l.area.w * l.area.h - reach.w * reach.h <= SPARSE * plan.ratio * plan.ratio {
@@ -227,7 +326,7 @@ priv fn layer_above(mut plan: LayerPlan, v: View, under: u64, own: PageLayer) ->
         }
         if !overlaps(there,here) { continue }
         let new = plan.layers.len()
-        plan.layers.push(PageLayer { area: reach, pinned, group, moves: plan.layers[under].moves })
+        plan.layers.push(atop(plan.layers[under],reach))
         return new
     }
     plan.layers[under].area = join(plan.layers[under].area,reach)
@@ -262,14 +361,33 @@ priv fn drawn_part(plan: LayerPlan, v: View, ix: u32, frame: bool) -> base.Rect 
             }
         }
     }
-    // The page itself has no style.
-    if v.tree.boxes[b].style == NONE { return all }
-    let s = style(v,b)
-    if s.transform.is_empty() || all.is_empty() || v.tree.boxes[b].kind is .Inline { all } else { map_rect(box_transform(v.css,s,border_box(v,b)),all) }
+    if all.is_empty() || !transformed(v,b) { all } else { map_rect(box_transform(v.css,style(v,b),border_box(v,b)),all) }
 }
+
+/// The page itself has no style.
+priv fn transformed(v: View, b: u32) -> bool { v.tree.boxes[b].style != NONE && !(v.tree.boxes[b].kind is .Inline) && !style(v,b).transform.is_empty() }
 
 priv fn overlaps(a: base.Rect, b: base.Rect) -> bool {
     !a.is_empty() && !b.is_empty() && a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
+}
+
+/// What of `r`, a part of `b`, isn't clipped away by the boxes around.
+priv fn shown_part(v: View, b: u32, r: base.Rect) -> base.Rect { shown_below(v,b,r,0) }
+
+/// The same with only the clips inside of `top`.
+priv fn shown_below(v: View, b: u32, r: base.Rect, top: u32) -> base.Rect {
+    let at = b
+    let out = r
+    let free = false
+    while at != top && at != 0 && v.tree.boxes[at].parent != NONE {
+        if v.tree.boxes[at].style != NONE {
+            let how = style(v,at).position
+            if at == b || !(how is .Static) { free = how is .Absolute | .Fixed }
+        }
+        at = v.tree.boxes[at].parent
+        if at != 0 && v.tree.boxes[at].style != NONE && clips(v,at) && (!free || !(style(v,at).position is .Static)) { out = out.intersect(padding_box(v,at)) }
+    }
+    out
 }
 
 /// Whether Chromium gives an item a layer for its own sake.
@@ -277,8 +395,10 @@ priv fn moves_alone(v: View, ix: u32, rolls: bool) -> bool {
     let b = v.scene.items[ix].box
     let id = v.tree.boxes[b].style
     let s = style(v,b)
-    if s.position is .Fixed || !s.backdrop_filters.is_empty() || hides_back(v.css,id) || preserve_depth(v.css,id,s) { return true }
-    if s.position is .Sticky && (rolls || in_port(v,b)) { return true }
+    // The page itself can always be pulled past its end, and what's fixed stays. A frame that doesn't scroll can't.
+    if s.position is .Fixed && v.tree.boxes[b].origin == 0 && (rolls || !v.framed) { return true }
+    if !s.backdrop_filters.is_empty() || hides_back(v.css,id) || preserve_depth(v.css,id,s) { return true }
+    if s.position is .Sticky && follows_scroll(v,b) || layer_bits(v.tree,v.css,b) != 0 { return true }
     if s.will_change_stacking || resolved(v.css,id,css.prop.WILL_CHANGE).is_some() { if hints(v.css,id,false) { return true } }
     !s.transform.is_empty() && in_space(v,id)
 }
@@ -291,7 +411,18 @@ priv fn in_space(v: View, id: u32) -> bool {
     false
 }
 
-priv fn hints_transform(v: View, b: u32) -> bool { hints(v.css,v.tree.boxes[b].style,true) }
+/// Whether it's seen from a distance that an element around it sets. Such a layer isn't only moved by whole pixels, even while
+/// nothing in it is turned (PictureLayerImpl::ComputeLCDTextDisallowedReason).
+priv fn in_perspective(v: View, b: u32) -> bool {
+    let at = v.tree.boxes[b].parent
+    while at != NONE {
+        if v.tree.boxes[at].style != NONE && resolved(v.css,v.tree.boxes[at].style,css.prop.PERSPECTIVE) is .Some(x) && !(x is .Kw(_)) { return true }
+        at = v.tree.boxes[at].parent
+    }
+    false
+}
+
+priv fn hints_transform(v: View, b: u32) -> bool { hints(v.css,v.tree.boxes[b].style,true) || layer_bits(v.tree,v.css,b) & css.LAYER_MOVES != 0 }
 
 priv fn hints(st: css.Styles, id: u32, transform: bool) -> bool {
     let .Some(w) = resolved(st,id,css.prop.WILL_CHANGE) else { return false }
@@ -318,7 +449,8 @@ priv fn port_of(v: View, b: u32, dense: bool, rolls: bool = false) -> bool {
     let k = v.tree.boxes[b].kind
     if k is .Text | .Inline | .Break { return false }
     if !rolls && !scrolls(v,b) { return dense && holds_scroll(v,b) }
-    dense || style(v,b).background.a == 255 && ground_scrolls(v,b)
+    // The page paints the background it takes over from its body, which has none of its own then.
+    dense || b != v.scene.canvas_bg && style(v,b).background.a == 255 && ground_scrolls(v,b) && !native_frame(v,b)
 }
 
 /// Whether a box could scroll and says what happens at its end. Chromium has it ready for that on dense screens.
@@ -332,33 +464,73 @@ priv fn holds_scroll(v: View, b: u32) -> bool {
     false
 }
 
-priv fn in_port(v: View, b: u32) -> bool {
-    let at = v.tree.boxes[b].parent
-    let steps: u32 = 0
-    while at != NONE && steps < MAX_DEPTH {
-        if scrolls(v,at) { return true }
-        at = v.tree.boxes[at].parent
-        steps += 1
+/// Whether something sticky can move: only when what it's in has more than it shows, in the direction it's kept in
+/// (StickyPositionScrollingConstraints::HasScrollDependentOffset).
+priv fn follows_scroll(v: View, b: u32) -> bool {
+    let side = style(v,b).inset
+    let tall = !(side[0] is .Auto) || !(side[2] is .Auto)
+    let wide = !(side[1] is .Auto) || !(side[3] is .Auto)
+    let fixed = false
+    let at = v.tree.boxes[b].origin
+    while at != NONE && at != 0 {
+        let box = v.tree.boxes[at]
+        if box.style != NONE {
+            let s = style(v,at)
+            if at != v.scene.viewport_overflow && !(s.overflow_x is .Visible | .Clip && s.overflow_y is .Visible | .Clip) {
+                return wide && box.scroll_w > box.w - box.border.l - box.border.r + 0.5 || tall && box.scroll_h > box.h - box.border.t - box.border.b + 0.5
+            }
+            if s.position is .Fixed { fixed = true }
+        }
+        at = box.origin
     }
-    false
+    !fixed && (wide && v.tree.page.w > v.tree.viewport.w + 0.5 || tall && v.tree.page.h > v.tree.viewport.h + 0.5)
 }
 
 /// Take a box's background into what's known to be opaque.
 priv fn note_solid(mut l: PageLayer, v: View, b: u32) {
     if v.tree.boxes[b].style == NONE || v.tree.boxes[b].kind is .Text | .Inline | .Break { return }
-    // What the theme draws isn't known to be opaque, and the page's own background is counted already.
-    if native_frame(v,b) || b == v.scene.canvas_bg { return }
+    // The page's own background is counted already.
+    if b == v.scene.canvas_bg { return }
     let s = style(v,b)
+    if native_frame(v,b) {
+        if s.box_shadows.is_empty() && visible(text_style(v,b)) { l.solid = most_covered(l.solid,native_solid(v,b)) }
+        return
+    }
     // Around a shadow Chromium cuts the box out first, and doesn't look past that.
     for sh in s.box_shadows { if !sh.inset && (sh.dx != 0.0 || sh.dy != 0.0 || sh.blur != 0.0 || sh.spread != 0.0) { return } }
     if s.background.a != 255 && !solid_gradient(s) || !(v.css.texts[s.text].visibility is .Visible) { return }
+    if v.tree.boxes[b].kind is .TableRow | .TableGroup { l.solid = most_covered(l.solid,cells_solid(v,b)); return }
     let r = snap(border_box(v,b),v.scale)
     let round = radii(v.css,s,border_box(v,b),r)
-    let most: f32 = 0.0
-    for i in 0u64..4 { most = max2(most,max2(round.rx[i],round.ry[i])) }
-    if most > 0.0 { r = grow(r,0.0 - std.f32.ceil(most * 0.29290 * v.scale) / v.scale) }
+    if v.tree.boxes[b].kind is .TableCell && text_style(v,b).border_collapse is .Collapse && layered_cell(v,b) { r = snap(inset(border_box(v,b),v.tree.boxes[b].border),v.scale) }
+    if cuts_ground(v,s,b,is_round(round)) { return }
+    let e = snapped_border(v,b)
+    if is_round(round) && e.t + e.r + e.b + e.l > 0.0 && hides_edge(s.border) { round = shrink(round,under_border(e,s.border)); r = round.r }
+    // What's surely inside of round corners (DrawingDisplayItem::CalculateRectKnownToBeOpaqueForRecord).
+    r = ltrb(std.f32.ceil(r.x + corner_cut(round.rx[0],round.rx[3]) - 0.0001),std.f32.ceil(r.y + corner_cut(round.ry[0],round.ry[1]) - 0.0001)
+        std.f32.floor(r.right() - corner_cut(round.rx[1],round.rx[2]) + 0.0001),std.f32.floor(r.bottom() - corner_cut(round.ry[2],round.ry[3]) + 0.0001))
+    if r.w <= 0.0 || r.h <= 0.0 { return }
     l.solid = most_covered(l.solid,r)
 }
+
+/// Whether the background is drawn inside of a clip, past which Chromium doesn't look either (BoxDecorationData::ComputeBleedAvoidance
+/// and CanUseBottomLayerFastPath).
+priv fn cuts_ground(v: View, s: css.ComputedStyle, b: u32, round: bool) -> bool {
+    let n = s.bg_layers.len()
+    if n > 0 && !(s.bg_layers[n - 1].clip is .BorderBox) { return true }
+    if !round { return false }
+    let pictures: u64 = 0
+    for l in s.bg_layers { if !(l.image is .None) { pictures += 1 } }
+    let e = v.tree.boxes[b].border
+    let framed = resolved(v.css,v.tree.boxes[b].style,css.prop.BORDER_IMAGE_SOURCE) is .Some(.Url(_)) | .Some(.Fn { .. })
+    if (e.t > 0.0 || e.r > 0.0 || e.b > 0.0 || e.l > 0.0) && !framed && !(v.tree.boxes[b].kind is .TableCell | .Table && text_style(v,b).border_collapse is .Collapse) {
+        // A border that hides the edge of what's under it doesn't need one, unless that is a picture. Sides without a width count.
+        return pictures > 0 || !hides_edge(s.border)
+    }
+    pictures > 1 || pictures == 1 && s.background.a > 0 && !solid_gradient(s)
+}
+
+priv fn corner_cut(a: f32, b: f32) -> f32 { max2(a,b) * 0.3 }
 
 /// Whether a gradient without a see-through colour fills the box.
 priv fn solid_gradient(s: css.ComputedStyle) -> bool {
@@ -375,14 +547,18 @@ priv fn solid_gradient(s: css.ComputedStyle) -> bool {
     false
 }
 
-/// The larger of two rectangles, or both when together they are one.
+/// The largest rectangle that one of them covers, or both beside or above each other (gfx::MaximumCoveredRect).
 priv fn most_covered(a: base.Rect, b: base.Rect) -> base.Rect {
-    if b.is_empty() || within(b,a) { return a }
-    if a.is_empty() || within(a,b) { return b }
-    let beside = a.y == b.y && a.h == b.h && a.x <= b.right() && b.x <= a.right()
-    let above = a.x == b.x && a.w == b.w && a.y <= b.bottom() && b.y <= a.bottom()
-    if beside || above { return a.union(b) }
-    if a.w * a.h >= b.w * b.h { a } else { b }
+    if b.is_empty() { return a }
+    if a.is_empty() { return b }
+    let most = if b.w * b.h > a.w * a.h { b } else { a }
+    let (l,t,r,e) = (max2(a.x,b.x),max2(a.y,b.y),min2(a.right(),b.right()),min2(a.bottom(),b.bottom()))
+    if l > r || t > e || l == r && t == e { return most }
+    let tall = ltrb(l,min2(a.y,b.y),r,max2(a.bottom(),b.bottom()))
+    if tall.w * tall.h > most.w * most.h { most = tall }
+    let wide = ltrb(min2(a.x,b.x),t,max2(a.right(),b.right()),e)
+    if wide.w * wide.h > most.w * most.h { most = wide }
+    most
 }
 
 priv fn within(a: base.Rect, b: base.Rect) -> bool {
@@ -406,11 +582,25 @@ priv fn text_extent(mut db: fonts.FontDb, v: View, r: base.Rect, run: fonts.Run)
     rect(x / k,y / k,(std.f32.ceil(to - 0.001) - x) / k,(std.f32.ceil(r.bottom() * k - 0.001) - y) / k)
 }
 
+/// Where a piece of text in block `b` is: its line starts on a whole pixel.
+priv fn text_spot(v: View, b: u32, f: u32) -> base.Rect {
+    let fr = v.tree.frags[f]
+    let (x, y) = (v.scene.at[b].x - v.tree.boxes[b].scroll_x,v.scene.at[b].y - v.tree.boxes[b].scroll_y)
+    let (from, to) = (v.tree.boxes[b].lines_from,v.tree.boxes[b].lines_to)
+    while to - from > 1 {
+        let mid = from + (to - from) / 2
+        if v.tree.lines[mid].from > f { to = mid } else { from = mid }
+    }
+    let top = if from < to { y + v.tree.lines[from].y } else { y }
+    rect(x + fr.x,y + fr.y + (fonts.whole(top) - top),fr.w,fr.h)
+}
+
 /// Text that isn't all on the opaque part makes its layer grey.
 priv fn note_text(mut plan: LayerPlan, mut db: fonts.FontDb, v: View, b: u32) {
     let box = v.tree.boxes[b]
     for l in box.lines_from..box.lines_to { for f in v.tree.lines[l].from..v.tree.lines[l].to {
-        note_letters(mut plan.layers[plan.of[v.tree.frags[f].box]],mut db,v,b,f)
+        let k = v.tree.frags[f].box
+        if !plan.judged.contains(k) { note_letters(mut plan.layers[plan.of[k]],mut db,v,b,f) }
     } }
 }
 
@@ -418,8 +608,8 @@ priv fn note_letters(mut l: PageLayer, mut db: fonts.FontDb, v: View, b: u32, f:
     let fr = v.tree.frags[f]
     if fr.run == NONE || fr.w <= 0.0 || !visible(text_style(v,fr.box)) { return }
     l.text = true
-    if l.grey { return }
-    let r = rect(v.scene.at[b].x - v.tree.boxes[b].scroll_x + fr.x,v.scene.at[b].y - v.tree.boxes[b].scroll_y + fr.y,fr.w,fr.h)
+    if l.grey || l.full { return }
+    let r = text_spot(v,b,f)
     let solid = grow(l.solid,0.01)
     let run = v.tree.runs[fr.run]
     // Far from the edges the letters needn't be looked at.
