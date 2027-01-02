@@ -1,0 +1,213 @@
+/// Ports between processes without an engine. Pages are targets 1 to 4 of one context, and say what a page would.
+namespace app
+
+priv const AGAIN: u64 = 1u64 << 63
+
+priv fn with_ports(names: [u64], text: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(names.len().to_u32())
+    for name in names { b.push_u64_le(name) }
+    b.push_str(text)
+    std.bytes.Bytes.into_vec(move b)
+}
+priv fn port_call(mut h: Homes, page: u32, op: u8, name: u64, rest: [u8]) -> bool { h.page_says(page, "one", web.service_call(op, 0, name, rest)) }
+priv fn posts(mut h: Homes, page: u32, name: u64, text: str) -> bool { port_call(mut h, page, web.SW_PORT, name, with_ports([], text)) }
+/// What each page was sent since the last time, as "page:name text+ports". `names` gets the names of the ports in it.
+priv fn sent_ports(mut h: Homes, mut names: Vec<u64>) -> str {
+    let out: Vec<str> = []
+    for act in std.mem.take(mut h.acts) {
+        let .ToPage { t, body } = act else { continue }
+        let c = web.read_service_call(body) ?? continue
+        if c.op == web.SW_PORT_LEFT { out.push("$t left"); continue }
+        if c.op == web.SW_PORT_SHUT { out.push("$t shut"); continue }
+        let n = std.bytes.load_u32_le(c.rest, 0).to_u64()
+        for i in 0..n { names.push(std.bytes.load_u64_le(c.rest, 4 + 8 * i)) }
+        out.push("$t ${std.text.from_utf8_lossy(c.rest[4 + n * 8..])}${if n == 0 { "" } else { "+$n" }}")
+    }
+    std.text.join(out, ", ")
+}
+/// Page 1 keeps an end as 7 and sends the other one over a pair it has with page 2, which calls its own end `.0` and the new one `.1`.
+priv fn joined(mut h: Homes) -> (u64, u64) {
+    let names: Vec<u64> = []
+    // A first pair comes with a message to a client or a worker. Here it's put there by hand.
+    let here = h.fresh()
+    let there = h.fresh()
+    h.ports.ends.insert(here, PortEnd { peer: there, holder: 1, name: 1 })
+    h.ports.ends.insert(there, PortEnd { peer: here, holder: 2, name: 5 })
+    h.ports.names.insert((1u64, 1u64), here)
+    h.ports.names.insert((2u64, 5u64), there)
+    assert port_call(mut h, 1, web.SW_PORT, 1, with_ports([7], "take"))
+    assert sent_ports(mut h, mut names) == "2 take+1"
+    (5, names[0])
+}
+priv fn said_now(mut h: Homes) -> str { let names: Vec<u64> = []; sent_ports(mut h, mut names) }
+
+test "two ends in two processes: both ways, in order, and a closed one is told of after what was sent before" {
+    let h = Homes {}
+    let (_, end) = joined(mut h)
+    assert posts(mut h, 1, 7, "a") && posts(mut h, 1, 7, "b") && posts(mut h, 2, end, "c")
+    assert said_now(mut h) == "2 a, 2 b, 1 c"
+    assert posts(mut h, 1, 7, "last") && port_call(mut h, 1, web.SW_PORT_CLOSE, 7, [])
+    assert said_now(mut h) == "2 last, 2 shut"
+    assert posts(mut h, 2, end, "nobody") && port_call(mut h, 2, web.SW_PORT_CLOSE, end, [])
+    assert said_now(mut h) == ""
+    assert h.ports.ends.len() == 2 && h.ports.names.len() == 2
+}
+
+test "an end that moves gets what its last owner gives back before what came since" {
+    let h = Homes {}
+    let (way, end) = joined(mut h)
+    assert posts(mut h, 1, 7, "1") && posts(mut h, 1, 7, "2")
+    assert said_now(mut h) == "2 1, 2 2"
+    // Page 2 sends it back to page 1 while these two are on their way.
+    let names: Vec<u64> = []
+    assert port_call(mut h, 2, web.SW_PORT, way, with_ports([end | AGAIN], "back"))
+    assert sent_ports(mut h, mut names) == "2 left, 1 back+1"
+    let now = names[0]
+    assert now != end
+    assert posts(mut h, 1, 7, "3")
+    assert said_now(mut h) == ""
+    let returned = [web.SW_PORT]
+    for text in ["1", "2"] {
+        let b = std.bytes.Bytes.new()
+        b.push_bytes(returned)
+        b.push_bytes(with_ports([], text))
+        assert port_call(mut h, 2, web.SW_PORT_BACK, end, b)
+    }
+    assert said_now(mut h) == "1 1, 1 2"
+    assert port_call(mut h, 2, web.SW_PORT_DONE, end, [])
+    assert said_now(mut h) == "1 3"
+    assert posts(mut h, 1, now, "4") && posts(mut h, 1, 7, "5")
+    assert said_now(mut h) == "1 4, 1 5"
+    assert h.ports.waiting == 0
+}
+
+test "moved twice before the first owner is done: the later owner's come first" {
+    let h = Homes {}
+    let (way, end) = joined(mut h)
+    assert posts(mut h, 1, 7, "1") && posts(mut h, 1, 7, "2")
+    let names: Vec<u64> = []
+    assert port_call(mut h, 2, web.SW_PORT, way, with_ports([end | AGAIN], "to 1"))
+    let _ = sent_ports(mut h, mut names)
+    let at_one = names[0]
+    let first = std.bytes.Bytes.new()
+    first.push_byte(web.SW_PORT)
+    first.push_bytes(with_ports([], "1"))
+    assert port_call(mut h, 2, web.SW_PORT_BACK, end, first)
+    // Page 1 has "1" now, and sends the end to page 2 again. "2" is still on its way back from page 2.
+    assert port_call(mut h, 1, web.SW_PORT, 1, with_ports([at_one | AGAIN], "to 2"))
+    let _ = sent_ports(mut h, mut names)
+    let second = std.bytes.Bytes.new()
+    second.push_byte(web.SW_PORT)
+    second.push_bytes(with_ports([], "2"))
+    assert port_call(mut h, 2, web.SW_PORT_BACK, end, second) && port_call(mut h, 2, web.SW_PORT_DONE, end, [])
+    assert posts(mut h, 1, 7, "3")
+    assert said_now(mut h) == ""
+    assert port_call(mut h, 1, web.SW_PORT_BACK, at_one, first)
+    assert said_now(mut h) == "2 1"
+    assert port_call(mut h, 1, web.SW_PORT_DONE, at_one, [])
+    assert said_now(mut h) == "2 2, 2 3"
+    assert h.ports.waiting == 0
+}
+
+priv fn gives_back(mut h: Homes, page: u32, name: u64, text: str) -> bool {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(web.SW_PORT)
+    b.push_bytes(with_ports([], text))
+    port_call(mut h, page, web.SW_PORT_BACK, name, b)
+}
+/// Page 2 puts its end, which had "1" and "2" on their way to it, in a message over a port that is itself between two owners.
+/// Gives the names of that end and of the port whose former owner, page 1, isn't done.
+priv fn nested(mut h: Homes) -> (u64, u64) {
+    let (_, end) = joined(mut h)
+    let names: Vec<u64> = []
+    assert port_call(mut h, 1, web.SW_PORT, 1, with_ports([8], "near")) && sent_ports(mut h, mut names) == "2 near+1"
+    assert port_call(mut h, 1, web.SW_PORT, 1, with_ports([8 | AGAIN], "far")) && sent_ports(mut h, mut names) == "1 left, 2 far+1"
+    assert posts(mut h, 1, 7, "1") && posts(mut h, 1, 7, "2") && said_now(mut h) == "2 1, 2 2"
+    assert port_call(mut h, 2, web.SW_PORT, names[0], with_ports([end | AGAIN], "inside")) && said_now(mut h) == "2 left"
+    (end, 8)
+}
+
+test "what the last owner gives back before anybody has the end goes to who gets it" {
+    let h = Homes {}
+    let (end, late) = nested(mut h)
+    assert gives_back(mut h, 2, end, "1") && gives_back(mut h, 2, end, "2") && port_call(mut h, 2, web.SW_PORT_DONE, end, [])
+    assert posts(mut h, 1, 7, "3") && said_now(mut h) == "" && h.ports.waiting != 0
+    assert port_call(mut h, 1, web.SW_PORT_DONE, late, [])
+    assert said_now(mut h) == "2 inside+1, 2 1, 2 2, 2 3" && h.ports.waiting == 0
+}
+
+test "somebody gets the end before its last owner is done: what was given back comes before the rest of it" {
+    let h = Homes {}
+    let (end, late) = nested(mut h)
+    assert gives_back(mut h, 2, end, "1") && posts(mut h, 1, 7, "3") && said_now(mut h) == ""
+    assert port_call(mut h, 1, web.SW_PORT_DONE, late, []) && said_now(mut h) == "2 inside+1, 2 1"
+    assert gives_back(mut h, 2, end, "2") && said_now(mut h) == "2 2"
+    assert port_call(mut h, 2, web.SW_PORT_DONE, end, []) && said_now(mut h) == "2 3" && h.ports.waiting == 0
+}
+
+test "what waits has a limit, for empty messages and given back ones too" {
+    for back in [false, true] {
+        let h = Homes {}
+        let (end, _) = nested(mut h)
+        let ends = h.ports.ends.len()
+        h.ports.waiting = PORT_WAIT - 200
+        let much = false
+        for _ in 0..4 { much = if back { gives_back(mut h, 2, end, "") } else { posts(mut h, 1, 7, "") }; assert much }
+        // The end is no more, and its other one hears so.
+        assert h.ports.ends.len() == ends - 1 && said_now(mut h) == "1 shut" && h.ports.waiting <= PORT_WAIT
+    }
+}
+
+test "a process that ends closes its ends, and holds up nobody" {
+    let h = Homes {}
+    let (way, end) = joined(mut h)
+    assert port_call(mut h, 2, web.SW_PORT, way, with_ports([end | AGAIN], "back"))
+    assert posts(mut h, 1, 7, "waits")
+    let _ = said_now(mut h)
+    h.page_gone(2, "one")
+    assert said_now(mut h) == "1 shut, 1 waits"
+    h.page_gone(1, "one")
+    assert h.ports.ends.is_empty() && h.ports.names.is_empty() && h.ports.waiting == 0
+}
+
+test "names count only for who has them, and nonsense is told apart from what came too late" {
+    let h = Homes {}
+    let (way, end) = joined(mut h)
+    // Page 3 knows the numbers of others, and gets nowhere with them.
+    assert posts(mut h, 3, end, "x") && posts(mut h, 3, 7, "x") && port_call(mut h, 3, web.SW_PORT_CLOSE, end, []) && port_call(mut h, 3, web.SW_PORT_DONE, end, [])
+    assert h.page_says(3, "one", web.service_call(web.SW_PORT, 0, 1, with_ports([end | AGAIN], "x")))
+    assert said_now(mut h) == "" && h.ports.ends.len() == 4
+    assert posts(mut h, 1, 7, "fine")
+    assert said_now(mut h) == "2 fine"
+    // A list that is longer than what came, a name for two ends, a name that only the front gives.
+    assert !port_call(mut h, 1, web.SW_PORT, 1, [255, 255, 255, 255]) && !port_call(mut h, 1, web.SW_PORT, 1, [])
+    assert !port_call(mut h, 1, web.SW_PORT, 1, with_ports([7], "x"))
+    assert !port_call(mut h, 1, web.SW_PORT, 1, with_ports([PAGE_CALLS], "x"))
+    assert !port_call(mut h, 2, web.SW_PORT, way, with_ports([end | AGAIN, end | AGAIN], "x"))
+    assert !port_call(mut h, 1, web.SW_PORT_BACK, 7, [9])
+}
+
+test "channels reach who listens, in their own context and nowhere else" {
+    let h = Homes {}
+    let key = std.bytes.of_str("https://a.test\nnews")
+    let words = std.bytes.Bytes.new()
+    words.push_u32_le(key.len().to_u32())
+    words.push_bytes(key)
+    words.push_str("hi")
+    let cast = web.service_call(web.SW_CAST, 0, 0, words)
+    assert h.page_says(1, "one", cast)
+    assert said_now(mut h) == ""
+    for page in 1u32..4 { assert h.page_says(page, "one", web.service_call(web.SW_CHANNEL, 0, 0, key)) }
+    assert h.page_says(4, "two", web.service_call(web.SW_CHANNEL, 0, 0, key))
+    assert h.page_says(1, "one", cast)
+    assert h.acts.len() == 2
+    h.acts = []
+    assert h.page_says(2, "one", web.service_call(web.SW_DEAF, 0, 0, key))
+    h.page_gone(3, "one")
+    assert h.page_says(1, "one", cast)
+    assert h.acts.is_empty()
+    h.page_gone(1, "one")
+    h.page_gone(4, "two")
+    assert h.ports.casts.is_empty()
+}

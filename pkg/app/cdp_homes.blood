@@ -1,0 +1,579 @@
+/// Flashwright: the service workers of all contexts. Each registration has a home: a page process without a window, that
+/// pages reach only through here. `Homes` is what the front process knows of them. It decides, and never waits: what has to
+/// happen is a list of `HomeAct`, which `run_homes` does. It believes no process: whose something is follows from the
+/// connection it came over, and a number counts only together with its owner.
+namespace app
+
+/// More than any page has registrations, questions, or requests under way at once.
+priv const MAX_HOMES: u64 = 128
+/// A folder may have more from many sites.
+priv const MAX_KEPT_HOMES: u64 = 2048
+/// Each page or home by itself: one that asks too much is refused, and nobody else is.
+priv const HOME_CALLS: u64 = 4096
+priv const MAX_CLIENTS: u64 = 1024
+/// How long after a document came. Others put it off in the first half of that time. Measured in Chromium.
+priv const LOOK_NS: u64 = 2_000_000_000
+/// What is on its way when a body reaches its limit.
+priv const WINDOW_SLACK: u64 = 16_777_216
+priv const FIRST_NUMBER: u64 = 1u64 << 41
+/// Pages number their calls and documents below these.
+priv const PAGE_CALLS: u64 = 1u64 << 40
+priv const PAGE_CLIENTS: u64 = 1u64 << 28
+
+pub struct Home {
+    number: u64
+    ctx: str
+    scope: str
+    origin: str
+    /// The target of its process, if it has one.
+    t: u32 = NONE_IX
+    /// It's about to get one.
+    starts: bool = false
+    /// What pages know of it, and what its next process needs.
+    state: Vec<u8> = []
+    image: str = ""
+    /// Names the version in `image`.
+    stamp: u64 = 0
+    /// How many messages its process got, and whether it had nothing to do after all of them.
+    said: u64 = 0
+    idle: bool = false
+    /// From the folder of its context, and no page has used it yet.
+    aged: bool = false
+    /// A document came in its scope, so there may be a newer script.
+    visited: bool = false
+    /// When to ask.
+    look_at: u64 = 0
+    /// It was unregistered, and stays for the pages it still controls. Who registers the scope now gets another home.
+    gone: bool = false
+    /// The clients it was told of last.
+    told: str = ""
+}
+
+/// A page waits for an answer.
+pub struct HomeAsk { page: u32, call: u64, home: u64 }
+
+/// A request of a page that a worker is asked for.
+pub struct HandedFetch {
+    page: u32
+    call: u64
+    home: u64
+    /// The request, until something of the answer has come: a worker that ends before gets it once more.
+    ask: Vec<u8>
+    begun: bool = false
+    again: bool = false
+    /// Bytes of its body that the page hasn't read.
+    ahead: u64 = 0
+}
+
+/// A document of an origin that has a registration. `home`: whose worker controls it.
+pub struct HomeClient { page: u32, ctx: str, number: u64, url: str, origin: str, home: u64 = 0, top: bool = true, hidden: bool = false, focus: bool = false }
+
+pub enum HomeAct {
+    Start { home: u64 }
+    Stop { t: u32 }
+    ToHome { home: u64, body: Vec<u8> }
+    ToPage { t: u32, body: Vec<u8> }
+    /// To every page of the context.
+    ToAll { ctx: str, body: Vec<u8> }
+    /// For the folder of a context that is kept. An empty text: it's gone.
+    Keep { ctx: str, scope: str, image: str }
+}
+
+pub struct Homes {
+    /// The last number given. Homes, questions and fetches share them and none is used twice, so that what comes late finds
+    /// nothing. Above what a process counts itself, and exact as a JavaScript number.
+    last: u64 = FIRST_NUMBER
+    list: Vec<Home> = []
+    asks: Map<u64, HomeAsk> = Map.new()
+    fetches: Map<u64, HandedFetch> = Map.new()
+    /// The numbers of fetches by page and the page's own number.
+    of_page: Map<u64, u64> = Map.new()
+    clients: Vec<HomeClient> = []
+    /// What the clients of a page process are numbered with.
+    seats: Map<u32, u64> = Map.new()
+    seat: u64 = 0
+    acts: Vec<HomeAct> = []
+    /// Clients that a worker sent elsewhere: who has to answer, which home asked, and its own number for that.
+    sent: Map<u64, HomeAsk> = Map.new()
+    /// cdp_home_objects.blood.
+    wanted: Map<u64, WantedObject> = Map.new()
+    /// cdp_ports.blood.
+    ports: Ports = Ports {}
+}
+
+pub fn Homes.fresh(mut h: Homes) -> u64 { h.last += 1; h.last }
+pub fn Homes.at(h: Homes, number: u64) -> Option<u64> { h.list.find_index({ x => x.number == number }) }
+/// The home that runs in process `t`.
+pub fn Homes.in_process(h: Homes, t: u32) -> Option<u64> { h.list.find_index({ x => x.t == t }) }
+/// Home `number`, if it's one of that context.
+priv fn Homes.mine(h: Homes, number: u64, ctx: str) -> Option<u64> { h.list.find_index({ x => x.number == number && x.ctx == ctx }) }
+priv fn Homes.of_scope(h: Homes, ctx: str, scope: str) -> Option<u64> { h.list.find_index({ x => !x.gone && x.ctx == ctx && x.scope == scope }) }
+priv fn page_call(t: u32, call: u64) -> u64 { (t.to_u64() << 40) | call }
+
+pub fn Homes.to_home(mut h: Homes, i: u64, move body: Vec<u8>) {
+    h.rouse(i)
+    h.list[i].idle = false
+    h.send(i, move body)
+}
+priv fn Homes.send(mut h: Homes, i: u64, move body: Vec<u8>) {
+    h.list[i].said += 1
+    h.acts.push(.ToHome { home: h.list[i].number, body: move body })
+}
+pub fn Homes.to_page(mut h: Homes, t: u32, op: u8, home: u64, call: u64, rest: [u8]) {
+    h.acts.push(.ToPage { t, body: web.service_call(op, home, call, rest) })
+}
+
+/// See that home `i` has a process. It hears of its clients before anything else.
+priv fn Homes.rouse(mut h: Homes, i: u64) {
+    if h.list[i].t != NONE_IX || h.list[i].starts { return }
+    h.list[i].starts = true
+    h.acts.push(.Start { home: h.list[i].number })
+    h.list[i].told = ""
+    h.list[i].said = 0
+    h.tell_clients(i)
+}
+
+/// A page process says something. False if it can't be meant: then that process is the one to end.
+pub fn Homes.page_says(mut h: Homes, t: u32, ctx: str, body: [u8]) -> bool {
+    let .Some(c) = web.read_service_call(body) else { return false }
+    match c.op {
+        web.SW_REGISTER => h.register(t, ctx, c)
+        web.SW_UPDATE | web.SW_PRELOAD => {
+            if c.call >= PAGE_CALLS { return false }
+            let .Some(number) = h.ask(t, c.call, c.home) else { return true }
+            let .Some(i) = h.mine(c.home, ctx) else { h.answer(number, "{\"error\":\"The registration was removed\"}"); return true }
+            if h.list[i].gone { h.answer(number, "{\"error\":\"The registration was removed\"}"); return true }
+            h.to_home(i, web.service_call(c.op, 0, number, c.rest))
+            true
+        }
+        web.SW_UNREGISTER => {
+            if c.call >= PAGE_CALLS { return false }
+            let .Some(number) = h.ask(t, c.call, c.home) else { return true }
+            if h.mine(c.home, ctx) is .Some(i) && !h.list[i].gone { h.remove(i) }
+            h.answer(number, "{}")
+            true
+        }
+        web.SW_FETCH => h.fetch(t, ctx, c)
+        web.SW_CANCEL => {
+            if h.of_page.remove(page_call(t, c.call & (PAGE_CALLS - 1))) is .Some(number) { h.cancel(number) }
+            c.call < PAGE_CALLS
+        }
+        web.SW_CREDIT => h.credit(t, c)
+        web.SW_MESSAGE => {
+            if c.call >= PAGE_CLIENTS { return false }
+            let from = h.client_number(t, c.call)
+            let .Some(i) = h.mine(c.home, ctx) else { return h.to_nobody(t.to_u64(), c.rest) }
+            let (rest, ports) = h.carried(t.to_u64(), c.home, c.rest) ?? return false
+            h.to_home(i, web.service_call(web.SW_MESSAGE, 0, if h.clients.any({ x => x.number == from }) { from } else { 0 }, rest))
+            for id in ports { h.hand_over(id) }
+            true
+        }
+        web.SW_CLIENTS => h.documents(t, ctx, c.rest)
+        web.SW_OBJECT => { h.object_from(t, c.call, c.rest); true }
+        web.SW_CLEAR => {
+            let origin = std.text.from_utf8_lossy(c.rest)
+            h.clear(ctx, origin)
+            true
+        }
+        web.SW_NAVIGATED => {
+            let asked = h.sent.lookup(c.call) ?? return true
+            if asked.page != t { return false }
+            let _ = h.sent.remove(c.call)
+            let v = std.json.decode_value_bytes(c.rest, 4) catch { std.json.Bad { .. } => return false }
+            let n = j_num(v, "n", 0.0)
+            let .Some(i) = h.at(asked.home) else { return true }
+            let text = if n >= 1.0 && n < PAGE_CLIENTS.to_f64() { "{\"n\":${h.client_number(t, n.to_u64())},\"url\":${q(j_str(v, "url"))}}" } else { "{}" }
+            h.to_home(i, web.service_call(web.SW_NAVIGATED, 0, asked.call, std.bytes.of_str(text)))
+            true
+        }
+        _ => h.port_says(t.to_u64(), ctx, c)
+    }
+}
+
+/// A message for who isn't there any more.
+priv fn Homes.to_nobody(mut h: Homes, from: u64, rest: [u8]) -> bool {
+    let letter = h.letter(from, 0, rest) ?? return false
+    h.lost(letter)
+    true
+}
+
+/// Remember who asked. `None` if that page has too many questions already, which it's told.
+priv fn Homes.ask(mut h: Homes, page: u32, call: u64, home: u64) -> Option<u64> {
+    let has: u64 = 0
+    h.asks.for_each { _, a => if a.page == page { has += 1 } }
+    if has >= HOME_CALLS { h.to_page(page, web.SW_ANSWERED, home, call, std.bytes.of_str("{\"error\":\"Too many questions at once\"}")); return .None }
+    let number = h.fresh()
+    h.asks.insert(number, HomeAsk { page, call, home })
+    .Some(number)
+}
+priv fn Homes.answer(mut h: Homes, number: u64, text: str) {
+    if h.asks.remove(number) is .Some(a) { h.to_page(a.page, web.SW_ANSWERED, a.home, a.call, std.bytes.of_str(text)) }
+}
+
+priv fn Homes.register(mut h: Homes, t: u32, ctx: str, c: web.ServiceCall) -> bool {
+    let v = std.json.decode_value_bytes(c.rest, 8) catch { std.json.Bad { .. } => return false }
+    let scope = j_str(v, "scope")
+    let u = std.url.parse(scope) catch { std.Malformed { .. } => return false }
+    if !(u.scheme is "http" | "https") { return false }
+    if c.call >= PAGE_CALLS { return false }
+    let .Some(number) = h.ask(t, c.call, 0) else { return true }
+    let i = h.of_scope(ctx, scope) ?? {
+        if h.list.count({ x => x.ctx == ctx && !x.aged }) >= MAX_HOMES || h.list.len() >= MAX_KEPT_HOMES { h.answer(number, "{\"error\":\"Too many registrations\"}"); return true }
+        h.add(ctx, scope, u.origin())
+    }
+    h.asks.insert(number, HomeAsk { page: t, call: c.call, home: h.list[i].number })
+    h.to_home(i, web.service_call(web.SW_REGISTER, 0, number, c.rest))
+    true
+}
+
+pub fn Homes.add(mut h: Homes, ctx: str, scope: str, origin: str) -> u64 {
+    let number = h.fresh()
+    h.list.push(Home { number, ctx: base.own(ctx), scope: base.own(scope), origin: base.own(origin) })
+    h.list.len() - 1
+}
+
+/// The registration goes. Its worker stays while it controls a page, and `itself`: until it's through with what it does.
+priv fn Homes.remove(mut h: Homes, i: u64, itself: bool = false) {
+    h.list[i].gone = true
+    h.list[i].image = ""
+    h.list[i].stamp = 0
+    let number = h.list[i].number
+    h.acts.push(.Keep { ctx: h.list[i].ctx.clone(), scope: h.list[i].scope.clone(), image: "" })
+    h.acts.push(.ToAll { ctx: h.list[i].ctx.clone(), body: web.service_call(web.SW_GONE, number, 0, [0]) })
+    if itself { return }
+    if h.clients.any({ x => x.home == number }) {
+        if h.list[i].t != NONE_IX { h.to_home(i, web.service_call(web.SW_UNREGISTER, 0, 0, [])) }
+    } else { h.end(i, true) }
+}
+
+/// Home `i` is no more. Who waits for it hears so, and its process goes without being asked: it may be busy for ever.
+priv fn Homes.end(mut h: Homes, i: u64, say_so: bool) {
+    let Home { number, ctx, t, .. } = h.list.remove(i) catch { NotFound {} => return }
+    if say_so { h.acts.push(.ToAll { ctx, body: web.service_call(web.SW_GONE, number, 0, [1]) }) }
+    h.acts.retain({ a => !(a is .Start { home } && home == number) && !(a is .ToHome { home, .. } && home == number) })
+    for k in h.asks.keys() { if h.asks.lookup(k) is .Some(a) && a.home == number { h.answer(k, "{\"error\":\"The registration was removed\"}") } }
+    for k in h.fetches.keys() { if h.fetches.get_view(k) is .Some(x) && x.home == number { h.fail_fetch(k) } }
+    for x in mut h.clients { if x.home == number { x.home = 0 } }
+    h.holder_gone(number)
+    h.forget_wanted(number)
+    if t != NONE_IX { h.acts.push(.Stop { t }) }
+}
+
+/// Every registration of an origin goes at once, with the pages they control: what was there is not to be found again.
+priv fn Homes.clear(mut h: Homes, ctx: str, origin: str) {
+    let i = h.list.len()
+    while i > 0 {
+        i -= 1
+        if h.list[i].ctx != ctx || h.list[i].origin != origin { continue }
+        h.acts.push(.Keep { ctx: base.own(ctx), scope: h.list[i].scope.clone(), image: "" })
+        h.end(i, true)
+    }
+}
+
+/// A context goes. Its pages do too, so nobody has to hear of it.
+pub fn Homes.context_gone(mut h: Homes, ctx: str) {
+    let i = h.list.len()
+    while i > 0 { i -= 1; if h.list[i].ctx == ctx { h.end(i, false) } }
+}
+
+priv fn Homes.fetch(mut h: Homes, t: u32, ctx: str, c: web.ServiceCall) -> bool {
+    if c.call >= PAGE_CALLS || c.rest.len() < 12 || h.of_page.contains(page_call(t, c.call)) { return false }
+    let client = std.bytes.load_u64_le(c.rest, 0)
+    if client >= PAGE_CLIENTS { return false }
+    let found = h.mine(c.home, ctx)
+    let has: u64 = 0
+    h.fetches.for_each { _, x => if x.page == t { has += 1 } }
+    // It went while this was on its way, or the page asks for too much at once.
+    if found.is_none() || has >= HOME_CALLS { h.to_page(t, web.SW_FALLBACK, c.home, c.call, []); return true }
+    let i = found ?? 0
+    let number = h.fresh()
+    let rest = std.bytes.Bytes.with_capacity(c.rest.len())
+    rest.push_u64_le(if client == 0 { 0 } else { h.client_number(t, client) })
+    rest.push_bytes(c.rest[8..])
+    let ask = web.service_call(web.SW_FETCH, 0, number, std.bytes.Bytes.into_vec(move rest))
+    h.fetches.insert(number, HandedFetch { page: t, call: c.call, home: c.home, ask: ask.clone() })
+    h.of_page.insert(page_call(t, c.call), number)
+    h.to_home(i, move ask)
+    true
+}
+
+priv fn Homes.cancel(mut h: Homes, number: u64) {
+    let .Some(x) = h.fetches.remove(number) else { return }
+    if h.at(x.home) is .Some(i) && h.list[i].t != NONE_IX { h.to_home(i, web.service_call(web.SW_CANCEL, 0, number, [])) }
+}
+
+/// The page's request fails, as a network error.
+priv fn Homes.fail_fetch(mut h: Homes, number: u64) {
+    let .Some(x) = h.fetches.remove(number) else { return }
+    let _ = h.of_page.remove(page_call(x.page, x.call))
+    h.to_page(x.page, web.SW_FAILED, x.home, x.call, if x.begun { [1] } else { [0] })
+}
+
+priv fn Homes.credit(mut h: Homes, t: u32, c: web.ServiceCall) -> bool {
+    if c.call >= PAGE_CALLS || c.rest.len() != 8 { return false }
+    // A body that has ended needs none.
+    let .Some(number) = h.of_page.lookup(page_call(t, c.call)) else { return true }
+    let .Some(at) = h.fetches.index_of_opt(number) else { return true }
+    let n = std.bytes.load_u64_le(c.rest, 0)
+    let home: u64 = 0
+    let fits = false
+    h.fetches.with_value_mut(at, { mut x =>
+        home = x.home
+        fits = n <= x.ahead
+        if fits { x.ahead -= n }
+    })
+    if !fits { return false }
+    if h.at(home) is .Some(i) && h.list[i].t != NONE_IX { h.to_home(i, web.service_call(web.SW_CREDIT, 0, number, c.rest)) }
+    true
+}
+
+/// The number of a page's document among those of all pages.
+priv fn Homes.client_number(mut h: Homes, t: u32, number: u64) -> u64 {
+    let seat = h.seats.lookup(t) ?? 0
+    if seat == 0 { h.seat += 1; seat = h.seat; h.seats.insert(t, seat) }
+    // Shown as 12 hexadecimal digits.
+    ((seat << 28) | number) & 0xFFFF_FFFF_FFFF
+}
+
+/// A page's documents, all of them.
+priv fn Homes.documents(mut h: Homes, t: u32, ctx: str, body: [u8]) -> bool {
+    let v = std.json.decode_value_bytes(body, 8) catch { std.json.Bad { .. } => return false }
+    if !v.is_array() || v.len() > MAX_CLIENTS { return false }
+    let now: Vec<HomeClient> = []
+    for k in 0..v.len() {
+        let .Some(x) = v.at_view(k) else { return false }
+        let n = j_num(x, "n", 0.0)
+        if !(n >= 1.0 && n < PAGE_CLIENTS.to_f64()) { return false }
+        let home = std.num.parse_u64(j_str(x, "home")) ?? 0
+        now.push(HomeClient { page: t, ctx: base.own(ctx), number: h.client_number(t, n.to_u64()), url: j_str(x, "url"), origin: j_str(x, "origin"), home: if h.mine(home, ctx).is_some() { home } else { 0 }
+            top: j_bool(x, "top", true), hidden: j_bool(x, "hidden", false), focus: j_bool(x, "focus", false) })
+    }
+    for x in now {
+        if x.home == 0 || h.clients.any({ c => c.number == x.number }) { continue }
+        if h.at(x.home) is .Some(i) { h.list[i].visited = true; h.list[i].aged = false }
+    }
+    h.clients.retain({ x => x.page != t })
+    for x in move now { h.clients.push(move x) }
+    h.clients_changed(ctx)
+    true
+}
+
+/// Tell the homes of a context, and end those that stayed only for a page that has gone.
+priv fn Homes.clients_changed(mut h: Homes, ctx: str) {
+    let i = h.list.len()
+    while i > 0 {
+        i -= 1
+        if h.list[i].ctx != ctx { continue }
+        let number = h.list[i].number
+        if h.list[i].gone && !h.clients.any({ x => x.home == number }) { h.end(i, true); continue }
+        if h.list[i].t != NONE_IX { h.tell_clients(i) }
+    }
+}
+
+/// Ask for newer scripts where documents came. `now` in ns. Nobody waits for the answer.
+pub fn Homes.look_for_newer(mut h: Homes, now: u64) {
+    for i in 0..h.list.len() {
+        if h.list[i].visited {
+            h.list[i].visited = false
+            if h.list[i].look_at == 0 || h.list[i].look_at > now + LOOK_NS / 2 { h.list[i].look_at = now + LOOK_NS }
+        }
+        if h.list[i].look_at == 0 || h.list[i].look_at > now { continue }
+        h.list[i].look_at = 0
+        if h.list[i].gone || h.list[i].image.is_empty() { continue }
+        let asked = h.fresh()
+        h.to_home(i, web.service_call(web.SW_UPDATE, 0, asked, []))
+    }
+}
+
+/// A registration from the folder of a context.
+pub fn Homes.found(mut h: Homes, ctx: str, k: web.KeptWorker, move image: str) {
+    if h.list.len() >= MAX_KEPT_HOMES || h.of_scope(ctx, k.scope).is_some() { return }
+    let i = h.add(ctx, k.scope, k.origin)
+    let number = h.list[i].number
+    h.list[i].state = web.service_call(web.SW_STATE, number, 0, std.bytes.of_str(k.state))
+    h.list[i].image = move image
+    h.list[i].stamp = k.stamp
+    h.list[i].aged = true
+}
+
+priv fn Homes.tell_clients(mut h: Homes, i: u64) {
+    let all: Vec<str> = []
+    let number = h.list[i].number
+    // The newest page comes first.
+    let order: Vec<u64> = []
+    for k in 0..h.clients.len() { if h.clients[k].ctx == h.list[i].ctx && h.clients[k].origin == h.list[i].origin { order.push(k) } }
+    order.sort_by { a, b => (h.clients[b].number >> 28).cmp(h.clients[a].number >> 28) }
+    for k in order {
+        let x: view HomeClient = h.clients[k]
+        all.push("{\"n\":${x.number},\"url\":${q(x.url)},\"mine\":${x.home == number},\"top\":${x.top},\"hidden\":${x.hidden},\"focus\":${x.focus}}")
+    }
+    let text = "[${std.text.join(all, ",")}]"
+    if text == h.list[i].told { return }
+    h.send(i, web.service_call(web.SW_CLIENTS, 0, 0, std.bytes.of_str(text)))
+    h.list[i].told = move text
+}
+
+/// The home in process `t` says something. False if it can't be meant.
+pub fn Homes.home_says(mut h: Homes, t: u32, body: [u8]) -> bool {
+    let .Some(i) = h.in_process(t) else { return true }
+    let .Some(c) = web.read_service_call(body) else { return false }
+    let number = h.list[i].number
+    match c.op {
+        web.SW_STATE => {
+            if h.list[i].gone { return true }
+            h.list[i].state = web.service_call(web.SW_STATE, number, 0, c.rest)
+            h.acts.push(.ToAll { ctx: h.list[i].ctx.clone(), body: h.list[i].state.clone() })
+            true
+        }
+        web.SW_IMAGE => {
+            if h.list[i].gone { return true }
+            let image = std.text.from_utf8_lossy(c.rest)
+            if image == h.list[i].image { return true }
+            h.list[i].image = move image
+            h.list[i].stamp = c.call
+            h.acts.push(.Keep { ctx: h.list[i].ctx.clone(), scope: h.list[i].scope.clone(), image: h.list[i].image.clone() })
+            true
+        }
+        web.SW_KEEP => {
+            if !h.list[i].gone { h.acts.push(.Keep { ctx: h.list[i].ctx.clone(), scope: h.list[i].scope.clone(), image: std.text.from_utf8_lossy(c.rest) }) }
+            true
+        }
+        web.SW_ANSWERED => {
+            if h.asks.lookup(c.call) is .Some(a) && a.home == number { h.answer(c.call, std.text.from_utf8_lossy(c.rest)) }
+            true
+        }
+        web.SW_OVER => { h.end(i, true); true }
+        // The worker unregistered itself.
+        web.SW_UNREGISTER => { if !h.list[i].gone { h.remove(i, true) }; true }
+        web.SW_IDLE => { h.list[i].idle = c.call == h.list[i].said && !h.list[i].image.is_empty(); true }
+        web.SW_OBJECT => h.want_object(i, c)
+        web.SW_POST => {
+            let at = h.clients.find_index({ x => x.number == c.call && x.ctx == h.list[i].ctx && x.origin == h.list[i].origin }) ?? return h.to_nobody(number, c.rest)
+            let page = h.clients[at].page
+            let (rest, ports) = h.carried(number, page.to_u64(), c.rest) ?? return false
+            h.to_page(page, web.SW_POST, number, c.call & (PAGE_CLIENTS - 1), rest)
+            for id in ports { h.hand_over(id) }
+            true
+        }
+        web.SW_NAVIGATE => {
+            if c.rest.len() < 8 { return false }
+            let call = std.bytes.load_u64_le(c.rest, 0)
+            let has: u64 = 0
+            h.sent.for_each { _, a => if a.home == number { has += 1 } }
+            let wanted: Option<u64> = if has < HOME_CALLS { h.clients.find_index({ x => x.number == c.call && x.home == number }) } else { .None }
+            let at = wanted ?? { h.to_home(i, web.service_call(web.SW_NAVIGATED, 0, call, std.bytes.of_str("{}"))); return true }
+            let page = h.clients[at].page
+            let asked = h.fresh()
+            h.sent.insert(asked, HomeAsk { page, call, home: number })
+            h.to_page(page, web.SW_NAVIGATE, number, c.call & (PAGE_CLIENTS - 1), web.numbered(asked, c.rest[8..]))
+            true
+        }
+        web.SW_HEAD | web.SW_DATA | web.SW_END | web.SW_FAILED | web.SW_FALLBACK => h.answers_fetch(number, c)
+        _ => {
+            let ctx = h.list[i].ctx.clone()
+            // Its scope says what it may listen to.
+            if c.op is web.SW_CHANNEL | web.SW_CAST && !(channel_of(c) ?? "").starts_with("${h.list[i].origin}\n") { return false }
+            h.port_says(number, ctx, c)
+        }
+    }
+}
+
+priv fn Homes.answers_fetch(mut h: Homes, home: u64, c: web.ServiceCall) -> bool {
+    // The page may have given up, or the number was never this home's.
+    let .Some(at) = h.fetches.index_of_opt(c.call) else { return true }
+    let page: u32 = 0
+    let call: u64 = 0
+    let owner: u64 = 0
+    let fits = true
+    h.fetches.with_value_mut(at, { mut x =>
+        owner = x.home
+        page = x.page
+        call = x.call
+        if owner == home {
+            // A head comes first and once. After it, only the body can.
+            fits = c.op == web.SW_FAILED || x.begun == (c.op is web.SW_DATA | web.SW_END)
+            if c.op == web.SW_HEAD { x.begun = true; x.ask = [] }
+            if c.op == web.SW_DATA { x.ahead += c.rest.len(); fits = fits && x.ahead <= web.SW_WINDOW + WINDOW_SLACK }
+        }
+    })
+    if owner != home { return true }
+    if !fits { return false }
+    if c.op is web.SW_END | web.SW_FAILED | web.SW_FALLBACK {
+        let _ = h.fetches.remove(c.call)
+        let _ = h.of_page.remove(page_call(page, call))
+    }
+    h.to_page(page, c.op, home, call, c.rest)
+    true
+}
+
+/// No process could be started for a home.
+pub fn Homes.unstarted(mut h: Homes, number: u64) { if h.at(number) is .Some(i) { h.end(i, true) } }
+
+/// A page process is no more, or serves somebody else from now on.
+pub fn Homes.page_gone(mut h: Homes, t: u32, ctx: str) {
+    h.holder_gone(t.to_u64())
+    if h.list.is_empty() && h.seats.is_empty() { return }
+    for k in h.asks.keys() { if h.asks.lookup(k) is .Some(a) && a.page == t { let _ = h.asks.remove(k) } }
+    for k in h.sent.keys() {
+        let .Some(a) = h.sent.lookup(k) else { continue }
+        if a.page != t { continue }
+        let _ = h.sent.remove(k)
+        if h.at(a.home) is .Some(i) { h.to_home(i, web.service_call(web.SW_NAVIGATED, 0, a.call, std.bytes.of_str("{}"))) }
+    }
+    for k in h.fetches.keys() {
+        let .Some(x) = h.fetches.get_view(k) else { continue }
+        if x.page != t { continue }
+        let _ = h.of_page.remove(page_call(t, x.call))
+        h.cancel(k)
+    }
+    h.objects_gone(t)
+    let _ = h.seats.remove(t)
+    let known = h.clients.len()
+    h.clients.retain({ x => x.page != t })
+    if h.clients.len() != known { h.clients_changed(ctx) }
+}
+
+/// The process of a home ended by itself. What it was asked before anything of an answer came goes to the next one, once.
+pub fn Homes.home_gone(mut h: Homes, t: u32) {
+    let .Some(i) = h.in_process(t) else { return }
+    h.list[i].t = NONE_IX
+    h.list[i].idle = false
+    let number = h.list[i].number
+    h.holder_gone(number)
+    h.forget_wanted(number)
+    for k in h.asks.keys() { if h.asks.lookup(k) is .Some(a) && a.home == number { h.answer(k, "{\"error\":\"The worker ended unexpectedly\"}") } }
+    // It never got so far that another process could go on.
+    if h.list[i].image.is_empty() { h.end(i, true); return }
+    for k in h.fetches.keys() {
+        let .Some(at) = h.fetches.index_of_opt(k) else { continue }
+        let ask: Vec<u8> = []
+        let mine = false
+        h.fetches.with_value_mut(at, { mut x =>
+            mine = x.home == number
+            if mine && !x.begun && !x.again { x.again = true; ask = x.ask.clone() }
+        })
+        if !mine { continue }
+        if ask.is_empty() { h.fail_fetch(k) } else { h.to_home(i, move ask) }
+    }
+}
+
+/// End the processes of a context's homes. What they were asked goes to the next ones, as when they end by themselves.
+pub fn Homes.halt(mut h: Homes, ctx: str) {
+    let all: Vec<u64> = []
+    for x in h.list { if x.ctx == ctx { all.push(x.number) } }
+    for number in all { h.halt_home(number) }
+}
+pub fn Homes.halt_home(mut h: Homes, number: u64) {
+    let i = h.at(number) ?? return
+    let t = h.list[i].t
+    if t == NONE_IX { return }
+    h.acts.push(.Stop { t })
+    h.home_gone(t)
+}
+
+/// What a new page of a context hears of its registrations.
+pub fn Homes.greet(h: Homes, ctx: str) -> Vec<Vec<u8>> {
+    let all: Vec<Vec<u8>> = []
+    for x in h.list { if x.ctx == ctx && !x.gone && !x.state.is_empty() { all.push(x.state.clone()) } }
+    all
+}

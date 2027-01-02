@@ -12,6 +12,8 @@ priv struct ResourceClock {
     server: str = ""
     status: u16 = 0
     redirected: bool = false
+    /// Of a document that a client or a page opened: how often it was redirected, or 0 if another origin was on the way.
+    hops: Option<u32> = .None
     opaque: bool = true
     bytes: u64 = 0
     encoded: Option<u64> = .None
@@ -63,8 +65,9 @@ priv fn timing_request(h: Host, req: net.Request) -> ResourceClock {
 }
 /// Install a control-navigation clock after its replacement document exists.
 /// `start_ns` was sampled when the request was created, before the old realm left.
-pub fn Host.timing_control_navigation(mut h: Host, id: u64, req: net.Request, start_ns: u64) {
+pub fn Host.timing_control_navigation(mut h: Host, id: u64, req: net.Request, start_ns: u64, hops: Option<u32> = .None) {
     let clock = timing_request(h, req)
+    clock.hops = hops
     if !clock.initiator.is_empty() {
         h.platform.realm.epoch = start_ns
         clock.start = 0.0
@@ -87,8 +90,9 @@ priv fn timing_event(mut h: Host, id: u64, doc: u32, event: net.Event) {
     let last = event is .Done | .Failed
     if event is .Head { head, .. } {
         clock.response = elapsed_ms(h)
-        clock.opaque = head.opaque || (clock.initiator != "navigation" && (head.cors || fetch_origin(head.url) != doc_location_origin(h.doc) || fetch_origin(clock.url) != doc_location_origin(h.doc)))
+        clock.opaque = head.opaque || (clock.initiator != "navigation" && (head.cors || !by_worker(head) && (fetch_origin(head.url) != doc_location_origin(h.doc) || fetch_origin(clock.url) != doc_location_origin(h.doc))))
         if !head.opaque && !h.view.opaque_origin && clock.opaque && timing_allowed(head, doc_location_origin(h.doc)) { clock.opaque = false }
+        if by_worker(head) && !head.opaque { clock.status = head.status }
         if !clock.opaque {
             // Data/Done carry decoded bytes. Only trust a length for a
             // coded response that can actually carry a body.
@@ -193,7 +197,7 @@ pub fn PerformanceResourceTiming_encoded_body_size(rt: js.Runtime, this: Handle)
 }
 pub fn PerformanceResourceTiming_transfer_size(rt: js.Runtime, this: Handle) -> u64 {
     let c: view ResourceClock = rt.host.slots.performance_entry.at[this.ix].clock
-    if c.opaque || c.protocol is "cache" | "file" | "data" | "" { return 0 }
+    if c.opaque || c.protocol is "cache" | "file" | "data" | "serviceworker" | "" { return 0 }
     // Resource Timing uses a fixed header allowance, not wire headers.
     if c.status == 304 { return 300 }
     PerformanceResourceTiming_encoded_body_size(rt,this).saturating_add(300)
@@ -232,7 +236,9 @@ pub fn PerformanceTiming_response_end(rt: js.Runtime) -> u64 { epoch_time(rt, rt
 /// complete chain. Suppress unreported network sub-phases rather than
 /// manufacturing precise DNS or TLS timestamps.
 pub fn PerformanceNavigation_redirect_count(rt: js.Runtime) -> u16 {
-    if rt.host.platform.realm.timing.nav.redirected { 1 } else { 0 }
+    let nav: view ResourceClock = rt.host.platform.realm.timing.nav
+    let hops: u32 = nav.hops ?? (if nav.redirected { 1 } else { 0 })
+    hops.to_u16()
 }
 pub fn PerformanceNavigationTiming_redirect_count(rt: js.Runtime) -> u16 { PerformanceNavigation_redirect_count(rt) }
 pub fn PerformanceNavigation_to_json(mut rt: js.Runtime) -> js.Value {

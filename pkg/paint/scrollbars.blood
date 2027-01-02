@@ -1,0 +1,263 @@
+/// Flashwright: classic scrollbars, as headless Chromium draws them on Linux. Only for a browser that shows them: see
+/// `layout/bars.blood`.
+namespace paint
+
+/// A part of a bar that the pointer is on. `Less` is the button towards the start.
+@derive(Copy, Eq)
+pub enum BarPart { None, Less, More, Thumb, Before, After }
+
+@derive(Copy, Eq)
+pub struct HotBar {
+    /// Whose bar, `layout.THE_PAGE` for the page's.
+    pub node: u32 = 0
+    pub vertical: bool = false
+    pub part: BarPart = .None
+    pub pressed: bool = false
+}
+
+priv struct BarInk { track: base.Color, ink: base.Color, hot: base.Color }
+
+priv fn bar_ink(look: css.BarStyle, dark: bool) -> BarInk {
+    if look.colors is .Some(c) { return BarInk { track: c.1, ink: c.0, hot: stand_out(stand_out(c.0, c.0, 1.8), c.1, 3.0) } }
+    if dark { BarInk { track: grey(44, 255), ink: grey(159, 255), hot: grey(209, 255) } }
+    else { BarInk { track: grey(252, 255), ink: grey(139, 255), hot: grey(99, 255) } }
+}
+
+/// As little of white or near black mixed into a colour as makes it stand out (Chromium's `BlendForMinContrast`).
+priv fn stand_out(c: base.Color, ground: base.Color, least: f32) -> base.Color {
+    let c = base.Color { r: c.r, g: c.g, b: c.b, a: 255 }
+    if contrast_ratio(c, ground) >= least { return c }
+    let ink = base.Color { r: 32, g: 33, b: 36, a: 255 }
+    let to = if brightness(ground) < std.f32.sqrt(1.05 * (brightness(ink) + 0.05)) - 0.05 { base.WHITE } else { ink }
+    let best = to
+    let low: u32 = 0
+    let high: u32 = 256
+    while low < high {
+        let a = (low + high) / 2
+        let m = base.Color { r: mixed(to.r, c.r, a), g: mixed(to.g, c.g, a), b: mixed(to.b, c.b, a), a: 255 }
+        if contrast_ratio(m, ground) >= least { best = m; high = a } else { low = a + 1 }
+    }
+    best
+}
+priv fn mixed(to: u8, from: u8, a: u32) -> u8 { (((to.to_u32() * a + from.to_u32() * (255 - a)) * 2 + 255) / 510).to_u8() }
+
+/// The bars of a box that isn't the page. They lie on its own background, and its round corners don't cut them.
+priv fn paint_bars(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32) {
+    if p.text_mask || b == 0 { return }
+    let has = v.tree.bars.of_box.lookup(b) ?? return
+    let ts = text_style(v, b)
+    if !visible(ts) { return }
+    let r = snap(border_box(v, b), v.scale)
+    let port = inset(r, snapped_border(v, b))
+    if !sees(p, port) { return }
+    let x: view layout.LBox = v.tree.boxes[b]
+    let look = v.css.bar_style(x.node)
+    let left = ts.direction is .Rtl && ts.writing_mode is .HorizontalTb
+    bar_pair(mut p, mut db, v, x.node.ix, port, has, look, left, ts.dark, base.Size { w: x.client_width(), h: x.client_height() }, x.scroll_x, x.scroll_y, x)
+}
+
+/// What a document's own bars leave of its viewport.
+priv fn beside_bars(v: View, port: base.Rect) -> base.Rect {
+    let has = v.tree.bars.of_box.lookup(0) ?? 0
+    let x: view layout.LBox = v.tree.boxes[0]
+    rect(port.x, port.y, if has & layout.BAR_V != 0 { x.client_width() } else { port.w }, if has & layout.BAR_H != 0 { x.client_height() } else { port.h })
+}
+
+/// The bars of the page or of a frame's document. `backdrop`: what is behind the page, as nothing of it shows through them.
+priv fn paint_page_bars(mut p: Painter, mut db: fonts.FontDb, v: View, port: base.Rect, backdrop: base.Color = base.TRANSPARENT) {
+    let has = v.tree.bars.of_box.lookup(0) ?? return
+    if port.is_empty() { return }
+    let root = v.tree.boxes[0].first
+    if root == NONE { return }
+    let (_, _, body) = layout.page_overflow(v.doc, v.css, v.tree.boxes[root].node)
+    let look = v.css.view_bar_style(v.tree.boxes[root].node, body)
+    let x: view layout.LBox = v.tree.boxes[0]
+    for upright in [false, true] {
+        if v.framed || has & (if upright { layout.BAR_V } else { layout.BAR_H }) == 0 { continue }
+        let at = layout.bar_rect(port, layout.BAR_V | layout.BAR_H, look.across, look.down, false, upright)
+        let strip = raster.Path.new()
+        strip.rect(if upright { rect(at.x, port.y, at.w, port.h) } else { rect(port.x, at.y, port.w, at.h) })
+        p.c.fill(strip, .NonZero, .Solid(backdrop), .Copy)
+    }
+    bar_pair(mut p, mut db, v, layout.THE_PAGE, port, has, look, false, text_style(v, root).dark, base.Size { w: x.client_width(), h: x.client_height() }, port.x, port.y, x)
+}
+
+priv fn bar_pair(mut p: Painter, mut db: fonts.FontDb, v: View, who: u32, port: base.Rect, has: u8, look: css.BarStyle, left: bool, dark: bool, seen: base.Size, sx: f32, sy: f32, x: layout.LBox) {
+    if look.drawn_by.is_some() {
+        if v.shown.skins.get_view(who) is .Some(skin) { paint_captions(mut p, mut db, v.images, port, skin) }
+        return
+    }
+    let ink = bar_ink(look, dark)
+    // Whole device pixels wide, whatever the scale.
+    let across = (look.across * v.scale).round() / v.scale
+    let down = (look.down * v.scale).round() / v.scale
+    for upright in [false, true] {
+        if has & (if upright { layout.BAR_V } else { layout.BAR_H }) == 0 { continue }
+        let at = layout.bar_rect(port, has, across, down, left, upright)
+        let (shown, all) = if upright { (seen.h, x.scroll_h) } else { (seen.w, x.scroll_w) }
+        // What begins at the far end counts from there and down.
+        let from = if upright { sy } else { sx }
+        if x.scroll_back & (if upright { 2 } else { 1 }) != 0 { from += max2(0.0, all - shown) }
+        let hot = if v.shown.hot_bar.node == who && v.shown.hot_bar.vertical == upright { v.shown.hot_bar } else { HotBar {} }
+        paint_bar(mut p, at, upright, look.thin, ink, shown, all, from, hot)
+    }
+    if has == layout.BAR_V | layout.BAR_H {
+        let side = layout.bar_rect(port, has, across, down, left, true)
+        p.c.fill_rect(rect(side.x, side.bottom(), side.w, port.bottom() - side.bottom()), ink.track)
+    }
+}
+
+priv fn paint_bar(mut p: Painter, at: base.Rect, upright: bool, thin: bool, ink: BarInk, seen: f32, all: f32, from: f32, hot: HotBar) {
+    if at.is_empty() { return }
+    p.c.fill_rect(at, ink.track)
+    let len = if upright { at.h } else { at.w }
+    let parts = layout.bar_parts(len, layout.usual_cuts(len, thin, p.unit), seen, all, from, p.unit)
+    let far = all.round() - seen.round()
+    for more in [false, true] {
+        // A button that leads nowhere from here stays as it is.
+        let on = far <= 0.0 || (if more { from < far } else { from > 0.0 })
+        let here = far > 0.0 && on && hot.part == (if more { BarPart.More } else { BarPart.Less })
+        bar_arrow(mut p, at, upright, more, thin, parts.less, if here { ink.hot } else { ink.ink }, here && hot.pressed)
+    }
+    if parts.long <= 0.0 { return }
+    let side: f32 = if thin { 2.0 } else { 3.0 }
+    let r = if upright { rect(at.x + side, at.y + parts.from, at.w - 2.0 * side, parts.long) } else { rect(at.x + parts.from, at.y + side, parts.long, at.h - 2.0 * side) }
+    bar_thumb(mut p, r, if hot.part is .Thumb { ink.hot } else { ink.ink }, ink.track)
+}
+
+/// Whether one pixel of the page is one of the canvas here.
+priv fn one_to_one(p: Painter) -> bool { p.m.a == 1.0 && p.m.d == 1.0 && p.m.b == 0.0 && p.m.c == 0.0 && p.m.e.fract() == 0.0 && p.m.f.fract() == 0.0 }
+
+/// How much of each pixel the round end of a thumb covers, by row, without the middle column: the left four, then the
+/// right four.
+priv const ENDS_9: [[u8; 8]; 9] = [
+    [0, 8, 145, 219, 218, 143, 8, 0], [55, 216, 255, 255, 255, 255, 214, 49], [129, 255, 255, 255, 255, 255, 255, 127]
+    [216, 255, 255, 255, 255, 255, 255, 200], [248, 255, 255, 255, 255, 255, 255, 240], [216, 255, 255, 255, 255, 255, 255, 200]
+    [129, 255, 255, 255, 255, 255, 255, 125], [6, 206, 255, 255, 255, 255, 208, 6], [0, 8, 143, 218, 219, 143, 8, 0]
+]
+priv const ENDS_6: [[u8; 6]; 3] = [[24, 162, 232, 232, 162, 24], [167, 255, 255, 255, 255, 167], [240, 255, 255, 255, 255, 240]]
+
+/// `c` over `ground`, rounded as Chromium's own blending of them is.
+priv fn covered(c: base.Color, ground: base.Color, cover: u8) -> base.Color {
+    if c.a != 255 || ground.a != 255 { return with_alpha(c, cover.to_f32() / 255.0) }
+    let a = cover.to_u32()
+    base.Color { r: over_part(c.r, ground.r, a), g: over_part(c.g, ground.g, a), b: over_part(c.b, ground.b, a), a: 255 }
+}
+priv fn over_part(ink: u8, ground: u8, a: u32) -> u8 { ((ink.to_u32() * (a + 1) >> 8) + (ground.to_u32() * (256 - a) >> 8)).to_u8() }
+
+priv fn bar_thumb(mut p: Painter, r: base.Rect, c: base.Color, ground: base.Color) {
+    let thick = min2(r.w, r.h)
+    let half: u32 = if thick == 9.0 { 4 } else { 3 }
+    if !one_to_one(p) || thick != 9.0 && thick != 6.0 {
+        p.c.fill(path(rounded(r, thick / 2.0)), .NonZero, .Solid(c), .SrcOver)
+        return
+    }
+    let side = half.to_f32()
+    let rows = 2 * half + (if thick == 9.0 { 1 } else { 0 })
+    for y in 0..rows {
+        let below = y > half || thick == 6.0 && y == half
+        let top = if below { r.bottom() - (rows - y).to_f32() } else { r.y + y.to_f32() }
+        for x in 0..2 * half {
+            let cover = if thick == 9.0 { ENDS_9[y][x] } else { ENDS_6[if y < 3 { y } else { 5 - y }][x] }
+            p.c.fill_rect(rect(if x < half { r.x + x.to_f32() } else { r.right() - (2 * half - x).to_f32() }, top, 1.0, 1.0), covered(c, ground, cover))
+        }
+        let edge = thick == 9.0 && r.w == 9.0 && (y == 0 || y == 8)
+        p.c.fill_rect(rect(r.x + side, top, r.w - 2.0 * side, 1.0), if edge { covered(c, ground, 247) } else { c })
+    }
+    let from = r.y + side + (if thick == 9.0 { 1.0 } else { 0.0 })
+    p.c.fill_rect(ltrb(r.x, from, r.right(), r.bottom() - side), c)
+}
+
+/// A triangle of whole pixels. `more`: the one at the end, which points there.
+priv fn bar_arrow(mut p: Painter, at: base.Rect, upright: bool, more: bool, thin: bool, button: f32, c: base.Color, pressed: bool) {
+    let dots = p.unit
+    let whole = dots.fract() == 0.0 && p.m.a == dots && p.m.d == dots && p.m.b == 0.0 && p.m.c == 0.0 && p.m.e.fract() == 0.0 && p.m.f.fract() == 0.0
+    let long = button * dots
+    let thick = ((if upright { at.w } else { at.h }) * dots).round()
+    let shape = arrow_shape(long, thin, upright, more, if whole { dots } else { 1.0 })
+    if !whole {
+        // Anti-aliased, as Chromium has it between whole scales.
+        let side: f32 = if thin { 6.0 } else { 9.0 }
+        let mid = (if upright { at.x + at.w / 2.0 } else { at.y + at.h / 2.0 })
+        let middle = (if more { (if upright { at.bottom() } else { at.right() }) - button / 2.0 } else { (if upright { at.y } else { at.x }) + button / 2.0 }) + (if upright { 0.0 } else if more { 1.0 } else { -1.0 })
+        let (tip, foot) = if more { (middle + side / 4.0, middle - side / 4.0) } else { (middle - side / 4.0, middle + side / 4.0) }
+        let q = raster.Path.new()
+        for k in [(tip, mid), (foot, mid - side / 2.0), (foot, mid + side / 2.0)] {
+            let (x, y) = if upright { (k.1, k.0) } else { (k.0, k.1) }
+            if k.0 == tip { q.move_to(x, y) } else { q.line_to(x, y) }
+        }
+        q.close()
+        p.c.fill(q, .NonZero, .Solid(c), .SrcOver)
+        return
+    }
+    let base_at = if !more { 0.0 } else { ((if upright { at.h } else { at.w }) * dots).round() - long }
+    let rows = shape.rows.to_u32()
+    for i in 0..rows {
+        // The one at the end stands on its head, and the widest row goes when it's pressed.
+        let row = if more { rows - 1 - i } else { i }
+        let twice = if shape.again == 0 || row < shape.again { 0u32 } else { 1 + (row - shape.again) / shape.every }
+        let wide = shape.first + shape.step * (row - twice).to_f32()
+        if pressed && !thin && i == (if more { 0 } else { rows - 1 }) { continue }
+        let along = base_at + shape.from + i.to_f32()
+        if along < base_at || along >= base_at + long { continue }
+        let across = ((thick - wide) / 2.0).floor()
+        p.c.fill_rect(if upright { rect(at.x + across / dots, at.y + along / dots, wide / dots, 1.0 / dots) } else { rect(at.x + along / dots, at.y + across / dots, 1.0 / dots, wide / dots) }, c)
+    }
+}
+
+priv struct ArrowShape {
+    from: f32
+    rows: f32
+    first: f32
+    step: f32 = 2.0
+    /// The first row that is as wide as the one before, and after how many there's another.
+    again: u32 = 0
+    every: u32 = 99
+}
+
+/// Buttons too short for the rule, of 1 to 7 pixels: where the first row is, how many there are, the narrowest and by
+/// how much each next one is wider. Normal upright, normal level, thin upright, thin level.
+priv const SMALL_ARROWS: [[[u8; 4]; 7]; 4] = [
+    [[0, 1, 3, 2], [0, 1, 6, 2], [0, 2, 1, 4], [0, 3, 2, 2], [1, 3, 1, 2], [0, 4, 1, 2], [1, 4, 1, 2]]
+    [[0, 0, 0, 2], [0, 0, 0, 2], [0, 1, 5, 2], [0, 2, 4, 2], [0, 3, 1, 2], [0, 3, 2, 2], [0, 4, 1, 2]]
+    [[0, 1, 3, 2], [0, 1, 3, 2], [0, 2, 1, 2], [1, 2, 2, 2], [1, 3, 1, 2], [1, 3, 2, 2], [2, 3, 1, 2]]
+    [[0, 0, 0, 2], [0, 0, 0, 2], [0, 1, 3, 2], [0, 2, 2, 2], [0, 3, 1, 2], [0, 3, 2, 2], [1, 3, 1, 2]]
+]
+
+/// In a button that is `long` device pixels: where its first row is, how many there are, and how wide the narrowest is.
+priv fn arrow_shape(long: f32, thin: bool, upright: bool, more: bool, dots: f32) -> ArrowShape {
+    if dots == 1.0 && long >= 1.0 && long < 8.0 {
+        let s = SMALL_ARROWS[(if thin { 2 } else { 0 }) + (if upright { 0 } else { 1 })][long.to_u32() - 1]
+        let (from, rows) = (s[0].to_f32(), s[1].to_f32())
+        let wider: f32 = if more && !upright && !thin && long == 6.0 { 2.0 } else { 0.0 }
+        return ArrowShape { from: if more { long - rows - from } else { from }, rows, first: s[2].to_f32() + wider, step: s[3].to_f32() }
+    }
+    if long == (if thin { 12.0 } else { 18.0 }) * dots && dots <= 4.0 {
+        // A whole button, as Chromium's triangle falls on the pixels of each scale.
+        let k = dots.to_u64() - 1
+        let start = if thin { 3.0 * dots + 1.0 } else { [6.0f32, 13.0, 18.0, 25.0][k] }
+        let rows = if thin { 4.0 * dots - 1.0 } else { [5.0f32, 9.0, 15.0, 19.0][k] }
+        let from = if !more { start } else { long - rows - start - (if thin { 0.0 } else { dots }) }
+        if !upright { from += if more { dots } else { -dots } }
+        return ArrowShape { from, rows, first: if thin || k % 2 == 1 { 2.0f32 } else { 1.0f32 }, again: if thin { 3u32 } else { [0u32, 0, 5, 9][k] }, every: if thin { 4u32 } else { 99u32 } }
+    }
+    let odd = long.to_u32() % 2 == 1
+    let most = (if thin { 6.0 } else { 9.0 }) * dots
+    // A short button has one that is as wide as it's long, as far as that can stand in the middle.
+    let side = if thin { if long >= most + 4.0 * dots || !odd { min2(most, long) } else { min2(most - 1.0, long) } }
+        else if long >= 15.0 * dots || odd { min2(most, long) } else { min2(most - 1.0, max2(long, 7.0)) }
+    let rows = std.f32.ceil(side / 2.0)
+    let from = ((long - rows) / 2.0).floor()
+    if thin && side.to_u32() % 2 == 0 { from = if more { max2((long / 2.0).floor() - 1.0, long - 7.0 * dots) } else { min2((((long / 2.0).floor() * 2.0 - rows) / 2.0).floor(), 4.0 * dots) } }
+    if !upright { from += if more { dots } else { -dots } }
+    ArrowShape { from, rows, first: if side.to_u32() % 2 == 1 { 1.0 } else { 2.0 } }
+}
+
+test "the colour of a bar under the pointer" {
+    // What draws it, what's behind it, and what Chromium makes of them.
+    for c in [[0xff0000u32, 0xffffff, 0xb00c0d], [0xff0000, 0x0000ff, 0xd68283], [0xffffff, 0xffffff, 0x949496], [0x000000, 0xffffff, 0x393939], [0x0000ff, 0xffffff, 0x5c5cff]] {
+        let ink = bar_ink(css.BarStyle { colors: .Some((hex_color(c[0]), hex_color(c[1]))) }, false)
+        assert ink.hot == hex_color(c[2])
+    }
+}
+priv fn hex_color(v: u32) -> base.Color { rgb((v >> 16 & 255).to_u8(), (v >> 8 & 255).to_u8(), (v & 255).to_u8()) }

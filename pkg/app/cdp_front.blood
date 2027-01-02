@@ -73,6 +73,10 @@ priv struct Target {
     inspected: str = ""
     addon: str = ""
     background: bool = false
+    /// Flashwright: the number of the registration whose home it is, which no client sees: cdp_homes.blood.
+    home: u64 = 0
+    /// Or: its pages ask such homes.
+    apart: bool = false
     prompt: Option<PromptState> = .None
     navigation: str = ""
     /// The identity a client was given for a move within the document, until its event.
@@ -239,6 +243,9 @@ priv struct Front {
     by_sid: Map<str, u32>
     contexts: Vec<Context> = []
     workers: Vec<WorkerRec> = []
+    homes: Homes = Homes {}
+    /// How many service workers ended while somebody debugs them: cdp_worker_life.blood.
+    lost: u64 = 0
     targets: Vec<Target> = []
     /// Places of ended sessions and targets, reused oldest first and only once there are many: a page's
     /// last words to an old session must not reach a new one.
@@ -510,7 +517,7 @@ priv fn http_peer(mut f: Front, i: u64) needs { std.sys.Host, std.os.Libc, std.s
         }
         "/json" | "/json/list" => {
             let all: Vec<str> = []
-            for t in f.targets { if t.live && t.ctx == f.contexts[0].id { all.push(target_json(t, place)) } }
+            for t in f.targets { if t.live && t.home == 0 && t.ctx == f.contexts[0].id { all.push(target_json(t, place)) } }
             http_answer(mut f, i, 200, "application/json; charset=UTF-8", "[${std.text.join(all, ",")}]")
         }
         "/json/new" => {
@@ -619,7 +626,7 @@ priv fn assign_page(mut f: Front, t: u64, may_wait: bool) needs { std.sys.Host, 
         return
     }
     let tag = f.targets[t].tag
-    if take_spare(mut f, tag) is .Some(pair) {
+    if take_spare(mut f, tag, f.targets[t].home != 0, may_wait) is .Some(pair) {
         f.targets[t].pid = pair.0
         f.targets[t].fd = pair.1
         return
@@ -630,7 +637,8 @@ priv fn assign_page(mut f: Front, t: u64, may_wait: bool) needs { std.sys.Host, 
         return
     }
     let prepared: Option<(i32, i32)> = if std.os.target() is .Linux { prepared_page(mut f, tag) } else { .None }
-    let mode = if f.cfg.process_per_page || f.cfg.tool_policy.enabled || f.starting { CDP_PAGE_ARG } else { POOL_PAGE_ARG }
+    // Flashwright: the home of a service worker shows nothing, so it starts without a window and a style sheet made ahead.
+    let mode = if f.cfg.process_per_page || f.cfg.tool_policy.enabled || f.starting || f.targets[t].home != 0 { CDP_PAGE_ARG } else { POOL_PAGE_ARG }
     let (pid, fd) = prepared ?? spawn_page("", ["blood-browser", mode], f.env)?
     f.targets[t].pid = pid
     f.targets[t].fd = fd
@@ -643,6 +651,7 @@ priv fn host_of(f: Front, t: u64) -> u64 { f.targets[t].host ?? t }
 priv fn to_page(mut f: Front, at: u64, kind: u8, session: u32, body: [u8]) needs { std.sys.Poll, Sys } {
     let t = host_of(f, at)
     if f.targets[t].fd < 0 && !f.targets[t].waiting { return }
+    if f.targets[t].dormant && kind != FRAME_CTL { greet_page(mut f, t) }
     push_frame(mut f.targets[t].tx, kind, session, body)
     if !f.targets[t].waiting { owe_page(mut f, t) }
     else if f.targets[t].dormant && (kind != FRAME_CTL || f.targets[t].tx.len() > 65536) {
@@ -684,15 +693,21 @@ priv fn watch_page(mut f: Front, t: u64, writable: bool) needs { std.sys.Poll } 
     f.targets[t].writable = writable
 }
 
-/// Take the command this message answers off the list. Our own answers start with their number.
-priv fn answered(mut s: Sess, body: [u8]) {
-    if s.asked.is_empty() || !std.bytes.starts_with(body, "{\"id\":") { return }
+/// The command that this message answers, and where its number ends.
+priv fn answer_id(body: [u8]) -> Option<(i64, u64)> {
+    if !std.bytes.starts_with(body, "{\"id\":") { return .None }
     let id: i64 = 0
     let i: u64 = 6
     let minus = i < body.len() && body[i] == '-'
     if minus { i += 1 }
     while i < body.len() && body[i] >= '0' && body[i] <= '9' { id = id.wrapping_mul(10).wrapping_add((body[i] - '0').to_i64()); i += 1 }
-    if minus { id = 0 - id }
+    .Some((if minus { 0 - id } else { id }, i))
+}
+
+/// Take the command this message answers off the list. Our own answers start with their number.
+priv fn answered(mut s: Sess, body: [u8]) {
+    if s.asked.is_empty() { return }
+    let (id, i) = answer_id(body) ?? return
     // Only successful starts and failed ends keep the reservation. Both
     // envelope layouts here are ours (page_result_frame and cdp_error).
     if s.trace_start == .Some(id) {
@@ -747,6 +762,15 @@ priv fn page_event(mut f: Front, t: u64, ev: std.sys.PollEvent) needs { std.sys.
             else if f.targets[t].live { page_control(mut f, t, body) }
             continue
         }
+        if kind == web.FRAME_SERVICE {
+            let body = std.slice.to_vec(f.targets[t].rx.view_range(from, end))
+            f.targets[t].rx.consume(end)
+            at = 0
+            service_says(mut f, t, body)
+            // Who ended a worker hears that it's gone before hearing the answer.
+            if f.homes.acts.any({ a => a is .Stop { .. } }) { run_homes(mut f) }
+            continue
+        }
         if kind == FRAME_PIECE {
             let body = std.slice.to_vec(f.targets[t].rx.view_range(from, end))
             let to = f.targets.find_index({ x => x.live && (x.host ?? std.u64.MAX) == t && x.win == session }) ?? t
@@ -756,6 +780,7 @@ priv fn page_event(mut f: Front, t: u64, ev: std.sys.PollEvent) needs { std.sys.
         let s = session.to_u64()
         if s < f.sessions.len() && f.sessions[s].live && host_of(f, f.sessions[s].target.to_u64()) == t {
             let peer = f.sessions[s].peer
+            if !f.sessions[s].echoes.is_empty() && is_echo(mut f.sessions[s], f.targets[t].rx.view_range(from, end)) { continue }
             answered(mut f.sessions[s], f.targets[t].rx.view_range(from, end))
             if peer == std.u64.MAX {
                 let body = std.slice.to_vec(f.targets[t].rx.view_range(from, end))
@@ -773,6 +798,7 @@ priv fn page_event(mut f: Front, t: u64, ev: std.sys.PollEvent) needs { std.sys.
     if gone {
         f.targets[t].discard = true
         if f.targets[t].install.is_some() { install_finish(mut f,t,[]); return }
+        if f.targets[t].home != 0 { home_crashed(mut f, t); return }
         for i in 0..f.targets.len() { if i != t && f.targets[i].live && host_of(f, i) == t { page_crashed(mut f, i) } }
         if f.targets[t].live { page_crashed(mut f, t) }
         if f.targets[t].fd >= 0 { stop_page(mut f, t) }
@@ -786,6 +812,7 @@ priv fn stop_page(mut f: Front, t: u64) needs { std.sys.Poll, std.sys.ProcSys, S
         f.targets[t].waiting = false
     }
     shut_door(mut f, t)
+    f.homes.page_gone(t.to_u32(), f.targets[t].ctx)
     let fd = f.targets[t].fd
     if fd >= 0 {
         if !f.targets[t].tx.is_empty() { flush_page(mut f, t) }
@@ -855,6 +882,7 @@ priv fn front_wait(f: Front) -> Option<u64> {
     for call in f.calls { end = std.num.min(end, call.deadline) }
     for s in f.spares { end = std.num.min(end, s.until) }
     for w in f.queue { end = std.num.min(end, w.until) }
+    for x in f.homes.list { if x.look_at != 0 { end = std.num.min(end, x.look_at) } }
     if f.warm_at != 0 { end = std.num.min(end, f.warm_at) }
     for l in f.leaving { end = std.num.min(end, l.until) }
     let wait = std.u64.MAX
@@ -873,6 +901,8 @@ priv fn front_loop(mut f: Front, listeners: Vec<std.os.Fd>, signals: std.sys.Sig
     while !f.quit {
         if !f.calls.is_empty() { driver_expire(mut f) }
         if !f.leaving.is_empty() { expire_leaving(mut f) }
+        if !f.homes.acts.is_empty() { run_homes(mut f) }
+        settle_workers(mut f)
         expire_spares(mut f)
         assign_waiters(mut f)
         reap(mut f)

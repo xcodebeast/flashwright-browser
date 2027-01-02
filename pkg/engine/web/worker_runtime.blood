@@ -37,7 +37,7 @@ priv struct WorkerInfo {
     loaded: bool = false
     source: Option<str> = .None
 }
-priv enum MailKind { Start, Message, Connect, Error, Broadcast, Routed, Stream(StreamFlight) }
+priv enum MailKind { Start, Message, Connect, Error, Broadcast, Routed, Shut, Stream(StreamFlight) }
 priv struct WorkerMail {
     kind: MailKind
     worker: u32
@@ -47,6 +47,7 @@ priv struct WorkerMail {
     graph: WireGraph = WireGraph {}
     channel: str = ""
     origin: str = ""
+    /// For a port: the turn of its route.
     before: u64 = 0
     /// Where an error was thrown. `origin` holds the address of the script then.
     line: u32 = 0
@@ -56,12 +57,15 @@ pub struct Worker { priv ix: u32 = NO_SLOT }
 pub struct SharedWorker { priv port: js.Value = js.NULL }
 pub fn SharedWorker.trace(w: SharedWorker, mut m: Trace) { m.value(w.port) }
 
+/// Flashwright: a page may send so many in one go. What they hold has a limit of its own.
+priv const MAIL_LIMIT: u64 = 65_536
+
 priv fn mail_size(mail: WorkerMail) -> u64 {
     mail.channel.len() + mail.origin.len() + mail.graph.bytes + mail.graph.nodes.len() * 160
 }
 
 priv fn post_worker(mut h: Host, doc: u32, move mail: WorkerMail) {
-    if h.platform.mail.len() >= 4096 || doc >= h.documents() || frame_view(h,doc).gone { return }
+    if h.platform.mail.len() >= MAIL_LIMIT || doc >= h.documents() || frame_view(h,doc).gone { return }
     let size = mail_size(mail)
     if h.platform.mail_bytes + size > WIRE_LIMIT { h.note("Worker queue full"); return }
     let old = h.at
@@ -190,6 +194,7 @@ priv fn worker_send(mut rt: js.Runtime, ix: u32, doc: u32, target: u32, value: j
     let graph = worker_graph(mut rt, doc, value, transfer)?
     let sender = rt.host.at
     post_worker(mut rt.host, doc, WorkerMail { kind: .Message, worker: ix, target, sender, graph: move graph })
+    settle_moves(mut rt)
 }
 pub fn Worker_post_message(mut rt: js.Runtime, this: Handle, value: js.Value, transfer: Vec<js.Value>) fails { js.Throw } {
     let ix = rt.host.slots.worker.at[this.ix].ix
@@ -281,6 +286,7 @@ pub fn Host.worker_name(h: Host, ix: u32) -> str { h.platform.workers[ix].name.c
 
 /// Dedicated workers go with the document that made them, and take theirs along.
 priv fn stop_workers_of(mut h: Host, doc: u32) {
+    drop_ports(mut h, doc)
     for i in 0..h.platform.workers.len() {
         if h.platform.workers[i].stopped || h.platform.workers[i].shared || h.platform.workers[i].owner != doc { continue }
         retire_worker(mut h, i.to_u32())
@@ -366,20 +372,20 @@ priv fn receive_worker(mut rt: js.Runtime, id: u32) fails { js.Throw } {
     let mail = match move rt.host.platform.mail.remove(id) { .Some(m) => m, .None => return }
     rt.host.platform.mail_bytes -= mail_size(mail)
     if mail.kind is .Stream(flight) { stream_deliver(mut rt,flight,mut mail.graph)?; return }
-    if mail.kind is .Routed {
-        if mail.target >= rt.host.platform.routes.len() { return }
-        let route = rt.host.platform.routes[mail.target]
-        if route.doc != rt.host.at || route.root >= rt.roots.len() { return }
-        let target = rt.rooted(js.Root { ix: route.root })
-        unpack_message(mut rt, mut mail.graph, target, js.NULL, "")?
+    if mail.kind is .Routed | .Shut {
+        let .Some(next) = routed_turn(mut rt.host, move mail) else { return }
+        let root = rt.host.platform.routes[next.target].root
+        if next.kind is .Shut { route_shut(mut rt, next.target); return }
+        if root >= rt.roots.len() { return }
+        let target = rt.rooted(js.Root { ix: root })
+        unpack_message(mut rt, mut next.graph, target, js.NULL, "")?
         return
     }
     if mail.kind is .Broadcast {
         if mail.origin != doc_location_origin(rt.host.doc) { return }
         let name = mail.channel.clone()
         let origin = mail.origin.clone()
-        let data = wire_decode(mut rt, mut mail.graph)?
-        broadcast_here(mut rt, data, name, origin, NO_SLOT, mail.before)?
+        broadcast_here(mut rt, mail.graph, name, origin, NO_SLOT, mail.before)?
         return
     }
     let ix = mail.worker
