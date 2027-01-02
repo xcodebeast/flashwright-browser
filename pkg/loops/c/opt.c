@@ -759,8 +759,7 @@ static void spans(Made *m) {
         for (int p = x->phis; p >= 0; p = N(p)->next) if (!N(p)->dead) for (int k = 0; k < N(p)->c; k++) { int w = m->phi[N(p)->b + k]; if (w < 0) continue; use(m, w, x->from[k], m->blocks[x->from[k]].stop); if (N(w)->hint < 0) N(w)->hint = p; if (N(p)->hint < 0) N(p)->hint = w; }
     }
 }
-static const Node *sorted_nodes;
-static int by_start(const void *a, const void *b) { int x = *(const int32_t *)a, y = *(const int32_t *)b; return sorted_nodes[x].from != sorted_nodes[y].from ? (sorted_nodes[x].from < sorted_nodes[y].from ? -1 : 1) : x < y ? -1 : x > y; }
+static int by_start(const void *a, const void *b) { u64 x = *(const u64 *)a, y = *(const u64 *)b; return x < y ? -1 : x > y; }
 static void spill(Made *m, int i) {
     Node *n = N(i); n->reg = -1; int s = 0; while (s < m->spills && m->spilled[s] > n->from) s++;
     if (s == m->spills) { *PUSH(m->spilled, m->spills, m->spill_cap) = 0; }
@@ -769,11 +768,11 @@ static void spill(Made *m, int i) {
 /* Whether `n` is alive while a piece (1) or only built-in functions (2) use the registers. */
 static int crosses(const Made *m, const Node *n) { int how = 0; for (int k = 0; k < m->clobbers_n && how != 1; k++) if (n->from < m->clobbers[k] >> 1 && n->to >= m->clobbers[k] >> 1) how = m->clobbers[k] & 1 ? 2 : 1; return how; }
 static void registers(Made *m) {
-    int32_t *order = malloc(((size_t)m->n + 1) * sizeof *order), holder[2][32]; int n = 0; if (!order) abort();
-    for (int i = 0; i < m->n; i++) { Node *x = N(i); x->reg = x->spill = -1; if (!x->dead && x->op != N_CONST && x->t != NONE && x->from >= 0) order[n++] = i; }
-    sorted_nodes = m->nodes; qsort(order, (size_t)n, sizeof *order, by_start); memset(holder, 0xFF, sizeof holder);
+    u64 *order = malloc(((size_t)m->n + 1) * sizeof *order); int32_t holder[2][32]; int n = 0; if (!order) abort();
+    for (int i = 0; i < m->n; i++) { Node *x = N(i); x->reg = x->spill = -1; if (!x->dead && x->op != N_CONST && x->t != NONE && x->from >= 0) order[n++] = (u64)x->from << 32 | (u32)i; } /* By where they begin. */
+    qsort(order, (size_t)n, sizeof *order, by_start); memset(holder, 0xFF, sizeof holder);
     for (int o = 0; o < n; o++) {
-        int i = order[o], real = N(i)->t == DBLS, best = -1; Node *x = N(i); const int8_t *pool = real ? opt_real : opt_whole; int32_t *in = holder[real]; int over = crosses(m, x);
+        int i = (int)(u32)order[o], real = N(i)->t == DBLS, best = -1; Node *x = N(i); const int8_t *pool = real ? opt_real : opt_whole; int32_t *in = holder[real]; int over = crosses(m, x);
         if (over == 1 || (over && real)) { spill(m, i); continue; }
         for (const int8_t *r = pool; *r >= 0; r++) if (in[*r] >= 0 && N(in[*r])->to <= x->from) in[*r] = -1;
 #define FOR_IT(r_) (!over || opt_kept >> (r_) & 1)
