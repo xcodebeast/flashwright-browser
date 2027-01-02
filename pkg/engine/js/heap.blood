@@ -60,6 +60,8 @@ pub const HF_NO_EXTEND: u64 = 0x2000_0000_0000
 pub const HF_FIXED_LENGTH: u64 = 0x4000_0000_0000
 
 const REGION: u32 = 32768
+/// Flashwright: words of free memory that are opened in one step, 1 MB. As in makes.h.
+const OPENED_AT_ONCE: u32 = 131072
 const SMALL_LISTS: u32 = 33
 
 @inline(always)
@@ -131,16 +133,20 @@ pub fn Runtime.alloc_slow(mut rt: Runtime, words: u32) -> u32 {
             if len >= words {
                 let at = run.to_u32()
                 let _ = try rt.runs.swap_remove(i)
-                hand_out(mut rt, at, at + len)
                 if words >= 1024 {
+                    hand_out(mut rt, at, at + len)
                     rt.retire(at + words, at + len)
                     refill(mut rt, words.to_u64())
                     return at
                 }
                 rt.retire(rt.bump, rt.bump_end)
+                // Flashwright: a part of a large run at a time, which is when it's looked whether a collection is due. The rest is the newest run again.
+                let end = at + (if len >= OPENED_AT_ONCE * 2 { OPENED_AT_ONCE } else { len })
+                rt.retire(end, at + len)
+                hand_out(mut rt, at, end)
                 rt.bump = at + words
-                rt.bump_end = at + len
-                refill(mut rt, len.to_u64())
+                rt.bump_end = end
+                refill(mut rt, (end - at).to_u64())
                 return at
             }
             if len > best { best = len }
@@ -184,7 +190,7 @@ priv fn refill(mut rt: Runtime, words: u64) {
     if due(rt) && !rt.gc_due { rt.want_gc() }
 }
 
-/// Flashwright: whether enough was allocated for a collection. What's left of an open run, which may be many megabytes, isn't in use yet.
+/// Flashwright: whether enough was allocated for a collection. What's left of the open run isn't in use yet.
 @inline
 priv fn due(rt: Runtime) -> bool {
     rt.debt + rt.refilled.saturating_sub((rt.bump_end - rt.bump).to_u64()) * 8 > std.num.max(rt.gc_at, rt.gc_room)
