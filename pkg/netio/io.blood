@@ -55,6 +55,12 @@ priv struct Job {
     body: Vec<u8> = []
     encoded: u64 = 0
     total: u64 = 0
+    /// Flashwright: flow.blood. What the page hasn't said it took, and how much of that it wasn't asked about yet.
+    ahead: u64 = 0
+    unsaid: u64 = 0
+    /// The decoder has more to give once the page keeps up, and the answer is off its connection.
+    more: bool = false
+    over: bool = false
     /// Silence ends the request at this time.
     idle_ns: u64 = 0
     /// The request ends at this time whatever happens.
@@ -131,6 +137,8 @@ pub linear struct Io {
     /// Nothing times out before this.
     next: u64
     net_in: std.bytes.Bytes
+    /// Flashwright: bytes of answers that are collected for pages.
+    held: u64 = 0
     quit: bool
     /// Flashwright: leave the loop, see `Io.turn`.
     draws: bool = false
@@ -378,7 +386,7 @@ priv fn io_loop(mut io: Io, cmds: std.sync.Channel<net.Cmd>)
                 .Ok(.Media { bytes }) => io.media_send(bytes)
                 .Ok(.Window { bytes }) => io.window_send(bytes)
                 .Ok(.Picture { window, whole, at, by, more, pixels }) => if io.window != 0 { Window.picture(io.window, window, whole.0, whole.1, at[0], at[1], at[2], at[3], by.0, by.1, more, pixels) }
-                .Ok(c) => io.command(c.clone())
+                .Ok(c) => io.command(move c)
                 .Err(.Empty) => break
                 .Err(.Closed) => { io.quit = true; break }
             }
@@ -432,6 +440,8 @@ priv fn Io.tick(mut io: Io) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.s
     for i in 0..io.jobs.len() {
         if io.jobs[i].phase is .Free { continue }
         if io.now >= io.jobs[i].end_ns { io.job_fail(i.to_u32(), .Timeout, "the request took too long"); continue }
+        // Flashwright: it's the page that is silent.
+        if io.now >= io.jobs[i].idle_ns && (io.job_full(i) || io.jobs[i].more) { io.job_alive(i) }
         if io.now >= io.jobs[i].idle_ns {
             let what = if io.jobs[i].phase is .Sent { "no answer from" } else { "the answer stopped coming from" }
             io.job_fail(i.to_u32(), .Timeout, "$what ${io.jobs[i].url.host}")
@@ -507,6 +517,7 @@ priv fn Io.command(mut io: Io, move c: net.Cmd)
             }
         }
         .Upload { id, bytes, last } => io.upload_chunk(id,bytes,last)
+        .Took { id, bytes } => io.job_took(id, bytes)
         .Cancel(id) => { if io.ids.get_cloned(id.raw) is .Some(j) { io.job_fail(j, .Aborted, "cancelled") } }
         .Cookie { id, url, set, top, above } => {
             let text = io.document_cookie(url,set,top,above)

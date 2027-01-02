@@ -67,6 +67,15 @@ test "a zlib checksum failure is not a request for raw DEFLATE" {
     let last = bad.len() - 1
     bad[last] ^= 1
     assert (try run_decoding("deflate", bad, 1024, 3)) is .Err(.Corrupt)
+    // Junk after the stream is ignored, however it's cut, and doesn't hide a wrong checksum.
+    for step in [1u64, 3, 700, 5000] {
+        let good = std.compress.deflate.deflate_zlib("corrupt trailer")
+        for _i in 0..200 { good.push_bytes(b"and then some junk") }
+        assert run_decoding("deflate", good, 1024, step)? == "corrupt trailer"
+        let junk = bad.clone()
+        for _i in 0..200 { junk.push_bytes(b"and then some junk") }
+        assert (try run_decoding("deflate", junk, 1024, step)) is .Err(.Corrupt)
+    }
 }
 
 /// Feed `bytes` cut at `cuts`, flush after each part, and give what had come out by then.
@@ -140,4 +149,51 @@ test "flush preserves gzip errors and does not duplicate its prefix" {
     cut.truncate(cut.len() - 6)
     let truncated_seen = flushed_at(cut, [cut.len() - 6], 1 << 24)?
     assert truncated_seen[truncated_seen.len() - 1] == text
+}
+
+/// Feed and finish in steps of `most`, as for a page that stops reading: everything that came, and the longest piece.
+priv fn stepped(header: str, bytes: [u8], most: u64) -> (Vec<u8>, u64) fails { DecodeError } {
+    let .Some(d) = Decoding.from_header(header, 1 << 40) else { return ([], 0) }
+    let all: Vec<u8> = []
+    let longest: u64 = 0
+    let at: u64 = 0
+    while at < bytes.len() {
+        let to = std.num.min(at + 1000, bytes.len())
+        // The first of these waits behind what isn't decoded yet.
+        d.wait(bytes[at..to])
+        at = to
+        let first = true
+        while first || d.full || d.waits() {
+            first = false
+            let out: Vec<u8> = []
+            let rest = d.take_waiting()
+            d.feed(rest, mut out, most)?
+            longest = std.num.max(longest, out.len())
+            all.push_bytes(out)
+        }
+    }
+    let more = true
+    while more {
+        let out: Vec<u8> = []
+        d.finish(mut out, most)?
+        more = d.full
+        longest = std.num.max(longest, out.len())
+        all.push_bytes(out)
+    }
+    (move all, longest)
+}
+
+test "a bomb comes out in steps" {
+    let big: Vec<u8> = Vec.filled<u8>(3_000_000, 'a')
+    let (out, longest) = stepped("gzip", std.compress.gzip.compress(big), 50_000)?
+    assert out == big && longest <= 50_000
+    let (flat, piece) = stepped("deflate", std.compress.deflate.deflate_zlib(big), 50_000)?
+    assert flat == big && piece <= 50_000
+}
+
+test "what is decoded whole has a limit of its own" {
+    let .Some(d) = Decoding.from_header("zstd", 1 << 40, 10_000) else { assert false; return }
+    let out: Vec<u8> = []
+    d.feed(std.compress.zstd.compress(Vec.filled<u8>(1_000_000, 0)), mut out)?
+    assert (try d.finish(mut out)) is .Err(.TooLarge)
 }

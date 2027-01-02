@@ -95,7 +95,9 @@ static Ins pick(int at, int n) { /* Something that falls through or jumps forwar
     }
 }
 int main(int argc, char **argv) {
-    int seeds = argc > 1 ? atoi(argv[1]) : 2000, first = argc > 2 ? atoi(argv[2]) : 0, bad = 0, done = 0; uint64_t s = fwlp_open(); if (!s) { puts("not for this processor"); return 0; }
+    int seeds = argc > 1 ? atoi(argv[1]) : 2000, first = argc > 2 ? atoi(argv[2]) : 0, bad = 0, done = 0; uint64_t job[JOB_WORDS] = {0}, one[2 + 5] = {0};
+    /* A loop that only leaves, to know whether this processor has any. */
+    { uint32_t leaves[] = {0, 1, EXIT, 0, 0, 0, 0}; job[JOB_PROGRAM] = (uint64_t)(uintptr_t)leaves; job[JOB_PROGRAM_N] = 7; job[JOB_FRAME] = (uint64_t)(uintptr_t)one; job[JOB_FRAME_N] = 1; fwlp_job(job); if (!job[JOB_SESSION]) { puts("not for this processor"); return 0; } }
     for (int r = first; r < first + seeds && bad < 5; r++) {
         seed = 0x9e3779b97f4a7c15ull * (uint64_t)(r + 1); for (int k = 0; k < 8; k++) rnd(2);
         int n = 4 + (int)rnd(60); Ins p[80]; int loop = (int)rnd((uint32_t)n / 2), inner = -1;
@@ -114,8 +116,9 @@ int main(int argc, char **argv) {
         for (int c = 0; c < 2; c++) for (int k = 0; k < ARRAYS; k++) frame[c][ARR + k * 2] = (uint64_t)(uintptr_t)mem[c][k];
         frame[0][SLOTS] = frame[1][SLOTS] = 1 + rnd(50);
         for (int k = 0; k <= n; k++) { *w++ = p[k].op | (uint32_t)p[k].kind << 8; *w++ = (uint32_t)p[k].d; *w++ = (uint32_t)p[k].a; *w++ = (uint32_t)p[k].b; *w++ = p[k].x; }
-        uint32_t id = fwlp_compile(s, words, (uint64_t)(w - words)); if (!id) { printf("%d: refused\n", r); bad++; continue; }
-        uint32_t got = fwlp_run(s, id, frame[1], SLOTS + 1), want = interpret(p, frame[0]); done++;
+        job[JOB_PROGRAM] = (uint64_t)(uintptr_t)words; job[JOB_PROGRAM_N] = (uint64_t)(w - words); job[JOB_FRAME] = (uint64_t)(uintptr_t)frame[1]; job[JOB_FRAME_N] = SLOTS + 1;
+        uint32_t got = (uint32_t)fwlp_job(job); if (!job[JOB_CODE]) { printf("%d: refused\n", r); bad++; continue; }
+        uint32_t want = interpret(p, frame[0]); done++;
         for (int k = 0; k < ARRAYS; k++) frame[1][ARR + k * 2] = frame[0][ARR + k * 2];
         int wrong = got != want ? -2 : 0; for (int k = 0; k < SLOTS && !wrong; k++) if (frame[0][k] != frame[1][k] && !(k >= DBL && k < BOX_ && d_(frame[0][k]) != d_(frame[0][k]) && d_(frame[1][k]) != d_(frame[1][k]))) wrong = k + 1;
         if (!wrong && memcmp(mem[0], mem[1], sizeof mem[0])) { /* NaNs may differ in their sign. */
@@ -126,5 +129,5 @@ int main(int argc, char **argv) {
             for (int k = 0; k <= n; k++) printf("  %d: op %d kind %d d %d a %d b %d x %u\n", k, p[k].op, p[k].kind, p[k].d, p[k].a, p[k].b, p[k].x);
         }
     }
-    fwlp_close(s); printf("%d programs, %d wrong\n", done, bad); return bad != 0;
+    job[JOB_FRAME_N] = 0; fwlp_job(job); printf("%d programs, %d wrong\n", done, bad); return bad != 0;
 }

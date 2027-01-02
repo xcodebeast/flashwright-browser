@@ -121,7 +121,8 @@ priv fn link_unit(mut rt: Runtime, move tree: js.ast.Program, name0: str) -> u32
     rt.origin_column = 0
     let origin = if name0 == "<eval>" || name0 == "<Function>" { eval_origin(mut rt) } else { "" }
     let actual:Option<str> = if name == name0 { .None } else { .Some(base.own(name0)) }
-    rt.units.push(Unit { realm: rt.realm, tree: move tree, referrer:move actual, name: base.own(name), first, names: move names, keys: move keys, bindings: [], row, column, origin })
+    rt.tops.push(UnitTop { realm: rt.realm })
+    rt.units.push(Unit { realm: rt.realm, tree: move tree, referrer:move actual, name: base.own(name), first, names: move names, keys: move keys, row, column, origin })
     if rt.units[unit].tree.is_module { link_names(mut rt, unit) }
     first
 }
@@ -193,6 +194,8 @@ priv fn closure(mut rt: Runtime, number: u32, env: Value) -> Value {
     rt.set_hidden(f, 1, env)
     rt.set_hidden(f, 4, name)
     rt.heap[f.ix()] |= HF_LAZY
+    // Flashwright: the next ones can be made by the quick loop.
+    if rt.funcs[number].made == 0 && function_proto(rt.units[info.unit].tree.funcs[info.index]) == P_FUNCTION { rt.funcs[number].made = name.ix() }
     f
 }
 
@@ -328,7 +331,15 @@ priv fn dispatch(mut rt: Runtime, entry: u64) -> Value fails { Throw } {
     let frame = rt.frames[fi]
     let base = frame.base
     let pc = frame.pc
+    let quick = quick_code(rt)
     loop {
+        // Flashwright: as many usual instructions as come next. What follows is for the one it ended at.
+        if quick != 0 {
+            pc = run_quick(mut rt, quick, pc, entry)?
+            fi = rt.frames.len() - 1
+            frame = rt.frames[fi]
+            base = frame.base
+        }
         let ins = rt.code[pc]
         pc += 1
         let op = ins & 127
@@ -537,7 +548,7 @@ priv fn dispatch(mut rt: Runtime, entry: u64) -> Value fails { Throw } {
             TOP | SET_TOP => {
                 let unit = rt.funcs[frame.func].unit
                 let at = top_slot(rt, unit, rt.stack[base + 1], b, c)
-                if at != 0 && (if op == TOP { !rt.units[unit].bindings[b].accessor } else { rt.units[unit].bindings[b].writable }) {
+                if at != 0 && (if op == TOP { !rt.tops[unit].names[b].accessor } else { rt.tops[unit].names[b].writable }) {
                     let v = Value { bits: rt.heap[at] }
                     if !v.is_empty() {
                         if op == TOP { rt.stack[dst] = v } else { rt.heap[at] = rt.stack[dst].bits }
@@ -627,7 +638,8 @@ priv fn dispatch(mut rt: Runtime, entry: u64) -> Value fails { Throw } {
             }
             AS_NUM | TO_KEY => {
                 let v = rt.stack[base + b]
-                if if op == AS_NUM { v.is_number() } else { v.is_string() && rt.heap[v.ix()] & HF_ATOM != 0 } { rt.stack[dst] = v; continue }
+                // Flashwright: a whole number stays one, as making text of it only makes whatever takes the key look for the number again.
+                if if op == AS_NUM { v.is_number() } else { v.is_int() && v.as_int() >= 0 || v.is_string() && rt.heap[v.ix()] & HF_ATOM != 0 } { rt.stack[dst] = v; continue }
                 rt.frames[fi].pc = pc
                 slow_op(mut rt, frame, op, dst, b, c)?
             }
@@ -1028,6 +1040,7 @@ priv fn dispatch(mut rt: Runtime, entry: u64) -> Value fails { Throw } {
                     }
                     v = p
                 }
+                if frame.flags & FRAME_TEST != 0 { v = Value.bool(rt.truthy(v)) }
                 rt.handlers.truncate(frame.handler.to_u64())
                 rt.top = if frame.window == NIL { base } else { frame.window }
                 rt.frames.truncate(fi)
@@ -1124,8 +1137,8 @@ priv fn slow_op(mut rt: Runtime, frame: Frame, op: u32, dst: u32, b: u32, c: u32
             let parent = rt.proto_of(f.ix())?
             if !rt.is_constructor(parent) { fail rt.type_error("Invalid superclass") }
             out = apply(mut rt, parent, UNDEFINED, args, target)?
-            bind_super_this(mut rt, frame, out)?
         }
+        BIND_THIS => { bind_super_this(mut rt, frame, x)?; return }
         INIT_INSTANCE => {
             let f = rt.stack[base + b]
             if rt.class_of(f) != CLASS_FUNCTION { fail rt.type_error("Invalid super") }

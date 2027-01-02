@@ -195,6 +195,8 @@ pub enum Cmd {
     BeginPage { id:ReqId, previous:u64, config:Config }
     Start { id: ReqId, req: Request }
     Upload { id: ReqId, bytes: Vec<u8>, last: bool }
+    /// Flashwright: the page has used this much of a streamed answer, see `Event.Data`.
+    Took { id: ReqId, bytes: u64 }
     Cancel(ReqId)
     PreflightAnswer { parent: ReqId, status: u16, headers: Vec<Header> }
     /// `document.cookie`: answered with `Event.Cookies`. `set` is "" to only read.
@@ -274,7 +276,8 @@ pub enum Event {
     /// Consumed by the active traffic tap; never by script bindings.
     Preflight(Request)
     Head { id: ReqId, head: Head }
-    Data { id: ReqId, bytes: Vec<u8> }
+    /// Flashwright: `due` is what `Cmd.Took` has to answer once the page has used it. `Handle.next` does, but for `Handle.slow`.
+    Data { id: ReqId, bytes: Vec<u8>, due: u64 = 0 }
     /// The end of a response. `bytes` is the whole body unless it was streamed. Already decompressed.
     Done { id: ReqId, bytes: Vec<u8> }
     /// `sent` is for inspectors: the headers of a request that got no response.
@@ -370,7 +373,9 @@ pub struct Config {
     /// Name lookup, connection, proxy and TLS together.
     pub connect_timeout_ms: u64 = 10_000
     /// The most a body may hold, counted after decompression.
-    pub max_body: u64 = 67_108_864
+    pub max_body: u64 = std.u64.MAX
+    /// Flashwright: what all answers together may hold that are collected before the page gets them, and a WebSocket message.
+    pub max_held: u64 = 1_073_741_824
     pub max_redirects: u32 = 20
     pub max_per_host: u32 = 6
     /// Accept bad certificates. Off unless the user asks.
@@ -427,6 +432,8 @@ pub linear struct Handle {
     pub seed: [u8; 32]
     /// What automation sees of the traffic. Off unless a DevTools client asked: see `tap.blood`.
     pub tap: Tap = Tap {}
+    /// Flashwright: answers whose reader says itself what it has used, as it may not want more for a while.
+    pub slow: Set<u64> = Set.new()
 }
 
 /// What the I/O thread tells the page thread once, when it is ready.
@@ -481,6 +488,16 @@ pub fn Handle.start(mut h: Handle, move req: Request) -> ReqId {
 
 /// The next event, waiting up to `timeout_ns`. `None` when nothing came or the thread has gone.
 pub fn Handle.next(mut h: Handle, timeout_ns: u64) -> Option<Event> {
+    match move h.arrived(timeout_ns) {
+        .Some(.Data { id, bytes, due }) if due != 0 && !h.slow.contains(id.raw) => {
+            h.send(.Took { id, bytes: due })
+            .Some(.Data { id, bytes: move bytes })
+        }
+        other => move other
+    }
+}
+
+priv fn Handle.arrived(mut h: Handle, timeout_ns: u64) -> Option<Event> {
     if !(h.tap.mode is .Off) {
         let .Some(ev) = gate_next(mut h, timeout_ns) else { return .None }
         tapped_event(mut h, ev)
