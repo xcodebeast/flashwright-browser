@@ -64,10 +64,14 @@ priv struct Fx {
     blend: bool
     /// Something in it blends with the rest of it.
     isolates: bool
-    /// Its backdrop filter would give text fringes, so what's painted before it is grey.
+    /// Its backdrop filter would give text fringes, so what's painted before it is grey. Or its filter does, so what's in it is.
     fringes: bool
-    /// The how manieth it's painted.
-    turn_no: u32 = 0
+    harms: bool
+    /// Chromium draws it with a surface that text in the same layer has no subpixels for when that is scaled or translucent.
+    heavy: bool
+    /// The box it's from, and which part: 1 what makes a group, 2 the filter.
+    box: u32
+    part: u8
 }
 
 /// What a part of the page is in. `iso`: something that only keeps what's painted apart, `NONE` without.
@@ -134,9 +138,9 @@ priv fn add_fence(mut g: Grid, up: u32, turn: u32, r: base.Rect, shown: base.Rec
     at
 }
 
-priv fn add_fx(mut g: Grid, up: u32, turn: u32, clip: u32, direct: bool, blend: bool) -> u32 {
+priv fn add_fx(mut g: Grid, up: u32, turn: u32, clip: u32, direct: bool, blend: bool, box: u32 = NONE, part: u8 = 0) -> u32 {
     let at = g.fxs.len().to_u32()
-    g.fxs.push(Fx { up, deep: g.fxs[up].deep + 1, turn, clip, direct, blend, isolates: false, fringes: false })
+    g.fxs.push(Fx { up, deep: g.fxs[up].deep + 1, turn, clip, direct, blend, isolates: false, fringes: false, harms: false, heavy: false, box, part })
     at
 }
 
@@ -152,7 +156,7 @@ priv fn lay_grid(mut db: fonts.FontDb, v: View, dense: bool) -> Grid {
     let all = rect(0.0 - FAR,0.0 - FAR,2.0 * FAR,2.0 * FAR)
     g.turns.push(Turn { up: NONE, deep: 0, to_page: base.IDENTITY, plane: 0, by: base.Point { x: 0.0, y: 0.0 }, why: 0, boss: NONE, roller: 0, roll: NONE, stick: NONE, hidden: false, greys: false, roams: false, stuck: false })
     g.fences.push(Fence { up: NONE, deep: 0, turn: 0, r: all, shown: all, tight: true, halo: 0.0, near: NONE })
-    g.fxs.push(Fx { up: NONE, deep: 0, turn: 0, clip: 0, direct: false, blend: false, isolates: false, fringes: false })
+    g.fxs.push(Fx { up: NONE, deep: 0, turn: 0, clip: 0, direct: false, blend: false, isolates: false, fringes: false, harms: false, heavy: false, box: NONE, part: 0 })
     place_view(mut g,v)
     for i in v.scene.items { if i.box != 0 && style(v,i.box).position is .Absolute | .Fixed { g.placed.push(i.box) } }
     for b in v.scene.order {
@@ -252,7 +256,8 @@ priv fn lay_node(mut g: Grid, mut db: fonts.FontDb, v: View, b: u32, s: css.Comp
     let cull = now.cull
     let fresh = false
     let svg = box.kind is .Replaced && svg_named(v.doc,box.node,base.atom.SVG)
-    let moving = box.kind is .Replaced && shows_moving(v,b)
+    // A canvas only has its picture in a layer.
+    let moving = box.kind is .Replaced && v.doc.is_element(box.node,base.atom.VIDEO) && shows_moving(v,b)
     // What the clips of boxes that don't hold it do to something that's placed.
     let (free, fast) = (g.stands[g.free[up]],g.stands[g.fast[up]])
     let apart = false
@@ -301,8 +306,9 @@ priv fn lay_node(mut g: Grid, mut db: fonts.FontDb, v: View, b: u32, s: css.Comp
         if direct || blends || item && (s.opacity != 1.0 || s.blend != 0 || masked || scaled) {
             let out = if lets_out(g,v,b,s) { NONE } else { spot.clip }
             let heavy = direct || hints & 1 != 0 || item && !inline && in_space(v,box.style) && !s.transform.is_empty()
-            spot.fx = add_fx(mut g,spot.fx,spot.turn,out,heavy,s.blend != 0)
+            spot.fx = add_fx(mut g,spot.fx,spot.turn,out,heavy,s.blend != 0,b,1)
             g.fxs[spot.fx].isolates = blends
+            g.fxs[spot.fx].heavy = (s.blend != 0 || masked) && visible(text_style(v,b))
             g.fxs[spot.fx].fringes = !s.backdrop_filters.is_empty() && !keeps_subpixels(s.backdrop_filters) && visible(text_style(v,b))
             fresh = true
             if masked {
@@ -321,7 +327,9 @@ priv fn lay_node(mut g: Grid, mut db: fonts.FontDb, v: View, b: u32, s: css.Comp
     }
     if item && (!s.filters.is_empty() || hints & 4 != 0 || bits & css.LAYER_FILTERS != 0) {
         let heavy = hints & 5 != 0 || bits & css.LAYER_FILTERS != 0
-        spot.fx = add_fx(mut g,spot.fx,spot.turn,if lets_out(g,v,b,s) { NONE } else { spot.clip },heavy,false)
+        spot.fx = add_fx(mut g,spot.fx,spot.turn,if lets_out(g,v,b,s) { NONE } else { spot.clip },heavy,false,b,2)
+        g.fxs[spot.fx].harms = !keeps_subpixels(s.filters) || bits & css.LAYER_FILTERS != 0
+        g.fxs[spot.fx].heavy = !s.filters.is_empty() && visible(text_style(v,b))
         let halo = filter_reach(s)
         if halo > 0.0 { let p = g.fences[spot.clip]; spot.clip = add_fence(mut g,spot.clip,spot.turn,p.r,p.shown,p.tight,halo); g.fences[spot.clip].r = grow(p.r,FAR); g.fences[spot.clip].shown = grow(p.shown,FAR) }
         fresh = true

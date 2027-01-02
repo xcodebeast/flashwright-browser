@@ -9,6 +9,8 @@ priv struct TextLayers {
     frags: Vec<bool> = []
     /// The same by box for those that write something themselves. 1: it isn't on anything opaque. 2: it's grey whatever it's on.
     boxes: Map<u32,u8> = Map.new()
+    /// The effects of boxes that have layers of their own: 1 for what makes a group, 2 for the filter.
+    groups: Map<u32,u8> = Map.new()
     /// By item, `beside_surface`.
     surfaces: Vec<bool> = []
 }
@@ -19,13 +21,14 @@ priv fn plan_text_layers(mut db: fonts.FontDb, v: View, ratio: f32, dense: bool,
     let rolls = page_rolls(v)
     let moving = moving_pictures(v)
     let any = !ground || dense && ground_stays(v) || v.scene.page_blends || caret.is_some() || !moving.is_empty()
-    for i in 1..v.scene.items.len() { if any { break }; any = moves_alone(v,i.to_u32(),rolls) }
+    for i in 1..v.scene.items.len() { if any { break }; any = moves_alone(v,i.to_u32(),rolls) || mixes(v,i.to_u32()) }
     for b in v.scene.order { if any { break }; any = port_of(v,b,dense) || v.tree.boxes[b].kind is .Replaced && dense && scroll_port(mut db,v,b) != 0 }
     if !any { return TextLayers {} }
     let grid = lay_grid(mut db,v,dense)
     let cut = cut_page(mut db,mut grid,v,ratio,ground,caret,moving)
-    let grey = grey_chunks(grid,cut)
+    let (grey, real) = grey_chunks(grid,cut)
     let out = TextLayers { frags: Vec.filled(v.tree.frags.len(),false) }
+    for i in 1..real.len() { if real[i] && grid.fxs[i].box != NONE { out.groups.insert(grid.fxs[i].box,(out.groups.lookup(grid.fxs[i].box) ?? 0) | grid.fxs[i].part) } }
     for i in 0..cut.chunks.len() {
         let how = grey[i].0
         if how == 0 { continue }
@@ -78,6 +81,12 @@ priv fn join(a: base.Rect, b: base.Rect) -> base.Rect { if a.is_empty() { b } el
 
 priv fn overlaps(a: base.Rect, b: base.Rect) -> bool {
     !a.is_empty() && !b.is_empty() && a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
+}
+
+/// An effect can have several layers in it, if its text would lose its subpixels in one.
+priv fn mixes(v: View, ix: u32) -> bool {
+    let s = style(v,v.scene.items[ix].box)
+    s.opacity < 1.0 && s.opacity > 0.0 || s.blend != 0 || !s.filters.is_empty()
 }
 
 /// Whether Chromium gives an item a layer for its own sake.
@@ -277,8 +286,9 @@ priv struct Under { x: u32, y: u32, w: u32, h: u32, px: Vec<u8> }
 priv fn keep_under(mut c: raster.Canvas) -> Under {
     if c.is_noting() { c.note_fade(); return Under { x: 0, y: 0, w: 0, h: 0, px: [] } }
     let r = c.clip_bounds()
-    let u = Under { x: r.x.to_u32(), y: r.y.to_u32(), w: r.w.to_u32(), h: r.h.to_u32(), px: Vec.with_capacity((r.w * r.h).to_u64() * 4) }
-    let stride = c.w.to_u64() * 4
+    let (ox, oy, wide) = c.place()
+    let u = Under { x: (r.x - ox.to_f32()).to_u32(), y: (r.y - oy.to_f32()).to_u32(), w: r.w.to_u32(), h: r.h.to_u32(), px: Vec.with_capacity((r.w * r.h).to_u64() * 4) }
+    let stride = wide.to_u64() * 4
     let (x, y, w, h) = (u.x.to_u64() * 4, u.y.to_u64(), u.w.to_u64() * 4, u.h.to_u64())
     c.edit_pixels { mut px => for j in y..y + h { for i in j * stride + x..j * stride + x + w { u.px.push(px[i]) } } }
     u
@@ -288,7 +298,8 @@ priv fn keep_under(mut c: raster.Canvas) -> Under {
 priv fn mix_under(mut c: raster.Canvas, u: Under, opacity: f32) {
     if c.is_noting() { c.note_faded(opacity); return }
     let a = std.f32.round(clamp3(opacity,0.0,1.0) * 255.0).to_u32()
-    let stride = c.w.to_u64() * 4
+    let (_, _, wide) = c.place()
+    let stride = wide.to_u64() * 4
     let (x, y, w, h) = (u.x.to_u64() * 4, u.y.to_u64(), u.w.to_u64() * 4, u.h.to_u64())
     c.edit_pixels { mut px =>
         for j in 0..h {

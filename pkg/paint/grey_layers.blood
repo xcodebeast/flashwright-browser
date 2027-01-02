@@ -18,6 +18,8 @@ priv struct Sheet {
     full: bool
     /// Something that blends with what's before it, and has to be in the same layer.
     blended: bool = false
+    /// See `Fx.heavy`.
+    surface: bool
     /// Boxes that scroll without a layer of their own, as their place in `Grid.turns`.
     rolls: Vec<u32> = []
 }
@@ -290,6 +292,7 @@ priv fn join_sheets(mut s: Stack, g: Grid, i: u64, j: u64) -> bool {
     home.spot.iso = NONE
     home.draws = home.draws || guest.draws
     home.text = home.text || guest.text
+    home.surface = home.surface || guest.surface
     for r in guest.rolls { home.rolls.push(r) }
     s.into[guest.id] = home.id
     s.sheets[i] = move home
@@ -323,7 +326,7 @@ priv fn sheet_of(mut s: Stack, g: Grid, c: Cutter, i: u64) -> Sheet {
         s.lifted[k.roll] = if up { 2 } else { 1 }
         if up { alone = true } else { rolls.push(g.rolls[k.roll].turn) }
     }
-    let l = Sheet { id: i.to_u32(), spot: k.spot, area: k.area, solid: k.solid, text: k.text, sure: k.sure, draws: k.draws, alone, rolls: move rolls
+    let l = Sheet { id: i.to_u32(), spot: k.spot, area: k.area, solid: k.solid, text: k.text, sure: k.sure, draws: k.draws, alone, rolls: move rolls, surface: k.surface
         plain: k.things == 1 && k.plain > 0.0 && abs1(k.plain - k.area.w * k.area.h) < 0.5, full: k.full }
     l.spot.iso = NONE
     if limit_of(g,k.spot) is .Some(r) {
@@ -392,31 +395,52 @@ priv fn drop_effect(mut s: Stack, g: Grid, up: u32, first: u64, fx: u32) -> bool
     new.spot = to
     new.plain = false
     new.blended = new.blended || e.blend
+    new.surface = new.surface || e.heavy
     s.sheets[at] = move new
     true
 }
 
 /// For each chunk whether its text is grey: 1 when it isn't on something opaque, 2 when it is whatever it's on, and whether its
-/// layer has something that needs a surface.
-priv fn grey_chunks(g: Grid, c: Cutter) -> Vec<(u8,bool)> {
+/// layer has something that needs a surface. Then the effects that have layers of their own.
+priv fn grey_chunks(g: Grid, c: Cutter) -> (Vec<(u8,bool)>,Vec<bool>) {
     let n = c.chunks.len()
     let s = Stack { into: [i.to_u32() for i in 0..n], faded: Vec.filled(n,false), ratio: c.ratio, dense: g.dense, lifted: Vec.filled(g.rolls.len(),0), met: Vec.filled(g.turns.len(),false) }
     stack_group(mut s,g,c,0,0)
+    // The compositor knows the effects in the order in which it sees them, each after the one around it.
+    let order: Vec<u32> = Vec.filled(g.fxs.len(),0)
+    let count: u32 = 0
     let fringed: u32 = 0
-    for f in g.fxs { if f.fringes && f.turn_no > fringed { fringed = f.turn_no } }
+    for l in s.sheets {
+        let way: Vec<u32> = []
+        let f = l.spot.fx
+        while f != NONE && f != 0 && order[f] == 0 { way.push(f); f = g.fxs[f].up }
+        while way.len() > 0 {
+            f = way[way.len() - 1]
+            way.truncate(way.len() - 1)
+            count += 1
+            order[f] = count
+            if g.fxs[f].fringes { fringed = count }
+        }
+    }
     let out: Vec<(u8,bool)> = Vec.filled(n,(0,false))
     for l in s.sheets {
         // A layer that is opaque all over is asked no further (ContentLayerClientImpl::UpdateCcPictureLayer).
-        let grey: u8 = if g.turns[l.spot.turn].greys { 2 } else if !l.sure && !in_all(l.area,l.solid) || g.fxs[l.spot.fx].turn_no < fringed { 1 } else { 0 }
-        out[l.id] = (grey,false)
+        let grey: u8 = if g.turns[l.spot.turn].greys { 2 } else if !l.sure && !in_all(l.area,l.solid) || order[l.spot.fx] < fringed { 1 } else { 0 }
+        out[l.id] = (if harmed(g,l.spot.fx) { 2 } else { grey },l.surface)
     }
     let home: Vec<u32> = [root_chunk(s.into,i.to_u32()) for i in 0..n]
-    for i in 0..n { if c.chunks[i].surface { out[home[i]].1 = true } }
     for i in 0..n {
         let k = out[home[i]]
         out[i] = (if s.faded[i] { 2 } else { k.0 },k.1)
     }
-    out
+    (out,[k > 0 for k in order])
+}
+
+/// Whether a filter around it gives text fringes.
+priv fn harmed(g: Grid, fx: u32) -> bool {
+    let at = fx
+    while at != NONE { if g.fxs[at].harms { return true }; at = g.fxs[at].up }
+    false
 }
 
 priv fn root_chunk(into: [u32], i: u32) -> u32 {
