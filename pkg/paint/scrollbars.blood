@@ -56,8 +56,8 @@ priv fn paint_bars(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32) {
     bar_pair(mut p, mut db, v, x.node.ix, port, has, look, left, ts.dark, base.Size { w: x.client_width(), h: x.client_height() }, x.scroll_x, x.scroll_y, x)
 }
 
-/// The page's own, over everything in it.
-priv fn paint_page_bars(mut p: Painter, mut db: fonts.FontDb, v: View, port: base.Rect) {
+/// The page's own. Nothing of the page shows through them, only what is behind all of it.
+priv fn paint_page_bars(mut p: Painter, mut db: fonts.FontDb, v: View, port: base.Rect, backdrop: base.Color) {
     let has = v.tree.bars.of_box.lookup(0) ?? return
     if port.is_empty() { return }
     let root = v.tree.boxes[0].first
@@ -65,6 +65,13 @@ priv fn paint_page_bars(mut p: Painter, mut db: fonts.FontDb, v: View, port: bas
     let (_, _, body) = layout.page_overflow(v.doc, v.css, v.tree.boxes[root].node)
     let look = v.css.view_bar_style(v.tree.boxes[root].node, body)
     let x: view layout.LBox = v.tree.boxes[0]
+    for upright in [false, true] {
+        if has & (if upright { layout.BAR_V } else { layout.BAR_H }) == 0 { continue }
+        let at = layout.bar_rect(port, layout.BAR_V | layout.BAR_H, look.across, look.down, false, upright)
+        let strip = raster.Path.new()
+        strip.rect(if upright { rect(at.x, port.y, at.w, port.h) } else { rect(port.x, at.y, port.w, at.h) })
+        p.c.fill(strip, .NonZero, .Solid(backdrop), .Copy)
+    }
     bar_pair(mut p, mut db, v, layout.THE_PAGE, port, has, look, false, text_style(v, root).dark, base.Size { w: x.client_width(), h: x.client_height() }, port.x, port.y, x)
 }
 
@@ -180,8 +187,10 @@ priv fn bar_arrow(mut p: Painter, at: base.Rect, upright: bool, more: bool, thin
     let rows = shape.rows.to_u32()
     for i in 0..rows {
         // The one at the end stands on its head, and the widest row goes when it's pressed.
-        let wide = shape.first + shape.step * (if more { rows - 1 - i } else { i }).to_f32()
-        if pressed && i == (if more { 0 } else { rows - 1 }) { continue }
+        let row = if more { rows - 1 - i } else { i }
+        let twice = if shape.again == 0 || row < shape.again { 0u32 } else { 1 + (row - shape.again) / shape.every }
+        let wide = shape.first + shape.step * (row - twice).to_f32()
+        if pressed && !thin && i == (if more { 0 } else { rows - 1 }) { continue }
         let along = base_at + shape.from + i.to_f32()
         if along < base_at || along >= base_at + long { continue }
         let across = ((thick - wide) / 2.0).floor()
@@ -189,7 +198,15 @@ priv fn bar_arrow(mut p: Painter, at: base.Rect, upright: bool, more: bool, thin
     }
 }
 
-priv struct ArrowShape { from: f32, rows: f32, first: f32, step: f32 = 2.0 }
+priv struct ArrowShape {
+    from: f32
+    rows: f32
+    first: f32
+    step: f32 = 2.0
+    /// The first row that is as wide as the one before, and after how many there's another.
+    again: u32 = 0
+    every: u32 = 99
+}
 
 /// Buttons too short for the rule, of 1 to 7 pixels: where the first row is, how many there are, the narrowest and by
 /// how much each next one is wider. Normal upright, normal level, thin upright, thin level.
@@ -208,6 +225,15 @@ priv fn arrow_shape(long: f32, thin: bool, upright: bool, more: bool, dots: f32)
         let wider: f32 = if more && !upright && !thin && long == 6.0 { 2.0 } else { 0.0 }
         return ArrowShape { from: if more { long - rows - from } else { from }, rows, first: s[2].to_f32() + wider, step: s[3].to_f32() }
     }
+    if long == (if thin { 12.0 } else { 18.0 }) * dots && dots <= 4.0 {
+        // A whole button, as Chromium's triangle falls on the pixels of each scale.
+        let k = dots.to_u64() - 1
+        let start = if thin { 3.0 * dots + 1.0 } else { [6.0f32, 13.0, 18.0, 25.0][k] }
+        let rows = if thin { 4.0 * dots - 1.0 } else { [5.0f32, 9.0, 15.0, 19.0][k] }
+        let from = if !more { start } else { long - rows - start - (if thin { 0.0 } else { dots }) }
+        if !upright { from += if more { dots } else { -dots } }
+        return ArrowShape { from, rows, first: if thin || k % 2 == 1 { 2.0f32 } else { 1.0f32 }, again: if thin { 3u32 } else { [0u32, 0, 5, 9][k] }, every: if thin { 4u32 } else { 99u32 } }
+    }
     let odd = long.to_u32() % 2 == 1
     let most = (if thin { 6.0 } else { 9.0 }) * dots
     // A short button has one that is as wide as it's long, as far as that can stand in the middle.
@@ -216,7 +242,7 @@ priv fn arrow_shape(long: f32, thin: bool, upright: bool, more: bool, dots: f32)
     let rows = std.f32.ceil(side / 2.0)
     let from = ((long - rows) / 2.0).floor()
     if thin && side.to_u32() % 2 == 0 { from = if more { max2((long / 2.0).floor() - 1.0, long - 7.0 * dots) } else { min2((((long / 2.0).floor() * 2.0 - rows) / 2.0).floor(), 4.0 * dots) } }
-    if !upright { from += if more { 1.0 } else { -1.0 } }
+    if !upright { from += if more { dots } else { -dots } }
     ArrowShape { from, rows, first: if side.to_u32() % 2 == 1 { 1.0 } else { 2.0 } }
 }
 
