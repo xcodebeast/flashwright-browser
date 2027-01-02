@@ -13,6 +13,10 @@ It connects by the bare `ws://` address, by HTTP discovery, by the full browser 
 
 Pages get 60 frames a second, as on a screen. Tests that wait for frames, like Playwright before each click, can start the browser with `--disable-frame-rate-limit`: `requestAnimationFrame` callbacks, animations and observers then run up to 1000 times a second, each still in a whole frame with its own time stamp. Animations take as long as before. A page that animates all the time uses more CPU.
 
+## Scripts by key
+
+Test runners evaluate the same long helper script in every document. `Runtime.evaluate` takes a `scriptKey` next to `expression` for that: the page's process keeps the script under this key, also for its next pages. After that, an empty `expression` with the same `scriptKey` runs it. A process that doesn't know the key answers with the error `No script has this key`, and nothing has run then, so send the script once more. A key always has to stand for the same text: make it from a hash of it. Up to 16 scripts of at most 2 MB each are kept.
+
 ## PDF headers and footers
 
 `Page.printToPDF` ignores the HTML in `headerTemplate` and `footerTemplate`. With `displayHeaderFooter: true`, Blood Browser uses the document title and page numbers instead, if the margins are large enough.
