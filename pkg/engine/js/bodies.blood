@@ -15,7 +15,8 @@ priv const BODY_HEAT: u32 = 512
 priv const BODY_IDS: [u8; 13] = [20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 19, 33]
 
 /// `this` is the array and `r` a new one: with room for the result, or for sorting with what is to be sorted. `$append` adds to it
-/// whatever a script did to prototypes, and without a value it adds a hole.
+/// whatever a script did to prototypes, and without a value it adds a hole. `each` is for maps and sets, with an iterator of entries, which
+/// `$next` asks in the same way.
 ///
 /// `sort` compares the same pairs in the same order as lib_sort.blood, where the why is.
 priv const BODIES: str = """(function () { 'use strict';
@@ -152,7 +153,8 @@ function sorted(f, a, n) {
 }
 function sort(f, r, n) { var o = this, i = 0; sorted(f, r, n); for (n = r.length; i < n; i++) o[i] = r[i]; return o }
 function toSorted(f, r, n) { sorted(f, r, n); return r }
-return [map, filter, some, every, forEach, find, findIndex, reduce, reduceRight, findLast, findLastIndex, sort, toSorted] })()"""
+function each(f, r) { for (var o = this, e; e = $next(r);) f(e[1], e[0], o) }
+return [map, filter, some, every, forEach, find, findIndex, reduce, reduceRight, findLast, findLastIndex, sort, toSorted, each] })()"""
 
 
 /// Enters the script that does what the native `f` does, if there is one and all is as usual. `at` is the window of the call: `f`, its `this` and
@@ -161,6 +163,7 @@ priv fn push_body(mut rt: Runtime, f: Value, at: u32, argc: u32, dst: u32) -> bo
     if argc == 0 { return false }
     let raw = rt.heap[f.ix() + 2]
     let id = (raw >> 12).to_u32() & 65535
+    if id == 10 || id == 42 { return push_each(mut rt, raw, at, argc, dst, id == 42)? }
     if id < 19 || id > 33 || (raw & 4095) != (rt.heap[rt.proto(F_ARRAY).ix() + 2] & 4095) || (raw >> 40).to_u32() != rt.realm { return false }
     let o = rt.stack[at + 1]
     let back = rt.stack[at + 2]
@@ -215,6 +218,27 @@ priv fn push_body(mut rt: Runtime, f: Value, at: u32, argc: u32, dst: u32) -> bo
     }
     count = rt.top - top - 2
     push_frame(mut rt, top, count, UNDEFINED, dst)?
+    rt.frames[rt.frames.len() - 1].window = top
+    true
+}
+
+/// The same for `forEach` of maps and sets.
+priv fn push_each(mut rt: Runtime, raw: u64, at: u32, argc: u32, dst: u32, set: bool) -> bool fails { Throw } {
+    let next = rt.proto(if set { F_SET_ITERATOR_NEXT } else { F_MAP_ITERATOR_NEXT })
+    let o = rt.stack[at + 1]
+    let back = rt.stack[at + 2]
+    if (raw & 4095) != (rt.heap[next.ix() + 2] & 4095) || (raw >> 40).to_u32() != rt.realm || rt.class_of(o) != (if set { CLASS_SET } else { CLASS_MAP }) || rt.class_of(back) != CLASS_FUNCTION { return false }
+    if rt.host.tools.recording_coverage || (argc > 1 && !rt.stack[at + 3].is_undefined()) || rt.depth >= rt.max_depth || rt.top.to_u64() + 8 > rt.max_stack { return false }
+    if !rt.loops.eager && rt.body_heat < BODY_HEAT { rt.body_heat += std.num.min(ordered_size(rt, o), 64) + 4; return false }
+    if rt.proto(F_BODIES).is_undefined() && !make_bodies(mut rt) { return false }
+    let top = rt.top
+    let _ = rt.push(rt.list_get(rt.elems(rt.proto(F_BODIES).ix()), 13))
+    let _ = rt.push(o)
+    let _ = rt.push(back)
+    let it = rt.new_state_object(rt.proto(if set { P_SET_ITERATOR } else { P_MAP_ITERATOR }), if set { STATE_SET_ITERATOR } else { STATE_MAP_ITERATOR }, [o, Value.raw(0), Value.raw(0), Value.raw(11)])
+    let state = rt.new_state_object(NULL, 0, [it, next, FALSE])
+    let _ = rt.push(state)
+    push_frame(mut rt, top, 2, UNDEFINED, dst)?
     rt.frames[rt.frames.len() - 1].window = top
     true
 }
