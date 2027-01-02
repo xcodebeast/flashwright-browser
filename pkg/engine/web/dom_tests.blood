@@ -138,6 +138,49 @@ test "DOM: removed siblings keep watches across re-registration and delivery" {
         """, "cBODY,aB|cBODY,aB,cBODY,aI,cSECTION,aB|cSECTION|aB")?
 }
 
+/// Flashwright: what Chromium tells observers of these. They used to hear nothing, and ranges kept an end in the option that was gone.
+test "DOM: options and table parts come and go like other nodes" {
+    let told = """
+        const rec = (l) => l.map(r => r.target.localName + '+' + [...r.addedNodes].map(x => x.nodeName + (x.value ?? '')) + '-' + [...r.removedNodes].map(x => x.nodeName + (x.value ?? '')) + '|' + (r.previousSibling?.value ?? r.previousSibling?.nodeName)).join(' ');
+        const opt = (v) => new Option(v), b = doc.body, told = (html, f) => {
+            b.innerHTML = html; const s = b.firstChild, m = new MutationObserver(() => {}); m.observe(b, { childList: true, subtree: true });
+            let e = ''; try { f(s) } catch (x) { e = x.name + ' ' }
+            return e + rec(m.takeRecords())
+        };
+        """
+    for (act, want) in [
+        ("s.options[1] = opt('n')", "NotFoundError optgroup+-OPTIONb|undefined"),
+        ("s.options[2] = opt('n')", "optgroup+-OPTIONc|b select+OPTIONn-|OPTGROUP"),
+        ("s.options[3] = opt('n')", "select+-OPTIONd|OPTGROUP select+OPTIONn-|OPTGROUP"),
+        ("s.options[6] = opt('n')", "select+OPTION-|d select+OPTION-| select+OPTIONn-|"),
+        ("s.options[1] = null", "optgroup+-OPTIONb|undefined"),
+        ("s.length = 2", "optgroup+-OPTIONc|b select+-OPTIONd|OPTGROUP"),
+        ("s.options.length = 6", "select+OPTION-|d select+OPTION-|"),
+        ("s.add(opt('n'), 1)", "optgroup+OPTIONn-|undefined"),
+        ("s.add(s.options[2], s.options[0])", "optgroup+-OPTIONc|b select+OPTIONc-|undefined"),
+        ("s.remove(2)", "optgroup+-OPTIONc|b"),
+        ("s.remove()", "body+-SELECTa|undefined"),
+        ("s.options[0].text = 'z'", "option+#text-#text|undefined"),
+    ] {
+        verify_page("", "$told told('<select><option>a<optgroup><option>b<option>c</optgroup><option>d</select>', s => { $act })", want)?
+    }
+    verify_page("", "$told told('<table></table>', b => { b.insertRow().insertCell(); b.createTBody(); b.deleteRow(0) })", "table+TBODY-|undefined tr+TD-|undefined table+TBODY-|TBODY tbody+-TR|undefined")?
+    verify_page("<select><option>a<option>b</select>", """
+        const s = doc.body.firstChild, r = doc.createRange(); r.setStart(s.options[1].firstChild, 1); r.setEnd(doc.body, 1); s.remove(1);
+        J(r.startContainer === s, r.startOffset, r.commonAncestorContainer === doc.body)
+        """, "true,1,true")?
+}
+
+test "DOM: custom elements in new markup are there before the ones it replaces hear that they have gone" {
+    verify_page("<div></div>", """
+        const log = [], p = doc.body.firstChild;
+        customElements.define('x-a', class extends HTMLElement { constructor() { super(); log.push('new') } connectedCallback() { log.push('+' + this.id) } disconnectedCallback() { log.push('-' + this.id) } });
+        p.innerHTML = '<x-a id=1></x-a>'; log.length = 0;
+        p.innerHTML = '<x-a id=3><x-a id=5></x-a></x-a><x-a id=4></x-a>'; p.firstChild.outerHTML = '<x-a id=6></x-a>'; doc.createElement('div').innerHTML = '<x-a></x-a>';
+        log.join()
+        """, "new,+3,new,+5,new,+4,-1,new,+6,-3,-5")?
+}
+
 test "DOM: expired watches do not widen scans on a later subtree" {
     let rt = js.Runtime.new()?
     defer rt.close()
