@@ -5,23 +5,14 @@ priv const LANES: u64 = 16
 
 /// Lines side by side: byte `i * 16 + c` is number `i` of line `c`.
 priv struct Boxes {
-    r: [u64; 3]
+    w: [u64; 3]
     n: u64
     line: Vec<u8>
     /// What each of the last two boxes has to take away again.
     late: Vec<u32>
 }
 
-/// Nothing if the sums could get too large.
-priv fn Boxes.of(g: Blur, n: u64) -> Option<Boxes> {
-    if !g.weights.is_empty() || n == 0 { return .None }
-    let r: [u64; 3] = [g.r, g.r, g.r]
-    for j in 0u64..3 { if j < g.wide { r[j] += 1 } }
-    if r[0] > 100 { return .None }
-    .Some(Boxes.with(r, n))
-}
-
-priv fn Boxes.with(r: [u64; 3], n: u64) -> Boxes { Boxes { r, n, line: Vec.zeroed_u8(n * LANES), late: Vec.filled((r[1] + r[2] + 1) * 2 * 8, 0u32) } }
+priv fn Boxes.with(w: [u64; 3], n: u64) -> Boxes { Boxes { w, n, line: Vec.zeroed_u8(n * LANES), late: Vec.filled((w[1] + w[2]) * 8, 0u32) } }
 
 @inline(always)
 priv fn wide8(b: [u8], at: u64) -> simd<u32, 8> {
@@ -57,15 +48,15 @@ priv fn Boxes.run(mut b: Boxes) {
 @overflow(wrap)
 priv fn Boxes.half_of(mut b: Boxes, side: u64) {
     let n = b.n
-    let (w0, w1, w2) = (b.r[0] * 2 + 1, b.r[1] * 2 + 1, b.r[2] * 2 + 1)
-    let reach = b.r[0] + b.r[1] + b.r[2]
+    let (w0, w1, w2) = (b.w[0], b.w[1], b.w[2])
+    let reach = (w0 + w1 + w2 - 3) / 2
     let k = splat8(1.0 / (w0 * w1 * w2).to_f32())
     let zero = std.simd.u32x8.splat(0)
     let half = splat8(0.5)
     let (sum0, sum1, sum2) = (zero, zero, zero)
     for x in mut b.late { x = 0 }
     // The last `w0` bytes, because narrow boxes have already written over them.
-    let kept: [u8; 1616] = [0; 1616]
+    let kept: [u8; 2048] = [0; 2048]
     let (at0, at1, at2) = (0u64, 0u64, 0u64)
     for j in 0..n + reach {
         let new = zero
@@ -109,34 +100,34 @@ priv fn copy_few(mut to: [u8], at: u64, from: [u8], start: u64, n: u64) {
     else { for i in 0..n { to[at + i] = from[start + i] } }
 }
 
-/// Blurs rows `top..end` from pixel `l` to `r`, unless it's a blur for `Blur`.
-fn boxes_across(mut d: [u8], stride: u64, channels: u64, l: u64, r: u64, top: u64, end: u64, sigma: f32) -> bool {
-    if r <= l || (channels != 1 && channels != 4) { return false }
-    let .Some(b) = Boxes.of(blur_plan(r - l, sigma, false), r - l) else { return false }
+/// Blurs rows `top..end` from pixel `l` to `r`.
+fn boxes_across(mut d: [u8], stride: u64, channels: u64, l: u64, r: u64, top: u64, end: u64, sigma: f32) {
+    let w = box_windows(sigma)
+    if w[2] == 1 { return }
+    let b = Boxes.with(w, r - l)
     let y = top
     while y < end {
         let rows = std.num.min(LANES / channels, end - y)
         b.lines(mut d, y * stride + l * channels, channels, channels, rows, stride)
         y += rows
     }
-    true
 }
 
 /// Blurs the bytes from `x` to `end` of each row down the rows `t..b`.
-fn boxes_down(mut d: [u8], stride: u64, x: u64, end: u64, t: u64, b: u64, sigma: f32) -> bool {
-    if b <= t { return false }
-    let .Some(all) = Boxes.of(blur_plan(b - t, sigma, false), b - t) else { return false }
+fn boxes_down(mut d: [u8], stride: u64, x: u64, end: u64, t: u64, b: u64, sigma: f32) {
+    let w = box_windows(sigma)
+    if w[2] == 1 { return }
+    let all = Boxes.with(w, b - t)
     let at = x
     while at < end {
         let n = std.num.min(LANES, end - at)
         all.lines(mut d, t * stride + at, stride, n, 1, 0)
         at += n
     }
-    true
 }
 
-/// One line of `n` pixels, with a box of each radius.
-fn blur_lines(mut d: [u8], r: [u64; 3], n: u64) {
-    let b = Boxes.with(r, n)
+/// One line of `n` pixels, with boxes of these widths.
+fn blur_lines(mut d: [u8], w: [u64; 3], n: u64) {
+    let b = Boxes.with(w, n)
     b.lines(mut d, 0, 4, 4, 1, 0)
 }

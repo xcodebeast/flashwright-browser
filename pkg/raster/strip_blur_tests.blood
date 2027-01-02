@@ -1,41 +1,34 @@
 namespace raster
 
-priv fn ref_box_pass(src: [f32], mut dst: [f32], r: u64) {
-    let n = src.len()
-    let k = 1.0 / (2.0 * r.to_f32() + 1.0)
-    let sum: f64 = 0.0
-    for j in 0..std.num.min(n, r) { sum += src[j].to_f64() }
-    for i in 0..n {
-        if i + r < n { sum += src[i + r].to_f64() }
-        if i > r { sum -= src[i - r - 1].to_f64() }
-        dst[i] = sum.to_f32() * k
+/// Each box as the plain sum of what's in it. Of two even ones the first leans ahead and the second back.
+priv fn ref_boxes(w: [u64; 3], mut d: [u8], at: u64, step: u64, n: u64) {
+    let room = w[0] + w[1] + w[2]
+    let line = Vec.filled(n + room * 2, 0u64)
+    for i in 0..n { line[room + i] = d[at + i * step].to_u64() }
+    for k in 0u64..3 {
+        let from = line.clone()
+        let back = if k == 1 { w[k] / 2 } else { (w[k] - 1) / 2 }
+        for i in 0..line.len() {
+            let sum: u64 = 0
+            for j in 0..w[k] { if i + j >= back && i + j - back < from.len() { sum += from[i + j - back] } }
+            line[i] = sum
+        }
     }
+    let all = w[0] * w[1] * w[2]
+    for i in 0..n { d[at + i * step] = ((line[room + i] * 2 + all) / (all * 2)).to_u8() }
 }
 
-priv fn ref_line(mut g: Blur, mut d: [u8], at: u64, step: u64) {
-    let n = g.src.len()
-    if g.weights.is_empty() {
-        // What one box spreads past the ends, the next one brings back.
-        let room = (g.r + 1) * 3
-        let src = Vec.filled(n + room * 2, 0.0f32)
-        let tmp = src.clone()
-        for i in 0..n { src[room + i] = d[at + i * step].to_f32() }
-        for j in 0..3 {
-            let r = if j < g.wide { g.r + 1 } else { g.r }
-            ref_box_pass(src, mut tmp, r)
-            std.mem.swap(mut src, mut tmp)
+priv fn ref_line(sigma: f32, soft: bool, mut d: [u8], at: u64, step: u64, n: u64) {
+    if !soft { ref_boxes(box_windows(sigma), mut d, at, step, n); return }
+    let g = blur_plan(n, sigma)
+    for i in 0..n { g.src[i] = d[at + i * step].to_f32() }
+    for i in 0..n {
+        let v = g.src[i] * g.weights[0]
+        for j in 1..=g.r {
+            if i >= j { v += g.src[i - j] * g.weights[j] }
+            if i + j < n { v += g.src[i + j] * g.weights[j] }
         }
-        for i in 0..n { d[at + i * step] = (src[room + i] + 0.5).to_u8() }
-    } else {
-        for i in 0..n { g.src[i] = d[at + i * step].to_f32() }
-        for i in 0..n {
-            let v = g.src[i] * g.weights[0]
-            for j in 1..=g.r {
-                if i >= j { v += g.src[i - j] * g.weights[j] }
-                if i + j < n { v += g.src[i + j] * g.weights[j] }
-            }
-            d[at + i * step] = (v + 0.5).to_u8()
-        }
+        d[at + i * step] = (v + 0.5).to_u8()
     }
 }
 
@@ -48,14 +41,12 @@ priv fn blur_region_ref(mut d: [u8], w: u64, h: u64, channels: u64, sx: f32, sy:
     let t = if active.1 > ry { active.1 - ry } else { 0 }
     let b = std.num.min(h, active.3 + ry)
     if sx > 0.0 {
-        let g = blur_plan(r - l, sx)
         for y in active.1..active.3 {
-            for ch in 0..channels { ref_line(mut g, mut d, y * stride + l * channels + ch, channels) }
+            for ch in 0..channels { ref_line(sx, channels == 1 && sx < 2.0, mut d, y * stride + l * channels + ch, channels, r - l) }
         }
     }
     if sy > 0.0 {
-        let g = blur_plan(b - t, sy)
-        for x in l * channels..r * channels { ref_line(mut g, mut d, t * stride + x, stride) }
+        for x in l * channels..r * channels { ref_line(sy, channels == 1 && sy < 2.0, mut d, t * stride + x, stride, b - t) }
     }
 }
 
@@ -67,29 +58,32 @@ priv fn fill_noise_bytes(mut d: [u8], seed: u32) {
     }
 }
 
-/// The box blurs add up exactly, and the reference rounds in between.
+/// Whole sums become a fraction on the way, which can turn a half the other way.
 priv fn close_to(a: [u8], b: [u8]) -> bool {
     for i in 0..a.len() { if std.num.max(a[i], b[i]) - std.num.min(a[i], b[i]) > 1 { return false } }
     a.len() == b.len()
 }
 
-test "three box blurs round the exact mean once" {
-    let (n, r) = (90u64, [4u64, 4, 3])
-    let d = Vec.zeroed_u8(n * 4)
-    fill_noise_bytes(mut d, 0x5EED)
-    let (room, wide) = (11u64, 112u64)
-    let exact = Vec.filled(wide * 4, 0u64)
-    for i in 0..n * 4 { exact[room * 4 + i] = d[i].to_u64() }
-    for k in r {
-        let from = exact.clone()
-        for i in 0..wide * 4 {
-            let sum: u64 = 0
-            for j in 0..wide { if std.num.max(j, i / 4) - std.num.min(j, i / 4) <= k { sum += from[j * 4 + i % 4] } }
-            exact[i] = sum
-        }
+test "the three boxes of a blur are as wide as Skia's" {
+    for (sigma, first, last) in [(0.5f32, 1u64, 1u64), (1.0, 2, 3), (3.0, 6, 7), (4.0, 8, 9), (6.0, 11, 11), (40.0, 75, 75)] {
+        let w = box_windows(sigma)
+        assert w[0] == first && w[1] == first && w[2] == last
     }
-    blur_lines(mut d, r, n)
-    for i in 0..n * 4 { assert std.f64.abs(exact[room * 4 + i].to_f64() / 567.0 - d[i].to_f64()) < 0.5001 }
+    // At half the size 22, 22 and 23 pixels look most like 45.
+    let w = box_windows(reduced_sigma(24.0, 2.0))
+    assert w[0] == 22 && w[2] == 23
+}
+
+test "three box blurs round the exact mean once" {
+    for (first, last) in [(9u64, 7u64), (6, 7), (254, 255)] {
+        let w: [u64; 3] = [first, first, last]
+        let d = Vec.zeroed_u8(360)
+        fill_noise_bytes(mut d, 0x5EED)
+        let want = d.clone()
+        for c in 0u64..4 { ref_boxes(w, mut want, c, 4, 90) }
+        blur_lines(mut d, w, 90)
+        assert close_to(d, want)
+    }
 }
 
 test "strip vertical and 4-channel horizontal blur match the reference" {
@@ -131,7 +125,7 @@ test "strip blur matches reference on cropped active regions" {
 
 test "strip blur matches reference across the 16384 length cutoff on both axes" {
     for n in [16384u64, 16385] {
-        // Horizontal 4-channel row (use_row_4 true at 16384, fallback to g.line at 16385).
+        // Horizontal 4-channel row on both sides of what strips take.
         let h_src = Vec.zeroed_u8(n * 4)
         fill_noise_bytes(mut h_src, 0x11223344 + n.to_u32())
         let h_got = h_src.clone()
@@ -140,7 +134,7 @@ test "strip blur matches reference across the 16384 length cutoff on both axes" 
         blur_region_ref(mut h_ref, n, 1, 4, 3.0, 0.0, (0, 0, n, 1))
         assert close_to(h_got, h_ref)
 
-        // Vertical 16-byte strip (exact multiple of 16, plus fallback to g.line at 16385).
+        // Vertical 16-byte strip (exact multiple of 16).
         let v_src = Vec.zeroed_u8(4 * n * 4)
         fill_noise_bytes(mut v_src, 0x55667788 + n.to_u32())
         let v_got = v_src.clone()
@@ -159,7 +153,7 @@ test "strip blur matches reference across the 16384 length cutoff on both axes" 
         assert close_to(m_got, m_ref)
     }
 
-    // Vertical strip with a 4-byte tail at the cutoff (need_tail = true with use_strip = true).
+    // Vertical strip with a 4-byte tail at the cutoff.
     let t_src = Vec.zeroed_u8(5 * 16384 * 4)
     fill_noise_bytes(mut t_src, 0xDDEEFF00)
     let t_got = t_src.clone()
