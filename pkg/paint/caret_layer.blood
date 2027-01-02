@@ -1,18 +1,11 @@
 /// Flashwright: what the focus, a video and a canvas do to the letters of a page. In Chromium the caret blinks in a layer of
 /// its own, and moving pictures have one too. What is painted after it and reaches over it goes to another layer above, as the
-/// ring around a field always does, and what follows nearby goes there too. That layer has no background it could know to be
-/// opaque, so its text is grey.
+/// ring around a field always does. That layer has no background it could know to be opaque, so its text is grey.
 namespace paint
 
-/// The field or the edited element with the caret, and where that is.
+/// The field with the caret or the block that has its line, and where that is.
 @derive(Copy)
 priv struct Blinking { box: u32, at: base.Rect }
-
-/// How a box is painted, seen from another one before it in the same item.
-priv enum Late { No, Letters, All }
-
-/// Layers that cover this much more together than each does are kept apart, in pixels of the page's screen (paint's kMergeSparsityAreaTolerance).
-priv const SPARSE: f32 = 10000.0
 
 priv fn blinking(mut db: fonts.FontDb, v: View, c: Caret) -> Option<Blinking> {
     if c.node.is_none() || c.node.ix >= v.tree.of_node.len() || c.node.ix >= v.doc.nodes.len() { return .None }
@@ -21,6 +14,7 @@ priv fn blinking(mut db: fonts.FontDb, v: View, c: Caret) -> Option<Blinking> {
     if !field && !v.doc.is_element(host,base.atom.TEXTAREA) {
         while host.is_some() && !v.doc.has_attr(host,base.atom.CONTENTEDITABLE) { host = v.doc.at(host).parent }
         if host.is_none() || host.ix >= v.tree.of_node.len() { return .None }
+        if text_blink(v,c) is .Some(k) { return .Some(k) }
     }
     let b = v.tree.of_node[host.ix]
     if b == 0 || b >= v.tree.boxes.len() || v.tree.boxes[b].style == NONE || v.scene.layer[b] == NONE { return .None }
@@ -31,6 +25,30 @@ priv fn blinking(mut db: fonts.FontDb, v: View, c: Caret) -> Option<Blinking> {
         at.x = clamp3(area.x + field_reach(mut db,text_style(v,b),value,char_byte(value,c.at)).0 - v.tree.boxes[b].scroll_x,area.x,max2(area.x,area.right() - 1.0))
     }
     .Some(Blinking { box: b, at })
+}
+
+/// The same for a caret in a line of text.
+priv fn text_blink(v: View, c: Caret) -> Option<Blinking> {
+    let own = v.tree.of_node[c.node.ix]
+    if own == 0 || own >= v.tree.boxes.len() || v.tree.boxes[own].style == NONE { return .None }
+    let b = v.tree.boxes[own].parent
+    while b != NONE && v.tree.boxes[b].lines_from == v.tree.boxes[b].lines_to { b = v.tree.boxes[b].parent }
+    if b == NONE || b == 0 || v.scene.layer[b] == NONE { return .None }
+    let box = v.tree.boxes[b]
+    for l in box.lines_from..box.lines_to { for f in v.tree.lines[l].from..v.tree.lines[l].to {
+        let fr = v.tree.frags[f]
+        if fr.box != own || fr.run == NONE || c.at < fr.text_from || c.at > fr.text_to { continue }
+        let r = text_spot(v,b,f)
+        return .Some(Blinking { box: b, at: snap(rect(r.x + caret_advance(v.tree.runs[fr.run],c.at - fr.text_from),r.y,1.0,r.h),v.scale) })
+    } }
+    .None
+}
+
+/// A video or a canvas that shows something that moves.
+priv fn shows_moving(v: View, b: u32) -> bool {
+    let n = v.tree.boxes[b].node
+    if n.is_none() || n.ix >= v.doc.nodes.len() || !v.doc.is_element(n,base.atom.VIDEO) && !v.doc.is_element(n,base.atom.CANVAS) { return false }
+    v.shown.by_node.lookup(n.ix) is .Some(i) && i < v.images.items.len() && v.images.items[i] is .Pixels(_)
 }
 
 /// The videos and canvases that show something, by box, and where.
@@ -48,135 +66,12 @@ priv fn moving_pictures(v: View) -> Map<u32,base.Rect> {
     out
 }
 
-/// Gives what item `ix` paints after the caret or a moving picture, in layer `under`, the layers it gets because of it.
-priv fn plan_after_own(mut plan: LayerPlan, mut db: fonts.FontDb, v: View, ix: u32, under: u64) {
-    let letters = letter_boxes(mut plan,v,ix)
-    let chunk: Vec<u32> = []
-    let reach = EMPTY
-    // The outline of a block comes last, that of a box in a line with it.
-    let last = EMPTY
-    // The one before, the layer that has it, and what clips the boxes of the chunk.
-    let f = NONE
-    let below = under
-    let port = NONE
-    for i in 0..plan.boxes[ix].len() {
-        let k = plan.boxes[ix][i]
-        if f != NONE && v.tree.boxes[k].style != NONE && !inside(v,k,f) {
-            // What a box clips or scrolls is painted apart from what's around it.
-            let clip = clipped_by(v,ix,k)
-            if clip != port || plan.of[k].to_u64() != below {
-                place_chunk(mut plan,mut db,v,below,mut reach,mut chunk)
-                port = clip
-                below = plan.of[k].to_u64()
-            }
-            let how = painted_after(v,k,f)
-            if !(how is .No) {
-                if letters.lookup(k) is .Some(r) && visible(text_style(v,k)) { reach = join(reach,r); chunk.push(k) }
-                if !(v.tree.boxes[k].kind is .Text | .Inline | .Break) {
-                    if how is .All && visible(text_style(v,k)) { reach = join(reach,own_ink(style(v,k),border_box(v,k))); chunk.push(k) }
-                    let writes = types_text(v,k) && shows_words(v,k)
-                    // So are the controls of a video or a sound. A field in a line counts without letters too, for the mouse.
-                    if writes || shows_controls(v,k) || how is .All && types_text(v,k) { place_chunk(mut plan,mut db,v,below,mut reach,mut chunk) }
-                    if writes && visible(text_style(v,k)) { place_words(mut plan,mut db,v,below,k) }
-                }
-            }
-        }
-        let own = plan.moving.lookup(k)
-        let caret = plan.caret is .Some(c) && c.box == k
-        if own.is_none() && !caret { continue }
-        place_chunk(mut plan,mut db,v,below,mut reach,mut chunk)
-        if own.is_some() { plan_over_video(mut plan,mut db,v,ix,i,letters) }
-        f = k
-        below = plan.of[k].to_u64()
-        port = clipped_by(v,ix,k)
-        let area = own ?? EMPTY
-        if plan.caret is .Some(c) && caret {
-            area = c.at
-            if has_outline(style(v,k)) && visible(text_style(v,k)) {
-                let ring = grow(border_box(v,k),max2(style(v,k).outline.width + style(v,k).outline_offset,0.0))
-                if v.scene.items[ix].box == k || !(painted_after(v,k,NONE) is .Letters) { reach = ring } else { last = ring }
-            }
-        }
-        plan.layers.push(PageLayer { area, pinned: plan.layers[below].pinned, group: plan.layers.len(), roams: plan.layers[below].roams, range: plan.layers[below].range })
-        if own.is_none() { continue }
-        for p in sunk_before(plan,v,ix,i,letters) {
-            if plan.of[p.0].to_u64() == below && clipped_by(v,ix,p.0) == port { reach = join(reach,p.1); chunk.push(p.0) }
-        }
-    }
-    if f == NONE { return }
-    reach = join(reach,last)
-    place_chunk(mut plan,mut db,v,below,mut reach,mut chunk)
-    if plan.caret is .Some(c) { if v.scene.layer[c.box] == ix && hint_stacks(v,c.box) { place_words(mut plan,mut db,v,plan.of[c.box].to_u64(),c.box) } }
-}
-
 /// A placeholder that's partly see-through is painted after everything that isn't stacked, the caret in its own field too.
 priv fn hint_stacks(v: View, b: u32) -> bool {
     let n = v.tree.boxes[b].node
     if v.shown.editors.get_view(n.ix) is .Some(typed) { if !typed.is_empty() { return false } } else if !attr(v.doc,n,"value").is_empty() { return false }
     if attr(v.doc,n,"placeholder").is_empty() { return false }
     v.css.pseudos.lookup((n.ix,css.Pseudo.Placeholder)) is .Some(ix) && ix < v.css.pool.len() && v.css.pool[ix].opacity < 1.0
-}
-
-/// The nearest box around `k` in its item that clips it.
-priv fn clipped_by(v: View, ix: u32, k: u32) -> u32 {
-    let at = v.tree.boxes[k].parent
-    while at != NONE && v.scene.layer[at] == ix {
-        if clips(v,at) { return at }
-        at = v.tree.boxes[at].parent
-    }
-    NONE
-}
-
-/// Text knows of what its own chunk has painted under it. Where that's all of it, it stays out of a layer that it would be
-/// grey in, and as it is when the layer's ground changes later.
-priv fn place_chunk(mut plan: LayerPlan, mut db: fonts.FontDb, v: View, under: u64, mut reach: base.Rect, mut chunk: Vec<u32>) {
-    let own = PageLayer { area: reach, group: 0 }
-    for k in chunk {
-        if plan.of[k] != under.to_u32() { continue }
-        note_solid(mut own,v,k)
-        if plan.writes.lookup(k) is .Some(i) { for w in plan.pieces[i] { note_letters(mut own,mut db,v,w.0,w.1) } }
-    }
-    let into = if reach.is_empty() { under } else { layer_above(mut plan,v,under,own) }
-    if into != under {
-        for k in chunk {
-            if plan.of[k] != under.to_u32() { continue }
-            plan.of[k] = into.to_u32()
-            plan.late.push(k)
-            plan.judged.insert(k,true)
-        }
-        join_layer(mut plan.layers[into],own)
-    }
-    reach = EMPTY
-    chunk.clear()
-}
-
-/// What is typed in field `k` is a chunk of its own, above the field.
-priv fn place_words(mut plan: LayerPlan, mut db: fonts.FontDb, v: View, under: u64, k: u32) {
-    let own = PageLayer { area: field_words(mut db,v,k), group: 0, text: true, grey: true }
-    let into = layer_above(mut plan,v,under,own)
-    if into == under { return }
-    plan.of[k] = into.to_u32()
-    plan.late.push(k)
-    plan.judged.insert(k,true)
-    join_layer(mut plan.layers[into],own)
-}
-
-/// What of `k`, which comes after `f` in the tree and shares its item, is painted after it: backgrounds of blocks come before
-/// all text, and floats too. Without an `f`, how the box itself is painted.
-priv fn painted_after(v: View, k: u32, f: u32) -> Late {
-    let how = Late.Letters
-    let at = k
-    while at != NONE && at != 0 && (f == NONE || !inside(v,f,at)) {
-        let box = v.tree.boxes[at]
-        if box.style == NONE { break }
-        let up = box.parent
-        if !(style(v,at).float is .None) && box.node.is_some() { return if f == NONE { .All } else { .No } }
-        let item = up != NONE && v.tree.boxes[up].kind is .Flex | .Grid
-        if item || box.inline_level && !(box.kind is .Text | .Inline | .Break | .WordBreak) { how = .All }
-        if f == NONE { break }
-        at = up
-    }
-    how
 }
 
 /// Whether `b` is `of` or in it.
@@ -187,27 +82,6 @@ priv fn inside(v: View, b: u32, of: u32) -> bool {
         at = v.tree.boxes[at].parent
     }
     false
-}
-
-/// Where the letters of an item are, by their box. `LayerPlan.writes` gets the pieces.
-priv fn letter_boxes(mut plan: LayerPlan, v: View, ix: u32) -> Map<u32,base.Rect> {
-    let out: Map<u32,base.Rect> = Map.new()
-    for b in v.scene.order {
-        if v.scene.layer[b] != ix { continue }
-        let box = v.tree.boxes[b]
-        for l in box.lines_from..box.lines_to {
-            for f in v.tree.lines[l].from..v.tree.lines[l].to {
-                let fr = v.tree.frags[f]
-                if fr.run == NONE || v.scene.layer[fr.box] != ix { continue }
-                let r = rect(v.scene.at[b].x - box.scroll_x + fr.x,v.scene.at[b].y - box.scroll_y + fr.y,fr.w,fr.h)
-                out.insert(fr.box,join(out.lookup(fr.box) ?? EMPTY,r))
-                let i = plan.writes.lookup(fr.box) ?? plan.pieces.len().to_u32()
-                if i.to_u64() == plan.pieces.len() { plan.pieces.push([]); plan.writes.insert(fr.box,i) }
-                plan.pieces[i].push((b,f))
-            }
-        }
-    }
-    out
 }
 
 /// A video or a sound with controls. One that never had a source has no player, but its controls show.

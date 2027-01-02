@@ -1,0 +1,426 @@
+/// Flashwright: Chromium puts the chunks of a page together into as few layers as it can without anything getting in the wrong
+/// order, and on screens with few pixels without text losing its subpixels (PaintArtifactCompositor::Layerizer, PendingLayer,
+/// PropertyTreeState, GeometryMapper). What a layer knows about the ground under its text then is the same as there.
+namespace paint
+
+priv struct Sheet {
+    /// The first of its chunks.
+    id: u32
+    spot: Spot
+    area: base.Rect
+    solid: base.Rect
+    text: bool
+    sure: bool
+    draws: bool
+    alone: bool
+    /// One plain colour, maybe an opaque one.
+    plain: bool
+    full: bool
+    /// Something that blends with what's before it, and has to be in the same layer.
+    blended: bool = false
+    /// Boxes that scroll without a layer of their own, as their place in `Grid.turns`.
+    rolls: Vec<u32> = []
+}
+
+priv struct Stack {
+    sheets: Vec<Sheet> = []
+    /// For each chunk the one it was joined to, or itself.
+    into: Vec<u32>
+    /// Chunks whose text is grey because of an effect around them that has its own surface.
+    faded: Vec<bool>
+    at: u64 = 0
+    ratio: f32
+    dense: bool
+    /// For each of `Grid.rolls` whether its content has a layer: 0 not known yet, 1 no, 2 yes.
+    lifted: Vec<u8>
+    /// Transforms that had something in them already.
+    met: Vec<bool>
+}
+
+/// A rectangle that something was clipped to. `all`: there's no end to it.
+@derive(Copy)
+priv struct Zone { r: base.Rect, tight: bool, all: bool = false }
+
+priv const NO_ZONE: Zone = Zone { r: EMPTY, tight: true }
+
+priv fn Zone.meet(a: Zone, b: Zone) -> Zone {
+    if b.all { return a }
+    if a.all { return Zone { r: b.r, tight: b.tight && a.tight } }
+    Zone { r: a.r.intersect(b.r), tight: a.tight && b.tight }
+}
+
+// The trees.
+
+priv fn shared_turn(g: Grid, a: u32, b: u32) -> u32 {
+    let (i, j) = (a,b)
+    while i != j { if g.turns[i].deep >= g.turns[j].deep { i = g.turns[i].up } else { j = g.turns[j].up } }
+    i
+}
+
+priv fn shared_fence(g: Grid, a: u32, b: u32) -> u32 {
+    let (i, j) = (a,b)
+    while i != j { if g.fences[i].deep >= g.fences[j].deep { i = g.fences[i].up } else { j = g.fences[j].up } }
+    i
+}
+
+/// From the coordinates in one transform to those in another.
+priv fn from_turn(g: Grid, from: u32, to: u32) -> Option<base.Affine> {
+    let (a, b) = (g.turns[from],g.turns[to])
+    if a.plane == b.plane { return .Some(base.IDENTITY) }
+    if b.plane == 0 { return .Some(a.to_page) }
+    if invert(b.to_page) is .Some(m) { .Some(m.mul(a.to_page)) } else { .None }
+}
+
+/// Whether what's in `from` can be anywhere in `to`: something moves it there or it sticks.
+priv fn strays(g: Grid, from: u32, to: u32) -> bool {
+    if from == to { return false }
+    let a = g.turns[from]
+    let b = g.turns[to]
+    if a.up == to { return a.why & BY_STICKY != 0 || a.roams && !b.roams }
+    if b.up == from && b.plane == a.plane { return false }
+    a.stuck || (a.roams || b.roams) && a.plane != b.plane
+}
+
+priv fn Zone.through(z: Zone, m: base.Affine) -> Zone {
+    if m.a == 1.0 && m.b == 0.0 && m.c == 0.0 && m.d == 1.0 { return if z.all { z } else { Zone { r: z.r.offset(m.e,m.f), ..z } } }
+    Zone { r: if z.all { z.r } else { map_rect(m,z.r) }, tight: false, all: z.all }
+}
+
+/// What shows of `z` in `to`, which is around `from`. `over`: to know what it could ever overlap.
+priv fn carry(g: Grid, zone: Zone, place: Spot, to: Spot, over: bool) -> Zone {
+    let z = zone
+    let from = place
+    if from.fx != to.fx { z.tight = false; from.fx = to.fx }
+    if from.turn == to.turn && from.clip == to.clip { return z }
+    let goal = g.fences[to.clip].near
+    while from.clip != to.clip && g.fences[from.clip].near != goal {
+        // On its way through a filter it grows.
+        let f = g.fences[from.clip].near
+        if f == NONE { return Zone { r: z.r, tight: false, all: true } }
+        z = carry_plain(g,z,from,Spot { turn: g.fences[f].turn, clip: f, fx: to.fx, iso: NONE },over)
+        if !z.all && z.r.is_empty() { return NO_ZONE }
+        if !z.all { z.r = grow(z.r,g.fences[f].halo) }
+        from = Spot { turn: g.fences[f].turn, clip: g.fences[f].up, fx: to.fx, iso: NONE }
+    }
+    carry_plain(g,z,from,to,over)
+}
+
+priv fn carry_plain(g: Grid, zone: Zone, from: Spot, to: Spot, over: bool) -> Zone {
+    let z = zone
+    let .Some(m) = from_turn(g,from.turn,to.turn) else { return NO_ZONE }
+    if over && strays(g,from.turn,to.turn) { z = Zone { r: z.r, tight: false, all: true } } else { z = z.through(m) }
+    let k = from.clip
+    while k != to.clip && k != NONE {
+        let f = g.fences[k]
+        if !(over && strays(g,f.turn,to.turn)) {
+            let .Some(q) = from_turn(g,f.turn,to.turn) else { return NO_ZONE }
+            z = z.meet((Zone { r: f.r, tight: f.tight }).through(q))
+        }
+        k = f.up
+    }
+    z
+}
+
+/// All that can ever be seen of what's there (GeometryMapper::VisibilityLimit).
+priv fn limit_of(g: Grid, at: Spot) -> Option<base.Rect> {
+    if g.fences[at.clip].turn == at.turn { return if at.clip == 0 { .None } else { .Some(g.fences[at.clip].shown) } }
+    let r = g.turns[at.turn].roll
+    if r == NONE { .None } else { .Some(g.rolls[r].all) }
+}
+
+priv fn may_overlap(g: Grid, a: Sheet, b: Sheet) -> bool {
+    if a.spot.turn == b.spot.turn && a.spot.clip == b.spot.clip { return overlaps(a.area,b.area) }
+    let goal = Spot { turn: shared_turn(g,a.spot.turn,b.spot.turn), clip: shared_fence(g,a.spot.clip,b.spot.clip), fx: 0, iso: NONE }
+    let (at, bt) = (a.spot,b.spot)
+    at.fx = 0
+    bt.fx = 0
+    if sheds_clip(g,goal.clip,mut at) || sheds_clip(g,goal.clip,mut bt) { return true }
+    let (i, j) = (g.turns[at.turn].roller,g.turns[bt.turn].roller)
+    let (r, q) = (a.area,b.area)
+    if i != j {
+        // Where they get to while either scrolls.
+        let top = g.turns[goal.turn].roller
+        while i != top && i != 0 { r = over_roll(g,r,mut at,i); i = g.turns[g.turns[i].up].roller }
+        while j != top && j != 0 { q = over_roll(g,q,mut bt,j); j = g.turns[g.turns[j].up].roller }
+    }
+    let (x, y) = (seen_over(g,r,at,goal),seen_over(g,q,bt,goal))
+    (x.all && (y.all || !y.r.is_empty())) || (y.all && !x.r.is_empty()) || !x.all && !y.all && overlaps(x.r,y.r)
+}
+
+/// A clip that something else scrolls may be elsewhere later, so it isn't counted. True when it can't be left out.
+priv fn sheds_clip(g: Grid, top: u32, mut at: Spot) -> bool {
+    let k = at.clip
+    let roller = g.turns[at.turn].roller
+    while k != top {
+        if g.turns[g.fences[k].turn].roller != roller {
+            if g.fences[at.clip].near != g.fences[k].near { return true }
+            at.clip = g.fences[k].up
+            return false
+        }
+        k = g.fences[k].up
+    }
+    false
+}
+
+priv fn seen_over(g: Grid, r: base.Rect, from: Spot, to: Spot) -> Zone {
+    let z = carry(g,Zone { r, tight: true },from,to,true)
+    if limit_of(g,to) is .Some(l) { z = z.meet(Zone { r: l, tight: true }) }
+    z
+}
+
+/// Everywhere that `r` gets to around the box `turn` scrolls in, whatever that is scrolled to.
+priv fn over_roll(g: Grid, r: base.Rect, mut at: Spot, turn: u32) -> base.Rect {
+    let k = g.rolls[g.turns[turn].roll]
+    let clip = k.clip
+    let z = seen_over(g,r,at,Spot { turn, clip, fx: 0, iso: NONE })
+    at = Spot { turn: g.turns[turn].up, clip: g.fences[clip].up, fx: 0, iso: NONE }
+    if z.all { return k.frame }
+    ltrb(z.r.x - k.on.x,z.r.y - k.on.y,z.r.right() + k.back.x,z.r.bottom() + k.back.y).intersect(k.frame)
+}
+
+// What can be in one layer.
+
+priv fn has_lift(g: Grid, s: Stack, turn: u32) -> bool {
+    if g.turns[turn].roll == NONE { return false }
+    if g.turns[turn].why != 0 { return true }
+    match s.lifted[g.turns[turn].roll] { 0 => s.dense, 1 => false, _ => true }
+}
+
+priv fn lifted_roller(g: Grid, s: Stack, turn: u32) -> u32 {
+    let t = g.turns[turn].roller
+    while t != 0 { if has_lift(g,s,t) { return t }; t = g.turns[g.turns[t].up].roller }
+    NONE
+}
+
+/// Whether two transforms are never moved apart: 0 they are, 1 both are in the same layer, 2 or 3 in ones that always go together.
+priv fn same_boss(g: Grid, s: Stack, a: u32, b: u32) -> u8 {
+    let (i, j) = (g.turns[a].boss,g.turns[b].boss)
+    if i != j {
+        if i == NONE || j == NONE { return 0 }
+        let (x, y) = (g.turns[i],g.turns[j])
+        if x.why & BY_FIXED != 0 && x.why & BY_OTHER == 0 && x.why == y.why && x.up == y.up { return 2 }
+        if x.why == BY_STICKY && y.why == BY_STICKY && g.turns[x.up].boss == g.turns[y.up].boss && x.roller == y.roller && x.plane == y.plane
+            && x.stick != NONE && y.stick != NONE && sticks_alike(g.sticks[x.stick],g.sticks[y.stick]) { return 3 }
+        return 0
+    }
+    if g.turns[a].roller == g.turns[b].roller || lifted_roller(g,s,a) == lifted_roller(g,s,b) { 1 } else { 0 }
+}
+
+priv fn sticks_alike(a: [f32; 8], b: [f32; 8]) -> bool {
+    for i in 0u64..8 { if abs1(a[i] - b[i]) > 0.02 { return false } }
+    true
+}
+
+/// What something that is in both would be in (PropertyTreeState::CanUpcastWith).
+priv fn joint_spot(g: Grid, s: Stack, home: Spot, guest: Spot) -> Option<Spot> {
+    let turn = home.turn
+    if home.turn != guest.turn {
+        let how = same_boss(g,s,home.turn,guest.turn)
+        if how == 0 || g.turns[home.turn].hidden != g.turns[guest.turn].hidden { return .None }
+        turn = if how == 1 { shared_turn(g,home.turn,guest.turn) } else { g.turns[home.turn].boss }
+    }
+    let clip = home.clip
+    if home.clip != guest.clip {
+        clip = shared_fence(g,home.clip,guest.clip)
+        for from in [home.clip,guest.clip] {
+            let k = from
+            while k != clip { if g.fences[k].turn != turn && same_boss(g,s,turn,g.fences[k].turn) != 1 { return .None }; k = g.fences[k].up }
+        }
+    }
+    .Some(Spot { turn, clip, fx: home.fx, iso: NONE })
+}
+
+priv fn joint_sheets(g: Grid, s: Stack, home: Sheet, guest: Sheet, at: Spot) -> Option<Spot> {
+    if home.alone || guest.alone || home.spot.fx != at.fx { return .None }
+    let .Some(out) = joint_spot(g,s,home.spot,at) else { return .None }
+    // What the mouse scrolls in either has to be known to both.
+    let (i, j) = (g.turns[home.spot.turn].roller,g.turns[guest.spot.turn].roller)
+    if i == j { return .Some(out) }
+    let top = g.turns[out.turn].roller
+    if (j == top || home.rolls.contains(j)) && (i == top || guest.rolls.contains(i)) { .Some(out) } else { .None }
+}
+
+priv fn in_all(a: base.Rect, b: base.Rect) -> bool { within(a,grow(b,0.01)) }
+
+priv fn same_rect(a: base.Rect, b: base.Rect) -> bool {
+    abs1(a.x - b.x) < 0.01 && abs1(a.y - b.y) < 0.01 && abs1(a.right() - b.right()) < 0.01 && abs1(a.bottom() - b.bottom()) < 0.01
+}
+
+/// The opaque part of a layer in another place, where the layer covers `z` (MapRectKnownToBeOpaque).
+priv fn carry_solid(g: Grid, l: Sheet, to: Spot, z: Zone) -> base.Rect {
+    if !z.tight || l.solid.is_empty() { return EMPTY }
+    if same_rect(l.solid,l.area) { return z.r }
+    carry(g,Zone { r: l.solid, tight: true },l.spot,to,false).r.intersect(z.r)
+}
+
+/// Takes layer `j`, the last one, into layer `i` if that's possible (PendingLayer::CanMerge).
+priv fn join_sheets(mut s: Stack, g: Grid, i: u64, j: u64) -> bool {
+    let .Some(to) = joint_sheets(g,s,s.sheets[i],s.sheets[j],s.sheets[j].spot) else { return false }
+    let home = s.sheets[i].clone()
+    let guest = s.sheets[j].clone()
+    let limit = limit_of(g,to)
+    let spot = home.spot
+    let still = spot.turn == to.turn && spot.clip == to.clip
+    if !guest.blended && limit is .Some(l) && same_rect(l,home.area) && still && same_rect(home.solid,home.area) {
+        home.sure = true
+        home.plain = home.plain && !guest.draws
+    } else {
+        let a = carry(g,Zone { r: home.area, tight: true },home.spot,to,false)
+        let b = carry(g,Zone { r: guest.area, tight: true },guest.spot,to,false)
+        if limit is .Some(l) { a.r = a.r.intersect(l); b.r = b.r.intersect(l) }
+        let both = join(a.r,b.r)
+        let solid = EMPTY
+        let sure = false
+        let plain = false
+        if !guest.blended {
+            if both.w * both.h - a.r.w * a.r.h - b.r.w * b.r.h > SPARSE * s.ratio * s.ratio { return false }
+            solid = most_covered(carry_solid(g,home,to,a),carry_solid(g,guest,to,b))
+            sure = home.sure
+            if home.sure != guest.sure { sure = in_all(if home.sure { b.r } else { a.r },solid) }
+            if !s.dense && !sure && (home.text && home.sure || guest.text && guest.sure) { return false }
+            if home.plain && a.tight && !guest.draws && same_rect(a.r,both) { plain = true }
+            else if guest.plain && b.tight && same_rect(b.r,both) && (!home.draws || guest.full) { plain = true; home.full = guest.full }
+            if !plain && (home.plain || guest.plain) && g.turns[home.spot.turn].boss != g.turns[guest.spot.turn].boss { return false }
+        }
+        home.area = both
+        home.solid = solid
+        home.sure = sure
+        home.plain = plain
+        home.spot = to
+    }
+    home.spot.iso = NONE
+    home.draws = home.draws || guest.draws
+    home.text = home.text || guest.text
+    for r in guest.rolls { home.rolls.push(r) }
+    s.into[guest.id] = home.id
+    s.sheets[i] = move home
+    let _ = s.sheets.pop()
+    true
+}
+
+// The layers.
+
+/// Whether the content of a box that scrolls gets a layer (PaintArtifactCompositor::ComputeNeedsCompositedScrolling).
+priv fn lift_roll(s: Stack, g: Grid, c: Cutter, i: u64) -> bool {
+    let k = g.rolls[c.chunks[i].roll]
+    if g.turns[k.turn].why != 0 { return true }
+    if !k.free { return false }
+    if k.liked || s.dense { return true }
+    // It's worth it if the text in there keeps its subpixels: when the colour under it scrolls along and is opaque.
+    for j in i + 1..c.chunks.len() {
+        let next: view Chunk = c.chunks[j]
+        if next.spot.turn == c.chunks[i].spot.turn { continue }
+        return next.spot.turn == k.turn && next.spot.clip == k.clip && next.spot.fx == c.chunks[i].spot.fx && in_all(k.all,next.solid)
+    }
+    true
+}
+
+priv fn sheet_of(mut s: Stack, g: Grid, c: Cutter, i: u64) -> Sheet {
+    let k: view Chunk = c.chunks[i]
+    let alone = k.alone
+    let rolls: Vec<u32> = []
+    if k.roll != NONE {
+        let up = lift_roll(s,g,c,i)
+        s.lifted[k.roll] = if up { 2 } else { 1 }
+        if up { alone = true } else { rolls.push(g.rolls[k.roll].turn) }
+    }
+    let l = Sheet { id: i.to_u32(), spot: k.spot, area: k.area, solid: k.solid, text: k.text, sure: k.sure, draws: k.draws, alone, rolls: move rolls
+        plain: k.things == 1 && k.plain > 0.0 && abs1(k.plain - k.area.w * k.area.h) < 0.5, full: k.full }
+    l.spot.iso = NONE
+    if limit_of(g,k.spot) is .Some(r) {
+        l.area = l.area.intersect(r)
+        if l.area.is_empty() { l.draws = false }
+    }
+    l.solid = l.solid.intersect(l.area)
+    l
+}
+
+/// The effect in `up` that `fx` is or is in, or `NONE`.
+priv fn fx_below(g: Grid, up: u32, fx: u32) -> u32 {
+    let at = fx
+    while at != NONE && g.fxs[at].up != up { at = g.fxs[at].up }
+    at
+}
+
+/// Puts the chunks that are in effect `fx` into layers.
+priv fn stack_group(mut s: Stack, g: Grid, c: Cutter, fx: u32, depth: u32) {
+    let first = s.sheets.len()
+    while s.at < c.chunks.len() {
+        let now = c.chunks[s.at].spot.fx
+        if now == fx {
+            let l = sheet_of(mut s,g,c,s.at)
+            let alone = l.alone
+            s.sheets.push(move l)
+            s.at += 1
+            if alone { continue }
+        } else {
+            let sub = fx_below(g,fx,now)
+            if sub == NONE { break }
+            let (known, from) = (s.sheets.len(),s.at)
+            if depth >= 200 { s.at += 1; continue }
+            stack_group(mut s,g,c,sub,depth + 1)
+            if s.sheets.len() != known + 1 || !drop_effect(mut s,g,fx,first,sub) { continue }
+            if g.fxs[sub].isolates { for i in from..s.at { s.faded[i] = true } }
+        }
+        let last = s.sheets.len() - 1
+        let boss = g.turns[s.sheets[last].spot.turn].boss
+        if boss != NONE && g.turns[boss].why & BY_OTHER != 0 && !s.met[boss] { s.met[boss] = true; continue }
+        let i = last
+        while i > first {
+            i -= 1
+            if join_sheets(mut s,g,i,last) || may_overlap(g,s.sheets[last],s.sheets[i]) { break }
+        }
+    }
+}
+
+/// An effect with one layer in it can be a part of that layer (DecompositeEffect).
+priv fn drop_effect(mut s: Stack, g: Grid, up: u32, first: u64, fx: u32) -> bool {
+    let at = s.sheets.len() - 1
+    let e = g.fxs[fx]
+    let l = s.sheets[at].clone()
+    if l.spot.fx != fx || l.alone || e.direct { return false }
+    let .Some(to) = joint_spot(g,s,Spot { turn: e.turn, clip: if e.clip == NONE { l.spot.clip } else { e.clip }, fx, iso: NONE },l.spot) else { return false }
+    to.fx = up
+    if e.blend && at > first {
+        if at - first > 2 || at - first == 2 && s.sheets[first].draws { return false }
+        if s.sheets[at - 1].draws && joint_sheets(g,s,s.sheets[at - 1],l,to).is_none() { return false }
+    }
+    let z = carry(g,Zone { r: l.area, tight: true },l.spot,to,false)
+    let solid = carry_solid(g,l,to,z)
+    let new = l.clone()
+    new.solid = solid
+    new.area = if z.all { new.area } else { z.r }
+    new.spot = to
+    new.plain = false
+    new.blended = new.blended || e.blend
+    s.sheets[at] = move new
+    true
+}
+
+/// For each chunk whether its text is grey: 1 when it isn't on something opaque, 2 when it is whatever it's on, and whether its
+/// layer has something that needs a surface.
+priv fn grey_chunks(g: Grid, c: Cutter) -> Vec<(u8,bool)> {
+    let n = c.chunks.len()
+    let s = Stack { into: [i.to_u32() for i in 0..n], faded: Vec.filled(n,false), ratio: c.ratio, dense: g.dense, lifted: Vec.filled(g.rolls.len(),0), met: Vec.filled(g.turns.len(),false) }
+    stack_group(mut s,g,c,0,0)
+    let fringed: u32 = 0
+    for f in g.fxs { if f.fringes && f.turn_no > fringed { fringed = f.turn_no } }
+    let out: Vec<(u8,bool)> = Vec.filled(n,(0,false))
+    for l in s.sheets {
+        let grey: u8 = if g.turns[l.spot.turn].greys { 2 } else if !l.sure || g.fxs[l.spot.fx].turn_no < fringed { 1 } else { 0 }
+        out[l.id] = (grey,false)
+    }
+    let home: Vec<u32> = [root_chunk(s.into,i.to_u32()) for i in 0..n]
+    for i in 0..n { if c.chunks[i].surface { out[home[i]].1 = true } }
+    for i in 0..n {
+        let k = out[home[i]]
+        out[i] = (if s.faded[i] { 2 } else { k.0 },k.1)
+    }
+    out
+}
+
+priv fn root_chunk(into: [u32], i: u32) -> u32 {
+    let at = i
+    while into[at] != at { at = into[at] }
+    at
+}

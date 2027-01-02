@@ -72,6 +72,8 @@ priv struct Painter {
     surfaces: Option<bool> = .None
     /// Flashwright: which text is grey although `lcd` is on.
     text_layers: TextLayers = TextLayers {}
+    /// The frame that's painted now has nothing opaque around it.
+    bare: bool = false
     /// Flashwright: the inline boxes that text was painted in, and whether Chromium makes a fragment for them.
     kept: Map<u32,bool> = Map.new()
     /// Flashwright: the control whose text is being painted.
@@ -184,9 +186,7 @@ pub fn render_jobs(mut cache:Cache,tree:layout.Tree,doc:dom.Document,styles:css.
     let group = scene.page_blends && (scene.canvas_bg == NONE || style(v,scene.canvas_bg).background.a < 255)
     let night = scene.dark_canvas || o.night
     if p.lcd {
-        let bare = group || p.dense && ground_stays(v)
-        p.text_layers = plan_text_layers(mut db,v,ratio,p.dense,bare,p.cache.caret)
-        if !p.text_layers.items.is_empty() && p.text_layers.items[0] { p.lcd = false }
+        p.text_layers = plan_text_layers(mut db,v,ratio,p.dense,true,p.cache.caret)
     }
     let page = p.cull
     if parallel && !o.notes && !images.items.is_empty() {
@@ -312,9 +312,7 @@ priv fn paint_item(mut p: Painter, mut db: fonts.FontDb, v: View, ix: u32, base_
     if p.depth >= MAX_DEPTH { return }
     p.depth += 1
     let b = v.scene.items[ix].box
-    let striped = p.lcd
     let flat = p.flat
-    if ix.to_u64() < p.text_layers.items.len() { p.lcd = !p.text_layers.items[ix] }
     if v.scene.items[ix].changes_canvas {
         let depth = v.scene.spatial.lookup(ix)
         if depth is .Some(group) && group.preserve {
@@ -335,7 +333,6 @@ priv fn paint_item(mut p: Painter, mut db: fonts.FontDb, v: View, ix: u32, base_
     } else {
         paint_item_body(mut p, mut db, v, ix, base_box, true)
     }
-    p.lcd = striped
     p.flat = flat
     p.depth -= 1
 }
@@ -458,11 +455,18 @@ priv fn paint_item_body(mut p: Painter, mut db: fonts.FontDb, v: View, ix: u32, 
     }
 }
 
-priv fn paint_field_or_picture(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32) {
-    let striped = p.lcd
-    if p.text_layers.late.lookup(b) is .Some(grey) { p.lcd = !grey }
-    paint_replaced(mut p, mut db, v, b)
+/// A field, a picture or the marker of a list, which write their text themselves.
+priv fn paint_own(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32) {
+    let marker = v.tree.boxes[b].kind is .Marker
+    if !marker && !(v.tree.boxes[b].kind is .Replaced) { return }
+    let (striped, bare) = (p.lcd,p.bare)
+    let grey = p.text_layers.boxes.lookup(b) ?? 0
+    // A frame can have something under its text itself.
+    p.bare = grey == 1
+    if grey == 2 || p.bare && !shows_page(v,b) { p.lcd = false }
+    if marker { paint_marker(mut p, mut db, v, b) } else { paint_replaced(mut p, mut db, v, b) }
     p.lcd = striped
+    p.bare = bare
 }
 
 @derive(Copy, Eq)
@@ -470,16 +474,13 @@ priv enum Phase { Blocks, Floats, Foreground, Outlines }
 
 /// The content of `b`, clipped by its `overflow`, without its own background and outline.
 priv fn paint_inside(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32) {
-    let striped = p.lcd
-    if p.text_layers.ports.lookup(b) is .Some(grey) { p.lcd = !grey }
     let clip = clips(v, b)
     if clip {
         save(mut p)
         enter_overflow(mut p, v, b)
     }
     if !p.cull.is_empty() {
-        if v.tree.boxes[b].kind is .Replaced { paint_field_or_picture(mut p, mut db, v, b) }
-        if v.tree.boxes[b].kind is .Marker { paint_marker(mut p, mut db, v, b) }
+        paint_own(mut p, mut db, v, b)
         walk(mut p, mut db, v, b, .Blocks)
         if v.tree.boxes[b].kind is .Table { paint_collapsed(mut p, v, b) }
         walk(mut p, mut db, v, b, .Floats)
@@ -492,7 +493,6 @@ priv fn paint_inside(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32) {
         // Flashwright: any box that clips what's in it can have the handle of `resize`, which its round corners don't cut.
         resize_handle(mut p, v, b)
     }
-    p.lcd = striped
 }
 
 /// A float, inline-block or flex item: painted as if it were a stacking context, except that items
@@ -538,22 +538,18 @@ priv fn walk(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32, phase: Phase
 priv fn walk_block(mut p: Painter, mut db: fonts.FontDb, v: View, c: u32, phase: Phase) {
     if phase is .Blocks { paint_decor(mut p, mut db, v, c) }
     let clip = clips(v, c)
-    let striped = p.lcd
     if clip {
         save(mut p)
         enter_overflow(mut p, v, c)
-        if p.text_layers.ports.lookup(c) is .Some(grey) { p.lcd = !grey }
     }
     if phase is .Foreground {
-        if v.tree.boxes[c].kind is .Replaced { paint_field_or_picture(mut p, mut db, v, c) }
-        if v.tree.boxes[c].kind is .Marker { paint_marker(mut p, mut db, v, c) }
+        paint_own(mut p, mut db, v, c)
         paint_lines(mut p, mut db, v, c)
     }
     if v.tree.boxes[c].first != NONE { walk(mut p, mut db, v, c, phase) }
     if phase is .Blocks && v.tree.boxes[c].kind is .Table { paint_collapsed(mut p, v, c) }
     if clip {
         restore(mut p)
-        p.lcd = striped
         if phase is .Foreground { resize_handle(mut p, v, c) }
     }
     if phase is .Outlines { paint_outline(mut p, v, c) }

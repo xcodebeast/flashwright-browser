@@ -1,0 +1,535 @@
+/// Flashwright: Chromium cuts what it paints into chunks, a new one wherever a transform, a clip or an effect starts or ends. This
+/// goes through the page in the order of its painters (PaintLayerPainter, BoxFragmentPainter) and notes for each chunk what
+/// PaintChunker does: how far it goes, what of it is surely opaque, and whether all its text is on that.
+namespace paint
+
+@derive(Copy)
+priv struct Chunk {
+    spot: Spot
+    area: base.Rect = EMPTY
+    solid: base.Rect = EMPTY
+    text: bool = false
+    sure: bool = true
+    draws: bool = false
+    /// The mouse goes through all of it.
+    clear: bool = true
+    /// It always has a layer to itself: a video, a canvas.
+    alone: bool = false
+    /// How many things it draws, and the area that one plain colour covers, which may be opaque.
+    things: u32 = 0
+    plain: f32 = 0.0
+    full: bool = false
+    /// Only says that a box scrolls: an index in `Grid.rolls`.
+    roll: u32 = NONE
+    /// Its text in `Cutter.words`.
+    from: u32 = 0
+    to: u32 = 0
+    /// What a layer around it has to have a surface for.
+    surface: bool = false
+}
+
+priv struct Cutter {
+    chunks: Vec<Chunk> = []
+    /// What's painted now is in, and whether that starts a chunk whatever it's in.
+    stand: u32 = 0
+    force: bool = false
+    /// Pieces of text by their fragment, and boxes that write something themselves, with `WRITES`.
+    words: Vec<u32> = []
+    /// The chunk each box was painted in.
+    seat: Vec<u32>
+    caret: Option<Blinking>
+    moving: Map<u32,base.Rect>
+    /// Hints of fields that are painted after all that isn't stacked.
+    late: Vec<u32> = []
+    effects: u32 = 0
+    ratio: f32
+    /// Items with two others in them.
+    full: Vec<bool>
+}
+
+priv const WRITES: u32 = 0x8000_0000
+
+/// Two things that are further apart than this many pixels of the screen don't get into one layer (kMergeSparsityAreaTolerance).
+priv const SPARSE: f32 = 10000.0
+
+priv fn set_stand(mut c: Cutter, at: u32) { c.stand = at }
+
+/// The chunk that what's painted now goes to.
+priv fn in_chunk(mut c: Cutter, g: Grid) -> u64 {
+    let spot = g.stands[c.stand].at
+    let n = c.chunks.len()
+    if !c.force && n > 0 && c.chunks[n - 1].spot == spot { return n - 1 }
+    c.force = false
+    let from = c.words.len().to_u32()
+    c.chunks.push(Chunk { spot, from, to: from })
+    n
+}
+
+priv fn in_sight(c: Cutter, g: Grid, r: base.Rect) -> bool { overlaps(g.stands[c.stand].cull,r) }
+
+/// What the mouse finds there, or doesn't.
+priv fn note_hit(mut c: Cutter, g: Grid, r: base.Rect, clear: bool) {
+    let i = in_chunk(mut c,g)
+    c.chunks[i].area = join(c.chunks[i].area,r)
+    if !clear { c.chunks[i].clear = false }
+}
+
+/// Something is drawn within `r`, of which `solid` is opaque. `plain`: it's one colour all over.
+priv fn note_ink(mut c: Cutter, g: Grid, r: base.Rect, solid: base.Rect, plain: bool) -> u64 {
+    let i = in_chunk(mut c,g)
+    let k = c.chunks[i]
+    k.area = join(k.area,r)
+    k.solid = most_covered(k.solid,solid)
+    k.draws = true
+    k.things += 1
+    k.plain = if plain { r.w * r.h } else { 0.0 }
+    k.full = plain && !solid.is_empty()
+    c.chunks[i] = k
+    i
+}
+
+/// A piece of text within `r`. `sure`: that's on something opaque, if it's known already.
+priv fn note_word(mut c: Cutter, g: Grid, r: base.Rect, word: u32, known: Option<bool>) -> u64 {
+    let i = note_ink(mut c,g,r,EMPTY,false)
+    c.chunks[i].text = true
+    if c.chunks[i].sure { c.chunks[i].sure = known ?? within(r,grow(c.chunks[i].solid,0.01)) }
+    c.words.push(word)
+    c.chunks[i].to = c.words.len().to_u32()
+    i
+}
+
+/// Cuts the page. `ground`: see `plan_text_layers`.
+priv fn cut_page(mut db: fonts.FontDb, mut g: Grid, v: View, ratio: f32, ground: bool, caret: Option<Blinking>, moving: Map<u32,base.Rect>) -> Cutter {
+    let c = Cutter { seat: Vec.filled(v.tree.boxes.len(),NONE), caret, moving: moving.clone(), ratio, full: crowded(v) }
+    let page = rect(0.0,0.0,max2(v.tree.page.w,v.tree.viewport.w),max2(v.tree.page.h,v.tree.viewport.h))
+    let view = rect(0.0,0.0,v.tree.viewport.w,v.tree.viewport.h)
+    let base_box = v.scene.canvas_bg
+    let solid = ground || base_box != NONE && (style(v,base_box).background.a == 255 || solid_gradient(style(v,base_box)))
+    let even = base_box == NONE || one_color(style(v,base_box))
+    let stays = g.dense && ground_stays(v)
+    set_stand(mut c,g.own[0])
+    if stays && solid { let _ = note_ink(mut c,g,view,view,even) }
+    if g.rolls.len() > 0 && g.rolls[0].box == 0 { cut_roll(mut c,g,0) }
+    set_stand(mut c,g.inner[0])
+    // What blends with the page sees the colour of its root, but not what's under that.
+    let root = if base_box == NONE { NONE } else { root_of(v) }
+    let apart = root != NONE && g.stands[g.own[root]].at.fx != 0
+    if !stays && solid && (!apart || ground) { let _ = note_ink(mut c,g,page,page,even) }
+    if apart && !stays && has_background(style(v,base_box)) {
+        let at = g.stands[g.inner[0]].at
+        at.fx = g.stands[g.own[root]].at.fx
+        at.clip = g.stands[g.own[root]].at.clip
+        set_stand(mut c,add_stand(mut g,at,page))
+        let _ = note_ink(mut c,g,page,if style(v,base_box).background.a == 255 { page } else { EMPTY },even)
+    }
+    note_hit(mut c,g,page,false)
+    cut_inside(mut c,mut db,mut g,v,0,0)
+    cut_kids(mut c,mut db,mut g,v,0,0,true)
+    c
+}
+
+/// The box of the root element.
+priv fn root_of(v: View) -> u32 {
+    let b = v.scene.canvas_bg
+    while b != 0 && v.tree.boxes[b].parent != 0 { b = v.tree.boxes[b].parent; if b == NONE { return NONE } }
+    if b == 0 { NONE } else { b }
+}
+
+/// Which items have two or more others that Chromium has a PaintLayer for, in them or below.
+priv fn crowded(v: View) -> Vec<bool> {
+    let count: Vec<u32> = Vec.filled(v.scene.items.len(),0)
+    let i = v.scene.order.len()
+    // The nearest item around each box gets one for each, and passes on what it has.
+    while i > 0 {
+        i -= 1
+        let b = v.scene.order[i]
+        let ix = v.scene.layer[b]
+        if b == 0 || ix == NONE { continue }
+        let item = v.scene.items[ix].box == b
+        if !item && clips(v,b) && !(v.tree.boxes[b].kind is .Replaced) { count[ix] += 1 }
+        if item {
+            let up = v.tree.boxes[b].parent
+            if up != NONE && v.scene.layer[up] != NONE { count[v.scene.layer[up]] += 1 + count[ix] }
+        }
+    }
+    [n >= 2 for n in count]
+}
+
+/// A box says that it scrolls. Chromium decides here whether what's in it gets a layer.
+priv fn cut_roll(mut c: Cutter, g: Grid, k: u32) {
+    c.force = true
+    note_hit(mut c,g,g.rolls[k].frame,false)
+    c.chunks[c.chunks.len() - 1].roll = k
+    c.force = true
+}
+
+/// Whether an item starts a chunk even if it's in nothing else than what was painted before (ShouldCreateSubsequence).
+priv fn starts_apart(c: Cutter, g: Grid, v: View, ix: u32) -> bool {
+    let b = v.scene.items[ix].box
+    if v.tree.boxes[b].parent == 0 && b == root_of(v) { return false }
+    let n = c.chunks.len()
+    if n > 0 && c.chunks[n - 1].spot != g.stands[g.own[b]].at { return true }
+    if c.full[ix] { return true }
+    if n == 0 { return false }
+    let last: view Chunk = c.chunks[n - 1]
+    let through = !c.force && last.spot == g.stands[c.stand].at && !last.area.is_empty() && last.clear
+    if !text_style(v,b).pointer_events != through { return true }
+    let r = if v.tree.boxes[b].kind is .Inline { v.scene.ink[b] } else { snap(own_ink(style(v,b),border_box(v,b)),v.scale) }
+    let both = join(last.area,r)
+    both.w * both.h > SPARSE * c.ratio * c.ratio + last.area.w * last.area.h + r.w * r.h
+}
+
+priv fn cut_item(mut c: Cutter, mut db: fonts.FontDb, mut g: Grid, v: View, ix: u32, depth: u32) {
+    if depth >= MAX_DEPTH { return }
+    let b = v.scene.items[ix].box
+    let inline = v.tree.boxes[b].kind is .Inline
+    let own = g.own[b]
+    let fx = g.stands[own].at.fx
+    if fx != 0 && g.fxs[fx].turn_no == 0 { c.effects += 1; g.fxs[fx].turn_no = c.effects }
+    let shows = overlaps(g.stands[own].cull,join(v.scene.ink[b],if inline { EMPTY } else { border_box(v,b) })) || !inline && overlaps(g.stands[g.inner[b]].cull,v.scene.ink[b])
+    let apart = shows && starts_apart(c,g,v,ix)
+    let before = c.chunks.len()
+    if apart { c.force = true }
+    if shows && !inline { cut_box(mut c,g,v,b) }
+    cut_kids(mut c,mut db,mut g,v,ix,depth,false)
+    set_stand(mut c,own)
+    let hints = c.late.len()
+    if shows {
+        if inline { cut_inline_item(mut c,mut db,mut g,v,ix,depth) } else { cut_inside(mut c,mut db,mut g,v,b,depth) }
+        if !inline { cut_outline(mut c,g,v,b) }
+    }
+    for i in hints..c.late.len() { let k = c.late[i]; cut_hint(mut c,mut db,mut g,v,k) }
+    c.late.truncate(hints)
+    set_stand(mut c,own)
+    cut_kids(mut c,mut db,mut g,v,ix,depth,true)
+    if shows && !inline { cut_handle(mut c,g,v,b) }
+    if g.masks.lookup(b) is .Some(at) {
+        set_stand(mut c,at)
+        let _ = note_ink(mut c,g,snap(border_box(v,b),v.scale),EMPTY,false)
+    }
+    if apart && c.chunks.len() > before { c.force = true }
+    set_stand(mut c,own)
+}
+
+/// The items in an item that come before what's in it, or after that.
+priv fn cut_kids(mut c: Cutter, mut db: fonts.FontDb, mut g: Grid, v: View, ix: u32, depth: u32, above: bool) {
+    for i in 0..v.scene.items[ix].kids.len() {
+        let k = v.scene.items[ix].kids[i]
+        if (v.scene.items[k].z >= 0) != above { continue }
+        set_stand(mut c,g.own[v.scene.items[ix].box])
+        cut_item(mut c,mut db,mut g,v,k,depth + 1)
+    }
+}
+
+/// A box without what's in it: its background and border, then its place, which the mouse can find even if it shows nothing. What
+/// scrolls has its background under all of that.
+priv fn cut_box(mut c: Cutter, g: Grid, v: View, b: u32) {
+    let box: view layout.LBox = v.tree.boxes[b]
+    if box.style == NONE || box.kind is .Text | .Inline | .Break | .WordBreak { return }
+    let ts = text_style(v,b)
+    if !visible(ts) { return }
+    let s = style(v,b)
+    set_stand(mut c,g.own[b])
+    let part = box.kind is .TableRow | .TableGroup | .TableColumn
+    let roll = g.rolling.lookup(b)
+    let scrolled = roll is .Some(_) && (scrolls(v,b) || box.kind is .Replaced)
+    let along = scrolled && ground_scrolls(v,b) && !native_frame(v,b) && b != v.scene.canvas_bg
+    let real = box.node.is_some() || !(box.pseudo is .None)
+    let drawn = real && decorated(v,b)
+    let both = along && !ground_closed(v,s,b)
+    if drawn && (!along || both || has_border(s) || !s.box_shadows.is_empty()) {
+        let reach = snap(box_reach(s,border_box(v,b)),v.scale)
+        if in_sight(c,g,reach) {
+            let solid = if along && !both { EMPTY } else { solid_part(v,b) }
+            let i = note_ink(mut c,g,reach,solid,!along && plain_box(v,s,b))
+            if takes_surface(v,b) { c.chunks[i].surface = true }
+        }
+    }
+    let r = snap(border_box(v,b),v.scale)
+    if part || !in_sight(c,g,r) { return }
+    note_hit(mut c,g,r,!ts.pointer_events)
+    c.seat[b] = c.chunks.len().to_u32() - 1
+    if takes_surface(v,b) { c.chunks[c.chunks.len() - 1].surface = true }
+    let .Some(k) = roll else { return }
+    cut_roll(mut c,g,k)
+    if !scrolled { return }
+    set_stand(mut c,g.inner[b])
+    let under = if box.kind is .Replaced { g.rolls[k].all } else { snap(scrolled_ground(v,b),v.scale) }
+    if along && has_background(s) { let _ = note_ink(mut c,g,under,if s.background.a == 255 { under } else { EMPTY },one_color(s)) }
+    note_hit(mut c,g,under,!ts.pointer_events)
+}
+
+/// The border of a scrolled box hides where its background ends, or it has none.
+priv fn ground_closed(v: View, s: css.ComputedStyle, b: u32) -> bool {
+    let n = s.bg_layers.len()
+    if n > 0 && s.bg_layers[n - 1].clip is .PaddingBox { return true }
+    let e = v.tree.boxes[b].border
+    if e.t + e.r + e.b + e.l == 0.0 { return true }
+    s.border.all({ side => side.width == 0.0 || side.color.a == 255 && side.style is .Solid })
+}
+
+/// A box that only fills its place with one colour.
+priv fn plain_box(v: View, s: css.ComputedStyle, b: u32) -> bool {
+    !native_frame(v,b) && s.background.a > 0 && one_color(s) && !has_border(s) && s.box_shadows.is_empty() && !has_outline(s) && !is_round(radii(v.css,s,border_box(v,b),border_box(v,b)))
+}
+
+/// How far a box with its shadows and outline goes.
+priv fn box_reach(s: css.ComputedStyle, r: base.Rect) -> base.Rect {
+    let out = r
+    for sh in s.box_shadows { if !sh.inset { out = out.union(grow(r.offset(sh.dx,sh.dy),std.f32.ceil(sh.blur * 1.5) + sh.spread)) } }
+    if has_outline(s) { out = out.union(grow(r,max2(s.outline.width + s.outline_offset,0.0))) }
+    out
+}
+
+/// What's in a box that is painted as a whole.
+priv fn cut_inside(mut c: Cutter, mut db: fonts.FontDb, mut g: Grid, v: View, b: u32, depth: u32) {
+    cut_replaced(mut c,mut db,mut g,v,b)
+    cut_walk(mut c,mut db,mut g,v,b,.Blocks,depth)
+    if g.floats { cut_walk(mut c,mut db,mut g,v,b,.Floats,depth) }
+    cut_lines(mut c,mut db,mut g,v,b,depth)
+    cut_walk(mut c,mut db,mut g,v,b,.Foreground,depth)
+    if g.outlines { cut_walk(mut c,mut db,mut g,v,b,.Outlines,depth) }
+}
+
+priv fn cut_whole(mut c: Cutter, mut db: fonts.FontDb, mut g: Grid, v: View, b: u32, depth: u32) {
+    if depth >= MAX_DEPTH { return }
+    cut_box(mut c,g,v,b)
+    cut_inside(mut c,mut db,mut g,v,b,depth + 1)
+    cut_handle(mut c,g,v,b)
+    cut_outline(mut c,g,v,b)
+}
+
+/// The painter's `walk`.
+priv fn cut_walk(mut c: Cutter, mut db: fonts.FontDb, mut g: Grid, v: View, b: u32, phase: Phase, depth: u32) {
+    if depth >= MAX_DEPTH { return }
+    let mine = v.scene.layer[b]
+    let whole = v.tree.boxes[b].kind is .Flex | .Grid
+    let k = v.tree.boxes[b].first
+    while k != NONE {
+        let kind = v.tree.boxes[k].kind
+        if v.scene.layer[k] == mine && !(kind is .Text | .Break | .WordBreak) {
+            if whole || kind is .Marker && !text_style(v,k).list_inside {
+                if phase is .Foreground { cut_whole(mut c,mut db,mut g,v,k,depth) }
+            } else if kind is .Inline {
+                if v.tree.boxes[k].first != NONE { cut_walk(mut c,mut db,mut g,v,k,phase,depth + 1) }
+                if phase is .Outlines { cut_outline(mut c,g,v,k) }
+            } else if !(style(v,k).float is .None) && v.tree.boxes[k].node.is_some() {
+                if phase is .Floats { cut_whole(mut c,mut db,mut g,v,k,depth) }
+            } else if !v.tree.boxes[k].inline_level {
+                if phase is .Blocks { cut_box(mut c,g,v,k) }
+                if phase is .Foreground { cut_replaced(mut c,mut db,mut g,v,k); cut_lines(mut c,mut db,mut g,v,k,depth) }
+                if v.tree.boxes[k].first != NONE { cut_walk(mut c,mut db,mut g,v,k,phase,depth + 1) }
+                if phase is .Foreground { cut_handle(mut c,g,v,k) }
+                if phase is .Outlines { cut_outline(mut c,g,v,k) }
+            }
+        }
+        k = v.tree.boxes[k].next
+    }
+}
+
+priv fn cut_lines(mut c: Cutter, mut db: fonts.FontDb, mut g: Grid, v: View, b: u32, depth: u32) {
+    let box = v.tree.boxes[b]
+    if box.kind is .Marker { cut_marker(mut c,g,v,b) }
+    if box.lines_from == box.lines_to { if c.caret is .Some(k) && k.box == b { cut_caret(mut c,mut g,k,g.inner[b]) }; return }
+    if box.kind is .Marker && marker_symbol(v,b) { return }
+    let mine = v.scene.layer[b]
+    for l in box.lines_from..box.lines_to { for f in v.tree.lines[l].from..v.tree.lines[l].to {
+        if v.scene.layer[v.tree.frags[f].box] == mine { cut_frag(mut c,mut db,mut g,v,f,b,g.inner[b],depth) }
+    } }
+    if c.caret is .Some(k) && k.box == b { cut_caret(mut c,mut g,k,g.inner[b]) }
+}
+
+/// A bullet, or a number without a line of its own.
+priv fn cut_marker(mut c: Cutter, g: Grid, v: View, b: u32) {
+    if v.tree.boxes[b].lines_from != v.tree.boxes[b].lines_to && !marker_symbol(v,b) || !visible(text_style(v,b)) { return }
+    set_stand(mut c,g.inner[b])
+    let r = snap(border_box(v,b),v.scale)
+    if r.is_empty() || !in_sight(c,g,r) { return }
+    if marker_symbol(v,b) { let _ = note_ink(mut c,g,r,EMPTY,false) } else { let _ = note_word(mut c,g,r,b | WRITES,.None) }
+}
+
+priv fn cut_inline_item(mut c: Cutter, mut db: fonts.FontDb, mut g: Grid, v: View, ix: u32, depth: u32) {
+    let b = v.scene.items[ix].box
+    cut_walk(mut c,mut db,mut g,v,b,.Blocks,depth)
+    if g.floats { cut_walk(mut c,mut db,mut g,v,b,.Floats,depth) }
+    for i in 0..v.scene.items[ix].frags.len() { let f = v.scene.items[ix].frags[i]; cut_frag(mut c,mut db,mut g,v,f.frag,f.block,g.own[b],depth) }
+    cut_walk(mut c,mut db,mut g,v,b,.Foreground,depth)
+    if g.outlines { cut_walk(mut c,mut db,mut g,v,b,.Outlines,depth) }
+    cut_outline(mut c,g,v,b)
+}
+
+/// A piece of a line of `block`.
+priv fn cut_frag(mut c: Cutter, mut db: fonts.FontDb, mut g: Grid, v: View, f: u32, block: u32, stand: u32, depth: u32) {
+    let fr = v.tree.frags[f]
+    let kind = v.tree.boxes[fr.box].kind
+    if fr.run == NONE {
+        if kind is .Inline {
+            if !visible(text_style(v,fr.box)) || !decorated(v,fr.box) { return }
+            set_stand(mut c,stand)
+            let s = style(v,fr.box)
+            let r = snap(text_spot(v,block,f),v.scale)
+            if !in_sight(c,g,r) { return }
+            let solid = if s.background.a == 255 && !is_round(radii(v.css,s,r,r)) && s.box_shadows.is_empty() { r } else { EMPTY }
+            let at = note_ink(mut c,g,snap(box_reach(s,r),v.scale),solid,false)
+            c.seat[fr.box] = at.to_u32()
+        } else if !(kind is .Text | .Break | .WordBreak) { cut_whole(mut c,mut db,mut g,v,fr.box,depth) }
+        return
+    }
+    let ts = text_style(v,fr.box)
+    if fr.w <= 0.0 || !visible(ts) { return }
+    set_stand(mut c,stand)
+    let r = text_spot(v,block,f)
+    if !in_sight(c,g,r) { return }
+    let run: view fonts.Run = v.tree.runs[fr.run]
+    let i = in_chunk(mut c,g)
+    // Far from the edges of what's opaque the letters needn't be looked at, and without any there's nothing to find out.
+    let solid = grow(c.chunks[i].solid,0.01)
+    let far = within(grow(r,run.size),solid)
+    let area = if far || c.chunks[i].solid.is_empty() || !c.chunks[i].sure { around(r,v.scale) } else { text_extent(mut db,v,r,run) }
+    for sh in ts.shadows { area = area.union(grow(r.offset(sh.dx,sh.dy),std.f32.ceil(sh.blur * 1.5))) }
+    let at = note_word(mut c,g,area,f,if far && ts.shadows.is_empty() { .Some(true) } else { .None })
+    if !ts.pointer_events { note_hit(mut c,g,area,true) }
+    c.seat[fr.box] = at.to_u32()
+    if takes_surface(v,fr.box) { c.chunks[at].surface = true }
+}
+
+/// The whole pixels that `r` touches.
+priv fn around(r: base.Rect, k: f32) -> base.Rect {
+    let (x, y) = (std.f32.floor(r.x * k + 0.001) / k,std.f32.floor(r.y * k + 0.001) / k)
+    ltrb(x,y,std.f32.ceil(r.right() * k - 0.001) / k,std.f32.ceil(r.bottom() * k - 0.001) / k)
+}
+
+priv fn cut_outline(mut c: Cutter, g: Grid, v: View, b: u32) {
+    let box: view layout.LBox = v.tree.boxes[b]
+    if box.style == NONE || box.kind is .Viewport | .Text | .Marker || box.node.is_none() && box.pseudo is .None { return }
+    let s = style(v,b)
+    if !has_outline(s) || !visible(text_style(v,b)) { return }
+    set_stand(mut c,g.own[b])
+    let by = max2(s.outline.width + s.outline_offset,0.0)
+    let r = if box.kind is .Inline {
+        let all = EMPTY
+        for q in inline_pieces(v,b,has_ring(v,b)) { all = join(all,q) }
+        all
+    } else { snap(border_box(v,b),v.scale) }
+    if !r.is_empty() && in_sight(c,g,grow(r,by)) { let _ = note_ink(mut c,g,grow(r,by),EMPTY,false) }
+}
+
+/// The handle of `resize` is above what's in the box.
+priv fn cut_handle(mut c: Cutter, g: Grid, v: View, b: u32) {
+    if v.tree.boxes[b].style == NONE || !has_handle(v,b) { return }
+    set_stand(mut c,g.own[b])
+    let r = snap(padding_box(v,b),v.scale)
+    let _ = note_ink(mut c,g,rect(if text_style(v,b).direction is .Rtl { r.x } else { r.right() - HANDLE },r.bottom() - HANDLE,HANDLE,HANDLE),EMPTY,false)
+}
+
+/// The caret blinks in a layer of its own.
+priv fn cut_caret(mut c: Cutter, mut g: Grid, k: Blinking, stand: u32) {
+    let at = g.stands[stand]
+    at.at.fx = add_fx(mut g,at.at.fx,at.at.turn,at.at.clip,true,false)
+    c.force = true
+    set_stand(mut c,add_stand(mut g,at.at,at.cull))
+    let _ = note_ink(mut c,g,k.at,EMPTY,false)
+    c.force = true
+    c.caret = .None
+}
+
+/// A field, a picture, a drawing or a frame.
+priv fn cut_replaced(mut c: Cutter, mut db: fonts.FontDb, mut g: Grid, v: View, b: u32) {
+    let box: view layout.LBox = v.tree.boxes[b]
+    if !(box.kind is .Replaced) || box.style == NONE || !visible(text_style(v,b)) { return }
+    let area = snap(content_box(v,b),v.scale)
+    let n = box.node
+    set_stand(mut c,g.inner[b])
+    if types_text(v,b) { cut_field(mut c,mut db,mut g,v,b); return }
+    if area.is_empty() { return }
+    let reach = if svg_named(v.doc,n,base.atom.SVG) && !clips_overflow(style(v,b)) { v.scene.ink[b] } else { area }
+    if !in_sight(c,g,reach) { return }
+    if svg_named(v.doc,n,base.atom.SVG) {
+        // A drawing has a scale of its own.
+        let e = edges_add(box.border,box.padding)
+        if !attr(v.doc,n,"viewBox").is_empty() || e.l + e.t > 0.0 { keep_apart(mut c,mut g,b) }
+        if writes_drawing(v.doc,n) { let _ = note_word(mut c,g,area,b | WRITES,.Some(false)) } else { let _ = note_ink(mut c,g,area,EMPTY,false) }
+        return
+    }
+    if c.moving.lookup(b) is .Some(r) {
+        c.force = true
+        let i = note_ink(mut c,g,r,EMPTY,false)
+        c.chunks[i].alone = true
+        c.force = true
+        if shows_controls(v,b) { let _ = note_word(mut c,g,area,b | WRITES,.Some(false)) }
+        return
+    }
+    let found = picture_at(v,b)
+    if found is .Some(i) && v.images.items[i] is .Page(_) {
+        // Another document, all of whose text is asked for at once.
+        keep_apart(mut c,mut g,b)
+        let _ = note_word(mut c,g,area,b | WRITES,.None)
+        return
+    }
+    if found is .Some(i) && v.images.items[i] is .Vector(_) && writes_drawing(v.doc,n) { let _ = note_word(mut c,g,area,b | WRITES,.None); return }
+    if found is .Some(i) { let _ = note_ink(mut c,g,area,if picture_solid(v,b,i) { area } else { EMPTY },false) }
+    if found.is_none() || shows_controls(v,b) { let _ = note_word(mut c,g,area,b | WRITES,.None) }
+}
+
+/// What's painted now is in something that nothing else is in.
+priv fn keep_apart(mut c: Cutter, mut g: Grid, b: u32) {
+    let at = g.stands[c.stand]
+    at.at.iso = b | WRITES
+    set_stand(mut c,add_stand(mut g,at.at,at.cull))
+}
+
+/// The picture that box `b` shows.
+priv fn picture_at(v: View, b: u32) -> Option<u32> {
+    let n = v.tree.boxes[b].node
+    let found: Option<u32> = .None
+    if v.tree.generated.lookup(b) is .Some(k) {
+        let s = style(v,b)
+        if k < s.content.len() && s.content[k] is .Url(url) { found = v.images.find(url) }
+    } else if n.is_some() { found = v.shown.by_node.lookup(n.ix) }
+    if found is .Some(i) && i < v.images.items.len() && !(v.images.items[i] is .Broken) { return .Some(i) }
+    .None
+}
+
+/// Whether it covers its box, as far as its file says.
+priv fn picture_solid(v: View, b: u32, i: u32) -> bool {
+    if !(v.images.items[i] is .Encoded(e) && e.solid) || v.tree.boxes[b].node.is_none() { return false }
+    let s = style(v,b)
+    let area = content_box(v,b)
+    within(snap(area,v.scale),grow(snap(fit_object(v.css,s,area,object_natural(v,b,i,s)),v.scale),0.01))
+}
+
+priv fn cut_field(mut c: Cutter, mut db: fonts.FontDb, mut g: Grid, v: View, b: u32) {
+    let caret = c.caret is .Some(k) && k.box == b
+    let inner = content_box(v,b)
+    let box: view layout.LBox = v.tree.boxes[b]
+    if !in_sight(c,g,border_box(v,b)) { return }
+    let words = shows_words(v,b)
+    if words && hint_stacks(v,b) { c.late.push(b); words = false }
+    if v.doc.is_element(box.node,base.atom.TEXTAREA) { inner = if g.rolling.lookup(b) is .Some(k) { g.rolls[k].all } else { padding_box(v,b) } }
+    note_hit(mut c,g,snap(inner,v.scale),!text_style(v,b).pointer_events)
+    if words { let _ = note_word(mut c,g,around(field_words(mut db,v,b),v.scale),b | WRITES,.None) }
+    if c.caret is .Some(k) && caret { cut_caret(mut c,mut g,k,g.inner[b]) }
+}
+
+/// A hint that's partly see-through.
+priv fn cut_hint(mut c: Cutter, mut db: fonts.FontDb, mut g: Grid, v: View, b: u32) {
+    let at = g.stands[g.inner[b]]
+    at.at.fx = add_fx(mut g,at.at.fx,at.at.turn,at.at.clip,false,false)
+    set_stand(mut c,add_stand(mut g,at.at,at.cull))
+    c.force = true
+    let _ = note_word(mut c,g,around(field_words(mut db,v,b),v.scale),b | WRITES,.None)
+    c.force = true
+}
+
+/// Whether a drawing has text.
+priv fn writes_drawing(d: dom.Document, root: base.NodeId) -> bool {
+    let n = d.at(root).first
+    while n.is_some() {
+        if d.at(n).kind is .Element && d.atoms.text(d.at(n).name) is "text" | "foreignObject" { return true }
+        if d.at(n).first.is_some() { n = d.at(n).first; continue }
+        while n != root && d.at(n).next.is_none() { n = d.at(n).parent; if n.is_none() { return false } }
+        if n == root { return false }
+        n = d.at(n).next
+    }
+    false
+}

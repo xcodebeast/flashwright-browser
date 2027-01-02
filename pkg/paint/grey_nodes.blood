@@ -1,0 +1,453 @@
+/// Flashwright: which text is grey follows from the layers Chromium makes of a page, and those follow from the transforms, clips
+/// and effects that each box is in. This is what its PaintPropertyTreeBuilder makes of them. Everything is in coordinates of the
+/// page here, so what only moves something has no matrix.
+namespace paint
+
+/// Why Chromium gives a transform a layer.
+priv const BY_FIXED: u8 = 1
+priv const BY_BOTTOM: u8 = 2
+priv const BY_STICKY: u8 = 4
+priv const BY_OTHER: u8 = 8
+
+/// How far past its edges Chromium paints what scrolls or is about to move (kPixelDistanceToRecord).
+priv const AHEAD: f32 = 4000.0
+
+/// A transform, or a place that something is counted from.
+@derive(Copy)
+priv struct Turn {
+    up: u32
+    deep: u32
+    /// Takes what's in it to the page, and whether that is more than a move.
+    to_page: base.Affine
+    plane: u32
+    why: u8
+    /// The nearest one with a layer for its own sake, and the nearest that scrolls.
+    boss: u32
+    roller: u32
+    /// Index in `Grid.rolls` of the box whose content it scrolls.
+    roll: u32
+    /// Index in `Grid.sticks`.
+    stick: u32
+    hidden: bool
+    /// It moves, or is about to: text is grey whatever it's on. It or one around it.
+    greys: bool
+    /// Where it is isn't worked out: it's animated, or sticks to something.
+    roams: bool
+    stuck: bool
+}
+
+@derive(Copy)
+priv struct Fence {
+    up: u32
+    deep: u32
+    turn: u32
+    r: base.Rect
+    /// The same on whole pixels.
+    shown: base.Rect
+    /// Nothing else than the rectangle is clipped: no round corner and no shape.
+    tight: bool
+    /// It stands for a filter that moves pixels, and how far that is. `near`: the nearest such one.
+    halo: f32
+    near: u32
+}
+
+@derive(Copy)
+priv struct Fx {
+    up: u32
+    deep: u32
+    turn: u32
+    /// What clips the result. `NONE` when something in it gets out of that clip.
+    clip: u32
+    direct: bool
+    blend: bool
+    /// Something in it blends with the rest of it.
+    isolates: bool
+    /// Its backdrop filter would give text fringes, so what's painted before it is grey.
+    fringes: bool
+    /// The how manieth it's painted.
+    turn_no: u32 = 0
+}
+
+/// What a part of the page is in. `iso`: something that only keeps what's painted apart, `NONE` without.
+@derive(Copy, Eq)
+priv struct Spot { turn: u32, clip: u32, fx: u32, iso: u32 }
+
+/// And the part of it that is painted at all.
+@derive(Copy)
+priv struct Stand { at: Spot, cull: base.Rect }
+
+/// A box that scrolls.
+@derive(Copy)
+priv struct Roll {
+    box: u32
+    turn: u32
+    clip: u32
+    /// Where all it holds is now, and where that shows.
+    all: base.Rect
+    frame: base.Rect
+    /// How much further it can go to the left and up, and to the right and down.
+    back: base.Point
+    on: base.Point
+    /// The mouse can scroll it, and it has a layer whatever that does to text.
+    free: bool
+    liked: bool
+}
+
+priv struct Grid {
+    turns: Vec<Turn> = []
+    fences: Vec<Fence> = []
+    fxs: Vec<Fx> = []
+    stands: Vec<Stand> = []
+    rolls: Vec<Roll> = []
+    sticks: Vec<[f32; 8]> = []
+    /// For each box an index in `stands`: what it's in itself, its content, and what's placed in it or further out.
+    own: Vec<u32>
+    inner: Vec<u32>
+    free: Vec<u32>
+    fast: Vec<u32>
+    /// By box, an index in `rolls`, and one in `stands` for its mask.
+    rolling: Map<u32,u32> = Map.new()
+    masks: Map<u32,u32> = Map.new()
+    /// What leaves the flow.
+    placed: Vec<u32> = []
+    dense: bool
+    floats: bool = false
+    outlines: bool = false
+}
+
+priv fn add_turn(mut g: Grid, up: u32, m: base.Affine, why: u8) -> u32 {
+    let p = g.turns[up]
+    let at = g.turns.len().to_u32()
+    let moved = m.a == 1.0 && m.b == 0.0 && m.c == 0.0 && m.d == 1.0
+    g.turns.push(Turn { up, deep: p.deep + 1, to_page: p.to_page.mul(m), plane: if moved { p.plane } else { at }, why, boss: if why == 0 { p.boss } else { at }
+        roller: p.roller, roll: NONE, stick: NONE, hidden: p.hidden, greys: p.greys, roams: p.roams, stuck: p.stuck })
+    at
+}
+
+priv fn add_fence(mut g: Grid, up: u32, turn: u32, r: base.Rect, shown: base.Rect, tight: bool, halo: f32 = 0.0) -> u32 {
+    let p = g.fences[up]
+    let at = g.fences.len().to_u32()
+    g.fences.push(Fence { up, deep: p.deep + 1, turn, r, shown, tight, halo, near: if halo > 0.0 { at } else { p.near } })
+    at
+}
+
+priv fn add_fx(mut g: Grid, up: u32, turn: u32, clip: u32, direct: bool, blend: bool) -> u32 {
+    let at = g.fxs.len().to_u32()
+    g.fxs.push(Fx { up, deep: g.fxs[up].deep + 1, turn, clip, direct, blend, isolates: false, fringes: false })
+    at
+}
+
+priv fn add_stand(mut g: Grid, at: Spot, cull: base.Rect) -> u32 {
+    g.stands.push(Stand { at, cull })
+    g.stands.len().to_u32() - 1
+}
+
+/// The boxes of a page, parents first.
+priv fn lay_grid(mut db: fonts.FontDb, v: View, dense: bool) -> Grid {
+    let n = v.tree.boxes.len()
+    let g = Grid { own: Vec.filled(n,0), inner: Vec.filled(n,0), free: Vec.filled(n,0), fast: Vec.filled(n,0), dense }
+    let all = rect(0.0 - FAR,0.0 - FAR,2.0 * FAR,2.0 * FAR)
+    g.turns.push(Turn { up: NONE, deep: 0, to_page: base.IDENTITY, plane: 0, why: 0, boss: NONE, roller: 0, roll: NONE, stick: NONE, hidden: false, greys: false, roams: false, stuck: false })
+    g.fences.push(Fence { up: NONE, deep: 0, turn: 0, r: all, shown: all, tight: true, halo: 0.0, near: NONE })
+    g.fxs.push(Fx { up: NONE, deep: 0, turn: 0, clip: 0, direct: false, blend: false, isolates: false, fringes: false })
+    place_view(mut g,v)
+    for i in v.scene.items { if i.box != 0 && style(v,i.box).position is .Absolute | .Fixed { g.placed.push(i.box) } }
+    for b in v.scene.order {
+        if b == 0 || v.scene.layer[b] == NONE { continue }
+        let up = v.tree.boxes[b].parent
+        if up == NONE { continue }
+        g.inner[b] = g.inner[up]
+        g.own[b] = g.inner[up]
+        g.free[b] = g.free[up]
+        g.fast[b] = g.fast[up]
+        let k = v.tree.boxes[b].kind
+        if k is .Text | .Break | .WordBreak || v.tree.boxes[b].style == NONE { continue }
+        let s = style(v,b)
+        if !(s.float is .None) { g.floats = true }
+        if has_outline(s) { g.outlines = true }
+        lay_node(mut g,mut db,v,b,s)
+    }
+    g
+}
+
+/// The page itself: a place, its edges, and all there is to scroll to. A frame that doesn't scroll has no more than its place.
+priv fn place_view(mut g: Grid, v: View) {
+    let view = v.tree.viewport
+    let frame = rect(0.0,0.0,view.w,view.h)
+    let rolls = page_rolls(v)
+    let at = add_turn(mut g,0,base.IDENTITY,0)
+    g.own[0] = add_stand(mut g,Spot { turn: at, clip: 0, fx: 0, iso: NONE },frame)
+    let clip = add_fence(mut g,0,at,frame,frame,true)
+    let fixed = add_stand(mut g,Spot { turn: at, clip, fx: 0, iso: NONE },frame)
+    let (wide, high) = (max2(v.tree.page.w,view.w),max2(v.tree.page.h,view.h))
+    let inner = fixed
+    if rolls || !v.framed {
+        let turn = add_turn(mut g,at,base.IDENTITY,if v.framed { 0 } else { BY_OTHER })
+        let all = rect(0.0,0.0,wide,high)
+        let on = base.Point { x: wide - view.w, y: high - view.h }
+        g.turns[turn].roller = turn
+        g.turns[turn].roll = 0
+        g.rolls.push(Roll { box: 0, turn, clip, all, frame, back: base.Point { x: 0.0, y: 0.0 }, on, free: true, liked: !v.framed })
+        g.rolling.insert(0,0)
+        inner = add_stand(mut g,Spot { turn, clip, fx: 0, iso: NONE },rect(0.0,0.0,min2(view.w + (if on.x > 0.0 { AHEAD } else { 0.0 }),wide),min2(view.h + (if on.y > 0.0 { AHEAD } else { 0.0 }),high)))
+    }
+    g.inner[0] = inner
+    g.free[0] = inner
+    g.fast[0] = fixed
+}
+
+/// What `will-change` says: 1 it moves, 2 it fades or blends, 4 a filter, 8 something else that gets a layer, 16 it scrolls.
+priv fn hint_bits(st: css.Styles, id: u32) -> u8 {
+    let .Some(w) = resolved(st,id,css.prop.WILL_CHANGE) else { return 0 }
+    let bits: u8 = 0
+    for name in css.val_text(w).split(",") {
+        let bit: u8 = match name.trim() {
+            "transform" | "translate" | "rotate" | "scale" | "perspective" | "transform-style" => 1
+            "opacity" | "backdrop-filter" | "mix-blend-mode" => 2
+            "filter" => 4
+            "top" | "left" | "right" | "bottom" | "inset" | "offset" | "offset-path" | "offset-position" => 8
+            "scroll-position" => 16
+            _ => 0
+        }
+        bits = bits | bit
+    }
+    bits
+}
+
+/// Where the things in box `b` are placed that leave the flow. `fixed`: also those that are fixed.
+priv fn holds_placed(v: View, s: css.ComputedStyle, b: u32, fixed: bool) -> bool {
+    if !fixed && !(s.position is .Static) { return true }
+    if v.tree.boxes[b].kind is .Inline { return !s.filters.is_empty() || !s.backdrop_filters.is_empty() }
+    !s.transform.is_empty() || !s.filters.is_empty() || !s.backdrop_filters.is_empty() || s.will_change_contains || s.contain & 6 != 0
+}
+
+priv fn preserves(v: View, b: u32) -> bool { v.tree.boxes[b].style != NONE && preserve_depth(v.css,v.tree.boxes[b].style,style(v,b)) }
+
+priv fn lay_node(mut g: Grid, mut db: fonts.FontDb, v: View, b: u32, s: css.ComputedStyle) {
+    let box: view layout.LBox = v.tree.boxes[b]
+    let up = box.parent
+    let ix = v.scene.layer[b]
+    let item = v.scene.items[ix].box == b
+    let how = s.position
+    let inline = box.kind is .Inline
+    let first = if item && how is .Fixed { g.fast[up] } else if item && how is .Absolute { g.free[up] } else { g.inner[up] }
+    let now = g.stands[first]
+    let leaf = !v.scene.spatial.is_empty() && box.node.is_some() && preserves(v,up) && !preserve_depth(v.css,box.style,s)
+    // What blends with the page is in one group with its root.
+    let root = up == 0 && v.scene.page_blends
+    if !item && !leaf && !root && !(box.kind is .Replaced) && !clips(v,b) {
+        // Most boxes.
+        return
+    }
+    g.own[b] = first
+    g.inner[b] = first
+    let r = border_box(v,b)
+    let whole = snap(r,v.scale)
+    let bits: u8 = if item { layer_bits(v.tree,v.css,b) } else { 0 }
+    let hints: u8 = if item && (s.will_change_stacking || resolved(v.css,box.style,css.prop.WILL_CHANGE).is_some()) { hint_bits(v.css,box.style) } else { 0 }
+    let spot = now.at
+    let cull = now.cull
+    let fresh = false
+    let svg = box.kind is .Replaced && svg_named(v.doc,box.node,base.atom.SVG)
+    let moving = box.kind is .Replaced && shows_moving(v,b)
+    // What the clips of boxes that don't hold it do to something that's placed.
+    let (free, fast) = (g.stands[g.free[up]],g.stands[g.fast[up]])
+    let apart = false
+    let liked = false
+    let port = scroll_port(mut db,v,b)
+    let held = port != 0 || has_handle(v,b)
+    if item && !inline {
+        let why: u8 = if moving { BY_OTHER } else { 0 }
+        let pinned = how is .Fixed && box.origin == 0
+        // The page itself can always be pulled past its end, and what's fixed stays. A frame that doesn't scroll can't.
+        if pinned && (page_rolls(v) || !v.framed) { why = why | BY_FIXED | (if s.inset[0] is .Auto && !(s.inset[2] is .Auto) { BY_BOTTOM } else { 0 }) }
+        let sticky = how is .Sticky && !s.inset.all({ x => x is .Auto })
+        let hidden = hides_back(v.css,box.style)
+        let keeps = preserve_depth(v.css,box.style,s)
+        let deep = !s.transform.is_empty() && in_space(v,box.style)
+        let other = bits & css.LAYER_ROAMS != 0 || hints & 1 != 0 || hints & 15 == 8 || deep || keeps && holds_depth(v,ix)
+        let moves = other || !s.transform.is_empty() || hidden || keeps
+        let contained = s.contain & 4 != 0 || s.contain & 10 == 10
+        liked = why != 0 || other || sticky || hints & 31 != 0 || bits != 0 || hidden
+        if why != 0 || pinned || sticky || moves || contained || svg || !s.backdrop_filters.is_empty() || hints & 15 != 0 || bits != 0 || held {
+            spot.turn = add_turn(mut g,spot.turn,base.IDENTITY,why)
+            fresh = true
+        }
+        if sticky {
+            let follows = follows_scroll(v,b)
+            spot.turn = add_turn(mut g,spot.turn,base.IDENTITY,if follows { BY_STICKY } else { 0 })
+            if follows { g.turns[spot.turn].stuck = true; stick_to(mut g,v,b,spot.turn) }
+        }
+        if moves {
+            let m = if s.transform.is_empty() { base.IDENTITY } else { box_transform(v.css,s,r) }
+            spot.turn = add_turn(mut g,spot.turn,m,if other { BY_OTHER } else { 0 })
+            let t = g.turns[spot.turn]
+            t.hidden = hidden
+            t.roams = t.roams || bits & css.LAYER_ROAMS != 0
+            t.greys = t.greys || hints & 1 != 0 || bits & css.LAYER_MOVES != 0
+            g.turns[spot.turn] = t
+            cull = if invert(m) is .Some(i) { map_rect(i,cull) } else { EMPTY }
+            if other { cull = grow(cull,AHEAD) }
+        }
+        if !s.clip_path.is_empty() && shape_bounds(v,b,s,r) is .Some(q) { spot.clip = add_fence(mut g,spot.clip,spot.turn,q,snap(q,v.scale),false); fresh = true; apart = true }
+    }
+    let masked = item && !(box.kind is .TableRow | .TableGroup | .TableColumn) && has_mask(s)
+    if item || leaf || root {
+        let blends = v.scene.items[ix].blend_backdrop && item || root
+        let direct = leaf || hints & 2 != 0 || bits & css.LAYER_FADES != 0 || !s.backdrop_filters.is_empty()
+        let scaled = item && !inline && hints & 1 == 0 && bits & css.LAYER_MOVES == 0 && !(box.kind is .Replaced) && !preserve_depth(v.css,box.style,s) && only_scales(s)
+        if direct || blends || item && (s.opacity != 1.0 || s.blend != 0 || masked || scaled) {
+            let out = if lets_out(g,v,b,s) { NONE } else { spot.clip }
+            let heavy = direct || hints & 1 != 0 || item && !inline && in_space(v,box.style) && !s.transform.is_empty()
+            spot.fx = add_fx(mut g,spot.fx,spot.turn,out,heavy,s.blend != 0)
+            g.fxs[spot.fx].isolates = blends
+            g.fxs[spot.fx].fringes = !s.backdrop_filters.is_empty() && !keeps_subpixels(s.backdrop_filters) && visible(text_style(v,b))
+            fresh = true
+            if masked {
+                spot.clip = add_fence(mut g,spot.clip,spot.turn,r,whole,true)
+                apart = true
+                let over = Spot { turn: spot.turn, clip: spot.clip, fx: add_fx(mut g,spot.fx,spot.turn,spot.clip,false,true), iso: spot.iso }
+                g.masks.insert(b,add_stand(mut g,over,cull))
+            }
+        }
+    }
+    if item && v.css.position_clip(box.style,box.w,box.h) is .Some(q) {
+        let area = q.offset(r.x,r.y)
+        spot.clip = add_fence(mut g,spot.clip,spot.turn,area,snap(area,v.scale),true)
+        fresh = true
+        apart = true
+    }
+    if item && (!s.filters.is_empty() || hints & 4 != 0 || bits & css.LAYER_FILTERS != 0) {
+        let heavy = hints & 5 != 0 || bits & css.LAYER_FILTERS != 0
+        spot.fx = add_fx(mut g,spot.fx,spot.turn,if lets_out(g,v,b,s) { NONE } else { spot.clip },heavy,false)
+        let halo = filter_reach(s)
+        if halo > 0.0 { let p = g.fences[spot.clip]; spot.clip = add_fence(mut g,spot.clip,spot.turn,p.r,p.shown,p.tight,halo); g.fences[spot.clip].r = grow(p.r,FAR); g.fences[spot.clip].shown = grow(p.shown,FAR) }
+        fresh = true
+    }
+    if apart { cull = cull.intersect(g.fences[spot.clip].shown) }
+    if !fresh && (held || moving || svg) { spot.turn = add_turn(mut g,spot.turn,base.IDENTITY,if moving { BY_OTHER } else { 0 }); fresh = true }
+    if fresh { g.own[b] = add_stand(mut g,spot,cull) }
+    g.inner[b] = g.own[b]
+    place_content(mut g,mut db,v,b,s,spot,cull,port,liked || moving)
+    // The containers of what's placed in it. An effect is around all of them.
+    if holds_placed(v,s,b,false) { g.free[b] = g.inner[b] } else if fresh && (free.at.fx != spot.fx || apart) { g.free[b] = add_stand(mut g,Spot { turn: free.at.turn, clip: if apart { spot.clip } else { free.at.clip }, fx: spot.fx, iso: free.at.iso },if apart { free.cull.intersect(cull) } else { free.cull }) }
+    if holds_placed(v,s,b,true) { g.fast[b] = g.inner[b] } else if fresh && (fast.at.fx != spot.fx || apart) { g.fast[b] = add_stand(mut g,Spot { turn: fast.at.turn, clip: if apart { spot.clip } else { fast.at.clip }, fx: spot.fx, iso: fast.at.iso },if apart { fast.cull.intersect(cull) } else { fast.cull }) }
+}
+
+/// What the content of a box is in besides: its edges, and the place that scrolls.
+priv fn place_content(mut g: Grid, mut db: fonts.FontDb, v: View, b: u32, s: css.ComputedStyle, from: Spot, seen: base.Rect, port: u8, liked: bool) {
+    let box: view layout.LBox = v.tree.boxes[b]
+    let spot = from
+    let cull = seen
+    let replaced = box.kind is .Replaced
+    let field = replaced && types_text(v,b)
+    let inner = plain(EMPTY)
+    let cut = false
+    if field { cut = !(v.doc.is_element(box.node,base.atom.INPUT) && push_button(v.doc,box.node)); inner = plain(if v.doc.is_element(box.node,base.atom.TEXTAREA) { padding_box(v,b) } else { content_box(v,b) }) }
+    else if replaced && !svg_named(v.doc,box.node,base.atom.SVG) { inner = radii(v.css,s,border_box(v,b),border_box(v,b)); cut = is_round(inner) }
+    else if clips(v,b) { cut = true; inner = overflow_box(v,b) }
+    if cut {
+        if is_round(inner) { spot.clip = add_fence(mut g,spot.clip,spot.turn,inner.r,snap(inner.r,v.scale),false) }
+        spot.clip = add_fence(mut g,spot.clip,spot.turn,inner.r,snap(inner.r,v.scale),true)
+        cull = cull.intersect(inner.r)
+    }
+    if s.perspective && !(box.kind is .Inline) {
+        spot.turn = add_turn(mut g,spot.turn,base.IDENTITY,0)
+        // Such a layer isn't only moved by whole pixels, even while nothing in it is turned.
+        g.turns[spot.turn].greys = true
+        g.turns[spot.turn].plane = spot.turn
+    }
+    if port != 0 && cut {
+        spot.turn = add_turn(mut g,spot.turn,base.IDENTITY,0)
+        let frame = snap(inner.r,v.scale)
+        let (w, h) = (max2(box.scroll_w,frame.w),max2(box.scroll_h,frame.h))
+        if field { w = frame.w; h = if port == 2 { max2(frame.h,editor_height(mut db,v,b,written(v,b))) } else { frame.h } }
+        let left = if box.scroll_back & 1 != 0 { frame.right() - w } else { frame.x }
+        let top = if box.scroll_back & 2 != 0 { frame.bottom() - h } else { frame.y }
+        let all = snap(rect(left - box.scroll_x,top - box.scroll_y,w,h),v.scale)
+        let back = base.Point { x: max2(frame.x - all.x,0.0), y: max2(frame.y - all.y,0.0) }
+        let on = base.Point { x: max2(all.right() - frame.right(),0.0), y: max2(all.bottom() - frame.bottom(),0.0) }
+        let hints: u8 = if resolved(v.css,box.style,css.prop.WILL_CHANGE).is_some() { hint_bits(v.css,box.style) } else { 0 }
+        g.turns[spot.turn].roller = spot.turn
+        g.turns[spot.turn].roll = g.rolls.len().to_u32()
+        g.rolling.insert(b,g.rolls.len().to_u32())
+        g.rolls.push(Roll { box: b, turn: spot.turn, clip: spot.clip, all, frame, back, on, free: field || s.overflow_x is .Auto | .Scroll || s.overflow_y is .Auto | .Scroll, liked: liked || hints & 16 != 0 })
+        let (dx, dy) = (if back.x + on.x > 0.0 { AHEAD } else { 0.0 },if back.y + on.y > 0.0 { AHEAD } else { 0.0 })
+        cull = ltrb(cull.x - dx,cull.y - dy,cull.right() + dx,cull.bottom() + dy).intersect(all)
+    }
+    if s.contain & 4 != 0 || s.contain & 10 == 10 { spot.iso = b }
+    if spot != from { g.inner[b] = add_stand(mut g,spot,cull) }
+}
+
+/// Whether what's in a box is in a place of its own that can scroll: 1 for what it holds, 2 for what's typed in it.
+priv fn scroll_port(mut db: fonts.FontDb, v: View, b: u32) -> u8 {
+    let k = v.tree.boxes[b].kind
+    if k is .Inline | .Text { return 0 }
+    if k is .Replaced {
+        let n = v.tree.boxes[b].node
+        if !v.doc.is_element(n,base.atom.TEXTAREA) { return 0 }
+        // Only what the mouse can scroll: pages measure their text in one that's hidden.
+        if !(style(v,b).overflow_y is .Auto | .Scroll) { return 0 }
+        return if editor_height(mut db,v,b,written(v,b)) > padding_box(v,b).h + 0.5 { 2 } else { 0 }
+    }
+    if !clips(v,b) { return 0 }
+    if scrolls(v,b) || holds_scroll(v,b) || v.tree.boxes[b].scroll_x != 0.0 || v.tree.boxes[b].scroll_y != 0.0 { 1 } else { 0 }
+}
+
+/// Only its size changes (NeedsEffectFor2DScaleTransform).
+priv fn only_scales(s: css.ComputedStyle) -> bool {
+    !s.transform.is_empty() && s.transform.all({ t => t is .Scale(_,_) })
+}
+
+/// Whether a box that keeps depth has something in it that has some.
+priv fn holds_depth(v: View, ix: u32) -> bool {
+    v.scene.items[ix].kids.any({ k => let b = v.scene.items[k].box; !style(v,b).transform.is_empty() && in_space(v,v.tree.boxes[b].style) })
+}
+
+/// Whether something in `b` is placed in a box further out, which can be out of the clip that `b` is in.
+priv fn lets_out(g: Grid, v: View, b: u32, s: css.ComputedStyle) -> bool {
+    if holds_placed(v,s,b,false) && holds_placed(v,s,b,true) { return false }
+    for k in g.placed {
+        let out = v.tree.boxes[k].origin
+        if k != b && out != b && inside(v,k,b) && !inside(v,out,b) { return true }
+    }
+    false
+}
+
+/// The bounds of a `clip-path` that Chromium clips with. Others are drawn as a mask.
+priv fn shape_bounds(v: View, b: u32, s: css.ComputedStyle, r: base.Rect) -> Option<base.Rect> {
+    if !url_fragment(s.clip_path).is_empty() { return .Some(r) }
+    let ts = text_style(v,b)
+    let u = Units { em: ts.size, whole: 0.0, vw: v.tree.viewport.w, vh: v.tree.viewport.h }
+    if basic_shape(s.clip_path,v,b,r,u) is .Some(q) { .Some(path_bounds(q.0)) } else { .None }
+}
+
+/// The places of the page at which something that sticks starts and stops doing that, for each of its sides, left, top, right
+/// and bottom (StickyPositionConstraint::GetStickyTransitionPoints). Two with the same ones move together.
+priv fn stick_to(mut g: Grid, v: View, b: u32, turn: u32) {
+    let out: [f32; 8] = [0.0 - FAR; 8]
+    for p in v.tree.pins {
+        if p.box != b || p.fixed { continue }
+        let box = v.tree.boxes[b]
+        let port = v.tree.boxes[p.port]
+        let hold = content_box(v,box.origin)
+        // Where they'd be with nothing scrolled, from the port on.
+        let (dx, dy) = (port.scroll_x - v.scene.at[p.port].x - port.border.l,port.scroll_y - v.scene.at[p.port].y - port.border.t)
+        let r = rect(v.scene.at[b].x - box.x + p.x + dx,v.scene.at[b].y - box.y + p.y + dy,box.w,box.h)
+        hold = hold.offset(dx,dy)
+        let (w, h) = if p.port == 0 { (v.tree.viewport.w,v.tree.viewport.h) } else { (port.client_width(),port.h - port.border.t - port.border.b) }
+        let (far_x, far_y) = if p.port == 0 { (v.tree.page.w - w,v.tree.page.h - h) } else { (port.scroll_w - w,port.scroll_h - h) }
+        let side = style(v,b).inset
+        if !(side[3] is .Auto) && hold.right() > r.right() { range_in(mut out,0,r.x - p.inset.l,hold.right() - r.right(),far_x) }
+        if !(side[0] is .Auto) && hold.bottom() > r.bottom() { range_in(mut out,1,r.y - p.inset.t,hold.bottom() - r.bottom(),far_y) }
+        if !(side[1] is .Auto) && hold.x < r.x { range_in(mut out,2,r.right() + p.inset.r - w - (r.x - hold.x),r.x - hold.x,far_x) }
+        if !(side[2] is .Auto) && hold.y < r.y { range_in(mut out,3,r.bottom() + p.inset.b - h - (r.y - hold.y),r.y - hold.y,far_y) }
+    }
+    g.turns[turn].stick = g.sticks.len().to_u32()
+    g.sticks.push(out)
+}
+
+priv fn range_in(mut out: [f32; 8], side: u64, from: f32, long: f32, far: f32) {
+    let (a, b) = (max2(from,0.0),min2(from + long,max2(far,0.0)))
+    if a <= b { out[side * 2] = a; out[side * 2 + 1] = b }
+}
