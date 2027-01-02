@@ -153,7 +153,28 @@ if (process.platform === 'win32') {
   const saved = await run('run', `${dir}/saved.js`, '--allow-private-networks');
   check('run: a saved script', saved.code === 0 && saved.out.toString().trim() === '{"first":"first"}', saved.out + saved.err);
 }
+// Scrollbars that take room, in a page whose text area looks for its font as the page does.
+const words = '<!doctype html><style>body{margin:0;font:16px Arial}</style>Some words<div style="height:900px"><textarea style="display:block;margin-top:100px">text</textarea></div>';
+async function picture(...args) {
+  const p = spawn(bin, ['--headless', '--remote-debugging-port=0', `--user-data-dir=${dir}/cdp${args.length}`, ...args, 'about:blank'], { timeout: 20000 });
+  try {
+    const at = await new Promise((yes, no) => { let t = ''; p.stderr.on('data', (d) => { const m = /ws:\/\/\S+/.exec(t += d); if (m) yes(m[0]); }); p.on('close', () => no(new Error(t))); });
+    const ws = new WebSocket(at), wait = new Map(); let n = 0;
+    await new Promise((yes, no) => { ws.onopen = yes; ws.onerror = no; });
+    ws.onmessage = (m) => { const r = JSON.parse(m.data); wait.get(r.id)?.(r); };
+    const send = (method, params, sessionId) => new Promise((yes, no) => { wait.set(++n, (r) => r.error ? no(new Error(r.error.message)) : yes(r.result)); ws.send(JSON.stringify({ id: n, method, params, sessionId })); });
+    const { targetId } = await send('Target.createTarget', { url: 'about:blank' }), { sessionId: s } = await send('Target.attachToTarget', { targetId, flatten: true });
+    await send('Emulation.setDeviceMetricsOverride', { width: 300, height: 200, deviceScaleFactor: 1, mobile: false }, s);
+    await send('Page.setDocumentContent', { frameId: (await send('Page.getFrameTree', {}, s)).frameTree.frame.id, html: words }, s);
+    const img = decode(Buffer.from((await send('Page.captureScreenshot', {}, s)).data, 'base64'));
+    return (x, y, w, h) => { let t = ''; for (let j = y; j < y + h; j++) t += Buffer.from(img.data.subarray((j * img.w + x) * 4, (j * img.w + x + w) * 4)).toString('latin1'); return t; };
+  } finally { p.kill('SIGKILL'); }
+}
+try {
+  const [bars, none] = [await picture(), await picture('--hide-scrollbars')];
+  check('scrollbars: they take room, and text beside them keeps its font', bars(0, 0, 150, 50) === none(0, 0, 150, 50) && bars(0, 0, 150, 50) !== bars(0, 50, 150, 50) && bars(285, 0, 15, 200) !== none(285, 0, 15, 200));
+} catch (e) { check('scrollbars', false, e.stack); }
 await depth(bin, check);
-server.close(); fs.rmSync(dir, { recursive: true });
+server.close(); fs.rmSync(dir, { recursive: true, maxRetries: 10 });
 console.log(`${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);
