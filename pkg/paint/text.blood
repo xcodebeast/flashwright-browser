@@ -299,7 +299,7 @@ priv fn add_glyph(mut gs: Glyphs, mut db: fonts.FontDb, key: GlyphKey, run: font
         gs.bytes = 0
         gs.round = 0
     }
-    let q = sized_outline(mut gs, mut db, run, key.glyph, size, key.how & 128 != 0)
+    let q = sized_outline(mut gs, mut db, run, key.glyph, size, key.how & 128 != 0 || key.how & MEAN != 0)
     if key.how & 256 != 0 { whole_plain(mut q,size) } else { whole_64ths(mut q,size) }
     let m = base.Affine { a: 1.0, b: 0.0, c: if run.synth_italic { SLANT } else { 0.0 }, d: -1.0, e: sub.to_f32() / 4.0, f: 0.0 }
     let mask = toned(mut gs,q,m,key.how,level)
@@ -310,8 +310,13 @@ priv fn add_glyph(mut gs: Glyphs, mut db: fonts.FontDb, key: GlyphKey, run: font
     slot
 }
 
+/// Masks in one tone that are kept without contrast, and those that are the mean of three stripes.
+priv const BARE: u32 = 512
+priv const MEAN: u32 = 1024
+
 /// A glyph's coverage, for each colour if `how` says so, with the contrast its ink asks for.
 priv fn toned(mut gs: Glyphs, q: raster.Path, m: base.Affine, how: u32, level: u32) -> raster.Mask {
+    if how & 128 == 0 && how & BARE != 0 { return if how & MEAN != 0 { mean_mask(lcd_mask(q,m)) } else { raster.mask(q,m) } }
     let mask = if how & 128 != 0 { lcd_mask(q,m) } else { raster.mask(q, m) }
     if how & 128 != 0 {
         for c in 0u64..3 {
@@ -913,7 +918,7 @@ priv fn label_shadows(mut p: Painter, mut db: fonts.FontDb, ts: css.TextStyle, r
 }
 
 /// A blurred shadow of some text. As in Skia it's that of the letters as they're drawn, fitted and on their places,
-/// with the contrast of the shadow's colour, each blurred on its own.
+/// but without their contrast, each blurred on its own. Where text has subpixels it's the mean of theirs (kGenA8FromLCD_Flag).
 priv fn soft_run(mut p: Painter, mut db: fonts.FontDb, run: fonts.Run, x: f32, y: f32, sh: css.Shadow) {
     let k = p.m.a
     let size = fonts.unit_size(run.size * relax(k))
@@ -923,10 +928,10 @@ priv fn soft_run(mut p: Painter, mut db: fonts.FontDb, run: fonts.Run, x: f32, y
         p.c.shadow(q, sh.blur / 2.0, sh.color)
         return
     }
-    let level = contrast_level(sh.color)
     let hinting = db.hinting(run.face)
     let whole = hinting is .Full
-    let style = (level << 2) | (if run.synth_bold { 32 } else { 0 }) | (if run.synth_italic { 64 } else { 0 }) | (if hinting is .None { 256 } else { 0 })
+    let rgb = lcd_size(size) && p.lcd && !p.flat && !p.text_mask && !db.grey(run.face)
+    let style = BARE | (if rgb { MEAN } else { 0 }) | (if run.synth_bold { 32 } else { 0 }) | (if run.synth_italic { 64 } else { 0 }) | (if hinting is .None { 256 } else { 0 })
     let pen = x
     for g in run.glyphs {
         let at = p.m.apply(pen + g.dx, y - g.dy)
@@ -936,7 +941,7 @@ priv fn soft_run(mut p: Painter, mut db: fonts.FontDb, run: fonts.Run, x: f32, y
         let sub = if whole { 0 } else { ((ax - ix) * 4.0).to_u32() & 3 }
         let key = GlyphKey { face: run.face.ix, glyph: g.id, size: std.f32.to_bits(size), how: sub | style }
         let slot = p.cache.glyphs.index.lookup(key) ?? NONE
-        if slot == NONE { slot = add_glyph(mut p.cache.glyphs, mut db, key, run, size, sub, level) }
+        if slot == NONE { slot = add_glyph(mut p.cache.glyphs, mut db, key, run, size, sub, 0) }
         p.c.canvas.shadow_of(p.cache.glyphs.masks[slot], ix.to_i32(), std.f32.floor(at.y + 0.5).to_i32(), sh.blur / 2.0 * k, sh.color)
     }
 }
