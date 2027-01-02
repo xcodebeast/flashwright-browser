@@ -1,14 +1,60 @@
 namespace web
 
+/// Looks often enough to forget a file that nobody has.
+priv fn look_for_files(mut p: Page, busy: Vec<u64>) {
+    for _ in 0..FORGET_LOOKS {
+        p.host.own_looked = 0
+        p.forget_files(busy)
+    }
+}
+
+test "files are kept for what scripts hold, also of a page that one can go back to, and go when nobody had them for a while" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true })
+    defer p.close()
+    let _ = p.set_content("<p>x", "https://a.test/")
+    let _ = p.evaluate("var blob = new Blob(['x']); 1")?
+    let mine: u64 = 0
+    for i in 0..p.runtimes.len_linear() {
+        let n = p.runtimes[i].host.slots.blob.at.len()
+        if n != 0 { p.runtimes[i].host.slots.blob.at[n - 1].parts = [net.Piece { own: 7, len: 9 }]; mine += 1 }
+    }
+    assert mine == 1
+    p.host.own_files = [OwnFile { file: 7, size: 9, seen: 0 }, OwnFile { file: 8, size: 9, seen: 0 }]
+    p.host.own_looked = 0
+    p.forget_files([])
+    assert p.host.own_files.len() == 2
+    look_for_files(mut p, [])
+    assert p.host.own_files.len() == 1 && p.host.own_files[0].file == 7
+    assert p.park_history("first", "https://b.test/")
+    p.host.own_files[0].seen = 0
+    look_for_files(mut p, [])
+    assert p.host.own_files.len() == 1
+    p.evict_history()
+    p.host.own_files[0].seen = 0
+    look_for_files(mut p, [])
+    assert p.host.own_files.is_empty()
+}
+
 test "a page that a form's POST brought keeps the files it was sent, for when it's loaded again" {
     let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true })
     defer p.close()
     p.host.keep_sent(p.top, net.Request { url: "https://form.test/", method: "POST", pieces: [net.Piece { own: 7, len: 9 }] })
     for left in [1u64, 0] {
         p.host.own_files = [OwnFile { file: 7, size: 9, seen: 0 }]
-        p.host.own_looked = 0
         if left == 0 { p.host.keep_sent(p.top, net.Request { url: "https://form.test/" }) }
-        p.forget_files([8])
+        look_for_files(mut p, [8])
+        assert p.host.own_files.len() == left
+    }
+}
+
+test "the files of a request are kept while a service worker has it, which may let it go" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true })
+    defer p.close()
+    for left in [1u64, 0] {
+        p.host.own_files = [OwnFile { file: 7, size: 9, seen: 0 }]
+        if left == 1 { p.host.services.fetches.insert(5, ServiceFetch { req: net.Request { url: "https://a.test/", method: "POST", pieces: [net.Piece { own: 7, len: 9 }] }, reg: 0 }) }
+        else { let _ = p.host.services.fetches.remove(5) }
+        look_for_files(mut p, [])
         assert p.host.own_files.len() == left
     }
 }

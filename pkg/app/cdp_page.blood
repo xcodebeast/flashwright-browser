@@ -63,6 +63,8 @@ pub struct Cdp {
     sess: Vec<PageSess> = []
     frames: Vec<FrameRec> = []
     asleep: Vec<AsleepWorker> = []
+    /// Flashwright: the target that the next service worker here is: cdp_worker_life.blood.
+    revives: str = ""
     worlds: Vec<World> = []
     world_names: Vec<str> = []
     next_ctx: u32 = 0
@@ -273,6 +275,7 @@ priv fn settle_until(mut c: Cdp, mut p: web.Page, leave: bool) {
         publish_storage(mut c, mut p)
         p.host.finish_services()
         publish_shared(mut c, mut p)
+        send_services(mut c, mut p)
         if c.waits.is_empty() || !p.host.database_commit_pending() { check_waits(mut c, mut p) }
         if leave {
             if c.frames.any({ f => f.live && f.worker != 0 }) { sync_workers(mut c, mut p, true) }
@@ -297,6 +300,7 @@ priv fn page_options_of(c: CdpPageConfig) -> web.PageOptions needs { loops.Nativ
     let o = web.PageOptions { memory_limit: c.memory_limit, native_depth: NATIVE_DEPTH, standalone:c.standalone, width: c.width.to_f32(), height: c.height.to_f32(), scripts: true, visuals: true, styles: true }
     o.scale = c.switches.scale.to_f32()
     if c.switches.no_pointer { o.pointing = .None }
+    o.bars = c.switches.bars
     if c.fast_frames { o.frame_ns = FAST_FRAME_NS }
     if !c.switches.jitless { o.quick_at = loops.Native.quick_at() }
     if !c.task_limit { o.settle_ms = std.u64.MAX }
@@ -352,7 +356,7 @@ priv const CALM_NS: u64 = 300_000
 
 /// Flashwright: whether the client has nothing to hear of yet. `since` is `web.Page.history_mark` of when it last heard.
 priv fn calm(p: web.Page, since: u64) -> bool {
-    since != 0 && p.host.tools.wire.is_empty() && p.host.tools.events.is_empty() && p.host.io.tap.notes.is_empty() && p.history_mark() == since
+    since != 0 && p.host.services.out.is_empty() && p.host.tools.wire.is_empty() && p.host.tools.events.is_empty() && p.host.io.tap.notes.is_empty() && p.history_mark() == since
 }
 
 /// Give the page one turn, waiting until `by` for something to do. This thread waits for the client's
@@ -375,7 +379,7 @@ priv fn take_turn(mut line: Line, rest: std.sync.Channel<Vec<u8>>, mut page: web
         // One of them may have been what the client waits for.
         if ran { return }
         // What came can have ended in a note for the client, and no task for the page.
-        if !page.host.io.tap.notes.is_empty() || !page.host.tools.events.is_empty() || !page.host.tools.from_window.is_empty() { return }
+        if !page.host.io.tap.notes.is_empty() || !page.host.tools.events.is_empty() || !page.host.tools.from_window.is_empty() || !page.host.services.out.is_empty() { return }
         Replies.wait(mut line, rest, page.host.io, std.num.min(wake, page.host.io.due()), mut page.host.tools.wire)
         if !page.host.tools.wire.is_empty() || std.perf.now_ns() >= by { return }
     }
@@ -401,12 +405,14 @@ priv fn cdp_page(move io: net.Handle, move pool: webgl.Pool, open: std.json.Valu
     let old = std.mem.replace(mut page.host.gl_pool, if wired { .Some(move pool) } else { pool.close(); .None })
     if move old is .Some(prior) { prior.close() }
     if config.timezone != "" { reset_timezone(mut page, config) }
-    page.prepare_navigation(window)
+    // Flashwright: the document beside a service worker never runs a script.
+    if j_has(open, "home") { window.drop_window() } else { page.prepare_navigation(window) }
     page.lend_sheet(mut window)
     page.host.tools.connect(out.share(), .Some(web.Relay.new(sinks.sink(), move events)))
     page.sync_hook = .Some(web.SyncHook { run: sync_network })
     page.host.tools.look.on = !config.task_limit
-    page.offices.push_linear(web.ThreadOffice.new(seats.sink(), out.share(), line.bell.share()))
+    // Flashwright: a service worker has the process for itself, so a thread of its own would only add wake-ups and memory.
+    if !j_has(open, "home") { page.offices.push_linear(web.ThreadOffice.new(seats.sink(), out.share(), line.bell.share())) }
     page.host.platform.pause_workers = true
     page.host.platform.model_context = config.model_context
     page.host.platform.switches = config.switches.clone()
@@ -448,7 +454,15 @@ priv fn cdp_page(move io: net.Handle, move pool: webgl.Pool, open: std.json.Valu
             c.extension_worker = true
             page.addon_worker(addon,url,j_str(open,"source"),j_bool(open,"module",false))
         } else { let _ = page.set_content(j_str(open,"source"),url) }
+    } else if open.get_view("home") is .Some(home) {
+        // Flashwright: only a service worker runs here. What asks for its script is of its origin.
+        let scope = j_str(home, "scope")
+        let _ = page.set_content("", scope)
+        c.revives = j_str(home, "worker")
+        page.host.begin_home(scope, j_str(home, "image"), c.revives != "")
+        c.frames[0].url = move scope
     } else { let _ = page.set_content("", "about:blank") }
+    if j_bool(open, "apart", false) { page.host.services_apart() }
     if open.get_view("blankSince") is .Some(stamp) && stamp.as_u64() is .Some(at) {
         // The target has been visible as about:blank since startup.
         // Neither restart its clock nor report a fictitious URL change.
@@ -534,6 +548,11 @@ priv fn cdp_page(move io: net.Handle, move pool: webgl.Pool, open: std.json.Valu
                 if frame.len() == 13 && i + 1 == count { ticket = std.bytes.load_u64_le(frame, 5) }
                 quit = true
                 break
+            }
+            if frame[0] == web.FRAME_SERVICE {
+                page.host.enter(page.top)
+                if frame.len() > 5 { page.host.service_frame(frame[5..]) }
+                continue
             }
             let t = tab_for(tabs, frame)
             if t >= tabs.len() { continue }

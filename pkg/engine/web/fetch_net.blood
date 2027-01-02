@@ -39,7 +39,7 @@ priv fn network_event(mut rt: js.Runtime, move e: BoundEvent) {
     }
     let last = event is .Done | .Failed | .WsClosed
     if last { let _ = rt.host.network.persistent.remove(event_id(event)); let _ = rt.host.io.slow.remove(event_id(event)) }
-    if api == API_SERVICE { service_script(mut rt,token,move event); return }
+    if api == API_SERVICE { service_script(mut rt.host,token,move event); return }
     if api == API_WORKER { worker_loaded(mut rt.host,token,move event); return }
     if api == API_BEACON {
         if last { rt.host.network.keepalive = rt.host.network.keepalive.saturating_sub(token.to_u64()) }
@@ -230,30 +230,28 @@ priv fn response_headers(list: Vec<net.Header>) -> Vec<net.Header> {
 
 priv fn fetch_head(mut rt: js.Runtime, h: Handle, head: net.Head) {
     let manual = Request_redirect(rt,h) is .Manual && head.status is 301 | 302 | 303 | 307 | 308
-    let opaque = manual || head.opaque
-    let r = Response { status:0,kind:if manual { .Opaqueredirect } else { .Opaque } }
-    let headers = Headers { guard:"immutable" }
-    if manual { r.url = strip_fragment(head.url) }
-    if !opaque {
-        r.status = head.status
-        r.text = head.status_text.clone()
-        r.url = strip_fragment(head.url)
-        r.redirected = head.redirected
-        r.kind = if head.cors || !r.url.starts_with("data:") && fetch_origin(r.url) != frame_origin(rt.host, rt.host.at) { .Cors } else { .Basic }
-        headers.list = response_headers(head.headers)
-        if !null_status(head.status) && rt.host.slots.request.at[h.ix].method != "HEAD" {
-            let net_id = rt.host.slots.request.at[h.ix].id
-            let response_epoch = rt.host.cause.epoch
-            let stream = add_readable_stream(mut rt,ReadableStream { bytes:true,high:0.0,net_id,response_epoch,response_id:net_id })
-            r.body = wrap_readable_stream(mut rt,stream)
-            rt.host.slots.request.at[h.ix].received = r.body
-            let _ = rt.host.io.slow.insert(net_id)
-        }
+    let hidden = manual || head.opaque
+    let url = strip_fragment(head.url)
+    // What a service worker gave says itself whose it is.
+    let far = head.cors || !by_worker(head) && !url.starts_with("data:") && fetch_origin(url) != frame_origin(rt.host, rt.host.at)
+    let kind: ResponseType = if manual { .Opaqueredirect } else if hidden { .Opaque } else if far { .Cors } else { .Basic }
+    let body = js.NULL
+    if !manual && !null_status(head.status) && rt.host.slots.request.at[h.ix].method != "HEAD" {
+        let net_id = rt.host.slots.request.at[h.ix].id
+        let response_epoch = rt.host.cause.epoch
+        let stream = add_readable_stream(mut rt,ReadableStream { bytes:true,high:0.0,net_id,response_epoch,response_id:net_id })
+        body = wrap_readable_stream(mut rt,stream)
+        rt.host.slots.request.at[h.ix].received = body
+        // A page can't read a hidden one. It mustn't hold up the server by that.
+        if !hidden || rt.host.services.home { let _ = rt.host.io.slow.insert(net_id) }
     }
-    let fields = add_headers(mut rt,move headers)
-    r.headers = wrap_headers(mut rt,fields)
-    let res = add_response(mut rt,move r)
-    let v = wrap_response(mut rt,res)
+    let (status,text,redirected,list) = (head.status,head.status_text.clone(),head.redirected,response_headers(head.headers))
+    let v = if hidden { hidden_response(mut rt,SavedResponse { status,text:move text,url:move url,redirected,kind,fields:move list,present:false },body) } else {
+        let fields = add_headers(mut rt,Headers { guard:"immutable",list:move list })
+        let headers = wrap_headers(mut rt,fields)
+        let res = add_response(mut rt,Response { status,text:move text,url:move url,redirected,kind,headers,body })
+        wrap_response(mut rt,res)
+    }
     let p = rt.host.slots.request.at[h.ix].promise
     rt.resolve(p,v)
 }
@@ -293,10 +291,14 @@ priv fn fetch_event(mut rt: js.Runtime, h: Handle, move ev: net.Event) fails { j
         }
         .Data { bytes,.. } | .Done { bytes,.. } => {
             let data = move bytes
+            // Flashwright: a service worker in another process hears how much of its body is read.
+            let raw = rt.host.slots.request.at[h.ix].id
+            service_got(mut rt.host,raw,data.len())
             if done && rt.host.slots.request.at[h.ix].uploading { fail rt.type_error("Response ended during upload") }
             // SRI must verify all decoded bytes before exposing the response.
             if rt.host.slots.request.at[h.ix].held_head.is_some() {
                 rt.host.slots.request.at[h.ix].held_data.append_move(move data)
+                service_read(mut rt.host,raw,0)
                 if !done { return }
                 let head = std.mem.replace(mut rt.host.slots.request.at[h.ix].held_head,.None)
                 let .Some(meta) = head else { return }
@@ -323,6 +325,7 @@ priv fn fetch_event(mut rt: js.Runtime, h: Handle, move ev: net.Event) fails { j
                 }
             }
             if rt.host.slots.readable_stream.at[stream.ix].consumer.is_object() {
+                service_read(mut rt.host,raw,0)
                 consume_packet(mut rt,stream,move data,done)?
                 stream_told(mut rt.host, stream.ix)
                 return
@@ -340,7 +343,8 @@ priv fn fetch_event(mut rt: js.Runtime, h: Handle, move ev: net.Event) fails { j
                 let from = frame_origin(rt.host, rt.host.at)
                 rt.host.note("Access to fetch at '$url' from origin '$from' has been blocked by CORS policy: $message")
             } else { rt.host.note("Failed to fetch $url: $message") }
-            let err = rt.type_error("Failed to fetch")
+            // A body that had begun breaks off with other words.
+            let err = rt.type_error(if rt.host.slots.request.at[h.ix].received.is_object() { "network error" } else { "Failed to fetch" })
             fetch_failure(mut rt,h,err.v)
         }
         _ => {}
