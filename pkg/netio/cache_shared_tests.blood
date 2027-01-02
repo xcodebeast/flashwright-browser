@@ -1,0 +1,33 @@
+namespace net
+
+/// A cache that holds `url`, as text for `RestoreHttp`.
+priv fn one_kept_page(url: str) -> str needs { std.sys.Fs } {
+    let c = Cache.new(1_000_000, "")
+    let meta = Metadata { url: net.own(url), reason: "OK", status: 200, headers: [], vary: [], until: 99999, disk: false }
+    restore_entry(mut c, CacheKeep { meta: move meta, bytes: [1, 2, 3] })
+    net.own(std.bytes.to_str(snapshot_http(c)) ?? "")
+}
+
+test "a second page waits for what the first one brings into the shared cache, but not for long" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let place = std.r#test.TempDir.with_prefix("shared-cache")?
+        defer std.r#test.TempDir.close_quiet(move place)
+        let dir = net.own(place.path())
+        let sign = std.path.join(dir, ARRIVING)
+        let url = "https://a.test/"
+        std.sys.Fs.write_atomic(sign, std.bytes.of_str(""))?
+        let found = with_io(net.Config {}, { move h =>
+            h.send(.RestoreHttp(one_kept_page(url)))
+            h.send(.ShareHttp { dir: dir.clone(), fresh: false, brings: true })
+            let k = shared_find(dir, .None, url, "", [], 1_000_000)
+            h.close()
+            k.is_some()
+        })
+        assert found && shared_mark(sign).is_none()
+        // Nothing comes: one wait, and none for the next address.
+        std.sys.Fs.write_atomic(sign, std.bytes.of_str(""))?
+        assert shared_find(dir, .None, "https://a.test/other", "", [], 1_000_000).is_none()
+        assert shared_mark(sign).is_none()
+        assert shared_find(dir, .None, url, "", [], 1_000_000).is_some()
+    }
+}
