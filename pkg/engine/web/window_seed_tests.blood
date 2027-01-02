@@ -180,3 +180,48 @@ test "a page gets its own window and style sheet after the prepared ones were dr
     let _ = p.set_content("<p id=test>Hello</p><script>n=17</script>", "https://example.test/one")
     assert p.evaluate("[n,getComputedStyle(document.querySelector('#test')).display]")? == "[17,\"block\"]"
 }
+
+test "what a client runs in every document is parsed once for all pages of a process" {
+    let seed = WindowSeed.prepare()?
+    defer seed.close()
+    let helper = "globalThis.helper = () => document.title + (globalThis.n = (globalThis.n ?? 0) + 1);${std.text.repeat(" ", 9000)}"
+    for i in 0..3 {
+        let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+        defer p.close()
+        p.lend_sheet(mut seed)
+        p.host.tools.on = true
+        p.host.tools.preload.push(ToolScript { source: helper.clone() })
+        assert p.host.script_cache.size() == std.num.min(i, 1)
+        for name in ["one", "two"] {
+            let _ = p.set_content("<title>$name</title>", "https://example.test/$name")
+            assert p.evaluate("helper() + helper()")? == "\"${name}1${name}2\""
+            // The document has it.
+            assert p.host.script_cache.size() == 0
+        }
+        p.return_scripts(mut seed)
+        assert seed.scripts.size() == 1
+    }
+}
+
+test "a document in the back-forward cache and the next one both have the client's scripts" {
+    let seed = WindowSeed.prepare()?
+    defer seed.close()
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    p.lend_sheet(mut seed)
+    p.host.tools.on = true
+    p.host.tools.preload.push(ToolScript { source: "let n = 0; globalThis.next = () => ++n;${std.text.repeat(" ", 9000)}" })
+    let _ = p.set_content("<title>one</title>", "https://example.test/one")
+    assert p.evaluate("next() + next()")? == "3"
+    assert p.park_history("first", "https://example.test/two")
+    assert p.host.script_cache.size() == 1
+    let _ = p.set_content("<title>two</title>", "https://example.test/two")
+    assert p.host.script_cache.size() == 0
+    assert p.evaluate("next()")? == "1"
+    assert p.restore_history("second", true)
+    assert p.evaluate("document.title + next()")? == "\"one3\""
+    p.evict_history()
+    assert p.host.script_cache.size() == 1
+    p.return_scripts(mut seed)
+    assert seed.scripts.size() == 1
+}

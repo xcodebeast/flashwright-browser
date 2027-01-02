@@ -6,13 +6,23 @@ namespace js
 /// accounting identical to a cold load.
 pub struct ScriptCache {
     pub enabled: bool = false
+    /// Flashwright: bytes that all trees may take.
+    pub limit: u64 = TREE_LIMIT
     priv trees: Vec<js.ast.Program> = []
     priv bytes: u64 = 0
 }
 
 pub fn ScriptCache.new() -> ScriptCache { ScriptCache {} }
 
+/// Flashwright: for the pages that a client drives. Every document gets the client's helpers, which take longer to parse than all
+/// else a small page does, and the next test often loads the same program. Their process waits for it with what it has here, so that's less.
+pub fn ScriptCache.for_client() -> ScriptCache { ScriptCache { enabled: true, limit: 8 * 1024 * 1024 } }
+
 priv const TREE_LIMIT: u64 = 32 * 1024 * 1024
+/// Scripts below this are parsed as quickly as they're found.
+priv const LEAST_KEPT: u64 = 4096
+/// A tree up to this is also copied for a document whose neighbour goes on using it.
+priv const COPIED: u64 = 1024 * 1024
 
 priv fn tree_bytes(t: js.ast.Program) -> u64 {
     std.mem.size_of<js.ast.Program>() + t.source.cap() + t.extra.cap()
@@ -51,8 +61,8 @@ priv fn take_tree(mut c: ScriptCache, index: u64) -> js.ast.Program fails { NotF
 priv fn keep_tree(mut c: ScriptCache, move t: js.ast.Program) {
     let size = tree_bytes(t)
     if !t.is_whole() { return }
-    if size > TREE_LIMIT || matching_tree(c, t.text(), t.is_module).is_some() { return }
-    while c.trees.len() >= 96 || c.bytes + size > TREE_LIMIT {
+    if size > c.limit || matching_tree(c, t.text(), t.is_module).is_some() { return }
+    while c.trees.len() >= 96 || c.bytes + size > c.limit {
         let _ = take_tree(mut c, 0) catch { NotFound {} => return }
     }
     // record_module sets this linker bit for top-level await.
@@ -64,6 +74,8 @@ priv fn keep_tree(mut c: ScriptCache, move t: js.ast.Program) {
 pub fn Runtime.close_reusing(move rt: Runtime, mut c: ScriptCache) {
     if !rt.terminated && c.enabled {
         let units = std.mem.take(mut rt.units)
+        // Flashwright: the last ones first. What a document starts with is in every document, and the cache lets the oldest go.
+        units.reverse()
         for u in move units {
             if u.reusable { keep_tree(mut c, move u.tree) }
         }
@@ -71,8 +83,40 @@ pub fn Runtime.close_reusing(move rt: Runtime, mut c: ScriptCache) {
     rt.close()
 }
 
+/// Flashwright: take what frames shared, of which their heaps have only a part: frame_program.blood.
+pub fn ScriptCache.keep_shared(mut c: ScriptCache, move trees: Vec<js.ast.Program>) {
+    if !c.enabled { return }
+    for t in move trees { keep_tree(mut c, move t) }
+}
+
+/// Flashwright: the same for a heap that lives on, as in the back-forward cache: the next document gets copies.
+pub fn Runtime.copy_scripts(rt: Runtime, mut c: ScriptCache) {
+    if rt.terminated || !c.enabled { return }
+    let i = rt.units.len()
+    while i > 0 {
+        i -= 1
+        let u: view Unit = rt.units[i]
+        if u.reusable && tree_bytes(u.tree) <= COPIED && matching_tree(c, u.tree.text(), u.tree.is_module).is_none() { keep_tree(mut c, u.tree.clone()) }
+    }
+}
+
+/// Flashwright: a script that this heap has already, for another frame or world of the same page.
+priv fn copy_of(rt: Runtime, source: str) -> Option<js.ast.Program> {
+    for u in rt.units {
+        if u.reusable && !u.tree.is_module && u.tree.text().len() == source.len() && u.tree.is_whole() && u.tree.text().eq(source) && tree_bytes(u.tree) <= COPIED { return .Some(u.tree.clone()) }
+    }
+    .None
+}
+
+/// Flashwright: run what a client sends, which is often the same for every document.
+pub fn Runtime.eval_sent(mut rt: Runtime, source: str, name: str) -> Value fails { Throw } {
+    eval_source(mut rt, source, name, eligible(rt.host, source.len()))?
+}
+
+pub fn ScriptCache.size(c: ScriptCache) -> u64 { c.trees.len() }
+
 priv fn eligible(h: web.Host, size: u64) -> bool {
-    h.script_cache.enabled && h.o.scripts && size >= 4096 && size <= 2 * 1024 * 1024
+    h.script_cache.enabled && h.o.scripts && size >= LEAST_KEPT && size <= 2 * 1024 * 1024
 }
 
 /// The module loader needs the tree before a realm exists. Always resolve
