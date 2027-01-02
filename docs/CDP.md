@@ -230,6 +230,11 @@ from the moment a second page navigates there. `Storage.setHttpCacheSharing` wit
 context's only page loaded stays when that page closes. With `false` the context goes back
 to the default. `Network.clearBrowserCache` empties it. The command is ours; Chrome doesn't have it.
 
+Going back or forward shows what the page had, as in Chrome: the document, its frames and what they loaded before
+`load` come from the cache whatever their age, also with `no-cache` or `must-revalidate`. The server is asked again
+for what had `no-store`, for what `Vary` no longer fits, and for everything while the cache is disabled. A page that
+a form's POST had brought isn't sent for again: without a kept answer going back fails with `net::ERR_CACHE_MISS`.
+
 ## Launch arguments that change pages
 
 These switches of Chrome do here what they do there:
