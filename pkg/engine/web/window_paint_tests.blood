@@ -76,7 +76,7 @@ priv fn draw_at(mut p: Page, scale: f32, own: f32) {
 }
 
 /// Brings `map` up to date as a window does. Returns what was painted for it, in pixels, and whether something moved.
-priv fn update(mut p: Page, mut last: Option<Look>, mut map: raster.Bitmap, scale: f32) -> (i64, bool) {
+priv fn update(mut p: Page, mut last: Option<Look>, mut map: raster.Bitmap, scale: f32) -> raster.Changes {
     let own = p.host.o.scale
     draw_at(mut p, scale, own)
     let clip = in_view(p)
@@ -84,15 +84,30 @@ priv fn update(mut p: Page, mut last: Option<Look>, mut map: raster.Bitmap, scal
     let c = what_changed(std.mem.replace(mut last, .None), look)
     last = .Some(move look)
     if !c.moved.is_empty() { map.shift(c.moved, c.dx, c.dy) }
-    let sum: i64 = 0
     for a in c.parts {
-        sum += a.pixels()
         let o = p.host.paint_options(part_of(clip, scale, a), scale, base.WHITE)
         map.put(paint.render_with(mut p.host.paint_cache, p.host.view.tree, p.host.doc, p.host.view.styles, mut p.host.db, p.host.pictures, o), a.x0, a.y0)
     }
     p.host.return_frames()
     draw_at(mut p, own, 0.0)
-    (sum, !c.moved.is_empty())
+    c
+}
+
+priv fn painted_by(c: raster.Changes) -> i64 {
+    let sum: i64 = 0
+    for a in c.parts { sum += a.pixels() }
+    sum
+}
+
+/// Around the pixels that differ.
+priv fn changed_in(a: raster.Bitmap, b: raster.Bitmap) -> raster.Area {
+    let out = raster.Area {}
+    for i in 0..a.px.len() {
+        if a.px[i] == b.px[i] { continue }
+        let (x, y) = ((i / 4 % a.w.to_u64()).to_i32(), (i / 4 / a.w.to_u64()).to_i32())
+        out = out.join(raster.Area { x0: x, y0: y, x1: x + 1, y1: y + 1 })
+    }
+    out
 }
 
 /// What `update` paints, all at once.
@@ -135,19 +150,25 @@ priv fn same_as_whole(html: str, size: base.Size, doings: [(str, i64, bool)], ow
     let last: Option<Look> = .None
     let map = raster.Bitmap.new((size.w * ratio).to_u32(), (size.h * ratio).to_u32())
     let _ = update(mut p, mut last, mut map, ratio)
-    assert update(mut p, mut last, mut map, ratio) == (0, false)
+    assert update(mut p, mut last, mut map, ratio).is_empty()
     let wrong = ""
     for d in doings {
         assert act(mut p, d.0) == ""
         assert act(mut q, d.0) == ""
-        let (painted, moved) = update(mut p, mut last, mut map, ratio)
+        let before = map.clone()
+        let c = update(mut p, mut last, mut map, ratio)
+        let (painted, moved) = (painted_by(c), !c.moved.is_empty())
         draw_at(mut q, ratio, own)
         let whole = at_once(mut q)
         draw_at(mut q, own, 0.0)
         let (x, y, most) = difference(map, whole)
         // Edges are rounded another way where something was moved or stands at an angle, which nobody can see.
         if most > 16 { wrong.push("${d.0}: $x, $y differs by $most\n") }
-        if painted == 0 || painted.to_f32() > d.1.to_f32() * ratio * ratio || moved != d.2 { wrong.push("${d.0}: painted $painted, moved $moved\n") }
+        if painted == 0 || painted.to_f32() > d.1.to_f32() * ratio * ratio || moved != d.2 {
+            wrong.push("${d.0}: painted $painted, moved $moved, changed ${changed_in(before, map)}, in")
+            for a in c.parts { wrong.push(" $a") }
+            wrong.push("\n")
+        }
     }
     if wrong != "" { std.sys.Stdio.eprintln(wrong) }
     assert wrong == ""
