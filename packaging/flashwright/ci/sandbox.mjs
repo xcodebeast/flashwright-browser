@@ -26,6 +26,8 @@ const calls = new Map();
 const server = http.createServer((q, r) => { calls.get(q.url)?.(q.socket.remotePort, r); r.setHeader('content-type', 'text/html'); r.setHeader('cache-control', 'max-age=600'); r.end(page); }).listen(0, '127.0.0.1');
 await new Promise((r) => server.on('listening', r));
 const url = `http://127.0.0.1:${server.address().port}/`;
+/** The end of an address in Linux's list of connections. */
+const asHex = (port) => `:${port.toString(16).toUpperCase().padStart(4, '0')}`;
 
 async function round(sandbox) {
   const top = `${dir}/${sandbox ? 'with' : 'without'}`, home = `${top}/home`, profile = `${home}/profile`, notes = `${top}/notes`, chosen = `${home}/chosen`, abstract = `fwb-${process.pid}-${sandbox}`;
@@ -48,7 +50,8 @@ async function round(sandbox) {
     const pid = await new Promise((found) => {
       // Linux may leave out a line of this list while others come and go, so it's read until the connection is there.
       calls.set(call, (port) => found(wait('the page process', () => {
-        const line = fs.readFileSync('/proc/net/tcp', 'utf8').split('\n').map((l) => l.trim().split(/\s+/)).find((l) => l[1]?.endsWith(`:${port.toString(16).toUpperCase().padStart(4, '0')}`));
+        // Closed connections to other servers can be in it with the same port.
+        const line = fs.readFileSync('/proc/net/tcp', 'utf8').split('\n').map((l) => l.trim().split(/\s+/)).find((l) => l[1]?.endsWith(asHex(port)) && l[2].endsWith(asHex(server.address().port)));
         return line && fs.readdirSync(notes).find((n) => { try { return fs.readdirSync(`/proc/${n}/fd`).some((d) => { try { return fs.readlinkSync(`/proc/${n}/fd/${d}`) === `socket:[${line[9]}]`; } catch { return false; } }); } catch { return false; } });
       })));
       void p.evaluate(`void (new Image().src = '${url.slice(0, -1)}${call}')`);
