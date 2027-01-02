@@ -529,6 +529,16 @@ priv fn text_end(from: f32, w: f32) -> f32 {
 /// becomes 39.015625. Sums are exact up to 256; beyond that they carry noise.
 fn up64(w: f32) -> f32 { (w * 64.0 - (if w < 256.0 { 0.0005 } else { 0.01 })).ceil() / 64.0 }
 
+/// What text takes from `start` to `end`, both rounded up to whole 64ths of a pixel.
+fn word_width(start: f64, end: f64) -> f32 { ((end * 64.0 - 0.0005).ceil() - (start * 64.0 - 0.0005).ceil()).to_f32() / 64.0 }
+
+/// Where a word ends that began at `from`: it's `w` wide, and goes from `start` to `end` in its text.
+priv fn piece_end(from: f32, w: f32, start: f64, end: f64) -> f32 {
+    if (from * 64.0).floor() == from * 64.0 { from + word_width(start,end) } else { up64(from + w) }
+}
+
+priv fn fmax64(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
 priv fn same_fragment(c: Ctx, a: Piece, b: Piece) -> bool {
     a.kind is .Text && b.kind is .Text && a.level == b.level && c.items[a.item].box == c.items[b.item].box
 }
@@ -1543,6 +1553,9 @@ pub fn Ctx.measure_lines(mut c: Ctx, b: u32, q: Ifc, beside: f32) -> (f32, f32) 
     let closing:f32 = 0.0
     // Start edges since the last thing that stands in the line.
     let edges:f32 = 0.0
+    // How far into its text a word begins. Chromium rounds up where a word starts and where it ends, not how wide it is
+    // (ShapeResult::CachedWidth), so the same word can be a 64th narrower further on.
+    let at:f64 = 0.0
     for i in q.from..q.to {
         let it = c.items[i]
         if !(it.k is .Open | .Text) { edges = 0.0 }
@@ -1581,11 +1594,17 @@ pub fn Ctx.measure_lines(mut c: Ctx, b: u32, q: Ifc, beside: f32) -> (f32, f32) 
                 // of the elements it begins stay with its first letter.
                 if anywhere { lo = fmax(lo, piece - edges); piece = edges }
                 let from = piece
+                // Another font doesn't start a text, another element does.
+                if i == q.from || !(c.items[i - 1].k is .Text) || c.items[i - 1].box != it.box || c.items[i - 1].level != it.level { at = 0.0 }
+                let start = at
+                let last:f32 = 0.0
                 for s in it.s0..it.s1 {
                     let sg = c.segs[s]
+                    last = word_width(at,at + sg.w.to_f64())
                     if piece == 0.0 && !anywhere && sg.brk != 0 {
-                        closing = fmax(closing,sg.w - sg.sp)
+                        closing = fmax(closing,word_width(at,at + sg.w.to_f64() - sg.sp.to_f64()))
                     }
+                    at += sg.w.to_f64()
                     piece += sg.w
                     line += sg.w
                     own += sg.w
@@ -1602,21 +1621,30 @@ pub fn Ctx.measure_lines(mut c: Ctx, b: u32, q: Ifc, beside: f32) -> (f32, f32) 
                         lo = fmax(lo, 0.0)
                     } else if sg.brk != 0 {
                         if join_images && s + 1 == it.s1 && sg.sp == 0.0 && next_image(c,i+1,q.to) { continue }
-                        let word = piece - sg.sp + (if sg.brk >= BREAK_HYPHEN { t.hyphen } else { 0.0 })
-                        if word > lo { lo = text_end(from,word - from) }
-                        if s + 1 == it.s1 && closing == 0.0 { closing = piece - sg.sp }
+                        let word = piece_end(from,piece - sg.sp - from,start,at - sg.sp.to_f64())
+                        lo = fmax(lo,word + (if sg.brk >= BREAK_HYPHEN { up64(t.hyphen) } else { 0.0 }))
+                        if s + 1 == it.s1 && closing == 0.0 { closing = word }
                         piece = 0.0
                         from = 0.0
+                        start = at
                     }
                 }
                 // Flashwright: a last word that goes on in what follows stands on its own there, with the edges after it.
                 // One at the end of the line counts with the others (LineBreaker::HandleTextForFastMinContent).
                 if closing > 0.0 && !anywhere && it.s1 > it.s0 && c.segs[it.s1 - 1].brk == 0 {
-                    closing = if last_in_line(c,i + 1,q.to) { fmax(closing,c.segs[it.s1 - 1].w) } else { 0.0 }
+                    closing = if last_in_line(c,i + 1,q.to) { fmax(closing,last) } else { 0.0 }
                 }
                 if piece > from {
                     let words = inline_end(c.items,i,q.to,from,fmax(piece - from - hang,0.0))
-                    piece = inline_end(c.items,i,q.to,from,piece - from)
+                    let whole = inline_end(c.items,i,q.to,from,piece - from)
+                    if whole != piece || start > 0.0 {
+                        let goes_on = i + 1 < q.to && c.items[i + 1].k is .Text && c.items[i + 1].box == it.box && c.items[i + 1].level == it.level
+                        if !goes_on {
+                            words = piece_end(from,fmax(piece - from - hang,0.0),start,fmax64(at - hang.to_f64(),start))
+                            whole = piece_end(from,piece - from,start,at)
+                        }
+                    }
+                    piece = whole
                     if spaced { slack = if hang > 0.0 { piece - words } else { 0.0 } }
                 }
                 if closing > 0.0 { closing = up64(closing) }
