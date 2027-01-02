@@ -69,6 +69,16 @@ async function startServer({ command, url }) {
   throw new Error(`${url} didn't answer\n${fs.readFileSync(path.join(out, 'server.log'), 'utf8').slice(-4000)}`);
 }
 
+/** Some projects leave servers running after their tests, react-router 2.5 GB of them, and the next run would pay for them.
+ * Only what a suite started has RUNNING_TESTS in its environment. */
+function endLeftovers() {
+  for (const pid of fs.readdirSync('/proc').filter(entry => /^\d+$/.test(entry))) {
+    try {
+      if (fs.readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0').some(entry => entry.startsWith('RUNNING_TESTS='))) process.kill(Number(pid), 'SIGKILL');
+    } catch {}
+  }
+}
+
 let firstRunMs = 0;
 /** Runs the suite. Gives each test's result by its name, and the time all of it took. */
 function runSuite({ cli }, browser, label, more = []) {
@@ -84,6 +94,7 @@ function runSuite({ cli }, browser, label, more = []) {
   const ms = Date.now() - start;
   firstRunMs ||= ms;
   try { process.kill(-watcher.pid); } catch {}
+  endLeftovers();
   if (fs.existsSync(hang)) console.log(fs.readFileSync(hang, 'utf8'));
   if (!fs.existsSync(report)) throw new Error(`${label}: no report, exit code ${status}\n${String(stderr).slice(-4000)}`);
   const { suites, errors } = JSON.parse(fs.readFileSync(report));
