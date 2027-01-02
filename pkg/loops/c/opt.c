@@ -304,7 +304,7 @@ static u32 builtin(const Made *m, const Note *n, const Step *s) {
 }
 /* Whether an instruction is done right here, and then what parts of memory it writes. All others need the whole frame, and what is known of memory ends there. */
 static bool simple(const Made *m, u32 pc, const Step *s, u64 *writes) {
-    const Note *n = note_at(m, pc); uint8_t a = n->a, b = n->b, c = noted_operand(m, s->c, n->c); Way w[5]; const Site *site = m->sites + s->c; u32 x, y; if (!n->seen) return true;
+    const Note *n = note_at(m, pc); uint8_t a = n->a, b = n->b, c = noted_operand(m, s->c, n->c); Way w[5]; const Site *site = m->sites + s->c; u32 x, y; if (!n->seen) return true; if (n->seen & HARD) return false;
     switch (s->op) {
         case O_CALL: case O_INVOKE: return builtin(m, n, s) && (s->op == O_CALL || ways_of(m, site, false, w) == 1 || n->b == SEEN_STRING);
         case O_MOV: case O_LOAD: case O_JMP: case O_JF: case O_JT: case O_JNULL: case O_JDEF: case O_JEMPTY: case O_CLEAR: case O_SCOPED: case O_COERCIBLE: case O_CHECK: case O_LEAVE: case O_ARG: case O_RET: return true;
@@ -335,12 +335,13 @@ static bool simple(const Made *m, u32 pc, const Step *s, u64 *writes) {
 static bool is_native(const Made *m, const Note *n, const Step *s) { return (s->op == O_CALL || s->op == O_INVOKE) && n->target > 1 && CLASS(m->H[n->target]) == C_NATIVE && arguments_of(m, s) < 8; }
 static bool quiet(const Made *m, u32 pc, const Step *s, u64 *writes) {
     const u64 words = 0xFFFFFFFFull | 1ull << M_SHAPE | 1ull << M_LISTS | 1ull << M_ANY;
+    if (note_at(m, pc)->seen & OUTSIDE) return false;
     switch (s->op) {
         case O_ITER: case O_NEXT: if (note_at(m, pc)->kind != KIND_ARRAY) return false; *writes |= words; return true; /* Those of arrays. */
         case O_OBJECT: case O_RECORD: case O_ARRAY: case O_CLOSURE: case O_ENV: case O_REENV: case O_TO_TEXT: case O_IN: case 2: case 14: case 15: case 16: case 17: case 18: case 19: case 20: case 21: case O_UN: case O_GET: case O_INDEX: case O_TO_KEY: case O_TOP: return true;
         case O_PUT: *writes |= words; return true;
         case O_SETINDEX: case O_APPEND: case O_DEFINE: case O_SET_TOP: *writes |= words | 1ull << M_ELEMENT | 1ull << M_BYTES; return true;
-        case O_CALL: case O_INVOKE: if (!is_native(m, note_at(m, pc), s)) return false; *writes |= 1ull << M_ELEMENT | 1ull << M_BYTES | 1ull << M_LISTS | 1ull << M_ANY; return true;
+        case O_CALL: case O_INVOKE: if (note_at(m, pc)->seen & HARD || !is_native(m, note_at(m, pc), s)) return false; *writes |= 1ull << M_ELEMENT | 1ull << M_BYTES | 1ull << M_LISTS | 1ull << M_ANY; return true;
     }
     return false;
 }
@@ -691,7 +692,10 @@ static void fill_block(Made *m, int b) {
         u64 reads[4] = {0}, writes[4] = {0}, parts = 0; bool known = effects(m, pc, &s, reads, writes) || s.op == O_EXIT;
         if (s.op == O_RET) { leave(m, pc, false); return; }
         if (!known || !simple(m, pc, &s, &parts)) {
-            parts = 0; if (known && quiet(m, pc, &s, &parts)) { if (!keeps(m, n, &s, reads, writes, parts)) { leave(m, pc, true); return; } pc += s.size; continue; }
+            parts = 0; if (known && quiet(m, pc, &s, &parts)) {
+                if (keeps(m, n, &s, reads, writes, parts)) { pc += s.size; continue; }
+                if (m->blocks[b].loop >= 0 && !m->loops[m->blocks[b].loop].calls) { leave(m, pc, true); return; } /* Nothing in this loop may forget what it found. */
+            }
             bool call = s.op == O_CALL || s.op == O_BARE_CALL || s.op == O_INVOKE || s.op == O_NEW; flush(m, pc);
             if (s.op == O_SWITCH || s.op == O_EXIT || s.to != NIL) { leave(m, pc, false); if (s.op == O_SWITCH) save(m); return; }
             if (s.ends) { leave(m, pc, false); return; }
@@ -821,9 +825,12 @@ u32 opt_after(const Made *m, u32 pc) { Step s = step_at(m, pc); return s.ends ||
 
 /* Watching. */
 u32 opt_heat = 8, opt_fail = 0;
-enum { TRIES = 8, HEADS = 60 };
+enum { TRIES = 12, HEADS = 60 };
 /* Instructions that are watched, and how often code may leave. */
 static int32_t watched = 3000, leaves = 40;
+#ifdef OPT_SAY
+static void say_watched(int n) { watched = n; }
+#endif
 void fwlp_opt(uint32_t heat, uint32_t fail) { opt_heat = heat; opt_fail = fail; watched = heat ? 3000 : 40; leaves = heat ? 40 : 2; }
 static uint8_t kind_of(u64 v) { return IS_INT(v) ? SEEN_INT : IS_NUM(v) ? SEEN_DOUBLE : v == TRUEV || v == FALSEV ? SEEN_BOOL : IS_OBJ(v) ? SEEN_OBJECT : IS_STR(v) ? SEEN_STRING : NULLISH(v) ? SEEN_NULL : v == EMPTY ? SEEN_EMPTY : SEEN_OTHER; }
 void opt_free(Opt *o) { if (!o) return; for (int i = 0; i < UNITS; i++) free(o->units[i].places); free(o->pos); free(o->notes); free(o->heads); free(o); }
@@ -838,13 +845,18 @@ static Opt *opt_of(u64 *q, u32 n) {
 #ifdef OPT_SAY
     if (!may_opt(n)) { o->off = 1; return o; }
 #endif
-    o->words = words; o->regs = f->regs; o->from = f->start; o->begin = f->start + (f->quick & 255); o->code = e->code; if (f->regs > 256 || words > 20000 || opt_whole[0] < 0) { o->off = 1; return o; }
-    o->notes = calloc(words, sizeof *o->notes); o->pos = malloc(words * sizeof *o->pos); if (!o->notes || !o->pos) { o->off = 1; return o; }
-    memcpy(o->pos, e->pos, words * sizeof *o->pos);
-    Made m = {.q = q, .code = (const u32 *)q[Q_CODE], .from = f->start, .end = end, .regs = f->regs};
-    for (u32 pc = m.from; pc < end;) { Step s = step_at(&m, pc); if (s.to <= pc && s.to >= m.from) { Note *x = o->notes + (s.to - m.from); if (!x->head) { if (o->heads_n == HEADS) { o->off = 1; break; } x->head = (uint16_t)++o->heads_n; } } pc += s.size; }
-    o->heads = calloc(o->heads_n * f->regs + 1, 1); if (!o->heads) o->off = 1;
+    o->words = words; o->regs = f->regs; o->from = f->start; o->begin = f->start + (f->quick & 255); o->code = e->code; if (f->regs > 256 || words > 5000 || opt_whole[0] < 0) { o->off = 1; return o; }
     return o;
+}
+/* What watching takes: most functions never get that far. */
+static bool prepare(u64 *q, u32 n, Opt *o) {
+    if (o->off || o->notes) return !o->off;
+    const Entry *e = (const Entry *)q[Q_ENTRIES] + n; o->notes = calloc(o->words, sizeof *o->notes); o->pos = malloc(o->words * sizeof *o->pos); if (!o->notes || !o->pos) { o->off = 1; return false; }
+    memcpy(o->pos, e->pos, o->words * sizeof *o->pos);
+    Made m = {.q = q, .code = (const u32 *)q[Q_CODE], .from = o->from, .end = o->from + o->words, .regs = o->regs};
+    for (u32 pc = m.from; pc < m.end;) { Step s = step_at(&m, pc); if (s.to <= pc && s.to >= m.from) { Note *x = o->notes + (s.to - m.from); if (!x->head) { if (o->heads_n == HEADS) { o->off = 1; break; } x->head = (uint16_t)++o->heads_n; } } pc += s.size; }
+    o->heads = calloc(o->heads_n * o->regs + 1, 1); if (!o->heads) o->off = 1;
+    return !o->off;
 }
 /* `pos` of the function again, from the template code and all units. */
 static void places(u64 *q, u32 n, const Opt *o) {
@@ -852,9 +864,16 @@ static void places(u64 *q, u32 n, const Opt *o) {
     for (int i = 0; i < UNITS; i++) for (u32 k = 0; o->units[i].code && k < o->units[i].places_n; k++) e->pos[o->units[i].places[k * 2] - o->from] = o->units[i].places[k * 2 + 1];
 }
 static bool unit_drop(u64 *q, u32 n, Opt *o, Unit *u) { if (!u->code) return true; u64 at = (u64)(uintptr_t)opt_template(o, u->at); free(u->places); uint8_t saved[8], size = u->size; memcpy(saved, u->bytes, 8); *u = (Unit){0}; places(q, n, o); return machine_write(q, (uint8_t *)(uintptr_t)at, saved, size); }
-static void watch(u64 *q, u32 n, Opt *o, u32 at) { Entry *e = (Entry *)q[Q_ENTRIES] + n; e->code = 0; o->at = at; o->left = (u32)watched + (opt_heat ? o->words : 0); o->last = NIL; o->starts = 0; o->ticks = 0; }
-/* Ticks for function `n` at `pc`, or at its start with NIL. */
-static void tick(u64 *q, u32 n, u32 pc) {
+static void watch(u64 *q, u32 n, Opt *o, u32 at) { if (!prepare(q, n, o)) return; Entry *e = (Entry *)q[Q_ENTRIES] + n; e->code = 0; o->at = at; o->left = (u32)watched + (opt_heat ? o->words : 0); o->last = NIL; o->starts = 0; o->ticks = 0; }
+static u32 loop_around(const Made *m, u32 pc);
+/* A check of instruction `pc` failed too often. What is noted next may help, but not twice, and not if it has to do with more shapes than it can know. */
+static void harder(const u64 *q, u32 n, Opt *o, u32 pc) {
+    const Func *f = (const Func *)(q[Q_FUNCS] + n * q[Q_FUNC_BYTES]); Made m = {.q = q, .code = (const u32 *)q[Q_CODE]}; Step s = step_at(&m, pc); Note *x = o->notes + (pc - o->from); if (!(x->seen & 1)) return;
+    bool many = (s.op == O_GET || s.op == O_PUT) && ((const Site *)q[Q_SITES] + f->first_site + s.c)->shapes[3];
+    switch (s.op) { case O_GET: case O_PUT: case O_INDEX: case O_SETINDEX: case O_CALL: case O_INVOKE: case 2: case 14: case 15: case 16: case 17: case 18: case 19: case 20: case 21: case O_UN: case O_TO_KEY: case O_TOP: case O_SET_TOP: x->seen |= x->seen & HARD ? OUTSIDE : many || x->seen & FAILED ? HARD : FAILED; }
+}
+/* Ticks for function `n` at its start, or in the innermost loop around IN. */
+static void tick(u64 *q, u32 n, u32 in) {
     Entry *e = (Entry *)q[Q_ENTRIES] + n; if (n >= q[Q_ENTRIES_N] || !e->code) return;
     Opt *o = opt_of(q, n); if (!o || o->off) return;
     u32 polls = *machine_polls(q);
@@ -864,33 +883,35 @@ static void tick(u64 *q, u32 n, u32 pc) {
 #ifdef OPT_SAY
         say_why(q, n, o, at, why);
 #endif
-        if (!unit_drop(q, n, o, o->units + i)) return;
-        if (why == at || o->tries > TRIES / 2) o->near = 1;
+        harder(q, n, o, why); if (!unit_drop(q, n, o, o->units + i)) return;
+        if (why == at || o->tries > 4) o->near = 1;
         if (++o->tries > TRIES) { o->off = 1; return; }
-        watch(q, n, o, at); return;
+        watch(q, n, o, at); if (!(o->notes[why - o->from].seen & 1)) { o->want = why; o->more = 20; } return;
     }
-    if (pc == NIL) pc = o->begin;
-    for (int i = 0; i < UNITS; i++) if (o->units[i].code && o->units[i].at == pc) return;
-    if (++o->ticks >= opt_heat) watch(q, n, o, pc);
+    /* Finding the loop takes a look at all of the function, so that's done less and less often where there is nothing to do. */
+    if (++o->ticks < (o->every ? o->every : opt_heat)) return;
+    o->ticks = 0; Made m = {.q = q, .code = (const u32 *)q[Q_CODE], .from = o->from, .end = o->from + o->words, .regs = o->regs}; u32 pc = in == NIL ? NIL : loop_around(&m, in); if (pc == NIL) pc = o->begin;
+    for (int i = 0; i < UNITS; i++) if (o->units[i].code && o->units[i].at == pc) { o->every = o->every ? o->every < 4096 ? o->every * 2 : o->every : 2 * opt_heat; return; }
+    watch(q, n, o, pc);
 }
 /* The head of the innermost loop around `pc`, or NIL. */
-static u32 loop_around(const Made *m, u32 pc) { u32 best = NIL; for (u32 at = m->from; at < m->end;) { Step s = step_at(m, at); if (at >= pc && s.to <= pc && s.to >= m->from && (best == NIL || s.to > best)) best = s.to; at += s.size; } return best; }
+static u32 loop_around(const Made *m, u32 pc) { { Step s = step_at(m, pc); if (s.to <= pc && s.to >= m->from) return s.to; } u32 best = NIL; for (u32 at = m->from; at < m->end;) { Step s = step_at(m, at); if (at >= pc && s.to <= pc && s.to >= m->from && (best == NIL || s.to > best)) best = s.to; at += s.size; } return best; }
 /* What a call calls, or EMPTY. */
 static u64 callee(const u64 *q, const Frame *f, const Step *s, const u64 *S) {
     if (s->op != O_INVOKE) return S[s->b];
     const u64 *H = (const u64 *)q[Q_HEAP]; u32 p = read_place(H, (const Site *)q[Q_SITES] + f->first_site + s->c, S[s->b], (u32)q[Q_EPOCH], q[Q_LENGTH]); return p ? H[p] : EMPTY;
 }
 void opt_tick(u64 *q, const Frame *f, const u32 *ip, const u64 *S) {
-    const u32 *code = (const u32 *)q[Q_CODE]; const u64 *H = (const u64 *)q[Q_HEAP]; const Func *g = (const Func *)(q[Q_FUNCS] + f->func * q[Q_FUNC_BYTES]); u32 pc = (u32)(ip - code), at;
+    const u32 *code = (const u32 *)q[Q_CODE]; const u64 *H = (const u64 *)q[Q_HEAP]; const Func *g = (const Func *)(q[Q_FUNCS] + f->func * q[Q_FUNC_BYTES]); u32 pc = (u32)(ip - code);
     Made m = {.q = q, .code = code, .from = g->start, .end = g->scalar ? g->scalar : g->end, .regs = g->regs}; Step s = step_at(&m, pc); u64 fn = EMPTY;
-    ++*machine_polls(q); if (s.to <= pc) at = s.to; else at = loop_around(&m, pc);
+    ++*machine_polls(q);
     if (s.op == O_CALL || s.op == O_BARE_CALL || s.op == O_NEW || s.op == O_INVOKE) fn = callee(q, f, &s, S);
     if (IS_OBJ(fn) && CLASS(H[(u32)fn]) == C_FUNCTION) tick(q, (u32)H[(u32)fn + 2], NIL);
-    tick(q, f->func, at);
+    tick(q, f->func, pc);
 }
 /* For tests: as if each function had used up its fuel at once. */
 void opt_now(u64 *q, const Frame *f, const u32 *ip) {
-    const Opt *o = opt_of(q, f->func); u32 pc = (u32)(ip - (const u32 *)q[Q_CODE]); if (o && !o->off) tick(q, f->func, o->notes[pc - o->from].head ? pc : NIL);
+    Opt *o = opt_of(q, f->func); u32 pc = (u32)(ip - (const u32 *)q[Q_CODE]); if (o && prepare(q, f->func, o)) tick(q, f->func, o->notes[pc - o->from].head ? pc : NIL);
 }
 /* Puts the code of a unit where it can run. False: there's no machine code any more, and no Opt. */
 static bool install(u64 *q, u32 n, Opt *o, Unit *u, Made_code *c) {
@@ -926,7 +947,7 @@ void opt_note(u64 *q, const Frame *f, const u64 *S, const u32 *ip) {
     Opt *o = *machine_opt(q, f->func); const u32 *code = (const u32 *)q[Q_CODE]; u32 pc = (u32)(ip - code); const u64 *H = (const u64 *)q[Q_HEAP]; Made m = {.q = q, .code = code};
     u64 frame = (u64)f - q[Q_FRAMES];
     if (o->last != NIL && o->last_frame == frame) { Step s = step_at(&m, o->last); if (s.a < o->regs) o->notes[o->last - o->from].r |= kind_of(S[s.a]); }
-    Step s = step_at(&m, pc); Note *n = o->notes + (pc - o->from); u32 c = s.op == O_INDEX || s.op == O_SETINDEX ? s.c : REGISTER_OF(s.c); n->seen = 1; if (pc == o->begin) o->starts++;
+    Step s = step_at(&m, pc); Note *n = o->notes + (pc - o->from); u32 c = s.op == O_INDEX || s.op == O_SETINDEX ? s.c : REGISTER_OF(s.c); n->seen |= 1; if (pc == o->begin) o->starts++;
     if (s.op == O_CALL || s.op == O_BARE_CALL || s.op == O_NEW || s.op == O_INVOKE) {
         u64 fn = callee(q, f, &s, S); u32 cell = IS_OBJ(fn) && (CLASS(H[(u32)fn]) == C_FUNCTION || CLASS(H[(u32)fn]) == C_NATIVE) ? (u32)fn : 1; n->target = !n->target || n->target == cell ? cell : 1; Made k = {.sites = (const Site *)q[Q_SITES] + f->first_site}; u32 argc = arguments_of(&k, &s); c = NIL;
         if (argc) n->a |= kind_of(S[argument(&k, &s, 0)]);
@@ -942,7 +963,8 @@ void opt_note(u64 *q, const Frame *f, const u64 *S, const u32 *ip) {
     if (s.op == O_NEXT) n->kind = IS_OBJ(S[s.b]) && H[(u32)S[s.b] + 4] == q[Q_ARRAY_NEXT] && n->kind < KIND_SEVERAL ? KIND_ARRAY : KIND_SEVERAL;
     if (n->head) for (u32 i = 0; i < o->regs; i++) o->heads[(n->head - 1u) * o->regs + i] |= kind_of(S[i]);
     o->last = pc; o->last_frame = frame;
-    if (o->left && !--o->left) finish(q, f->func, o);
+    if (o->want && pc == o->want) { o->want = 0; if (o->left < o->words * 2) o->left = o->words * 2; }
+    if (o->left && !--o->left) { if (o->want && o->more) { o->more--; o->left = (u32)watched; } else { o->want = 0; finish(q, f->func, o); } }
 }
 #else
 u32 opt_heat, opt_fail;
