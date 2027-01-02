@@ -39,6 +39,8 @@ priv struct NetLog {
     /// Longer bodies of requests aren't part of the event that tells of the request.
     post_limit: u64 = std.u64.MAX
     sockets: Map<u64, str> = Map.new()
+    /// Flashwright: where they go, for the console.
+    socket_urls: Map<u64, str> = Map.new()
     /// Flashwright: preflights that no client hears of, and what each is for.
     probes: Map<u64, u64> = Map.new()
     /// Bytes of bodies kept for `Network.getResponseBody`, oldest dropped first.
@@ -277,6 +279,7 @@ priv fn net_notes(mut c: Cdp, mut p: web.Page) {
             .WsOpen { id, url } => if c.wanted(.Network) && !of_shared(c, p, id.raw) {
                 let name = "${c.id[..6]}.${id.raw}"
                 c.net.sockets.insert(id.raw, "")
+                c.net.socket_urls.insert(id.raw, url.clone())
                 c.emit(.Network, "Network.webSocketCreated", "{\"requestId\":\"$name\",\"url\":${q(url)},\"initiator\":{\"type\":\"script\"}}")
             }
             .WsHandshake { id, status, reason, raw } => if c.net.sockets.contains(id.raw) {
@@ -297,6 +300,7 @@ priv fn net_notes(mut c: Cdp, mut p: web.Page) {
                 c.emit(.Network, if sent { "Network.webSocketFrameSent" } else { "Network.webSocketFrameReceived" }, "{\"requestId\":\"${c.id[..6]}.${id.raw}\",\"timestamp\":${num(mono())},\"response\":{\"opcode\":${if text { "1" } else { "2" }},\"mask\":$sent,\"payloadData\":$data}}")
             }
             .WsClosed(id) => {
+                let _ = c.net.socket_urls.remove(id.raw)
                 if c.net.sockets.remove(id.raw) is .None && of_shared(c, p, id.raw) { continue }
                 c.emit(.Network, "Network.webSocketClosed", "{\"requestId\":\"${c.id[..6]}.${id.raw}\",\"timestamp\":${num(mono())}}")
             }
@@ -304,7 +308,12 @@ priv fn net_notes(mut c: Cdp, mut p: web.Page) {
                 if cookies { p.host.tools.cookies_dirty = true }
                 if c.net.sockets.remove(id.raw).is_some() {
                     let name = "${c.id[..6]}.${id.raw}"
-                    c.emit(.Network, "Network.webSocketFrameError", "{\"requestId\":\"$name\",\"timestamp\":${num(mono())},\"errorMessage\":${q(message)}}")
+                    let url = c.net.socket_urls.remove(id.raw) ?? ""
+                    let why = if kind is .Protocol | .Aborted { base.own(message) } else { "Error in connection establishment: ${net_error(kind, message)}" }
+                    if c.wanted(.Log) && !(kind is .Aborted) {
+                        c.emit(.Log, "Log.entryAdded", "{\"entry\":{\"source\":\"javascript\",\"level\":\"error\",\"text\":${q("WebSocket connection to '$url' failed: $why")},\"timestamp\":${num(p.host.io.now_ms())},\"url\":${q(p.host.doc.url)}}}")
+                    }
+                    c.emit(.Network, "Network.webSocketFrameError", "{\"requestId\":\"$name\",\"timestamp\":${num(mono())},\"errorMessage\":${q(why)}}")
                     c.emit(.Network, "Network.webSocketClosed", "{\"requestId\":\"$name\",\"timestamp\":${num(mono())}}")
                     continue
                 }
