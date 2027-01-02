@@ -15,17 +15,22 @@ priv fn svg_top(d: dom.Document, n: base.NodeId) -> base.NodeId {
 }
 
 /// The shapes of `<svg>` element `top`, and how to get from their coordinates to the viewport's.
-priv fn svg_shapes(mut h: Host, top: base.NodeId) -> (Vec<paint.SvgPlace>, base.Affine) {
+priv fn svg_shapes(mut h: Host, top: base.NodeId, want: base.NodeId = base.NO_NODE) -> (Vec<paint.SvgPlace>, base.Affine) {
     let b = fresh_box(mut h, top)
     if b == layout.NONE { return ([], base.IDENTITY) }
+    let area = svg_area(h, b)
+    (paint.svg_places(h.doc, h.view.styles, mut h.db, top, area, want), box_matrix(h, b, layout.NONE))
+}
+
+/// Where the `<svg>` of box `b` draws, from the corner of its border.
+priv fn svg_area(h: Host, b: u32) -> base.Rect {
     let x: view layout.LBox = h.view.tree.boxes[b]
-    let area = base.Rect { x: x.border.l + x.padding.l, y: x.border.t + x.padding.t, w: x.w - x.border.l - x.border.r - x.padding.l - x.padding.r, h: x.h - x.border.t - x.border.b - x.padding.t - x.padding.b }
-    (paint.svg_places(h.doc, h.view.styles, mut h.db, top, area), box_matrix(h, b, layout.NONE))
+    base.Rect { x: x.border.l + x.padding.l, y: x.border.t + x.padding.t, w: x.w - x.border.l - x.border.r - x.padding.l - x.padding.r, h: x.h - x.border.t - x.border.b - x.padding.t - x.padding.b }
 }
 
 /// Flashwright: an SVG element that takes part in the drawing but has nothing to draw is a point there.
 priv fn svg_point(mut h: Host, top: base.NodeId, n: base.NodeId, m: base.Affine) -> Option<base.Rect> {
-    if !(svg_name(h.doc, n) is "g" | "a" | "use" | "svg" | "switch" | "rect" | "circle" | "ellipse" | "line" | "path" | "polygon" | "polyline" | "text" | "image") { return .None }
+    if !(svg_name(h.doc, n) is "g" | "a" | "use" | "svg" | "switch" | "rect" | "circle" | "ellipse" | "line" | "path" | "polygon" | "polyline" | "text" | "tspan" | "textPath" | "image") { return .None }
     let at = n
     while at != top {
         if svg_apart(svg_name(h.doc, at)) { return .None }
@@ -35,9 +40,10 @@ priv fn svg_point(mut h: Host, top: base.NodeId, n: base.NodeId, m: base.Affine)
     }
     let b = fresh_box(mut h, top)
     if b == layout.NONE { return .None }
-    let x: view layout.LBox = h.view.tree.boxes[b]
-    let area = base.Rect { x: x.border.l + x.padding.l, y: x.border.t + x.padding.t, w: x.w - x.border.l - x.border.r - x.padding.l - x.padding.r, h: x.h - x.border.t - x.border.b - x.padding.t - x.padding.b }
-    let own = m.mul(paint.svg_matrix(h.doc, h.view.styles, top, n, area))
+    // Text without a letter has no lines, so it's nowhere.
+    if svg_name(h.doc, n) is "text" | "tspan" | "textPath" { return .Some(base.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }) }
+    let area = svg_area(h, b)
+    let own = m.mul(paint.svg_matrix(h.doc, h.view.styles, mut h.db, top, n, area))
     .Some(map_bounds(own, base.Rect { x: std.num.parse_f32(ha(h.doc, n, "x")) ?? 0.0, y: std.num.parse_f32(ha(h.doc, n, "y")) ?? 0.0, w: 0.0, h: 0.0 }))
 }
 
@@ -64,11 +70,12 @@ priv fn svg_kept(mut h: Host, n: base.NodeId) -> bool {
 priv fn inside_rect(mut h: Host, n: base.NodeId) -> Option<base.Rect> {
     let top = svg_top(h.doc, n)
     if top.is_some() {
-        let (list, m) = svg_shapes(mut h, top)
+        let (list, m) = svg_shapes(mut h, top, n)
         let rects: Vec<base.Rect> = []
         for s in list { if h.doc.is_inclusive_ancestor(n, s.node) { rects.push(s.path.transformed(m).bounds()) } }
         return if rects.is_empty() { svg_point(mut h, top, n, m) } else { .Some(bounds_of(rects)) }
     }
+    if foreign_rects(mut h, n) is .Some(rects) { return .Some(bounds_of(rects)) }
     if !(html_tag(h.doc, n) is "option" | "optgroup") { return .None }
     let list = h.doc.at(n).parent
     while list.is_some() && html_tag(h.doc, list) is "optgroup" | "option" | "div" { list = h.doc.at(list).parent }
@@ -115,16 +122,21 @@ priv fn svg_hit(mut h: Host, n: base.NodeId, x: f32, y: f32) -> base.NodeId {
     while i > 0 {
         i -= 1
         let s: view paint.SvgPlace = list[i]
-        let id = style_of(h, s.node)
-        if id != css.NO_STYLE {
-            let text = h.view.styles.pool[id].text
-            if text < h.view.styles.texts.len() && !h.view.styles.texts[text].pointer_events { continue }
-        }
+        // Flashwright: PointerEventsHitRules. By default only what is drawn takes the pointer.
+        let rule = css.computed_text(h.view.styles, s.node, .None, "pointer-events")
+        if rule == "none" || !s.shown && !(rule is "painted" | "fill" | "stroke" | "all" | "bounding-box") { continue }
+        let drawn = !(rule is "visible" | "visiblefill" | "visiblestroke" | "fill" | "stroke" | "all")
+        // Text and pictures are there in all of their box, and a stroke doesn't make that larger.
+        let inside = if s.whole { !drawn || s.filled || s.stroke > 0.0 } else if drawn { s.filled } else { !(rule is "visiblestroke" | "stroke") }
+        let width = if s.whole { 0.0 } else if drawn { s.stroke } else if rule is "visiblefill" | "fill" { 0.0 } else { s.width }
         let q = s.path.transformed(m)
         let b = q.bounds()
-        let near = s.stroke * 0.5
+        let near = width * std.f32.sqrt((m.a * m.d - m.b * m.c).abs()) * 0.5
         if x < b.x - near || y < b.y - near || x > b.right() + near || y > b.bottom() + near { continue }
-        if (s.filled && q.contains(x, y, s.rule)) || (near > 0.0 && on_outline(q, x, y, near)) { return s.node }
+        if rule == "bounding-box" { return s.node }
+        if inside && (s.whole || q.contains(x, y, s.rule)) || near > 0.0 && on_outline(q, x, y, near) {
+            return if h.doc.at(s.node).name == base.atom.FOREIGN_OBJECT { foreign_hit(mut h, s.node, x, y) } else { s.node }
+        }
     }
     n
 }

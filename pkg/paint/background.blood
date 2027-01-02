@@ -11,6 +11,10 @@ priv struct BgBox {
     hides: [bool; 4] = [false; 4]
     /// Flashwright: what the page's own background covers, or a table's row in one of its cells.
     page: base.Rect = base.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    /// Flashwright: the sides, from the top on, where an inline box goes on in another line.
+    open: [bool; 4] = [false; 4]
+    /// Flashwright: a clip cuts its round corners, so what's painted goes past them.
+    cut: bool = false
 }
 
 /// Flashwright: an inline box broken over lines, put back into one line. Its pictures are placed in that.
@@ -19,7 +23,7 @@ priv struct BgStrip { r: base.Rect, border: base.Edges, padding: base.Edges }
 
 priv fn BgBox.area(b: BgBox, which: css.BoxArea) -> RBox {
     match which {
-        .BorderBox | .Text => b.shape
+        .BorderBox | .Text => if b.cut { plain(b.r) } else { b.shape }
         .PaddingBox => shrink(b.shape, b.border)
         .ContentBox => shrink(b.shape, edges_add(b.border, b.padding))
     }
@@ -78,7 +82,7 @@ priv fn paint_frame(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32) {
     // An anonymous box has the style of its parent's text, never a background.
     if v.tree.boxes[b].node.is_none() && v.tree.boxes[b].pseudo is .None { return }
     let s = style(v, b)
-    let painted = b != v.scene.canvas_bg && has_background(s)
+    let painted = b != v.scene.canvas_bg && has_background(s) && !ground_only_in_layer(p,v,b)
     let source = resolved(v.css,v.tree.boxes[b].style,css.prop.BORDER_IMAGE_SOURCE)
     let bordered = (has_border(s) || source is .Some(.Url(_)) | .Some(.Fn { .. })) && !(k is .TableRow | .TableGroup | .TableColumn)
     if !painted && !bordered && s.box_shadows.len() == 0 { return }
@@ -90,13 +94,14 @@ priv fn paint_frame(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32) {
     // The caption is in the table's box, but outside its background and border.
     if k is .Table { whole = grid_area(v,b,whole) }
     let legend = legend_box(v,b)
+    let over = whole.y
     if legend is .Some(label) {
         let inset = max2(0.0,(label.h-v.tree.boxes[b].border.t)*0.5)
         whole.y += inset
         whole.h -= inset
     }
     let r = snap(whole, v.scale)
-    let box = BgBox { r, border: snapped_border(v, b), padding: v.tree.boxes[b].padding, shape: radii(v.css, s, whole, r), whole, line: v.tree.boxes[b].border }
+    let box = BgBox { r, border: snapped_border(v, b), padding: v.tree.boxes[b].padding, shape: outer_radii(v, b, s, whole, r), whole, line: v.tree.boxes[b].border }
     // A native menu paints the field surface, not the computed ButtonFace.
     // Once styled by the page it uses ordinary CSS backgrounds and borders.
     let n = v.tree.boxes[b].node
@@ -123,8 +128,9 @@ priv fn paint_frame(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32) {
         // legend still shows the fieldset background underneath it.
         let cut = raster.Path.new()
         cut.rect(grow(r,1.0))
-        let gap = snap(rect(label.x,r.y,label.w,box.border.t),v.scale)
-        cut.rect(rect(gap.x,r.y-1.0,gap.w,box.border.t+1.0))
+        // Flashwright: all of the legend, which round corners can reach.
+        let gap = snap(rect(label.x,over,label.w,max2(label.h,v.tree.boxes[b].border.t)),v.scale)
+        cut.rect(ltrb(gap.x,r.y-1.0,gap.right(),gap.bottom()))
         save(mut p)
         p.c.clip_path(cut,.EvenOdd)
         if !border_image(mut p,mut db,v,b,box) { paint_border(mut p,v.scale,border_sides(v,s,b),box.shape,box.border) }
@@ -168,31 +174,62 @@ priv fn paint_box(mut p: Painter, mut db: fonts.FontDb, v: View, s: css.Computed
         if bordered { paint_border(mut p, v.scale, border_sides(v, s, b), box.shape, box.border) }
         return
     }
-    if s.box_shadows.len() > 0 { paint_outer_shadows(mut p, s, box.shape, painted) }
+    if s.box_shadows.len() > 0 { paint_outer_shadows(mut p, s, box.shape, painted, box.open) }
+    if !painted || fragment.is_some() || p.c.record || !cuts_rim(v,s,b,box,bordered) { dress(mut p, mut db, v, s, box, painted, bordered, b, fragment); return }
+    let one = one_coat(s,bordered)
+    let box = box
+    box.cut = true
+    for piece in rim_pieces(p,box.shape) {
+        save(mut p)
+        clip_rect(mut p, piece.0)
+        if piece.1 {
+            p.c.clip_path(path(box.shape), .NonZero)
+            if !one { p.c.push_layer(1.0, .SrcOver, []) }
+        }
+        dress(mut p, mut db, v, s, box, painted, bordered, b, fragment)
+        if piece.1 && !one { p.c.pop_layer() }
+        restore(mut p)
+    }
+}
+
+/// Background, inset shadows, border: in that order.
+priv fn dress(mut p: Painter, mut db: fonts.FontDb, v: View, s: css.ComputedStyle, box: BgBox, painted: bool, bordered: bool, b: u32, fragment:Option<(u32,f32,f32)>) {
     if painted {
         if s.bg_layers.len() > 0 && s.bg_layers[s.bg_layers.len() - 1].clip is .Text {
             paint_text_background(mut p, mut db, v, s, box, b,fragment)
-        } else {
-            paint_background(mut p, mut db, v, s, hidden_under(v,s,b,if bordered { tucked(box,border_sides(v,s,b),v.scale) } else { box }))
+        } else if bordered || !one_color(s) || is_round(box.shape) || box.strip.is_some() || fragment.is_some() || !fill_to_edges(mut p,v,s,b,box.r) {
+            let ground = hidden_under(v,s,b,if bordered { tucked(box,border_sides(v,s,b)) } else { box })
+            let hole = if s.bg_layers.is_empty() || fragment.is_some() { EMPTY } else { covered_part(p,v,s,b,ground.r) }
+            if hole.is_empty() { paint_background(mut p, mut db, v, s, ground) } else { paint_around(mut p, mut db, v, s, ground, hole) }
         }
     }
-    if s.box_shadows.len() > 0 { paint_inset_shadows(mut p, s, shrink(box.shape, box.border)) }
-    if bordered && !border_image(mut p,mut db,v,b,box) { paint_border(mut p, v.scale, border_sides(v, s, b), box.shape, box.border) }
+    if s.box_shadows.len() > 0 {
+        let inner = shrink(box.shape, box.border)
+        // Flashwright: half of a collapsed border lies in the cell, which can be half a pixel.
+        if b != NONE && v.tree.boxes[b].kind is .TableCell && v.css.texts[s.text].border_collapse is .Collapse { inner.r = snap(inset(box.whole, v.tree.boxes[b].border), v.scale) }
+        paint_inset_shadows(mut p, s, inner, box.open)
+    }
+    if bordered && !border_image(mut p,mut db,v,b,box) { paint_border(mut p, v.scale, border_sides(v, s, b), box.shape, box.border, box.cut) }
 }
 
 /// An opaque border hides the background under it, so pull the background's
-/// round edge in a little. At the very edge both are half see-through, and
+/// round edge in. At the very edge both are half see-through, and
 /// the colour below would show as a ring around a picture's white frame.
-priv fn tucked(box: BgBox, sides: [css.BorderSide; 4], scale: f32) -> BgBox {
-    let e = box.border
-    if !is_round(box.shape) { return box }
-    for side in sides {
-        if side.color.a != 255 || !(side.style is .Solid | .Inset | .Outset | .Groove | .Ridge) { return box }
-    }
-    let by = min2(1.0 / scale,min2(min2(e.t,e.b),min2(e.l,e.r)) / 2.0)
-    if !(by > 0.0) { return box }
-    BgBox { r: box.r, strip: box.strip, padding: box.padding, border: base.Edges { t: e.t - by, r: e.r - by, b: e.b - by, l: e.l - by }
-        shape: shrink(box.shape,base.Edges { t: by, r: by, b: by, l: by }), whole: box.whole, line: box.line }
+/// Flashwright: half of each border, or a sixth when one is double (BackgroundContouredRectAdjustedForBleedAvoidance).
+priv fn tucked(box: BgBox, sides: [css.BorderSide; 4]) -> BgBox {
+    if !is_round(box.shape) || !hides_edge(sides) { return box }
+    let (e, by) = (box.border, under_border(box.border,sides))
+    if by.t + by.r + by.b + by.l <= 0.0 { return box }
+    BgBox { r: box.r, strip: box.strip, padding: box.padding, border: base.Edges { t: e.t - by.t, r: e.r - by.r, b: e.b - by.b, l: e.l - by.l }
+        shape: shrink(box.shape,by), whole: box.whole, line: box.line }
+}
+
+/// Whether nothing shows through the border. Sides without a width count (BorderEdge::ObscuresBackgroundEdge).
+priv fn hides_edge(sides: [css.BorderSide; 4]) -> bool { sides.all({ x => x.color.a == 255 && !(x.style is .Hidden | .Dotted | .Dashed) }) }
+
+priv fn under_border(e: base.Edges, sides: [css.BorderSide; 4]) -> base.Edges {
+    let k: f32 = if sides.any({ x => x.style is .Double }) { 1.0 / 6.0 } else { 0.5 }
+    base.Edges { t: e.t * k, r: e.r * k, b: e.b * k, l: e.l * k }
 }
 
 /// Flashwright: marks the borders that hide the background, unless there's a picture for a border or the box is in pieces.
@@ -257,12 +294,13 @@ priv fn fill_box(mut p: Painter, b: RBox, color: base.Color) {
 }
 
 /// The page's own background over the whole canvas. Its images are placed in the root element's box.
-priv fn paint_canvas(mut p: Painter, mut db: fonts.FontDb, v: View, page: base.Rect) {
+/// `exact`: the edges of `page` cut pixels, as those of a scaled frame.
+priv fn paint_canvas(mut p: Painter, mut db: fonts.FontDb, v: View, page: base.Rect, exact: bool = false) {
     let b = v.scene.canvas_bg
     if b == NONE { return }
     let s = style(v, b)
     if p.c.economy && !v.css.texts[s.text].print_exact { return }
-    let all = grow(page, 1.0)
+    let all = if exact { page } else { grow(page, 1.0) }
     let isolated = isolate_background(mut p, s, all)
     if s.background.a != 0 { p.c.fill_rect(all, s.background) }
     if s.bg_layers.len() == 0 { return }

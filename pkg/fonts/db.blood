@@ -42,6 +42,13 @@ priv struct Face {
     gap_override: f32 = -1.0
     /// Flashwright: for a letter that none of the page's fonts has.
     stand_in: bool = false
+    /// Flashwright: a font of the system that is never hinted here, and never drawn in colour.
+    unhinted: bool = false
+    grey: bool = false
+    /// Flashwright: for `text-rendering: geometricPrecision`.
+    unfitted: bool = false
+    /// Flashwright: see `EarlyFont`.
+    coarse: bool = false
     /// Flashwright: a web font with its hints at the sizes in use.
     sizes: Vec<TtSize> = []
     /// The same for one without hints: one autofitter, once needed, and advances by glyph and size.
@@ -74,6 +81,7 @@ pub struct FontDb {
     priv log: Vec<Step> = []
     /// Flashwright: see `set_device_scale`.
     priv fine_screen: bool = false
+    priv early: Vec<EarlyFont> = []
     /// Flashwright: see `set_rules`. The installed family by the name asked for, and the fallbacks by language.
     priv rules: Vec<base.FontRule> = []
     priv stand_ins: Map<str, str> = Map.new()
@@ -259,10 +267,10 @@ priv fn db_ready(mut db: FontDb, f: FaceId) -> bool {
 }
 
 /// The face for these settings, made once.
-priv fn db_instance(mut db: FontDb, entry: u32, bold: bool, italic: bool, coords: Vec<f32>, rule: Option<u32>, stand_in: bool = false) -> FaceId {
+priv fn db_instance(mut db: FontDb, entry: u32, bold: bool, italic: bool, coords: Vec<f32>, rule: Option<u32>, stand_in: bool = false, unfitted: bool = false, coarse: bool = false) -> FaceId {
     for i in 0..db.faces.len() {
         let f = db.faces[i]
-        if f.entry == entry && f.rule == rule && f.stand_in == stand_in && f.synth_bold == bold && f.synth_italic == italic && same_coords(f.coords, coords) {
+        if f.entry == entry && f.rule == rule && f.stand_in == stand_in && f.unfitted == unfitted && f.coarse == coarse && f.synth_bold == bold && f.synth_italic == italic && same_coords(f.coords, coords) {
             return FaceId { ix: i.to_u32() }
         }
     }
@@ -270,10 +278,15 @@ priv fn db_instance(mut db: FontDb, entry: u32, bold: bool, italic: bool, coords
     let file = e.file
     let at = e.base
     db.faces.push(Face {
-        entry, file, rule, stand_in, base: at, synth_bold: bold, synth_italic: italic, coords: coords.clone()
+        entry, file, rule, stand_in, unfitted, coarse, base: at, synth_bold: bold, synth_italic: italic, coords: coords.clone()
         parsed: false, font: no_font(), plans: []
     })
     let i = db.faces.len() - 1
+    if rule.is_none() && !stand_in {
+        let (unhinted, grey) = db.own_style(db.entries[entry.to_u64()].info.families)
+        db.faces[i].unhinted = unhinted
+        db.faces[i].grey = grey
+    }
     if rule is .Some(r) {
         let w = db.web[r].rule
         db.faces[i].size_adjust = w.size_adjust
@@ -313,7 +326,8 @@ pub fn FontDb.synth(db: FontDb, f: FaceId) -> (bool, bool) {
 
 /// Vertical metrics, rounded the way Chrome rounds them on Linux with subpixel positioning:
 /// ascent and descent round independently.
-/// Flashwright: in device pixels. On a dense screen a descent that would be rounded down takes a pixel from the ascent.
+/// Flashwright: in device pixels. A descent that would be rounded down takes a pixel from the ascent where letters can stand
+/// anywhere, not where a font is only drawn without hints (FontMetrics::AscentDescentWithHacks).
 pub fn FontDb.metrics(mut db: FontDb, f: FaceId, size: f32) -> Metrics {
     let i = f.ix.to_u64()
     if i >= db.faces.len() {
@@ -334,7 +348,7 @@ pub fn FontDb.metrics(mut db: FontDb, f: FaceId, size: f32) -> Metrics {
     let gap = if face.gap_override >= 0.0 { face.gap_override * size } else { um.line_gap.to_f32() * k }
     let asc = whole(a)
     let desc = whole(d)
-    if desc < d && asc >= 1.0 && db.hinting(f) is .None {
+    if desc < d && asc >= 1.0 && db.fine_places(f) {
         desc += 1.0
         asc -= 1.0
     }
@@ -342,6 +356,9 @@ pub fn FontDb.metrics(mut db: FontDb, f: FaceId, size: f32) -> Metrics {
         // Rounding would put every baseline of a tiny font in the same place.
         asc = a
         desc = d
+    }
+    if ok && has(face.font.tabs.vdmx) && face.ascent_override < 0.0 && face.descent_override < 0.0 && db.hinting(f) is .Full {
+        if own_heights(db.files[face.file.to_u64()].data, face.font.tabs.vdmx, (size + 0.5).to_u32()) is .Some(own) { asc = own.0; desc = own.1 }
     }
     // Only the heights above and below the line go by the size before its last cut: Lato is 14 above it at 13.68px, not 13.
     k = unit_size(size / face.size_adjust) * face.size_adjust / info.upem.to_f32()
@@ -353,8 +370,10 @@ pub fn FontDb.metrics(mut db: FontDb, f: FaceId, size: f32) -> Metrics {
         let g = glyph_for(data, face.font, '0')
         if g != 0 { zero = nominal_advance(units_advance(data, face.font, g), db.widths(f, size / face.size_adjust)) }
         if xh <= 0.0 && db.hinting(f) is .Slight && !face.synth_italic {
-            // Flashwright: Chrome measures a letter then, whose height is whole pixels once it's fitted: from 3/8 on it's rounded up.
-            xh = (glyph_top(data, face.font, 'o') * k + 0.625).floor()
+            // Flashwright: Chrome measures an x then, as FreeType fits it: all is stretched so that the round letters end at whole
+            // pixels, from 3/8 on the next one, and then its own height is rounded (af_latin_metrics_scale_dim).
+            let round = glyph_top(data, face.font, 'o') * k
+            if round > 0.0 { xh = (glyph_top(data, face.font, 'x') * k * (round + 0.625).floor() / round).round() }
         }
         if xh <= 0.0 { xh = glyph_top(data, face.font, 'x') * k }
         if ch <= 0.0 { ch = glyph_top(data, face.font, 'H') * k }

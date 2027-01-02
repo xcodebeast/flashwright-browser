@@ -99,6 +99,7 @@ priv fn frag_rects(h: Host, b: u32, owner: u32) -> Vec<base.Rect> {
 pub fn client_rects(mut h: Host, n: base.NodeId) -> Vec<base.Rect> {
     let b = geometry_box(mut h,n,"rects")
     if b == layout.NONE {
+        if foreign_rects(mut h, n) is .Some(rects) { return rects }
         // `display: contents` has none, and neither does what isn't shown.
         return match inside_rect(mut h, n) { .Some(r) => [r], .None => [] }
     }
@@ -151,6 +152,25 @@ priv fn rect_of_box(h: Host, b: u32) -> base.Rect {
 
 /// Layout works in 64ths of a pixel, and scripts see that.
 priv fn snapped(x: f32) -> f64 { std.f64.round(x.to_f64() * 64.0) / 64.0 }
+/// Flashwright: what a transform or a picture's own coordinates made of it isn't in 64ths, and stays as it is.
+priv fn off_grid(h: Host, n: base.NodeId, r: base.Rect) -> bool {
+    let off = false
+    for x in [r.x, r.y, r.w, r.h] { off = off || (x.to_f64() * 64.0 - std.f64.round(x.to_f64() * 64.0)).abs() > 0.001 }
+    if !off { return false }
+    if svg_top(h.doc, n).is_some() { return true }
+    let at = if n.ix < h.view.tree.of_node.len() { h.view.tree.of_node[n.ix] } else { layout.NONE }
+    while at != layout.NONE {
+        if own_transform(h, at).is_some() { return true }
+        at = if h.view.tree.boxes[at].kind is .Inline | .Text | .Break { h.view.tree.boxes[at].parent } else { h.view.tree.boxes[at].origin }
+    }
+    false
+}
+priv fn element_rect(mut rt: js.Runtime, n: base.NodeId, r: base.Rect) -> Handle {
+    if !off_grid(rt.host, n, r) { return new_rect(mut rt, r, CLS_DOM_RECT) }
+    let h = add_dom_rect_read_only(mut rt, DOMRectReadOnly { x: r.x.to_f64(), y: r.y.to_f64(), width: r.w.to_f64(), height: r.h.to_f64() })
+    rt.host.slots.dom_rect_read_only.cls[h.ix] = CLS_DOM_RECT
+    h
+}
 pub fn new_rect(mut rt: js.Runtime, r: base.Rect, cls: u16) -> Handle {
     let h = add_dom_rect_read_only(mut rt, DOMRectReadOnly { x: snapped(r.x), y: snapped(r.y), width: snapped(r.w), height: snapped(r.h) })
     rt.host.slots.dom_rect_read_only.cls[h.ix] = cls
@@ -159,16 +179,16 @@ pub fn new_rect(mut rt: js.Runtime, r: base.Rect, cls: u16) -> Handle {
 
 pub fn Element_get_bounding_client_rect(mut rt: js.Runtime, this: base.NodeId) -> Handle {
     let r = bounding_rect(mut rt.host, this)
-    new_rect(mut rt, r, CLS_DOM_RECT)
+    element_rect(mut rt, this, r)
 }
 pub fn Element_get_client_rects(mut rt: js.Runtime, this: base.NodeId) -> Handle {
     let rects = client_rects(mut rt.host, this)
-    new_rect_list(mut rt, rects)
+    new_rect_list(mut rt, rects, this)
 }
-pub fn new_rect_list(mut rt: js.Runtime, rects: Vec<base.Rect>) -> Handle {
+pub fn new_rect_list(mut rt: js.Runtime, rects: Vec<base.Rect>, of: base.NodeId = base.NO_NODE) -> Handle {
     let list: Vec<js.Value> = []
     for r in rects {
-        let one = new_rect(mut rt, r, CLS_DOM_RECT)
+        let one = if of.is_some() { element_rect(mut rt, of, r) } else { new_rect(mut rt, r, CLS_DOM_RECT) }
         list.push(wrap_dom_rect_read_only(mut rt, one))
     }
     add_dom_rect_list(mut rt, DOMRectList { rects: move list })
@@ -295,7 +315,7 @@ pub fn HTMLElement_offset_top(mut rt: js.Runtime, this: base.NodeId) -> i32 { wh
 /// Border box size without transforms, rounded as `offsetWidth` is.
 priv fn offset_size(mut h: Host, n: base.NodeId) -> (i32, i32) {
     let b = geometry_box(mut h,n,"offset size")
-    if b == layout.NONE { return (0, 0) }
+    if b == layout.NONE { return if h.view.inside { (0, 0) } else { foreign_size(mut h, n) } }
     let z = local_zoom(h,n)
     if h.view.tree.boxes[b].kind is .Inline | .Text | .Break {
         let r = bounds_of(frag_rects(h, b, line_owner(h, b)))

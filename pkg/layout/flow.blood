@@ -31,6 +31,9 @@ pub struct Bfc {
     /// The largest positive and most negative of the margins that collapse together here.
     pub pos: f32 = 0.0
     pub neg: f32 = 0.0
+    /// Flashwright: `margin-trim` drops the margins up to the first box with a height; and whether there was one.
+    priv muted: bool = false
+    priv met: bool = false
     pub floats: Vec<Flt> = []
     /// What lines keep clear of beside floats with a `shape-outside`.
     pub shapes: Vec<Outline> = []
@@ -72,6 +75,7 @@ pub fn Bfc.sum(f: Bfc) -> f32 { f.pos + f.neg }
 
 @inline
 priv fn Bfc.add(mut f: Bfc, m: f32, discardable:bool = false) {
+    if f.muted { return }
     // Zero margins can pass the last paragraph's margin through wrappers.
     // An ordinary margin in the adjoining set must not be discarded.
     if m != 0.0 { f.discard_tail = discardable && f.neg == 0.0 && (f.pos == 0.0 || f.discard_tail) }
@@ -100,8 +104,10 @@ priv fn float_limits(floats: [Flt], y0: f32, y1: f32, xl: f32, xr: f32, shapes: 
         if (x.y0 < y1 || point && x.y0 <= y0) && x.y1 > y0 {
             if x.shape < shapes.len() {
                 let .Some(e) = outline_extent(shapes[x.shape],fmax(y0,x.y0),fmin(fmax(y0,y1),x.y1)) else { continue }
-                x.x0 = fmax(x.x0,e.0)
-                x.x1 = fmin(x.x1,e.1)
+                // Whole layout units from the float's edge on.
+                let from = x.x0
+                x.x0 = fmax(from,from + ((e.0 - from) * 64.0).floor() / 64.0)
+                x.x1 = fmin(x.x1,from + ((e.1 - from) * 64.0).floor() / 64.0)
                 if x.x1 <= x.x0 { continue }
             }
             if x.left {
@@ -188,6 +194,8 @@ pub fn Ctx.resolve(mut c: Ctx, mut f: Bfc, mut k: Cont) {
     f.y += f.sum()
     f.pos = 0.0
     f.neg = 0.0
+    f.muted = false
+    f.met = true
     if !k.resolved {
         k.resolved = true
         k.top = f.y
@@ -267,7 +275,8 @@ pub fn Ctx.settle(mut c: Ctx, b: u32, bx: f32, top: f32) {
         }
         while at != NONE {
             move_child(mut c, at, bx, top)
-            if !c.has(at, W_OOF | W_FLOAT) {
+            // What a fieldset stands on is its content: its first legend doesn't count.
+            if !c.has(at, W_OOF | W_FLOAT) && !(c.has(at,W_LEGEND) && at == c.legend(b)) {
                 let x: view LBox = c.t.boxes[at]
                 if first.is_nan() && !x.baseline.is_nan() { first = x.y + x.baseline }
                 if !(x.kind is .Table) && !x.last_baseline.is_nan() { last = x.y + x.last_baseline }
@@ -597,6 +606,9 @@ pub fn Ctx.replaced_size(mut c: Ctx, b: u32, cw: f32, ch: f32, avail: f32, own: 
     let lim = c.height_limits(b, if c.quirks && past_auto(c,b) { std.f32.NAN } else { ch })
     let auto_w = w.is_nan()
     let auto_h = h.is_nan()
+    if auto_h && !c.grown.is_empty() && c.grown.get_view(b) is .Some(g) {
+        n.h = g.height(c.clamp_w(b, if auto_w { n.w + bx } else { w }, cw, avail) - bx)
+    }
     if auto_w && auto_h {
         let nw = n.w
         let nh = n.h
@@ -886,6 +898,11 @@ pub fn Ctx.layout_box(mut c: Ctx, b: u32, w: f32, h: f32, def: bool, cw: f32, ch
             if c.has(b,W_INLINE) { c.inline_bounds(b) }
         }
     }
+    // Flashwright: what a scroll container stands on is inside of it, wherever its content has its lines.
+    if kind is .Block | .Flex | .Grid && !(c.ls[i].overflow_y is .Visible | .Clip) && !c.t.boxes[b].baseline.is_nan() {
+        c.t.boxes[b].baseline = fmax(0.0,fmin(c.t.boxes[b].baseline,out))
+        c.t.boxes[b].last_baseline = fmax(0.0,fmin(c.t.boxes[b].last_baseline,out))
+    }
     remember(mut c,b,Cached { w,h,cw,ch,def,out,content:content + bp,loose })
 }
 
@@ -1101,6 +1118,12 @@ pub fn Ctx.flow_children(mut c: Ctx, mut f: Bfc, mut k: Cont) {
         k.top = c.prefix[0].top
         k.discard_start = false
     }
+    let trim = c.st(k.b).margin_trim
+    let (pos, neg, muted, met) = (f.pos, f.neg, f.muted, f.met)
+    if trim != 0 {
+        f.muted = muted || trim & 1 != 0 && !(tail && c.start != 0)
+        f.met = tail && c.start != 0
+    }
     let marker: u32 = NONE
     let legend = c.legend(k.b)
     if legend != NONE { f.y += c.place_legend(k,legend) }
@@ -1116,6 +1139,11 @@ pub fn Ctx.flow_children(mut c: Ctx, mut f: Bfc, mut k: Cont) {
         c.prefix[0].positive = f.pos
         c.prefix[0].negative = f.neg
         c.prefix[0].ready = true
+    }
+    if trim != 0 {
+        if !f.met { f.pos = pos; f.neg = neg; f.muted = muted }
+        else if trim & 2 != 0 { f.pos = 0.0; f.neg = 0.0 }
+        f.met = f.met || met
     }
 }
 

@@ -8,6 +8,8 @@ pub enum Picture {
     Encoded(Encoded)
     /// An SVG image: its own document, painted at the size it's used.
     Vector(dom.Document)
+    /// Flashwright: a frame's document, by index in `Images.pages`, painted like the rest of the page.
+    Page(u32)
     Broken
 }
 
@@ -39,6 +41,8 @@ pub struct Images {
     /// Current editor values for the document being painted. An empty
     /// string is a real edit, not permission to fall back to the markup.
     pub editors: Map<u32,str> = Map.new()
+    /// Flashwright: the date and time fields that were edited, by NodeId.ix.
+    pub dates: Map<u32, DateShown> = Map.new()
     /// Flashwright: the videos and sounds that show controls, by NodeId.ix.
     pub players: Map<u32, Player> = Map.new()
     /// Flashwright: what the cues of a video look like, by NodeId.ix.
@@ -54,6 +58,8 @@ pub struct Images {
     /// Flashwright: scrollbars that the page's rules draw, by the node they belong to: bar_skin.blood.
     pub skins: Map<u32, Captions> = Map.new()
     pub items: Vec<Picture>
+    /// Flashwright: the documents of the frames, while the page around them is painted.
+    pub pages: Vec<FramePage> = []
 }
 
 @derive(Copy)
@@ -70,8 +76,8 @@ pub struct Options {
     pub ratio: f32 = 0.0
     /// Flashwright: a screen of a phone, whose scrolled boxes are layers whatever that does to their text.
     pub mobile: bool = false
-    /// Flashwright: the page is asked for a dark scheme.
-    pub dark: bool = false
+    /// Flashwright: `about:blank` with a dark scheme asked for, which Chromium keeps dark whatever its own.
+    pub night: bool = false
     /// Flashwright: paint nothing and leave notes in `Cache.notes`.
     pub notes: bool = false
     /// Flashwright: the viewport, where the page's own scrollbars are to be painted. Empty for none.
@@ -105,7 +111,7 @@ pub fn Picture.natural(p: Picture) -> layout.Replaced {
         .Pixels(b) => sized(b.w, b.h)
         .Encoded(e) => sized(e.w, e.h)
         .Vector(d) => if stretches(d, svg_root(d)) { sized(0, 0) } else { svg_natural(d, svg_root(d)) }
-        .Broken => layout.Replaced { w: 0.0, h: 0.0, ratio: 0.0 }
+        .Page(_) | .Broken => layout.Replaced { w: 0.0, h: 0.0, ratio: 0.0 }
     }
 }
 
@@ -276,7 +282,8 @@ pub fn Encoded.decode(e: Encoded, need_w: f32, need_h: f32, straight: bool = fal
             let eighths: u32 = if short * 4 < long { 1 } else if short * 2 < long { 2 } else { 4 }
             image.jpeg_decode_with(e.bytes, IMAGE_CAPS, image.JpegOptions { scale: eighths })?
         } else {
-            image.decode(e.bytes, IMAGE_CAPS)?
+            let b: [u8] = e.bytes
+            image.decode(b[0..png_end(b)], IMAGE_CAPS)?
         }
     } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return .None } }
     let w = img.w
@@ -290,6 +297,18 @@ pub fn Encoded.decode(e: Encoded, need_w: f32, need_h: f32, straight: bool = fal
     let bm = raster.Bitmap { w, h, px: move px }
     if bm.w != copy.0 || bm.h != copy.1 { bm = bm.shrunk(copy.0, copy.1) }
     .Some(orient(move bm, e.orientation))
+}
+
+/// Where a PNG ends. Chromium takes no notice of what some programs write after that, the decoder does.
+priv fn png_end(b: [u8]) -> u64 {
+    if b.len() < 12 || !b[1..4].eq(b"PNG") { return b.len() }
+    let at: u64 = 8
+    while at + 12 <= b.len() {
+        let end = at + 12 + std.bytes.load_u32_be(b, at).to_u64()
+        if b[at + 4..at + 8].eq(b"IEND") { return std.num.min(end, b.len()) }
+        at = end
+    }
+    b.len()
 }
 
 /// Turn pixels as EXIF orientation `o` asks.

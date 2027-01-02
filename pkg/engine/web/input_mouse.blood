@@ -67,17 +67,8 @@ priv fn mouse_notify(mut rt: js.Runtime, node: base.NodeId, name: str, detail: i
     rt.host.events.input.veiled = kept
     let go = dispatch_event(mut rt, target, h, true)
     player_mouse(mut rt, node, name, kept, go)
+    if go && name == "click" { field_click(mut rt, node) }
     go
-}
-
-priv fn input_ancestors(d: dom.Document, from: base.NodeId) -> Vec<base.NodeId> {
-    let list: Vec<base.NodeId> = []
-    let n = from
-    while n.is_some() && d.at(n).kind is .Element {
-        list.push(n)
-        n = d.at(n).parent
-    }
-    list
 }
 
 priv fn input_move(mut rt: js.Runtime, node: base.NodeId, pt: base.Point) {
@@ -85,26 +76,20 @@ priv fn input_move(mut rt: js.Runtime, node: base.NodeId, pt: base.Point) {
 }
 
 priv fn pointer_target(mut rt: js.Runtime, node: base.NodeId, pt: base.Point, moving: bool) {
+    rest_quietly(mut rt.host)
     let previous = rt.host.events.input.over
+    if previous.is_some() && !connected(rt.host.doc, previous) { previous = base.NO_NODE }
     let before = rt.host.events.input.point
     let cap = rt.host.events.input.captured
     let n = if cap.is_some() && connected(rt.host.doc, cap) { cap } else { node }
+    rt.host.events.input.rest = if n.is_none() { .None } else { .Some(Rest { doc: rt.host.at, version: rt.host.doc.version, moves: rt.host.cssom.moves }) }
     if previous == n && before == pt { return }
-    rt.host.events.input.over = n
     rt.host.events.input.point = pt
     let was = rt.host.events.input.step
     rt.host.events.input.step = if rt.host.events.input.moved { base.Point { x: pt.x - before.x, y: pt.y - before.y } } else { was }
     rt.host.events.input.moved = true
     if previous != n {
-        let leave = input_ancestors(rt.host.doc, previous)
-        let enter = input_ancestors(rt.host.doc, n)
-        while !leave.is_empty() && !enter.is_empty() && leave[leave.len()-1] == enter[enter.len()-1] {
-            let _ = try leave.pop()
-            let _ = try enter.pop()
-        }
-        enter.reverse()
-        for old in leave { html_flag(mut rt.host.doc, old, dom.F_HOVER, false) }
-        for item in enter { html_flag(mut rt.host.doc, item, dom.F_HOVER, true) }
+        let (leave, enter) = hover_change(mut rt.host, n)
         for prefix in ["pointer", "mouse"] {
             let _ = mouse_notify(mut rt, previous, "${prefix}out", 0, n)
             for old in leave { let _ = mouse_notify(mut rt, old, "${prefix}leave", 0, n) }
@@ -114,6 +99,7 @@ priv fn pointer_target(mut rt: js.Runtime, node: base.NodeId, pt: base.Point, mo
             for item in enter { let _ = mouse_notify(mut rt, item, "${prefix}enter", 0, previous) }
         }
     }
+    note_touch(mut rt.host, n)
     if !moving { return }
     if WindowOrWorkerGlobalScope_is_secure_context(rt.host.doc) {
         let _ = mouse_notify(mut rt, n, "pointerrawupdate", 0, base.NO_NODE)
@@ -128,11 +114,23 @@ priv fn click_disabled(d: dom.Document, n: base.NodeId) -> bool {
         n.is_some() && html_tag(d, n) == "option" && (option_disabled(d, n) || click_disabled(d, option_select(d, n)))
 }
 
+/// Whether a press on `n` is one on a link, which leaves the selection as it is.
+priv fn in_link(d: dom.Document, n: base.NodeId) -> bool {
+    if is_field(d, n) || ElementContentEditable_is_content_editable(d, n) { return false }
+    let at = n
+    while at.is_some() {
+        if d.is_element(at, base.atom.A) && d.has_attr(at, base.atom.HREF) { return true }
+        at = flat_parent(d, at)
+    }
+    false
+}
+
 priv fn input_down(mut rt: js.Runtime, node: base.NodeId, count: i32) -> (bool, bool, bool) {
     rt.host.events.input.pointer_focus = true
     rt.host.events.input.down = true
+    rt.host.events.input.field_down = .None
     let disabled = click_disabled(rt.host.doc, node)
-    if !disabled { html_flag(mut rt.host.doc, node, dom.F_ACTIVE, true) }
+    if !disabled { press_chain(mut rt.host, node) }
     let compat = mouse_notify(mut rt, node, "pointerdown", 0, base.NO_NODE)
     let enabled = !disabled && !click_disabled(rt.host.doc, node)
     let go = enabled && compat && mouse_notify(mut rt, node, "mousedown", count, base.NO_NODE)
@@ -144,12 +142,17 @@ priv fn input_down(mut rt: js.Runtime, node: base.NodeId, count: i32) -> (bool, 
         let selection = if is_field(rt.host.doc, node) { rt.host.html_api.data[field].selection_moves } else { 0 }
         let editor_selection = focus_mouse(mut rt, node)
         player_focus(mut rt.host, node)
+        date_press(mut rt, node)
+        let part = rt.host.events.input.button == 0 && field_press(mut rt, node)
+        if part { allow_selection = false }
         // Keep explicit selections made by synchronous focus handlers in both
         // text controls and editing hosts.
         let unchanged = if is_field(rt.host.doc, node) { rt.host.html_api.data[field].selection_moves == selection } else { !editor_selection }
-        if unchanged && rt.host.events.input.button == 0 && bar.is_none() {
+        if unchanged && !part && rt.host.events.input.button == 0 && bar.is_none() {
             let r = node_target(rt.host.doc, node)
-            if !(html_tag(rt.host.doc, node) is "button" | "select" | "option" | "img" | "video" | "audio" | "canvas" | "iframe") && !is_slider(rt.host.doc, node) && !fire_event(mut rt, r, "selectstart", true, true, false) {
+            if in_link(rt.host.doc, node) {
+                allow_selection = false
+            } else if !(html_tag(rt.host.doc, node) is "button" | "select" | "option" | "img" | "video" | "audio" | "canvas" | "iframe") && !is_slider(rt.host.doc, node) && !fire_event(mut rt, r, "selectstart", true, true, false) {
                 allow_selection = false
             } else if input_focused(rt.host) == node { mouse_caret(mut rt, node, count) }
         }
@@ -157,22 +160,26 @@ priv fn input_down(mut rt: js.Runtime, node: base.NodeId, count: i32) -> (bool, 
     } else { false }
     // Capture a range only after its default press ran; a cancelled press must
     // not affect CDP selection or drag processing. Explicit page capture stays.
-    if go && rt.host.events.input.button == 0 && rt.host.events.input.captured.is_none() && rt.host.doc.is_element(node, base.atom.INPUT) && input_type(rt.host.doc, node) == "range" { rt.host.events.input.captured = node }
+    if go && rt.host.events.input.button == 0 && rt.host.events.input.captured.is_none() && rt.host.doc.is_element(node, base.atom.INPUT) && (input_type(rt.host.doc, node) == "range" || rt.host.events.input.field_holds && rt.host.events.input.field_down is .Some(t) && t.part is .Spin) { rt.host.events.input.captured = node }
     let cap = rt.host.events.input.captured
     if cap.is_some() { let _ = mouse_notify(mut rt, cap, "gotpointercapture", 0, base.NO_NODE) }
     (compat, allow_selection, preserve_selection)
 }
 
-priv fn input_up(mut rt: js.Runtime, pressed: base.NodeId, node: base.NodeId, count: i32, compat: bool) {
+/// Whether the page let `mouseup` do what it does.
+priv fn input_up(mut rt: js.Runtime, pressed: base.NodeId, node: base.NodeId, count: i32, compat: bool) -> bool {
     rt.host.events.input.down = false
-    if pressed.is_some() { html_flag(mut rt.host.doc, pressed, dom.F_ACTIVE, false) }
+    release_chain(mut rt.host)
     let cap = rt.host.events.input.captured
     let n = if cap.is_some() { cap } else { node }
     let _ = mouse_notify(mut rt, n, "pointerup", 0, base.NO_NODE)
-    if compat && n.is_some() && connected(rt.host.doc, n) && !click_disabled(rt.host.doc, n) { let _ = mouse_notify(mut rt, n, "mouseup", count, base.NO_NODE) }
+    let go = true
+    if compat && n.is_some() && connected(rt.host.doc, n) && !click_disabled(rt.host.doc, n) { go = mouse_notify(mut rt, n, "mouseup", count, base.NO_NODE) }
+    field_release(mut rt)
     rt.host.events.input.captured = base.NO_NODE
     if cap.is_some() { let _ = mouse_notify(mut rt, cap, "lostpointercapture", 0, base.NO_NODE) }
     player_release(mut rt)
+    go
 }
 
 priv fn input_click(mut rt: js.Runtime, node: base.NodeId, count: i32) {
@@ -199,7 +206,7 @@ priv fn input_click(mut rt: js.Runtime, node: base.NodeId, count: i32) {
     rt.host.events.input.pop_light_primary = false
     rt.host.events.input.pop_light_down = base.NO_NODE
     pop_light_dismiss(mut rt, down, node)
-    input_up(mut rt, node, node, count, compat)
+    let go_on = input_up(mut rt, node, node, count, compat)
     if light && connected(rt.host.doc, node) && rt.host.doc.at(node).flags & dom.F_MODAL != 0 {
         dialog_light_dismiss(mut rt, node)
     }
@@ -207,6 +214,7 @@ priv fn input_click(mut rt: js.Runtime, node: base.NodeId, count: i32) {
     if node.is_none() || !connected(rt.host.doc, node) || click_disabled(rt.host.doc, node) { return }
     let _ = mouse_notify(mut rt, node, "click", count, base.NO_NODE)
     if count == 2 { let _ = mouse_notify(mut rt, node, "dblclick", 2, base.NO_NODE) }
+    if go_on { let at = input_focused(rt.host); user_selected(mut rt, at) }
 }
 
 priv fn input_drag(mut rt: js.Runtime, n: base.NodeId, pt: base.Point, to: base.Point) {
@@ -246,7 +254,7 @@ priv fn input_drag(mut rt: js.Runtime, n: base.NodeId, pt: base.Point, to: base.
         let _ = mouse_notify(mut rt, dest, if accepted { "drop" } else { "dragleave" }, 0, base.NO_NODE)
         let _ = mouse_notify(mut rt, n, "dragend", 0, base.NO_NODE)
     }
-    input_up(mut rt, n, dest, 1, compat)
+    let _ = input_up(mut rt, n, dest, 1, compat)
 }
 
 priv fn input_wheel(mut rt: js.Runtime, n: base.NodeId, pt: base.Point, delta: base.Point) -> bool {
@@ -255,7 +263,7 @@ priv fn input_wheel(mut rt: js.Runtime, n: base.NodeId, pt: base.Point, delta: b
     let init = mouse_init(rt, "wheel", 0, base.NO_NODE)
     let h = WheelEvent_new(mut rt, "wheel", WheelEventInit { base: move init, delta_x: delta.x.to_f64(), delta_y: delta.y.to_f64() })
     let r = node_target(rt.host.doc, n)
-    if !dispatch_event(mut rt, r, h, true) { return true }
+    if !dispatch_event(mut rt, r, h, true) || field_wheel(mut rt, n, delta.y) { return true }
     wheel_scroll(mut rt.host, n, delta)
 }
 
@@ -279,9 +287,11 @@ priv fn wheel_scroll(mut h: Host, n: base.NodeId, delta: base.Point) -> bool {
     // Flashwright: a window's scrollbars ask the same.
     let (ox, oy) = viewport_overflow(h)
     let pos = h.view.scroll
-    let x = if ox is .Hidden | .Clip { pos.x } else { pos.x + delta.x }
-    let y = if oy is .Hidden | .Clip { pos.y } else { pos.y + delta.y }
-    scroll_to(mut h, .Viewport, base.Point { x, y })
+    let from = h.look()
+    let to = pan_to(mut h, base.Point { x: from.x + delta.x, y: from.y + delta.y })
+    let x = if ox is .Hidden | .Clip { pos.x } else { to.x }
+    let y = if oy is .Hidden | .Clip { pos.y } else { to.y }
+    scroll_to(mut h, .Viewport, base.Point { x, y }) || h.look() != from
 }
 
 /// A wheel turn over a frame that had no more to scroll: the pages around it go on.

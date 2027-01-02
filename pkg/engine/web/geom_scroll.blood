@@ -3,8 +3,9 @@
 namespace web
 
 /// What scrolls: the viewport or a box.
+/// Flashwright: or what shows of a phone's page that is zoomed in (`Host.look`).
 @derive(Copy, Eq)
-pub enum Scroller { Viewport, Box(base.NodeId) }
+pub enum Scroller { Viewport, Box(base.NodeId), Look }
 
 priv fn axis(h: Host, o: css.Overflow, x: bool) -> bool { let _ = (h.at, x); o is .Hidden | .Scroll | .Auto }
 /// Whether an element's box is a scroll container of its own.
@@ -48,7 +49,7 @@ priv fn size_of(h: Host, s: Scroller) -> (base.Size, base.Size) {
             if h.view.phone.is_some() {
                 let seen = h.inner_size()
                 all = base.Size { w: std.f32.max(all.w, seen.w), h: std.f32.max(all.h, seen.h) }
-                port = scroll_port(h)
+                port = seen
             }
             (all, port)
         }
@@ -57,13 +58,15 @@ priv fn size_of(h: Host, s: Scroller) -> (base.Size, base.Size) {
             let port = base.Size { w: x.client_width(), h: x.client_height() }
             (base.Size { w: std.f32.max(x.scroll_w, port.w), h: std.f32.max(x.scroll_h, port.h) }, port)
         }
+        .Look => (h.inner_size(), h.shown_size().0)
     }
 }
 /// An offset kept inside the content. Where content runs over to the left or top, offsets are 0 and below.
 /// Flashwright: Chromium keeps every offset on a whole CSS pixel, at any scale (ShouldUseIntegerScrollOffset).
 priv fn within_range(h: Host, s: Scroller, to: base.Point) -> base.Point {
+    if s is .Look { return within_pan(h, to) }
     let (all, port) = size_of(h, s)
-    let b = match s { .Viewport => 0, .Box(n) => h.view.tree.of_node[n.ix] }
+    let b = match s { .Box(n) => h.view.tree.of_node[n.ix], _ => 0 }
     let back: u8 = if b < h.view.tree.boxes.len() { h.view.tree.boxes[b].scroll_back } else { 0 }
     base.Point {
         x: whole_offset(to.x, all.w, port.w, back & 1 != 0)
@@ -81,6 +84,7 @@ pub fn scroll_offset(h: Host, s: Scroller) -> base.Point {
     match s {
         .Viewport => h.view.scroll
         .Box(n) => h.cssom.scrolls.lookup((h.at, n.ix)) ?? base.Point { x: 0.0, y: 0.0 }
+        .Look => h.view.pan
     }
 }
 /// Scroll to an offset, kept inside the content. A `scroll` event follows in the next frame.
@@ -91,6 +95,7 @@ pub fn scroll_to(mut h: Host, s: Scroller, to: base.Point) -> bool {
     let y = p.y
     let old = scroll_offset(h, s)
     if old.x == x && old.y == y { return false }
+    if s is .Look { set_pan(mut h, p); return true }
     let_place_go(mut h)
     match s {
         .Viewport => h.view.scroll = base.Point { x, y }
@@ -100,13 +105,14 @@ pub fn scroll_to(mut h: Host, s: Scroller, to: base.Point) -> bool {
             h.view.tree.boxes[b].scroll_x = x
             h.view.tree.boxes[b].scroll_y = y
         }
+        .Look => {}
     }
     h.view.tree.repin(h.view.scroll)
     h.cssom.moves += 1
     for a in h.cssom.anims {
         if a.doc == h.at && a.scroll.is_some() { h.cssom.motion_dirty = true; break }
     }
-    let target = (h.at, match s { .Viewport => h.doc.root, .Box(n) => n })
+    let target = (h.at, match s { .Box(n) => n, _ => h.doc.root })
     if !h.cssom.scrolled.contains(target) { h.cssom.scrolled.push(target) }
     true
 }
@@ -317,6 +323,9 @@ priv fn scroll_plan(mut h: Host, n: base.NodeId, part: Option<base.Rect>, block:
     }
     // Running animations make every question lay out again, with other box numbers. Below, nothing asks.
     let r = grown(target_rect(mut h, n, part), margin)
+    // Flashwright: a pixel of something without a width or height has to show (Chromium's AdjustRectToNotEmpty).
+    if r.w <= 0.0 { r.w = 1.0 }
+    if r.h <= 0.0 { r.h = 1.0 }
     let b = h.view.tree.of_node[n.ix]
     if b == layout.NONE { return plan }
     let at = if h.view.tree.boxes[b].kind is .Inline { line_owner(h, b) } else { h.view.tree.boxes[b].origin }
@@ -346,10 +355,14 @@ priv fn scroll_plan(mut h: Host, n: base.NodeId, part: Option<base.Rect>, block:
         if is_fixed(h, at) { fixed = true }
         at = h.view.tree.boxes[at].origin
     }
-    if fixed { return plan }
-    let now = h.view.scroll
+    let phone = h.view.phone.is_some()
+    if fixed && !phone { return plan }
+    let look = if phone { look_rect(h) } else { base.Rect { x: h.view.scroll.x, y: h.view.scroll.y, w: port_size(h).w, h: port_size(h).h } }
+    let now = base.Point { x: look.x, y: look.y }
+    // Its rectangle is in what the page scrolls in, which starts before what shows of it.
+    r = r.offset(h.view.scroll.x - now.x, h.view.scroll.y - now.y)
     let root = root_element(h.doc)
-    let port = scroll_port(h)
+    let port = base.Size { w: look.w, h: look.h }
     let pad = if root.is_some() { scroll_padding(h, root, port) } else { base.Edges { t: 0.0, r: 0.0, b: 0.0, l: 0.0 } }
     let to = base.Point {
         x: aligned(r.x + now.x - pad.l, r.x + now.x + r.w - pad.l, port.w - pad.l - pad.r, now.x,
@@ -357,7 +370,12 @@ priv fn scroll_plan(mut h: Host, n: base.NodeId, part: Option<base.Rect>, block:
         y: aligned(r.y + now.y - pad.t, r.y + now.y + r.h - pad.t, port.h - pad.t - pad.b, now.y,
             if needed { gentler(r.y + now.y - pad.t, r.y + now.y + r.h - pad.t, port.h - pad.t - pad.b, now.y, down) } else { down })
     }
-    plan.push((Scroller.Viewport, to))
+    if !phone { plan.push((Scroller.Viewport, to)); return plan }
+    // What shows pans first, and the page scrolls for the rest (RootFrameViewport::DistributeScrollBetweenViewports).
+    let page = h.view.scroll
+    let pan = within_pan(h, base.Point { x: to.x - page.x, y: to.y - page.y })
+    if !fixed { plan.push((Scroller.Viewport, base.Point { x: to.x - pan.x, y: to.y - pan.y })) }
+    plan.push((Scroller.Look, pan))
     plan
 }
 /// The alignment along x and y that `block` and `inline` mean in the writing mode of a style.

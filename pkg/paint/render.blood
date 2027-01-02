@@ -7,6 +7,8 @@ pub struct Cache {
     pub selection: Map<u32,(u32,u32)> = Map.new()
     pub caret: Option<Caret> = .None
     pub field_range: Option<FieldRange> = .None
+    /// Flashwright: the part of a field that the mouse is on.
+    pub touch: Option<FieldTouch> = .None
     /// Flashwright: of the last render with `Options.notes`.
     pub notes: Option<raster.Notes> = .None
     priv glyphs: Glyphs
@@ -72,6 +74,8 @@ priv struct Painter {
     text_layers: TextLayers = TextLayers {}
     /// Flashwright: the inline boxes that text was painted in, and whether Chromium makes a fragment for them.
     kept: Map<u32,bool> = Map.new()
+    /// Flashwright: the control whose text is being painted.
+    field: u32 = NONE
     /// Flashwright: a screen on which scrolled boxes always get layers.
     dense: bool = false
 }
@@ -166,7 +170,8 @@ pub fn render_jobs(mut cache:Cache,tree:layout.Tree,doc:dom.Document,styles:css.
         cache.cached_scene = .None
         build(tree, doc, styles, 1.0)
     }
-    let v = View { tree, doc, css: styles, images, scene, scale: 1.0, dots: scale }
+    let v = View { tree, doc, css: styles, images, shown: images, scene, scale: 1.0, dots: scale }
+    let caret = cache.caret
     let ratio = if o.ratio > 0.0 { o.ratio } else { scale }
     let p = Painter {
         c: Device { canvas: move canvas }, cache: std.mem.replace(mut cache, Cache.new()), m: base.IDENTITY
@@ -177,8 +182,9 @@ pub fn render_jobs(mut cache:Cache,tree:layout.Tree,doc:dom.Document,styles:css.
     concat(mut p, translate(0.0 - fonts.whole(sane(o.clip.x) * scale), 0.0 - fonts.whole(sane(o.clip.y) * scale)).mul(scaling(scale, scale)))
     // Blending sees the page's own background, not what shows through it.
     let group = scene.page_blends && (scene.canvas_bg == NONE || style(v,scene.canvas_bg).background.a < 255)
+    let night = scene.dark_canvas || o.night
     if p.lcd {
-        let bare = group || p.dense && ground_stays(v) || o.dark && !scene.dark_canvas && (scene.canvas_bg == NONE || !has_background(style(v,scene.canvas_bg)))
+        let bare = group || p.dense && ground_stays(v)
         p.text_layers = plan_text_layers(mut db,v,ratio,p.dense,bare,p.cache.caret)
         if !p.text_layers.items.is_empty() && p.text_layers.items[0] { p.lcd = false }
     }
@@ -195,20 +201,22 @@ pub fn render_jobs(mut cache:Cache,tree:layout.Tree,doc:dom.Document,styles:css.
         }
     }
     // A transparent or explicit non-white backdrop is a caller override.
-    let backdrop = if scene.dark_canvas && o.backdrop == base.WHITE {
+    let backdrop = if night && o.backdrop == base.WHITE {
         css.resolve_color(.Kw(css.kw.CANVAS), css.ColorCtx { dark: true }).c
     } else { o.backdrop }
-    if !white || scene.dark_canvas { p.c.fill_rect(grow(page, 1.0), backdrop) }
+    if !white || night { p.c.fill_rect(grow(page, 1.0), backdrop) }
     if tree.boxes.len() > 0 {
         if group { p.c.push_ground() }
         paint_canvas(mut p, mut db, v, page)
         paint_item(mut p, mut db, v, 0, 0)
         if tree.bars.on { paint_page_bars(mut p, mut db, v, o.port, backdrop) }
-        if v.images.menu is .Some(m) { paint_menu(mut p, mut db, m) }
+        if v.shown.menu is .Some(m) { paint_menu(mut p, mut db, m) }
         if group { p.c.pop_layer() }
     }
     p.cache.pending.clear()
     cache = move p.cache
+    // Drawn once in each picture. The next part of the same page needs it too, and the layers it makes.
+    cache.caret = caret
     if key != 0 {
         cache.scene_key = key
         cache.cached_scene = .Some(move scene)
@@ -656,7 +664,7 @@ priv fn filters_of(p: Painter,v:View, fs: Vec<css.Filter>,r: base.Rect) -> Vec<r
                 if id >= v.css.strings.len() { continue }
                 let node = if_rendered(v.doc,.Some(v.css),by_id(v.doc,v.css.strings[id]))
                 if node.is_none() || v.doc.atoms.text(v.doc.at(node).name) != "filter" { continue }
-                let g = Svg { d:v.doc,root:node,css:.Some(v.css),images:v.images }
+                let g = Svg { d:v.doc,root:node,css:.Some(v.css),images:v.images,shown:v.shown }
                 for effect in svg_filters(g,node,k,.Some(Place { r:rect(0.0,0.0,r.w,r.h),size:base.Size { w:r.w,h:r.h },m:p.m.mul(translate(r.x,r.y)) })) {
                     if out.len() >= 64 { break }
                     let halo = match effect {
@@ -743,7 +751,7 @@ priv fn mask_box(mut p: Painter,mut db: fonts.FontDb,v: View,b: u32,s: css.Compu
         }
         if n.is_some() && v.doc.atoms.text(v.doc.at(n).name) == "mask" {
             let budget: u32 = 100_000
-            let g = Svg { d: v.doc,css: .Some(v.css),images: v.images,root: n }
+            let g = Svg { d: v.doc,css: .Some(v.css),images: v.images,shown: v.shown,root: n }
             save(mut p)
             concat(mut p,translate(r.x,r.y))
             svg_mask(mut p,mut db,g,n,rect(0.0,0.0,r.w,r.h),base.Size { w: r.w,h: r.h },0,mut budget)

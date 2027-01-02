@@ -7,6 +7,7 @@ priv fn capture(mut c: Cdp, mut p: web.Page, v: std.json.Value) -> str needs { s
 
 /// A picture of more than the viewport is of the page without its own scrollbars, and the page is as wide as the viewport then.
 priv fn capture_background(mut p: web.Page, v: std.json.Value, alpha: bool) -> str needs { std.tasks.Tasks } fails { CdpError } {
+    p.rest_mouse()
     if !p.host.o.bars || !j_bool(v, "captureBeyondViewport", false) { return capture_page(mut p, v, alpha)? }
     web.page_bars_away(mut p.host, true)
     let out = try { capture_page(mut p, v, alpha)? }
@@ -16,11 +17,14 @@ priv fn capture_background(mut p: web.Page, v: std.json.Value, alpha: bool) -> s
 
 priv fn capture_page(mut p: web.Page, v: std.json.Value, alpha: bool) -> str needs { std.tasks.Tasks } fails { CdpError } {
     let clip: Option<base.Rect> = .None
+    let (wide,tall) = (0.0f64,0.0f64)
     let scale: f64 = 1.0
     if j_has(v, "clip") {
         let k = j_at(v, "clip")
         scale = j_num(k, "scale", 1.0)
         clip = .Some(base.Rect { x: j_num(k, "x", 0.0).to_f32(), y: j_num(k, "y", 0.0).to_f32(), w: j_num(k, "width", 0.0).to_f32(), h: j_num(k, "height", 0.0).to_f32() })
+        wide = j_num(k, "width", 0.0)
+        tall = j_num(k, "height", 0.0)
     } else if j_bool(v, "captureBeyondViewport", false) {
         p.host.ensure_layout()
         let page = p.host.view.tree.page
@@ -30,13 +34,19 @@ priv fn capture_page(mut p: web.Page, v: std.json.Value, alpha: bool) -> str nee
         p.host.ensure_layout()
         let (shown, zoom) = p.host.shown_size()
         scale = zoom.to_f64()
-        clip = .Some(base.Rect { x: p.host.view.scroll.x, y: p.host.view.scroll.y, w: shown.w, h: shown.h })
+        clip = .Some(base.Rect { x: p.host.look().x, y: p.host.look().y, w: shown.w, h: shown.h })
     }
     let format = j_str(v, "format")
     if !(format is "" | "png" | "jpeg" | "webp") { fail cdp_params("Invalid image format: $format") }
     let quality = j_num(v, "quality", 80.0)
     let was = p.host.o.scale
     if scale != 1.0 && scale > 0.0 { p.host.o.scale = was * scale.to_f32(); p.host.o.ratio = was }
+    if clip is .Some(c) && c.w > 0.0 && c.h > 0.0 {
+        // Flashwright: as many pixels as Chromium's picture has, which the painter then finds in the area.
+        if wide <= 0.0 && tall <= 0.0 { wide = c.w.to_f64(); tall = c.h.to_f64() }
+        let by = if scale > 0.0 { was.to_f64() * scale } else { was.to_f64() }
+        clip = .Some(base.Rect { x: c.x, y: c.y, w: shot_side(wide, by).to_f32() / p.host.o.scale, h: shot_side(tall, by).to_f32() / p.host.o.scale })
+    }
     let transparent = alpha && format != "jpeg"
     let shot = try {
         let area = p.screenshot_clip(web.ShotOptions { clip, transparent })?
@@ -54,6 +64,9 @@ priv fn capture_page(mut p: web.Page, v: std.json.Value, alpha: bool) -> str nee
         .Err(e) => fail cdp_fail("Unable to capture screenshot: ${e.message}")
     }
 }
+
+/// How many pixels a side of a clip takes: PageHandler::CaptureScreenshot rounds in doubles.
+priv fn shot_side(side: f64, scale: f64) -> u32 { std.f64.clamp((side * scale).round(), 1.0, 1.0e9).to_u32() }
 
 priv fn finish_shot(transparent: bool, format: str, v: std.json.Value, quality: f64, move m: raster.Bitmap) -> str needs { std.tasks.Tasks } fails { CdpError } {
     if !(format is "jpeg" | "webp") && m.px.len() <= 67108864 {

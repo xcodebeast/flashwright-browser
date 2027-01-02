@@ -8,6 +8,7 @@ The [MIT licence](LICENSE) covers our own code. What comes from others keeps its
 |---|---|---|
 | Unicode character data, CLDR names and formats, ICU4X calendar data, the ICU word lists for Thai, Khmer and Burmese | `pkg/fonts/unidata.blood`, `pkg/unorm`, `pkg/engine/js/intl_data.blood`, `temporal_data.blood`, `date_names.blood`, `pkg/layout/thai_data.blood`, `sea_words_data.blood` | [Unicode License V3](UNICODE-LICENSE.txt); the word lists' own notices are in the same file |
 | Built-in fallback font, a renamed subset of Liberation Sans | `pkg/fonts/fallback_data.blood` | [SIL Open Font License 1.1](pkg/fonts/OFL.txt) |
+| Hyphenation dictionaries for English, German, Spanish, French, Italian, Portuguese and Danish, from the TeX patterns, as Chromium has them | `pkg/layout/hyphen_data.blood` | Permissive, each its own ([texts](packaging/hyphen-notices.md)) |
 | Public Suffix List | `pkg/net/suffixes.blood` | [Mozilla Public License 2.0](https://mozilla.org/MPL/2.0/); that file stays under it |
 | Blood's standard library and packages, and cryptography adapted from its TLS package | the compiled program, `pkg/webcrypto` | MIT, copyright 2026 Anomaly ([text](pkg/webcrypto/LICENSE)); [Blood's own third-party notices](packaging/blood-notices.md) |
 | FFmpeg 9.0.3 (decoders, demuxers and the WebM and Matroska muxers; neither GPL nor non-free parts) | the compiled program | GNU LGPL 2.1 or later ([text](packaging/media-notices.md)) |
@@ -22,7 +23,7 @@ The [MIT licence](LICENSE) covers our own code. What comes from others keeps its
 | Numeric tables of the AV1 specification | `pkg/avif` | [Notice of the Alliance for Open Media](pkg/avif/NOTICE) |
 | WebGL names | `pkg/engine/web/webgl_names.blood` | Khronos Group, notice in the file |
 | Encoding tables and named characters of the WHATWG standards | `pkg/html/encoding_tables.blood`, `entities_table.blood` | BSD 3-Clause, copyright WHATWG (Apple, Google, Mozilla, Microsoft) |
-| The sign for a missing picture, from Chromium | `pkg/paint/broken_image.blood` | BSD 3-Clause, copyright The Chromium Authors (notice below) |
+| The signs for a missing picture and for emptying a search field, from Chromium | `pkg/paint/broken_image.blood`, `pkg/paint/cross.blood` | BSD 3-Clause, copyright The Chromium Authors (notice below) |
 | Interface definitions of the web standards, from web-platform-tests | `tools/idl/*.idl` and the bindings generated from them | BSD 3-Clause, copyright web-platform-tests contributors; W3C and WHATWG specification terms |
 
 The font code is ours. Its fitting and shaping rules follow the behaviour of FreeType and HarfBuzz, and shapes, strokes, dashes and letters are cut into pixels by the rules of Skia (BSD 3-Clause, copyright Google). Borders, table widths, the layers that decide how text is smoothed and the controls of players follow the rules of Chromium's Blink (BSD 3-Clause, copyright The Chromium Authors).

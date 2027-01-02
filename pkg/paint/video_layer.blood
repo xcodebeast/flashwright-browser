@@ -1,0 +1,86 @@
+/// Flashwright: a video's place among the layers of a page. Its box takes the mouse in a layer of its own, and Chromium makes
+/// that when it gets to the box's background: for a block before all the text around it, for a floated one before the text
+/// that isn't floated. What is painted later and reaches over it goes to a layer above, even if the picture itself comes after
+/// it or is smaller than the box.
+namespace paint
+
+/// Floats, flex items and what flows in a line as a whole are painted in one go.
+priv fn painted_whole(v: View, b: u32) -> bool {
+    let box = v.tree.boxes[b]
+    if box.style == NONE || box.node.is_none() { return false }
+    let up = box.parent
+    !(style(v,b).float is .None) || up != NONE && v.tree.boxes[up].kind is .Flex | .Grid || box.inline_level && !(box.kind is .Text | .Inline | .Break | .WordBreak)
+}
+
+/// The nearest box around `k` in item `ix` that's painted in one go, or that of the item.
+priv fn whole_around(v: View, ix: u32, k: u32) -> u32 {
+    let at = v.tree.boxes[k].parent
+    while at != NONE && at != v.scene.items[ix].box && !painted_whole(v,at) { at = v.tree.boxes[at].parent }
+    at
+}
+
+/// The block `i` of item `ix` is a video: what comes between its background and its picture.
+priv fn plan_over_video(mut plan: LayerPlan, mut db: fonts.FontDb, v: View, ix: u32, i: u64, letters: Map<u32,base.Rect>) {
+    let k = plan.boxes[ix][i]
+    if k == v.scene.items[ix].box || painted_whole(v,k) || !v.doc.is_element(v.tree.boxes[k].node,base.atom.VIDEO) { return }
+    let top = whole_around(v,ix,k)
+    let under = plan.of[k].to_u64()
+    plan.layers.push(PageLayer { area: plan.moving.lookup(k) ?? EMPTY, pinned: plan.layers[under].pinned, group: plan.layers.len(), roams: plan.layers[under].roams, range: plan.layers[under].range })
+    // The blocks after it. The first one counts even if it shows nothing: nothing takes the mouse there yet.
+    let parts: Vec<(u32,base.Rect)> = []
+    for j in i + 1..plan.boxes[ix].len() {
+        let b = plan.boxes[ix][j]
+        if v.tree.boxes[b].style == NONE || v.tree.boxes[b].kind is .Text | .Inline | .Break | .WordBreak | .Marker || inside(v,b,k) || !inside(v,b,top) { continue }
+        if !(painted_after(v,b,k) is .Letters) || !visible(text_style(v,b)) { continue }
+        if parts.is_empty() || decorated(v,b) { parts.push((b,own_ink(style(v,b),border_box(v,b)))) }
+    }
+    // Then the floats, and the text before it with what flows in that.
+    for floats in [true,false] { for j in 0..plan.boxes[ix].len() {
+        let b = plan.boxes[ix][j]
+        if v.tree.boxes[b].style == NONE || b == top || inside(v,b,k) || !inside(v,b,top) || !floats && j > i { continue }
+        let how = painted_after(v,b,k)
+        if (how is .No) != floats || !visible(text_style(v,b)) { continue }
+        add_part(v,b,!(how is .Letters),letters,mut parts)
+    } }
+    place_parts(mut plan,mut db,v,ix,under,parts)
+}
+
+/// What comes before `k` in the tree and is painted after it, because `k` is in something that floats.
+priv fn sunk_before(plan: LayerPlan, v: View, ix: u32, i: u64, letters: Map<u32,base.Rect>) -> Vec<(u32,base.Rect)> {
+    let out: Vec<(u32,base.Rect)> = []
+    let k = plan.boxes[ix][i]
+    let root = v.scene.items[ix].box
+    if k == root { return out }
+    let free = if painted_whole(v,k) { k } else { whole_around(v,ix,k) }
+    if free == NONE || free == root || style(v,free).float is .None { return out }
+    let top = whole_around(v,ix,free)
+    for j in 0..i {
+        let b = plan.boxes[ix][j]
+        if v.tree.boxes[b].style == NONE || b == top || inside(v,b,free) || !inside(v,b,top) { continue }
+        let how = painted_after(v,b,free)
+        if !(how is .No) && visible(text_style(v,b)) { add_part(v,b,how is .All,letters,mut out) }
+    }
+    out
+}
+
+priv fn add_part(v: View, b: u32, whole: bool, letters: Map<u32,base.Rect>, mut out: Vec<(u32,base.Rect)>) {
+    let reach = letters.lookup(b) ?? EMPTY
+    if whole && !(v.tree.boxes[b].kind is .Text | .Inline | .Break) { reach = join(reach,own_ink(style(v,b),border_box(v,b))) }
+    if !reach.is_empty() { out.push((b,reach)) }
+}
+
+/// What a box clips or scrolls is painted apart from what's around it.
+priv fn place_parts(mut plan: LayerPlan, mut db: fonts.FontDb, v: View, ix: u32, under: u64, parts: [(u32,base.Rect)]) {
+    let reach = EMPTY
+    let chunk: Vec<u32> = []
+    let port = NONE
+    for p in parts {
+        if plan.of[p.0].to_u64() != under { continue }
+        let clip = clipped_by(v,ix,p.0)
+        if clip != port && !chunk.is_empty() { place_chunk(mut plan,mut db,v,under,mut reach,mut chunk) }
+        port = clip
+        reach = join(reach,p.1)
+        chunk.push(p.0)
+    }
+    place_chunk(mut plan,mut db,v,under,mut reach,mut chunk)
+}
