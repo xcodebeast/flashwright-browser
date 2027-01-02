@@ -20,8 +20,8 @@ priv fn map_edges(e: base.Edges, k: f32, scale: f32) -> base.Edges {
     base.Edges { t: part(e.t, k, scale), r: part(e.r, k, scale), b: part(e.b, k, scale), l: part(e.l, k, scale) }
 }
 
-/// Paint the border whose outer edge is `shape` and whose used widths are `e`.
-priv fn paint_border(mut p: Painter, scale: f32, sides: [css.BorderSide; 4], shape: RBox, e: base.Edges) {
+/// Paint the border whose outer edge is `shape` and whose used widths are `e`. `cut`: a clip makes that edge.
+priv fn paint_border(mut p: Painter, scale: f32, sides: [css.BorderSide; 4], shape: RBox, e: base.Edges, cut: bool = false) {
     // Too thin to show two lines or two shades: one line in the plain colour.
     let sides = sides
     for i in 0u64..4 {
@@ -68,14 +68,18 @@ priv fn paint_border(mut p: Painter, scale: f32, sides: [css.BorderSide; 4], sha
         }
     }
     if alike && whole && renderable(inner) {
-        if one.style is .Solid { fill_ring(mut p, shape, inner, one.color, true); return }
+        if one.style is .Solid {
+            if cut { fill_outside(mut p, shape.r, inner, one.color) } else { fill_ring(mut p, shape, inner, one.color, true) }
+            return
+        }
         if one.style is .Double {
-            fill_ring(mut p, shape, shrink(shape, map_edges(e, 1.0 / 3.0, scale)), one.color, true)
+            let third = shrink(shape, map_edges(e, 1.0 / 3.0, scale))
+            if cut { fill_outside(mut p, shape.r, third, one.color) } else { fill_ring(mut p, shape, third, one.color, true) }
             fill_ring(mut p, shrink(shape, map_edges(e, 2.0 / 3.0, scale)), inner, one.color, true)
             return
         }
     }
-    paint_sides(mut p, BorderFrame { scale, sides, outer: shape, inner, e, seen })
+    paint_sides(mut p, BorderFrame { scale, sides, outer: shape, inner, e, seen, cut })
 }
 
 /// Whether the edges of a frame are on whole device pixels.
@@ -210,10 +214,10 @@ priv fn dash_line(mut p: Painter, r: base.Rect, across: bool, w: f32, side: css.
     if dotted && w * scale < 3.5 { square_dots(mut p, r, across, side.color, scale); return }
     let size = dash_sizes(w, dotted, scale)
     let dash = size.0
-    let gap = best_gap(len, dash, size.1, false)
-    let step = dash + gap
-    if step <= 0.0 || len <= dash || len / step > 100_000.0 { p.c.fill_rect(r, side.color); return }
     let round = dotted && w * scale > 3.0
+    // Flashwright: Chromium puts round dots this much closer, so that the last one surely fits.
+    let step = dash + best_gap(len, dash, size.1, false) - (if round { 0.01 / scale } else { 0.0 })
+    if step <= 0.0 || len <= dash || len / step > 100_000.0 { p.c.fill_rect(r, side.color); return }
     // Only what shows: a border can be a million pixels long.
     let from = if across { p.cull.x - r.x } else { p.cull.y - r.y }
     let to = if across { p.cull.right() - r.x } else { p.cull.bottom() - r.y }
@@ -303,7 +307,7 @@ priv fn outline_box(mut p: Painter, scale: f32, s: css.ComputedStyle, shape: RBo
 /// Shadows outside the border box, the last one listed first. Nothing is drawn under the box
 /// itself, which shows when its background is see-through.
 /// `filled`: the box's own background comes over it. That of the root or the body may be the canvas's instead.
-priv fn paint_outer_shadows(mut p: Painter, s: css.ComputedStyle, shape: RBox, filled: bool) {
+priv fn paint_outer_shadows(mut p: Painter, s: css.ComputedStyle, shape: RBox, filled: bool, open: [bool; 4] = [false; 4]) {
     let any = false
     for sh in s.box_shadows { if !sh.inset && sh.color.a != 0 { any = true } }
     if !any || p.text_mask { return }
@@ -328,16 +332,35 @@ priv fn paint_outer_shadows(mut p: Painter, s: css.ComputedStyle, shape: RBox, f
         i -= 1
         let sh = s.box_shadows[i]
         if sh.inset || sh.color.a == 0 { continue }
-        let q = spread(shape, sh.spread)
+        let q = spread(past_ends(shape, sh, open), sh.spread)
         q.r = q.r.offset(sh.dx, sh.dy)
         if q.r.is_empty() || !sees(p, grow(q.r, sh.blur * 1.5 + 1.0)) { continue }
+        let broken = open[0] || open[1] || open[2] || open[3]
+        if broken {
+            let by = std.f32.ceil(sh.blur * 1.5) + sh.spread
+            save(mut p)
+            clip_rect(mut p, ltrb(shape.r.x - (if open[3] { 0.0 } else { by - sh.dx }), shape.r.y - (if open[0] { 0.0 } else { by - sh.dy })
+                shape.r.right() + (if open[1] { 0.0 } else { by + sh.dx }), shape.r.bottom() + (if open[2] { 0.0 } else { by + sh.dy })))
+        }
         if sh.blur > 0.0 { p.c.shadow(path(q), sh.blur / 2.0, sh.color) } else { fill_box(mut p, q, sh.color) }
+        if broken { restore(mut p) }
     }
     if !covered { restore(mut p) }
 }
 
+/// A box that goes on in the next line has no edge there to throw a shadow (AdjustRectForSideClipping).
+/// `open`: the sides where it does, from the top on.
+priv fn past_ends(b: RBox, sh: css.Shadow, open: [bool; 4]) -> RBox {
+    let r = b.r
+    RBox { rx: b.rx, ry: b.ry, r: ltrb(
+        if open[3] { r.x - max2(sh.dx, 0.0) - sh.blur } else { r.x }
+        if open[0] { r.y - max2(sh.dy, 0.0) - sh.blur } else { r.y }
+        if open[1] { r.right() - min2(sh.dx, 0.0) + sh.blur } else { r.right() }
+        if open[2] { r.bottom() - min2(sh.dy, 0.0) + sh.blur } else { r.bottom() }) }
+}
+
 /// Shadows inside the padding box.
-priv fn paint_inset_shadows(mut p: Painter, s: css.ComputedStyle, shape: RBox) {
+priv fn paint_inset_shadows(mut p: Painter, s: css.ComputedStyle, shape: RBox, open: [bool; 4] = [false; 4]) {
     if p.text_mask || shape.r.is_empty() || !sees(p, shape.r) { return }
     let i = s.box_shadows.len()
     while i > 0 {
@@ -346,11 +369,11 @@ priv fn paint_inset_shadows(mut p: Painter, s: css.ComputedStyle, shape: RBox) {
         if !sh.inset || sh.color.a == 0 { continue }
         save(mut p)
         clip_box(mut p, shape)
-        let hole = spread(shape, 0.0 - sh.spread)
+        let hole = spread_out(past_ends(shape, sh, open), 0.0 - sh.spread)
         hole.r = hole.r.offset(sh.dx, sh.dy)
         let q = raster.Path.new()
         q.rect(grow(shape.r.union(hole.r), sh.blur * 2.0 + 8.0))
-        if !hole.r.is_empty() { add_to(hole, mut q, true) }
+        add_hole(hole, mut q)
         if sh.blur > 0.0 { p.c.shadow(q, sh.blur / 2.0, sh.color) } else { p.c.fill(q, .NonZero, .Solid(sh.color), .SrcOver) }
         restore(mut p)
     }
@@ -383,7 +406,7 @@ priv fn legend_box(v: View, b: u32) -> Option<base.Rect> {
     let child = v.tree.boxes[b].first
     while child != NONE {
         let id = v.tree.boxes[child].node
-        if id.is_some() && v.tree.boxes[child].kind is .Block && v.doc.is_element(id,base.atom.LEGEND) {
+        if id.is_some() && !(v.tree.boxes[child].kind is .Inline | .Text) && v.doc.is_element(id,base.atom.LEGEND) {
             let s = style(v,child)
             if s.float is .None && !(s.position is .Absolute | .Fixed) { return .Some(border_box(v,child)) }
         }

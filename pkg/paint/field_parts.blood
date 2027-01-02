@@ -1,0 +1,186 @@
+/// Flashwright: what Chromium has at the end of a field: the cross of a search field, the arrow of one with a `list` and the
+/// arrows of a number field. They take room even where they don't show, and show under the mouse and in the focused field.
+namespace paint
+
+@derive(Copy, Eq)
+pub enum FieldPart { Clear, List, Spin }
+
+/// The part under the mouse. `up` is for the upper of the two arrows, `down` for a mouse button held on it.
+@derive(Copy, Eq)
+pub struct FieldTouch { pub node: base.NodeId, pub part: FieldPart, pub up: bool = false, pub down: bool = false }
+
+/// `live`: the mouse finds it.
+@derive(Copy)
+pub struct PlacedPart { pub part: FieldPart, pub r: base.Rect, pub shows: bool, pub live: bool }
+
+/// Whether a field has any, before anything is measured.
+pub fn has_field_parts(d: dom.Document, n: base.NodeId) -> bool {
+    let kind = attr(d,n,"type")
+    is_word(kind,"search") || is_word(kind,"number") || !attr(d,n,"list").is_empty()
+}
+
+/// Where the text goes, and the parts beside it.
+pub struct FieldLine { pub text: base.Rect, pub parts: Vec<PlacedPart> = [] }
+
+/// Splits `area`, the content box of field `n`, whose text is `line` high. `value` is what's typed in it.
+pub fn field_parts(d: dom.Document, st: css.Styles, n: base.NodeId, ts: css.TextStyle, area: base.Rect, line: f32, value: str) -> FieldLine {
+    let out = FieldLine { text: area }
+    let kind = attr(d,n,"type")
+    let search = is_word(kind,"search")
+    let number = is_word(kind,"number")
+    let listed = !attr(d,n,"list").is_empty() && lists_options(d,n)
+    if !search && !number && !listed { return out }
+    let em = ts.size*ts.zoom
+    let open = !css.disabled(d,n) && !d.has_attr(n,base.atom.READONLY)
+    let lit = open && d.at(n).flags & (dom.F_HOVER | dom.F_FOCUS) != 0
+    let tall = line
+    let at: Vec<(PlacedPart,f32,f32)> = []
+    if search && part_id(st,n,.ClearButton) is .Some(id) {
+        let side = std.f32.round(max2(5.0,min2(21.0,9.0*em/(40.0/3.0))))
+        let size = if native_part(st,id) { base.Size { w: side, h: side } } else {
+            base.Size { w: st.part_size(id,false,area.w,st.part_edge(id,1,0.0)+st.part_edge(id,3,0.0)), h: st.part_size(id,true,std.f32.NAN,st.part_edge(id,0,0.0)+st.part_edge(id,2,0.0)) }
+        }
+        let shows = !value.is_empty() && part_lit(st,id,lit)
+        tall = max2(tall,size.h)
+        at.push((PlacedPart { part: .Clear, r: rect(0.0,0.0,size.w,size.h), shows, live: lit && !value.is_empty() },own_margin(st,id,3,ts.zoom),own_margin(st,id,1,3.0*ts.zoom)))
+    }
+    if listed {
+        let icon = st.list_arrow(n,em)
+        if icon.shown {
+            tall = max2(tall,icon.h)
+            at.push((PlacedPart { part: .List, r: rect(0.0,0.0,icon.w,icon.h), shows: open && part_lit(st,st.part(n,.PickerIndicator) ?? NONE,lit), live: lit },icon.before,0.0))
+        }
+    }
+    if number && part_id(st,n,.SpinButton) is .Some(id) {
+        let w = if native_part(st,id) { 15.0*ts.zoom } else { st.part_size(id,false,area.w,st.part_edge(id,1,0.0)+st.part_edge(id,3,0.0)) }
+        let h = if id != NONE && st.pool[id].height is .Len(_) { st.part_size(id,true,std.f32.NAN,0.0) } else { 0.0-1.0 }
+        at.push((PlacedPart { part: .Spin, r: rect(0.0,0.0,w,h), shows: part_lit(st,id,lit), live: lit },own_margin(st,id,3,0.0),own_margin(st,id,1,0.0)))
+    }
+    let wide: f32 = 0.0
+    for x in at { wide += x.0.r.w+x.1+x.2 }
+    let rtl = ts.direction is .Rtl
+    out.text.w = max2(area.w-wide,0.0)
+    if rtl { out.text.x = area.right()-out.text.w }
+    let x = if rtl { out.text.x } else { out.text.right() }
+    let top = area.y+half_64ths(area.h-tall)
+    for i in 0..at.len() {
+        let (part,before,after) = at[i]
+        // Without a height of its own it's as high as the row.
+        if part.r.h < 0.0 { part.r.h = tall }
+        part.r.x = if rtl { x-before-part.r.w } else { x+before }
+        x = if rtl { part.r.x-after } else { part.r.right()+after }
+        part.r.y = top+half_64ths(tall-part.r.h)
+        out.parts.push(part)
+    }
+    out
+}
+
+/// The page's style for a part, `NONE` without one. `.None` when it took the part away.
+priv fn part_id(st: css.Styles, n: base.NodeId, p: css.Pseudo) -> Option<u32> {
+    let .Some(id) = st.part(n,p) else { return .Some(NONE) }
+    if st.pool[id].display is .None { .None } else { .Some(id) }
+}
+
+priv fn native_part(st: css.Styles, id: u32) -> bool { id == NONE || !(st.says(id,css.prop.APPEARANCE) && st.pool[id].appearance_none) }
+
+priv fn part_lit(st: css.Styles, id: u32, lit: bool) -> bool { if id != NONE && st.says(id,css.prop.OPACITY) { st.pool[id].opacity > 0.0 } else { lit } }
+
+priv fn own_margin(st: css.Styles, id: u32, side: u64, usual: f32) -> f32 {
+    if id == NONE { return usual }
+    let key = match side { 1 => css.prop.MARGIN_RIGHT, _ => css.prop.MARGIN_LEFT }
+    if st.says(id,key) { st.part_margin(id,side,0.0) } else { usual }
+}
+
+/// Whether its `list` has something to choose.
+priv fn lists_options(d: dom.Document, n: base.NodeId) -> bool {
+    let .Some(id) = d.atoms.find(attr(d,n,"list")) else { return false }
+    let list = d.by_id(d.root_of(n),id)
+    if list.is_none() || !is_word(d.atoms.text(d.at(list).name),"datalist") { return false }
+    let at = d.next_in(list,list)
+    while at.is_some() {
+        if d.is_element(at,base.atom.OPTION) && !d.has_attr(at,base.atom.DISABLED) && (if d.attr(at,base.atom.VALUE) is .Some(v) { !v.is_empty() } else { !std.text.trim_view(d.text_content(at)).is_empty() }) { return true }
+        at = d.next_in(at,list)
+    }
+    false
+}
+
+/// How high the line of a one-line field is, in which its text stands.
+pub fn field_row(mut db: fonts.FontDb, st: css.Styles, id: u32, ts: css.TextStyle) -> f32 {
+    let m = primary_metrics(mut db,ts)
+    let height = st.pool[id].height
+    let tall = if height is .Len(l) && !(l is .Pct(_)) { st.resolve(l,std.f32.NAN) } else { std.f32.NAN }
+    layout.field_line(height,tall,down64(editor_line_height(db,ts,m)),fonts.whole(m.ascent)+fonts.whole(m.descent)+fonts.whole(m.line_gap),ts.size*ts.zoom)
+}
+
+/// Where the text of a one-line field starts in a width of `w`, which its alignment moves.
+pub fn field_start(mut db: fonts.FontDb, ts: css.TextStyle, text: str, w: f32) -> f32 { lay_label(mut db,ts,text,rect(0.0,0.0,w,0.0)).x }
+
+priv fn paint_field_parts(mut p: Painter, mut db: fonts.FontDb, v: View, n: base.NodeId, ts: css.TextStyle, parts: [PlacedPart]) {
+    let touch: Option<FieldTouch> = if p.cache.touch is .Some(t) && t.node == n { .Some(t) } else { .None }
+    for x in parts {
+        if !x.shows { continue }
+        let id = v.css.part(n,match x.part { .Clear => .ClearButton, .List => .PickerIndicator, .Spin => .SpinButton }) ?? NONE
+        let layer = false
+        if id != NONE {
+            if !visible(v.css.texts[v.css.pool[id].text]) { continue }
+            let .Some(own) = open_part(mut p,v,id,x.r,own_ink(v.css.pool[id],x.r)) else { continue }
+            layer = own
+            part_box(mut p,mut db,v,id,x.r)
+        }
+        let here: Option<FieldTouch> = if touch is .Some(t) && t.part == x.part { touch } else { .None }
+        match x.part {
+            .Spin => if native_part(v.css,id) { spin_arrows(mut p,snap(x.r,v.scale),v.scale,ts.dark,here) }
+            .Clear => if native_part(v.css,id) {
+                let r = snap(x.r,v.scale)
+                let side = min2(r.w,r.h)
+                draw_cross(mut p,rect(r.x,r.y+((r.h-side+1.0)/2.0).floor(),side,side),ts.dark,if here is .Some(t) { t.down } else { false })
+            }
+            .List => list_arrow(mut p,v,n,ts,x.r)
+        }
+        if id != NONE { close_part(mut p,layer) }
+    }
+}
+
+/// The open triangle of a list marker, as high as the letters.
+priv fn list_arrow(mut p: Painter, v: View, n: base.NodeId, ts: css.TextStyle, r: base.Rect) {
+    let icon = v.css.list_arrow(n,ts.size*ts.zoom)
+    let size = std.f32.floor(ts.size*ts.zoom*0.66*64.0)/64.0
+    let x = r.x+icon.pad[3]
+    let y = r.y+icon.pad[0]
+    let q = raster.Path.new()
+    q.move_to(x,y+size*0.07); q.line_to(x+size*0.5,y+size*0.93); q.line_to(x+size,y+size*0.07)
+    q.close()
+    p.c.fill(q,.NonZero,.Solid(ts.color),.SrcOver)
+}
+
+/// The two arrows of a number field (NativeThemeFluent::PaintArrowButton, NativeThemeBase::PaintInnerSpinButton).
+priv fn spin_arrows(mut p: Painter, r: base.Rect, scale: f32, dark: bool, touch: Option<FieldTouch>) {
+    let h = (r.h/2.0).floor()
+    for up in [true,false] {
+        let whole = rect(r.x,if up { r.y } else { r.y+h },r.w,h)
+        fill_box(mut p,plain(whole),if dark { rgb(44,44,44) } else { rgb(252,252,252) })
+        let here = if touch is .Some(t) { t.up == up } else { false }
+        let down = if touch is .Some(t) { here && t.down } else { false }
+        let ink: u8 = if here { if dark { 209 } else { 99 } } else if dark { 159 } else { 139 }
+        arrow_sign(mut p,whole,up,down,rgb(ink,ink,ink))
+    }
+}
+
+/// A triangle in the middle of a button `r`, a pixel out of it. Chromium counts in whole pixels here.
+priv fn arrow_sign(mut p: Painter, r: base.Rect, up: bool, down: bool, color: base.Color) {
+    let k = max2(r.w,r.h)/18.0
+    let side = ((if down { 7.0 } else { 9.0 })*k).ceil().to_i32()
+    side += (min2(r.w,r.h).to_i32()-side)%2
+    let (w,h) = (min2(side.to_f32(),r.w),min2(side.to_f32(),r.h))
+    if !(w > 0.0) || !(h > 0.0) { return }
+    let x = (r.x+(r.w-w)/2.0).floor()
+    let top = (r.y+(r.h-h)/2.0).floor()+(if up { 0.0-k.round() } else { k.round() })
+    let high = (h.round()/2.0).floor()+1.0
+    let foot = top+h-(high/2.0).floor()+1.0
+    let tip = foot-high
+    if !up { foot = top*2.0+h-foot; tip = top*2.0+h-tip }
+    let q = raster.Path.new()
+    q.move_to(x,foot); q.line_to(x+w,foot); q.line_to(x+w/2.0,tip)
+    q.close()
+    p.c.fill(q,.NonZero,.Solid(color),.SrcOver)
+}
