@@ -31,5 +31,7 @@ typedef struct { uint64_t code; uint32_t *pos; uint32_t regs, first_site, pc, fl
 uint64_t fwlp_quick(uint64_t *state, uint64_t words);
 /* How much a function has to run before it gets machine code (machine.h): 0 for at once, and then the same for loops. */
 void fwlp_heat(uint32_t n);
+/* The same for the code of opt.h. */
+void fwlp_opt(uint32_t heat, uint32_t fail);
 /* Its address, for std.mem.enter_code: the interpreter may not call C by name. */
 uint64_t fwlp_quick_at(void);

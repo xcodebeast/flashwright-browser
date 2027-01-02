@@ -1,10 +1,10 @@
 /* Flashwright: x86-64 for loops.c. rbx is the frame; rax, rcx, rdx and xmm13 to xmm15 are for one instruction. */
 enum { RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11, R12, R13, R14, R15 };
 enum { X13 = 13, X14, X15 };
-static const int8_t whole[] = {RSI, RDI, R8, R9, R10, R11, RBP, R12, R13, R14, R15, -1}, real[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, -1};
+static const int8_t gp_regs[] = {RSI, RDI, R8, R9, R10, R11, RBP, R12, R13, R14, R15, -1}, fp_regs[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, -1};
 static bool fits(void) { return __builtin_cpu_supports("sse4.1"); }
 
-static P r_(int r) { return (P){REG, r, 0}; }
+static P r_(int r) { return (P){REG, r, 0, 0}; }
 /* pre: 0x66, 0xf2, 0xf3 or 0; w: 64 bits; esc: 1 for 0f, 3 for 0f 3a. */
 static void head(Buf *b, int pre, int w, int esc, int op, int reg, int index, int base) {
     if (pre) byte(b, (uint32_t)pre);
@@ -14,16 +14,19 @@ static void head(Buf *b, int pre, int w, int esc, int op, int reg, int index, in
     byte(b, (uint32_t)op);
 }
 static void in(Buf *b, int pre, int w, int esc, int op, int reg, P m) {
-    head(b, pre, w, esc, op, reg, 0, m.k == REG ? m.r : RBX);
+    bool stack = m.k == MEM && m.r >= ON_STACK && m.r < CONSTANT, state = m.k == MEM && m.r >= STATE; head(b, pre, w, esc, op, reg, 0, m.k == REG ? m.r : state ? R14 : m.r >= ON_STACK ? 0 : RBX);
     if (m.k == REG) { byte(b, (uint32_t)(0xc0 | (reg & 7) << 3 | (m.r & 7))); return; }
-    int d = m.r * 8; bool small = d < 128;
-    byte(b, (uint32_t)((small ? 0x40 : 0x80) | (reg & 7) << 3 | RBX)); if (small) byte(b, (uint32_t)d); else word(b, (uint32_t)d);
+    if (m.r >= CONSTANT && !state) { byte(b, (uint32_t)((reg & 7) << 3 | 5)); GROW(b->pool, b->pool_n, b->pool_cap); b->pool[b->pool_n++] = (Fix){b->n, m.r - CONSTANT}; word(b, 0); return; } /* [rip + what emission fills in] */
+    int d = (state ? m.r - STATE : stack ? m.r - ON_STACK : m.r) * 8; bool small = d < 128;
+    byte(b, (uint32_t)((small ? 0x40 : 0x80) | (reg & 7) << 3 | (state ? R14 & 7 : stack ? RSP : RBX))); if (stack) byte(b, 0x24); if (small) byte(b, (uint32_t)d); else word(b, (uint32_t)d);
 }
 /* The element at base + (index << shift). */
 static void el(Buf *b, int pre, int w, int esc, int op, int reg, int base, int index, int shift) {
     head(b, pre, w, esc, op, reg, index, base); byte(b, (uint32_t)(0x44 | (reg & 7) << 3)); byte(b, (uint32_t)(shift << 6 | (index & 7) << 3 | (base & 7))); byte(b, 0);
 }
+static void imm64(Buf *b, int r, uint64_t v) { byte(b, (uint32_t)(0x48 | r >> 3)); byte(b, (uint32_t)(0xb8 | (r & 7))); word(b, (uint32_t)v); word(b, (uint32_t)(v >> 32)); }
 static void get(Buf *b, int r, P m) { /* 64 bits */
+    if (m.k == WIDE) { imm64(b, r, m.w); return; }
     if (m.k == IMM) { if (r >> 3) byte(b, 0x41); byte(b, (uint32_t)(0xb8 | (r & 7))); word(b, m.v); }
     else if (m.k == MEM || m.r != r) in(b, 0, 1, 0, 0x8b, r, m);
 }
@@ -32,7 +35,6 @@ static int hold(Buf *b, P m, int scratch) { if (m.k == REG) return m.r; get(b, s
 static void getd(Buf *b, int r, P m) { if (m.k == REG) { if (m.r != r) in(b, 0, 0, 1, 0x28, r, m); } else in(b, 0xf2, 0, 1, 0x10, r, m); }
 static void putd(Buf *b, P m, int r) { if (m.k == REG) getd(b, m.r, r_(r)); else in(b, 0xf2, 0, 1, 0x11, r, m); }
 static int holdd(Buf *b, P m, int scratch) { if (m.k == REG) return m.r; getd(b, scratch, m); return scratch; }
-static void imm64(Buf *b, int r, uint64_t v) { byte(b, (uint32_t)(0x48 | r >> 3)); byte(b, (uint32_t)(0xb8 | (r & 7))); word(b, (uint32_t)v); word(b, (uint32_t)(v >> 32)); }
 /* op: 0 add, 1 or, 4 and, 5 sub, 6 xor, 7 cmp */
 static void alu(Buf *b, int op, int r, P m) {
     if (m.k == IMM) { bool small = (int32_t)m.v == (int8_t)m.v; in(b, 0, 0, 0, small ? 0x83 : 0x81, op, r_(r)); if (small) byte(b, m.v); else word(b, m.v); }
@@ -64,6 +66,14 @@ static void sum(Buf *b, bool minus, P D, P A, P B) {
     put(b, D, d);
 }
 
+/* A double as a boxed value, in rcx. A whole number that an int32 can say is one; there is one NaN. */
+static void box_d(Buf *b, int a) {
+    in(b, 0x66, 1, 1, 0x7e, a, r_(RCX)); in(b, 0xf2, 0, 1, 0x2c, RAX, r_(a)); in(b, 0, 0, 1, 0x57, X15, r_(X15)); in(b, 0xf2, 0, 1, 0x2a, X15, r_(RAX));
+    in(b, 0x66, 1, 1, 0x7e, X15, r_(RDX)); in(b, 0, 1, 0, 0x3b, RCX, r_(RDX)); size_t other = hop(b, C_NE);
+    imm64(b, RCX, INT_BITS); in(b, 0, 1, 0, 0x0b, RCX, r_(RAX)); byte(b, 0xeb); byte(b, 0); size_t done = b->n;
+    land(b, other); in(b, 0x66, 0, 1, 0x2e, a, r_(a)); size_t number = hop(b, C_NP); imm64(b, RCX, NAN_BITS); land(b, number); land(b, done);
+}
+
 static void one(J *j, int k) {
     Buf *b = &j->b; const Ins *i = &j->i[k]; int u = uses[i->op];
     P D = u & 1 ? place(j, i->d) : r_(RAX), A = u & 2 ? place(j, i->a) : D, B = u & 4 ? place(j, i->b) : D;
@@ -78,12 +88,7 @@ static void one(J *j, int k) {
         case D2I_X: in(b, 0xf2, 0, 1, 0x2c, RAX, A); in(b, 0, 0, 1, 0x57, X15, r_(X15)); in(b, 0xf2, 0, 1, 0x2a, X15, r_(RAX)); in(b, 0x66, 0, 1, 0x2e, X15, A); jcc(j, C_NE, NO(i->x)); jcc(j, C_P, NO(i->x)); put(b, D, RAX); break;
         case BOX_I: imm64(b, RAX, INT_BITS); in(b, 0, 1, 0, 0x0b, RAX, r_(hold(b, A, RCX))); put(b, D, RAX); break;
         case BOX_B: imm64(b, RAX, FALSE_BITS); in(b, 0, 1, 0, 0x0b, RAX, r_(hold(b, A, RCX))); put(b, D, RAX); break;
-        case BOX_D: { /* A whole number that an int32 can say is one; there is one NaN. */
-            int a = holdd(b, A, X14); in(b, 0x66, 1, 1, 0x7e, a, r_(RCX)); in(b, 0xf2, 0, 1, 0x2c, RAX, r_(a)); in(b, 0, 0, 1, 0x57, X15, r_(X15)); in(b, 0xf2, 0, 1, 0x2a, X15, r_(RAX));
-            in(b, 0x66, 1, 1, 0x7e, X15, r_(RDX)); in(b, 0, 1, 0, 0x3b, RCX, r_(RDX)); size_t other = hop(b, C_NE);
-            imm64(b, RCX, INT_BITS); in(b, 0, 1, 0, 0x0b, RCX, r_(RAX)); byte(b, 0xeb); byte(b, 0); size_t done = b->n;
-            land(b, other); in(b, 0x66, 0, 1, 0x2e, a, r_(a)); size_t number = hop(b, C_NP); imm64(b, RCX, NAN_BITS); land(b, number); land(b, done); put(b, D, RCX); break;
-        }
+        case BOX_D: box_d(b, holdd(b, A, X14)); put(b, D, RCX); break;
         case UNBOX_I: case UNBOX_D: {
             get(b, RCX, A); put(b, r_(RAX), RCX); byte(b, 0x48); byte(b, 0xc1); byte(b, 0xe8); byte(b, 48); /* shr rax, 48 */
             byte(b, 0x3d); word(b, 0xfff9);
@@ -107,7 +112,7 @@ static void one(J *j, int k) {
         }
         case MOD_I: {
             get(b, RCX, B);
-            if (B.k != IMM || B.v + 1 <= 1) { /* lea eax, [rcx + 1] */ byte(b, 0x8d); byte(b, 0x41); byte(b, 1); alu(b, 7, RAX, (P){IMM, 0, 1}); jcc(j, C_BE, NO(i->x)); }
+            if (B.k != IMM || B.v + 1 <= 1) { /* lea eax, [rcx + 1] */ byte(b, 0x8d); byte(b, 0x41); byte(b, 1); alu(b, 7, RAX, (P){IMM, 0, 1, 0}); jcc(j, C_BE, NO(i->x)); }
             get(b, RAX, A); byte(b, 0x99); in(b, 0, 0, 0, 0xf7, 7, r_(RCX)); in(b, 0, 0, 0, 0x85, RDX, r_(RDX)); size_t some = hop(b, C_NE);
             get(b, RAX, A); in(b, 0, 0, 0, 0x85, RAX, r_(RAX)); jcc(j, C_S, NO(i->x)); land(b, some); put(b, D, RDX); break;
         }
@@ -162,7 +167,7 @@ static void one(J *j, int k) {
                 el(b, 0, kind == BOXED, kind < INT32, op[kind], d, base, x, sh); put(b, D, d); break;
             }
             if (i->kind == CLAMPED_D) {
-                in(b, 0xf2, 0, 1, 0x2d, RAX, D); alu(b, 7, RAX, (P){IMM, 0, 255}); size_t fits_ = hop(b, C_BE); /* Most do. */
+                in(b, 0xf2, 0, 1, 0x2d, RAX, D); alu(b, 7, RAX, (P){IMM, 0, 255, 0}); size_t fits_ = hop(b, C_BE); /* Most do. */
                 getd(b, X14, D); in(b, 0, 0, 1, 0x57, X15, r_(X15)); in(b, 0xf2, 0, 1, 0x5f, X14, r_(X15)); imm64(b, RAX, 0x406fe00000000000ull); in(b, 0x66, 1, 1, 0x6e, X15, r_(RAX));
                 in(b, 0xf2, 0, 1, 0x5d, X14, r_(X15)); in(b, 0xf2, 0, 1, 0x2d, RAX, r_(X14)); land(b, fits_); el(b, 0, 0, 0, 0x88, RAX, base, x, 0); break;
             }
@@ -170,7 +175,7 @@ static void one(J *j, int k) {
             if (kind == FLOAT64) { el(b, 0xf2, 0, 1, 0x11, holdd(b, D, X15), base, x, sh); break; }
             if (kind == BOXED) { imm64(b, RAX, HOLE_BITS); el(b, 0, 1, 0, 0x39, RAX, base, x, sh); jcc(j, C_E, NO(i->x)); el(b, 0, 1, 0, 0x89, hold(b, D, RAX), base, x, sh); break; }
             get(b, RAX, D);
-            if (kind == CLAMPED) { alu(b, 7, RAX, (P){IMM, 0, 255}); size_t fine = hop(b, C_BE); in(b, 0, 0, 0, 0xc1, 7, r_(RAX)); byte(b, 31); in(b, 0, 0, 0, 0xf7, 2, r_(RAX)); land(b, fine); }
+            if (kind == CLAMPED) { alu(b, 7, RAX, (P){IMM, 0, 255, 0}); size_t fine = hop(b, C_BE); in(b, 0, 0, 0, 0xc1, 7, r_(RAX)); byte(b, 31); in(b, 0, 0, 0, 0xf7, 2, r_(RAX)); land(b, fine); }
             el(b, sh == 1 ? 0x66 : 0, 0, 0, sh ? 0x89 : 0x88, RAX, base, x, sh); break;
         }
         case TURN: in(b, 0, 0, 0, 0x83, 5, (P){MEM, j->slots, 0}); byte(b, 1); jcc(j, C_NE, (int32_t)i->x); jmp(j, NO(i->a)); break;

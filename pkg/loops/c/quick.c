@@ -9,6 +9,7 @@
 #include "machine.h"
 #include "makes.h"
 #include "loops.h"
+#include "opt.h"
 #ifdef __clang__
 /* The table of jumps first says `out` for everything. */
 #pragma clang diagnostic ignored "-Winitializer-overrides"
@@ -22,7 +23,7 @@ uint64_t fwlp_quick(uint64_t *q, uint64_t words) {
     int32_t fuel = (int32_t)q[Q_FUEL]; const u32 epoch = (u32)q[Q_EPOCH]; u32 ins, place; u64 v;
     /* Machine code of the function that runs, or NULL, and how many turns are left until somebody looks whether it should have some. */
     Entry *mine; const u32 *pos; int32_t heat = (int32_t)q[Q_HEAT]; const u64 *const marks = (const u64 *)q[Q_MARKS];
-#define KNOWN(n) do { mine = (n) < q[Q_ENTRIES_N] ? (Entry *)q[Q_ENTRIES] + (n) : NULL; pos = mine && mine->code ? mine->pos : NULL; } while (0)
+#define KNOWN(n) do { mine = (n) < q[Q_ENTRIES_N] ? (Entry *)q[Q_ENTRIES] + (n) : NULL; pos = mine ? mine->pos : NULL; } while (0)
 #define ALL_OF_THEM(X) \
     X(O_MOV, MOV) X(O_LOAD, LOAD) X(2, ADD) X(3, SUB) X(4, MUL) X(5, DIV) X(6, MOD) X(8, SHL) X(9, SAR) X(10, SHR) X(11, AND) X(12, OR) X(13, XOR) X(14, EQ) X(15, NE) X(16, SEQ) X(17, SNE) \
     X(18, LT) X(19, LE) X(20, GT) X(21, GE) X(O_UN, UN) X(O_JMP, JMP) X(O_JF, JF) X(O_JT, JT) X(O_JNULL, JNULL) X(O_JDEF, JDEF) X(O_JEMPTY, JEMPTY) X(O_GET, GET) X(O_PUT, PUT) \
@@ -170,7 +171,7 @@ call: { /* `fn` on `on`, with its window at register `args` and `argc` arguments
     *f = (Frame){window, (u32)(W - stack) + 2, (u32)q[Q_HANDLERS], g->start + copied, top, n, dst, argc, how, (u32)q[Q_REALM], UNDEFINED, 0, g->first_site}; how = 0;
     sites = (const Site *)q[Q_SITES] + g->first_site; ip = code + g->start + copied;
     mine = machine_entry(q, n); pos = NULL; if (UNLIKELY(!mine)) NEXT;
-    if (mine->code) { pos = mine->pos; goto machine; }
+    if (mine->pos) { pos = mine->pos; goto machine; }
     if ((mine->heat += HEAT_CALL) < machine_heat || mine->heat >= NO_CODE) NEXT;
     goto make;
 }
@@ -260,18 +261,22 @@ construct: { /* `fn` as the constructor of a `new` of `on`; otherwise like a cal
     *f = (Frame){under, (u32)(W - stack) + 2, (u32)q[Q_HANDLERS], g->start + copied, top, n, dst, argc, FRAME_CONSTRUCT, (u32)q[Q_REALM], on, (u32)q[Q_REALM], g->first_site}; under = NIL;
     sites = (const Site *)q[Q_SITES] + g->first_site; ip = code + g->start + copied;
     mine = machine_entry(q, n); pos = NULL; if (UNLIKELY(!mine)) NEXT;
-    if (mine->code) { pos = mine->pos; goto machine; }
+    if (mine->pos) { pos = mine->pos; goto machine; }
     if ((mine->heat += HEAT_CALL) < machine_heat || mine->heat >= NO_CODE) NEXT;
 }
 make: /* The function has run enough. */
     if (!machine_make(q, f->func)) { mine->heat = NO_CODE; NEXT; }
     pos = mine->pos;
 machine: /* On from `ip` in machine code, and after it here with an instruction that isn't for it. */
+    if (UNLIKELY(!opt_heat)) opt_now(q, f, ip);
+    if (UNLIKELY(!mine->code)) goto watched;
     q[Q_HERE] = mine->code + pos[(u32)(ip - code) - mine->pc]; q[Q_BASE] = (u64)S; q[Q_FRAME] = (u64)f; q[Q_FUEL] = (u64)(int64_t)fuel;
     q[Q_LAST_FRAME] = (u64)((Frame *)q[Q_FRAMES] + q[Q_FRAMES_MAX] - 1); q[Q_FIRST_FRAME] = (u64)((Frame *)q[Q_FRAMES] + q[Q_ENTRY]);
     machine_run(q);
-    ip = code + q[Q_PC]; S = (u64 *)q[Q_BASE]; f = (Frame *)q[Q_FRAME]; fuel = (int32_t)q[Q_FUEL]; q[Q_FRAMES_N] = (u64)(f - (Frame *)q[Q_FRAMES]) + 1;
+    ip = code + q[Q_PC]; S = (u64 *)q[Q_BASE]; f = (Frame *)q[Q_FRAME]; fuel = (int32_t)q[Q_FUEL]; q[Q_FRAMES_N] = (u64)(f - (Frame *)q[Q_FRAMES]) + 1; if (fuel <= 1) opt_tick(q, f, ip, S);
     sites = (const Site *)q[Q_SITES] + f->first_site; KNOWN(f->func); ins = *ip; goto *(pos ? once : go)[ins & 255];
+watched: /* Each instruction here, as opt.h wants to know what it works on. */
+    opt_note(q, f, S, ip); KNOWN(f->func); ins = *ip; goto *(pos ? once : go)[ins & 255];
 hot:
     heat = HEAT_TURNS; mine = machine_entry(q, f->func);
     if (!mine || mine->heat >= NO_CODE || (mine->heat += HEAT_TURNS) < machine_heat) NEXT;
@@ -282,4 +287,6 @@ out:
     q[Q_PC] = (u64)(ip - code); q[Q_FUEL] = (u64)(int64_t)fuel; q[Q_HEAT] = (u64)(int64_t)heat;
     return 0;
 }
+u32 opt_native(const u64 *q, u32 fn) { return native_kind(q, fn); }
+const u32 opt_text_flags = (u32)((HF_ROPE | HF_WIDE) >> 32);
 uint64_t fwlp_quick_at(void) { return (uint64_t)(uintptr_t)fwlp_quick; }

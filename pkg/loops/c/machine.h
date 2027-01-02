@@ -15,3 +15,17 @@ static inline int marked(const u64 *marks, u32 pc) { return marks[pc >> 6] >> (p
 /* Runs from the place `q[Q_HERE]`, an address of machine code, until something isn't for it. Q_PC, Q_BASE, Q_FRAME and Q_FUEL say where it is, before and after. */
 void machine_run(u64 *q);
 void machine_free(Machine *m);
+/* For opt.h's compiler. Code of one instruction that isn't placed yet, with its jumps: `to` is an instruction, or NOWHERE. machine_goes says where else: to one of the places that all share, at machine_way. */
+typedef struct { u32 at, to; uint8_t what; } Jump;
+enum { NOWHERE = 0xFFFFFFFF, GOES_TARGET = 0, GOES_OTHER, GOES_OUT, GOES_SHARED, MACHINE_ROUNDS = 64 };
+int machine_piece(const u64 *q, const Func *f, u32 pc, uint8_t **code, size_t *n, Jump **jumps, u32 *jumps_n);
+int machine_goes(uint8_t what);
+uint8_t *machine_way(u64 *q, uint8_t what);
+/* Where code leaves, with the instruction in rdx. */
+uint8_t machine_leave(void);
+/* Where the next `n` bytes of code go, or NULL. machine_write puts them there, or changes what's there already; 0: there's no machine code any more. */
+uint8_t *machine_room(u64 *q, size_t n);
+int machine_write(u64 *q, uint8_t *to, const uint8_t *from, size_t n);
+/* How often code without calls may still fill up its fuel by itself. */
+int32_t *machine_rounds(u64 *q);
+struct Opt **machine_opt(u64 *q, u32 n);

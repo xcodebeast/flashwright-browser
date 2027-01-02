@@ -4,6 +4,7 @@
 #include "code.h"
 #include "machine.h"
 #include "makes.h"
+#include "opt.h"
 u32 machine_heat = 600;
 void fwlp_heat(uint32_t n) { machine_heat = n; }
 /* How much memory a heap's machine code may take. Functions that don't fit stay in quick.c's loop. */
@@ -25,11 +26,11 @@ void fwlp_most(uint32_t bytes) { machine_most = bytes; }
 #else
 #define HELPER
 #endif
-enum { SPACE = 256 * 1024, NONE = 0xFFFFFFFF };
-typedef struct { uint8_t *at; size_t size, used; u32 ways[W_ALL]; } Space;
+#define NONE NOWHERE
 /* `off`: memory can't be made to run, or not any more. */
-struct Machine { Space *spaces; size_t taken; u32 n, entries_n; int off; Entry *entries; HELPER void (*enter)(u64 *q); };
-typedef struct { u32 at, to; uint8_t what; } Jump; /* A jump that isn't filled in yet. `to` is an instruction; NONE to leave for good. */
+/* All of a heap's machine code is in one place, so that it can jump anywhere in it: `at`, with what all functions share at `ways`. Nothing of it costs memory before it's written.
+ * `rounds`: how often code without calls may still fill up its fuel by itself. */
+struct Machine { uint8_t *at; size_t size, used; u32 ways[W_ALL]; u32 entries_n, opts_n; int off; int32_t rounds; Entry *entries; Opt **opts; HELPER void (*enter)(u64 *q); };
 typedef struct { uint8_t *p; size_t n, room; Jump *jumps; u32 jn, jroom; u32 from, v[W_next], target, other, pc; int failed; } Draft;
 
 HELPER static u64 read_help(u64 *q, u64 s, u64 o, u64 c) {
@@ -161,27 +162,29 @@ static int instruction(Draft *d, const u64 *q, const u32 *code, const u64 *K, u3
     return 0;
 }
 
-static Space *space_for(Machine *m, size_t n) {
-    if (m->n && m->spaces[m->n - 1].used + n <= m->spaces[m->n - 1].size) return m->spaces + m->n - 1;
-    Space *s = realloc(m->spaces, (m->n + 1) * sizeof *s); if (!s) return NULL;
-    m->spaces = s; s += m->n; memset(s, 0, sizeof *s);
-    /* What all functions share comes first. */
-    Draft d = {0}; static const uint8_t shared[][2] = {{P_leave, W_leave}, {P_do_call, W_do_call}, {P_do_tail, W_do_tail}, {P_do_new, W_do_new}, {P_do_ret, W_do_ret}};
-    for (u32 i = 0; i < sizeof shared / sizeof *shared; i++) { s->ways[shared[i][1]] = (u32)d.n; piece(&d, shared[i][0]); }
-    u32 enter = (u32)d.n; piece(&d, P_enter);
-    for (u32 i = 0; i < d.jn; i++) aim(d.p, d.jumps[i].at, s->ways[d.jumps[i].what]);
-    size_t size = ((d.n + 15) & ~(size_t)15) + n; if (size < SPACE) size = SPACE;
-    s->at = d.failed || m->taken + size > machine_most ? NULL : code_space(size, &s->size);
-    if (s->at && code_write(s->at, s->size, 0, d.p, d.n)) { s->used = (d.n + 15) & ~(size_t)15; m->taken += s->size; if (!m->enter) m->enter = (HELPER void (*)(u64 *))(uintptr_t)(s->at + enter); m->n++; } else { if (s->at) m->off = 1; code_free(s->at, s->size); s = NULL; }
-    free(d.p); free(d.jumps); return s;
+/* Where the next `n` bytes of machine code go, or NULL. */
+static uint8_t *room_for(Machine *m, size_t n) {
+    if (!m->at) {
+        /* What all functions share comes first. */
+        Draft d = {0}; static const uint8_t shared[][2] = {{P_leave, W_leave}, {P_do_call, W_do_call}, {P_do_tail, W_do_tail}, {P_do_new, W_do_new}, {P_do_ret, W_do_ret}};
+        for (u32 i = 0; i < sizeof shared / sizeof *shared; i++) { m->ways[shared[i][1]] = (u32)d.n; piece(&d, shared[i][0]); }
+        u32 enter = (u32)d.n; piece(&d, P_enter);
+        for (u32 i = 0; i < d.jn; i++) aim(d.p, d.jumps[i].at, m->ways[d.jumps[i].what]);
+        m->at = d.failed || d.n > machine_most ? NULL : code_space(machine_most, &m->size);
+        if (m->at && code_write(m->at, m->size, 0, d.p, d.n)) { m->used = (d.n + 15) & ~(size_t)15; m->enter = (HELPER void (*)(u64 *))(uintptr_t)(m->at + enter); } else { code_free(m->at, m->size); m->at = NULL; m->off = 1; }
+        free(d.p); free(d.jumps);
+    }
+    return m->at && m->used + n <= m->size ? m->at + m->used : NULL;
 }
 
 /* No machine code for this heap from now on. Whoever calls this isn't in any, and nobody else knows where it was: machine code looks a function up at each call and return. */
 static void give_up(Machine *m) {
     for (u32 i = 0; i < m->entries_n; i++) { free(m->entries[i].pos); m->entries[i] = (Entry){.heat = NO_CODE}; }
-    for (u32 i = 0; i < m->n; i++) code_free(m->spaces[i].at, m->spaces[i].size);
-    m->n = 0; m->taken = 0; m->enter = NULL; m->off = 1;
+    for (u32 i = 0; i < m->opts_n; i++) { opt_free(m->opts[i]); m->opts[i] = NULL; }
+    code_free(m->at, m->size); m->at = NULL; m->enter = NULL; m->off = 1;
 }
+/* Puts code where room_for said. 0 when that isn't possible, and then there's no other machine code either. */
+static int place_code(Machine *m, const uint8_t *p, size_t n) { if (!code_write(m->at, m->size, m->used, p, n)) { give_up(m); return 0; } m->used += (n + 15) & ~(size_t)15; return 1; }
 int machine_make(u64 *q, u32 n) {
     Machine *m = (Machine *)q[Q_MACHINE]; const Func *f = (const Func *)(q[Q_FUNCS] + n * q[Q_FUNC_BYTES]); const u32 *code = (const u32 *)q[Q_CODE]; u32 end = f->scalar ? f->scalar : f->end;
     if (!m || m->off || f->start == NIL || end <= f->start || end > q[Q_CODE_N]) return 0;
@@ -198,22 +201,37 @@ int machine_make(u64 *q, u32 n) {
         if (d.jumps[i].to != pc) { pc = d.jumps[i].to; at = (u32)d.n; leaving(&d, pc); piece(&d, P_leave_at); if (d.failed) break; }
         aim(d.p, d.jumps[i].at, at); d.jumps[i].what = W_ALL;
     }
-    Space *s = d.failed ? NULL : space_for(m, d.n); int ok = s != NULL;
+    uint8_t *to = d.failed ? NULL : room_for(m, d.n); int ok = to != NULL;
     for (u32 i = 0; i < d.jn && ok; i++) {
         Jump j = d.jumps[i]; if (j.what == W_ALL) continue;
-        if (j.what != W_target && j.what != W_other) { aim(d.p, j.at, (size_t)s->ways[j.what] - s->used); continue; }
+        if (j.what != W_target && j.what != W_other) { aim(d.p, j.at, (size_t)m->ways[j.what] - m->used); continue; }
         if (j.to < from || j.to >= end || pos[j.to - from] == NONE) ok = 0; else aim(d.p, j.at, pos[j.to - from]);
     }
-    /* The functions beside it may not run any more either. */
-    if (ok && !code_write(s->at, s->size, s->used, d.p, d.n)) { give_up(m); ok = 0; }
-    if (ok) {
-        Entry *e = (Entry *)q[Q_ENTRIES] + n; *e = (Entry){(u64)s->at + s->used, pos, f->regs, f->first_site, from, f->quick, f->unit, 0};
-        s->used += (d.n + 15) & ~(size_t)15;
-    } else free(pos);
+    if (ok && (ok = place_code(m, d.p, d.n))) { Entry *e = (Entry *)q[Q_ENTRIES] + n; *e = (Entry){(u64)to, pos, f->regs, f->first_site, from, f->quick, f->unit, 0}; } else free(pos);
     free(d.p); free(d.jumps); return ok;
 }
 
-void machine_drop(u64 *q, u32 n) { Entry *e = (Entry *)q[Q_ENTRIES] + n; if (!e->code) return; free(e->pos); *e = (Entry){.heat = machine_heat}; }
+void machine_drop(u64 *q, u32 n) { Entry *e = (Entry *)q[Q_ENTRIES] + n; Machine *m = (Machine *)q[Q_MACHINE]; if (!e->pos) return; free(e->pos); *e = (Entry){.heat = machine_heat}; if (n < m->opts_n) { opt_free(m->opts[n]); m->opts[n] = NULL; } }
+int machine_piece(const u64 *q, const Func *f, u32 pc, uint8_t **code, size_t *n, Jump **jumps, u32 *jumps_n) {
+    Draft d = {.from = f->first_site}; if (!instruction(&d, q, (const u32 *)q[Q_CODE], (const u64 *)q[Q_CONSTS], pc, f->quick & F_STRICT)) { leaving(&d, pc); piece(&d, P_leave_at); }
+    if (d.failed) { free(d.p); free(d.jumps); return 0; }
+    *code = d.p; *n = d.n; *jumps = d.jumps; *jumps_n = d.jn; return 1;
+}
+uint8_t *machine_room(u64 *q, size_t n) { Machine *m = (Machine *)q[Q_MACHINE]; return m->off ? NULL : room_for(m, n); }
+int machine_write(u64 *q, uint8_t *to, const uint8_t *from, size_t n) {
+    Machine *m = (Machine *)q[Q_MACHINE]; if (to == m->at + m->used) return place_code(m, from, n);
+    if (code_write(m->at, m->size, (size_t)(to - m->at), from, n)) return 1;
+    give_up(m); return 0;
+}
+uint8_t *machine_way(u64 *q, uint8_t what) { const Machine *m = (const Machine *)q[Q_MACHINE]; return m->at + m->ways[what]; }
+int machine_goes(uint8_t what) { return what == W_target ? GOES_TARGET : what == W_other ? GOES_OTHER : what == W_leave ? GOES_OUT : GOES_SHARED; }
+uint8_t machine_leave(void) { return W_leave; }
+int32_t *machine_rounds(u64 *q) { return &((Machine *)q[Q_MACHINE])->rounds; }
+Opt **machine_opt(u64 *q, u32 n) {
+    Machine *m = (Machine *)q[Q_MACHINE]; if (!m) return NULL;
+    if (n >= m->opts_n) { u32 room = n * 2 + 64; Opt **o = realloc(m->opts, room * sizeof *o); if (!o) return NULL; memset(o + m->opts_n, 0, (room - m->opts_n) * sizeof *o); m->opts = o; m->opts_n = room; }
+    return m->opts + n;
+}
 Entry *machine_entry(u64 *q, u32 n) {
     if (n < q[Q_ENTRIES_N]) return (Entry *)q[Q_ENTRIES] + n;
     Machine *m = (Machine *)q[Q_MACHINE];
@@ -226,11 +244,11 @@ Entry *machine_entry(u64 *q, u32 n) {
     u32 room = n * 2 + 64; Entry *e = realloc(m->entries, room * sizeof *e); if (!e) return NULL;
     memset(e + m->entries_n, 0, (room - m->entries_n) * sizeof *e); m->entries = e; m->entries_n = room; q[Q_ENTRIES] = (u64)e; q[Q_ENTRIES_N] = room; return e + n;
 }
-void machine_run(u64 *q) { ((Machine *)q[Q_MACHINE])->enter(q); }
+void machine_run(u64 *q) { Machine *m = (Machine *)q[Q_MACHINE]; m->rounds = MACHINE_ROUNDS; m->enter(q); }
 void machine_free(Machine *m) {
     for (u32 i = 0; i < m->entries_n; i++) free(m->entries[i].pos);
-    for (u32 i = 0; i < m->n; i++) code_free(m->spaces[i].at, m->spaces[i].size);
-    free(m->entries); free(m->spaces); free(m);
+    for (u32 i = 0; i < m->opts_n; i++) opt_free(m->opts[i]);
+    code_free(m->at, m->size); free(m->entries); free(m->opts); free(m);
 }
 #else
 Entry *machine_entry(u64 *q, u32 n) { (void)q; (void)n; return NULL; }

@@ -31,7 +31,7 @@ enum { T_INT = 0xFFF9, T_SPECIAL, T_OBJECT, T_STRING, T_SYMBOL, T_BIGINT };
 #define NULLISH(v) (((v) | 1) == NULLV)
 #define CLASS(h) ((uint8_t)((h) >> 32))
 #define NIL 0xFFFFFFFFu
-enum { C_OBJECT = 16, C_ARRAY = 17, C_FUNCTION = 18, C_TYPED = 36, C_HOST_ALL = 46 };
+enum { C_OBJECT = 16, C_ARRAY = 17, C_FUNCTION = 18, C_NATIVE, C_TYPED = 36, C_HOST_ALL = 46 };
 #define HF_ATOM 0x040000000000ull
 #define HF_WATCHED 0x010000000000ull
 #define HF_LAZY 0x020000000000ull

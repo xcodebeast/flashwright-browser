@@ -1,6 +1,6 @@
 /* Flashwright: Arm64 for loops.c. x19 is the frame; x8, x9, x16, x17 and v28 to v31 are for one instruction. */
 enum { S0 = 8, S1 = 9, S2 = 16, S3 = 17, F0 = 28, F1, F2, F3, FRAME = 19 };
-static const int8_t whole[] = {0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15, -1}, real[] = {0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, -1};
+static const int8_t gp_regs[] = {0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15, -1}, fp_regs[] = {0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, -1};
 static bool fits(void) { return true; }
 enum { C_EQ, C_NE, C_HS, C_LO, C_MI, C_PL, C_VS, C_VC, C_HI, C_LS, C_GE, C_LT, C_GT, C_LE };
 static const int whole_cc[] = {C_LT, C_LE, C_GT, C_GE, C_EQ, C_NE}, real_cc[] = {C_MI, C_LS, C_GT, C_GE, C_EQ, C_NE};
