@@ -27,6 +27,12 @@ priv fn line_around(d: dom.Document, leaf: base.NodeId, top: base.NodeId) -> Edi
     EditLine { first, last, up: d.at(c).parent }
 }
 
+/// The same line after others were changed, which can have moved it into another element. None if it's gone.
+priv fn line_now(d: dom.Document, line: EditLine) -> Option<EditLine> {
+    let up = d.at(line.first).parent
+    if up.is_none() || !connected(d, line.first) { .None } else { .Some(EditLine { up, ..line }) }
+}
+
 /// The lines that `a..b` touches, in the order of the page.
 priv fn chosen_lines(mut rt: js.Runtime, top: base.NodeId, a: Bound, b: Bound) -> Vec<EditLine> {
     let leaves = chosen_leaves(mut rt, top, a, b)
@@ -138,7 +144,8 @@ priv fn leave_list(mut rt: js.Runtime, li: base.NodeId) fails { js.Throw } {
 priv fn list_lines(mut rt: js.Runtime, top: base.NodeId, lines: Vec<EditLine>, tag: str) fails { js.Throw } {
     let all = lines.all({ x => let li = list_item_of(rt.host.doc, x.up, top); li.is_some() && html_tag(rt.host.doc, rt.host.doc.at(li).parent) == tag })
     let made = base.NO_NODE
-    for line in lines {
+    for was in lines {
+        let .Some(line) = line_now(rt.host.doc, was) else { continue }
         let li = list_item_of(rt.host.doc, line.up, top)
         if all { if li.is_some() { leave_list(mut rt, li)? }; continue }
         if li.is_some() {
@@ -175,18 +182,30 @@ priv fn takes_format_block(tag: str) -> bool {
     tag is "address" | "article" | "aside" | "blockquote" | "dd" | "div" | "dl" | "dt" | "footer" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "header" | "hgroup" | "main" | "nav" | "p" | "pre" | "section"
 }
 
-/// `formatBlock`.
+/// Lines of one element with only a break between them, as one.
+priv fn joined_lines(d: dom.Document, lines: Vec<EditLine>) -> Vec<EditLine> {
+    let out: Vec<EditLine> = []
+    for line in lines {
+        let n = out.len()
+        if n > 0 && html_tag(d, out[n - 1].last) == "br" && d.at(out[n - 1].last).next == line.first { out[n - 1].last = line.last } else { out.push(line) }
+    }
+    out
+}
+
+/// `formatBlock`. A block that has other lines too stays, with the new one in it.
 priv fn block_lines(mut rt: js.Runtime, top: base.NodeId, lines: Vec<EditLine>, tag: str) fails { js.Throw } {
     let made = base.NO_NODE
-    for line in lines {
+    for was in joined_lines(rt.host.doc, lines) {
+        let .Some(line) = line_now(rt.host.doc, was) else { continue }
         let (first, last, up) = (line.first, line.last, line.up)
         let in_item = html_tag(rt.host.doc, up) == "li" && is_list(rt.host.doc, rt.host.doc.at(up).parent)
-        let replaces = up != top && takes_format_block(html_tag(rt.host.doc, up))
-        if replaces && html_tag(rt.host.doc, up) == tag { made = base.NO_NODE; continue }
+        if up != top && html_tag(rt.host.doc, up) == tag { made = base.NO_NODE; continue }
+        let whole = neighbour(rt.host.doc, first, false).is_none() && neighbour(rt.host.doc, last, true).is_none()
+        let replaces = up != top && whole && takes_format_block(html_tag(rt.host.doc, up))
         // What the new block takes the place of, or goes around.
         let place = first
         if in_item { place = rt.host.doc.nodes[up.ix].parent; alone_in(mut rt, place, up, up)? }
-        else if replaces { place = up; alone_in(mut rt, up, first, last)? }
+        else if replaces { place = up }
         let joins = made.is_some() && neighbour(rt.host.doc, place, false) == made && (tag != "p" || in_item)
         if !joins {
             made = plain_element(mut rt, top, tag)
@@ -201,7 +220,8 @@ priv fn block_lines(mut rt: js.Runtime, top: base.NodeId, lines: Vec<EditLine>, 
 
 /// `justifyLeft` and its like: on the block that is the line's own, otherwise on one made for it.
 priv fn align_lines(mut rt: js.Runtime, top: base.NodeId, lines: Vec<EditLine>, align: str) {
-    for line in lines {
+    for was in lines {
+        let .Some(line) = line_now(rt.host.doc, was) else { continue }
         let n = line.up
         if n == top || neighbour(rt.host.doc, line.first, false).is_some() || neighbour(rt.host.doc, line.last, true).is_some() {
             n = plain_element(mut rt, top, "div")
@@ -217,7 +237,8 @@ priv fn align_lines(mut rt: js.Runtime, top: base.NodeId, lines: Vec<EditLine>, 
 /// `indent`: an item gets a list of its own in the list, anything else a block quote with no border around it.
 priv fn indent_lines(mut rt: js.Runtime, top: base.NodeId, lines: Vec<EditLine>) fails { js.Throw } {
     let made = base.NO_NODE
-    for line in lines {
+    for was in lines {
+        let .Some(line) = line_now(rt.host.doc, was) else { continue }
         let li = list_item_of(rt.host.doc, line.up, top)
         if li.is_some() {
             if made.is_some() && rt.host.doc.is_inclusive_ancestor(made, li) { continue }
@@ -250,7 +271,8 @@ priv fn indent_lines(mut rt: js.Runtime, top: base.NodeId, lines: Vec<EditLine>)
 
 /// `outdent`.
 priv fn outdent_lines(mut rt: js.Runtime, top: base.NodeId, lines: Vec<EditLine>) fails { js.Throw } {
-    for line in lines {
+    for was in lines {
+        let .Some(line) = line_now(rt.host.doc, was) else { continue }
         let li = list_item_of(rt.host.doc, line.up, top)
         if li.is_some() { leave_list(mut rt, li)?; continue }
         let quote = line.up
