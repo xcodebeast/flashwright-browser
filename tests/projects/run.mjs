@@ -119,6 +119,12 @@ function failsOnlyIn(browser, runs) {
   return [...new Set(mine.flatMap(run => Object.keys(run.tests)))].filter(id => mine.some(run => run.tests[id]?.failed) && theirs.every(run => run.tests[id]?.passed));
 }
 
+/** Tests that leave themselves out in this browser, for something it lacks, and passed in every run of Chromium. */
+function skipsOnlyHere(runs) {
+  const mine = runs.filter(run => run.browser === 'ours'), theirs = runs.filter(run => run.browser !== 'ours');
+  return [...new Set(mine.flatMap(run => Object.keys(run.tests)))].filter(id => mine.some(run => run.tests[id]?.skipped) && theirs.every(run => run.tests[id]?.passed));
+}
+
 function repeat(playwright, ids, runs, label) {
   const places = [...new Set(ids.map(id => runs.find(run => run.tests[id]).tests[id].at))].slice(0, MOST_REPEATED);
   if (!places.length) return [];
@@ -149,6 +155,8 @@ function report({ version }, runs, onlyOurs, onlyChromium, again) {
       lines.push(`- ${id}: fails ${score(id, 'ours')} here, ${score(id, 'chromium')} in Chromium`, ...error.split('\n').filter(line => line.trim()).slice(0, 8).map(line => '      ' + line.slice(0, 220)));
     }
   }
+  const skipped = skipsOnlyHere(runs);
+  lines.push('', `### Skipped only in this browser: ${skipped.length}`, '', ...skipped.map(id => `- ${id}`));
   const text = lines.join('\n') + '\n';
   fs.writeFileSync(path.join(out, 'summary.md'), text);
   if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, text.slice(0, 900_000));
