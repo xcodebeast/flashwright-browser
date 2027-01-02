@@ -97,6 +97,9 @@ priv fn put_header(mut all: Vec<net.Header>, name: str, value: str) {
     all.push(net.Header { name: base.own(name), value: base.own(value) })
 }
 
+/// Flashwright: the longest body of a request that comes with its events. Chrome sends any, and loses the client at 300 MB.
+priv const TELL_BODY: u64 = 134_217_728
+
 /// What clients may read of a request's body: as from Chrome, all but the contents of files from disk.
 priv fn shown_body(r: net.Request) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
@@ -124,7 +127,7 @@ priv fn request_json(c: Cdp, r: net.Request, most: u64 = std.u64.MAX, whole: boo
     if r.dest is .Document | .Frame { put_header(mut hs, "Upgrade-Insecure-Requests", "1") }
     for h in c.net.extra { put_header(mut hs, h.name, h.value) }
     let post = ""
-    if !whole && (r.blob_upload || r.body.len() > most) { post = ",\"hasPostData\":true${if c.driver.session != 0 { ",\"postDataSize\":${r.body.len()}" } else { "" }}" }
+    if !whole && (r.blob_upload || r.body.len() > most) || r.body.len() > TELL_BODY { post = ",\"hasPostData\":true${if c.driver.session != 0 { ",\"postDataSize\":${r.body.len()}" } else { "" }}" }
     else if r.body.len() > 0 {
         let body = shown_body(r)
         let text = std.text.from_utf8_lossy(body)
@@ -161,7 +164,10 @@ priv fn response_json(h: net.Head, size: u64, started: f64) -> str {
         .Err(_) => {}
     }
     let secure = h.url.starts_with("https:")
-    let fields = if h.wire is .Some(w) { joined_headers(w.received, ", ") } else if h.protocol == "data" { "{\"Content-Type\":${q(kind)}}" } else { joined_headers(h.headers, ", ") }
+    // Flashwright: a folder has no status or headers in Chrome, unlike a file, which always has a date.
+    let folder = h.protocol == "file" && web.header(h, "last-modified") == ""
+    let status = if folder { 0 } else { h.status }
+    let fields = if folder { "{}" } else if h.wire is .Some(w) { joined_headers(w.received, ", ") } else if h.protocol == "data" { "{\"Content-Type\":${q(kind)}}" } else { joined_headers(h.headers, ", ") }
     let peer = if local { "" } else { "\"remoteIPAddress\":${q(ip)},\"remotePort\":$port," }
     let timing = if local || started == 0.0 { "" } else if !h.timing.is_empty() { transfer_timing(h.timing[0], secure) } else {
         // Unknown transport subphases are -1, not made-up DNS or TLS times.
@@ -173,7 +179,7 @@ priv fn response_json(h: net.Head, size: u64, started: f64) -> str {
         let cert: view net.PeerInfo = w.peer[0]
         detail = ",\"securityDetails\":{\"protocol\":${q(cert.protocol)},\"keyExchange\":\"\",\"keyExchangeGroup\":${q(cert.group)},\"cipher\":${q(cert.cipher)},\"certificateId\":0,\"subjectName\":${q(cert.subject)},\"sanList\":${std.json.encode<Vec<str>>(cert.san)},\"issuer\":${q(cert.issuer)},\"validFrom\":${cert.start},\"validTo\":${cert.end},\"signedCertificateTimestampList\":[],\"certificateTransparencyCompliance\":\"unknown\",\"encryptedClientHello\":false}"
     }
-    "{\"url\":${q(h.url)},\"status\":${h.status},\"statusText\":${q(h.status_text)},\"headers\":$fields,\"mimeType\":${q(mime)},\"charset\":${q(web.charset_of(kind))},\"connectionReused\":false,\"connectionId\":0,$peer\"fromDiskCache\":${h.protocol == "cache"},\"fromServiceWorker\":${h.protocol == "serviceworker"},\"fromPrefetchCache\":false,\"encodedDataLength\":$size,\"protocol\":${q(h.protocol)},\"securityState\":\"${if secure { "secure" } else { "neutral" }}\"$detail$timing}"
+    "{\"url\":${q(h.url)},\"status\":$status,\"statusText\":${q(if folder { "" } else { h.status_text })},\"headers\":$fields,\"mimeType\":${q(mime)},\"charset\":${q(web.charset_of(kind))},\"connectionReused\":false,\"connectionId\":0,$peer\"fromDiskCache\":${h.protocol == "cache"},\"fromServiceWorker\":${h.protocol == "serviceworker"},\"fromPrefetchCache\":false,\"encodedDataLength\":$size,\"protocol\":${q(h.protocol)},\"securityState\":\"${if secure { "secure" } else { "neutral" }}\"$detail$timing}"
 }
 
 /// Which requests to hold, and whether to keep bodies, after a session changed its mind.
@@ -268,13 +274,14 @@ priv fn net_notes(mut c: Cdp, mut p: web.Page) {
                     finish_frame_request(mut c, mut p, id, .Some(head.clone()))
                 }
             }
-            .Data { id, bytes, .. } => if download_data(mut c, mut p, id.raw, bytes, false, false) {} else { body_came(mut c, id.raw, move bytes) }
-            .Done { id, bytes, .. } => {
+            .Data { id, bytes, size, due, .. } => if download_data(mut c, mut p, id.raw, bytes, false, false, due) {} else { body_came(mut c, mut p.host.io.tap.long, id.raw, move bytes, size) }
+            .Done { id, bytes, size, .. } => {
                 // A synthetic 3xx can enqueue Head and Done together.
                 // Its terminal event belongs to the final hop, not this one.
                 if c.nav is .Some(next) && next.req != id.raw && c.net.reqs.get_view(id.raw) is .Some(previous) && previous.id == next.loader { continue }
                 if download_data(mut c, mut p, id.raw, bytes, true, false) { request_done(mut c, id.raw); continue }
-                if bytes.len() > 0 { body_came(mut c, id.raw, move bytes) }
+                if size > 0 { body_came(mut c, mut p.host.io.tap.long, id.raw, move bytes, size) }
+                let _ = p.host.io.tap.long.remove(id.raw)
                 request_done(mut c, id.raw)
             }
             .EncodedSize { id, bytes } => encoded_size(mut c,id.raw,bytes)
@@ -540,22 +547,31 @@ priv fn response_came(mut c: Cdp, raw: u64, head: net.Head, _at: f64) {
     }
 }
 
-priv fn body_came(mut c: Cdp, raw: u64, move bytes: Vec<u8>) {
+priv fn body_came(mut c: Cdp, mut dropped: Set<u64>, raw: u64, move bytes: Vec<u8>, n: u64) {
     if !c.net.reqs.contains(raw) { return }
     let name = ""
     let stream = ""
-    let n = bytes.len()
+    // Flashwright: Chrome doesn't keep long answers for clients either. A page may stream gigabytes.
+    let long = false
+    if c.net.reqs.get_view(raw) is .Some(r) && (r.size > r.body.len() || r.size + n > net.KEEP_BODY) {
+        long = true
+        c.net.kept -= std.num.min(r.body.len(), c.net.kept)
+        // Who reads along still gets every piece.
+        if !r.streaming { let _ = dropped.insert(raw); bytes = [] }
+        edit(mut c.net.reqs, raw, { mut r => r.body = std.bytes.Bytes.new() })
+    }
+    let kept: u64 = if long { 0 } else { bytes.len() }
     edit(mut c.net.reqs, raw, { mut r =>
         if r.streaming { stream = ",\"data\":\"${std.enc.base64_str(bytes, .Standard)}\"" }
         r.size += n
         // The tap already made a copy for DevTools. Hand that buffer to
         // the request instead of allocating another (usually the whole
         // response). Streaming bodies can still arrive in many pieces.
-        if r.body.is_empty() { r.body = std.bytes.Bytes.from_vec(std.mem.take(mut bytes)) }
+        if long {} else if r.body.is_empty() { r.body = std.bytes.Bytes.from_vec(std.mem.take(mut bytes)) }
         else { r.body.push_bytes(bytes) }
         name = r.id.clone()
     })
-    c.net.kept += n
+    c.net.kept += kept
     if network_audience(c) {
         let home = c.request_home(raw)
         c.emit_in(home, .Network, "Network.dataReceived", "{\"requestId\":\"$name\",\"timestamp\":${num(mono())},\"dataLength\":$n,\"encodedDataLength\":$n$stream}")
