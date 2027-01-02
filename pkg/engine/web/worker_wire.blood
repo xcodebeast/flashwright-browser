@@ -14,6 +14,9 @@ priv struct WireNode {
     modified: i64 = 0
     pairs: Vec<(js.Value, js.Value)> = []
     data: Vec<u8> = []
+    /// Flashwright: a chosen file, and whether all of it. What is in files of our own goes along in `data`.
+    parts: Vec<net.Piece> = []
+    whole: bool = false
     /// Properties, by the place of their names in `WireGraph.names`, and an array that has all its items in a row.
     edges: Vec<(u32, js.Value)> = []
     items: Vec<js.Value> = []
@@ -219,10 +222,13 @@ priv fn wire_encode(mut rt: js.Runtime, mut graph: WireGraph, v: js.Value, depth
                     let .Some(index) = graph.ports.lookup(v.ix()) else { fail left_out(mut rt) }
                     node.length = index
                 } else if r.cls == CLS_BLOB || r.cls == CLS_FILE {
-                    let b: view Blob = rt.host.slots.blob.at[r.ix]
+                    let b = rt.host.slots.blob.at[r.ix].clone()
+                    if b.parts.any({ p => p.own != 0 }) { graph.bytes += blob_len(b); if graph.bytes > WIRE_LIMIT { fail clone_error(mut rt) }; b.data = blob_read(mut rt, Handle { ix: r.ix })?; b.parts = [] }
                     graph.bytes += b.data.len() + b.name.len() + b.mime.len()
                     if graph.bytes > WIRE_LIMIT { fail clone_error(mut rt) }
-                    node.data = b.data.clone()
+                    node.data = std.mem.take(mut b.data)
+                    node.parts = std.mem.take(mut b.parts)
+                    node.whole = b.disk && !node.parts.is_empty()
                     node.info = b.name.clone()
                     node.meta = b.mime.clone()
                     node.modified = b.modified
@@ -298,7 +304,7 @@ priv fn wire_decode_ports(mut rt: js.Runtime, mut graph: WireGraph, ports: Vec<j
                     wrap_dom_exception(mut rt, h)
                 } else {
                     rt.charge(node.data.len())
-                    let b = Blob { data: std.mem.take(mut node.data), mime: node.meta.clone(), name: node.info.clone(), modified: node.modified }
+                    let b = stored_blob(mut rt, Blob { data: std.mem.take(mut node.data), parts: std.mem.take(mut node.parts), disk: node.whole, mime: node.meta.clone(), name: node.info.clone(), modified: node.modified })
                     let h = rt.host.slots.blob.add(move b, node.tag.to_u16())
                     wrap_blob(mut rt, h)
                 }

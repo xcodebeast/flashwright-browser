@@ -15,11 +15,13 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/vfs.h>
 #include <unistd.h>
 
 // The headers of glibc 2.28 don't know these. They have the same numbers on both processors.
@@ -242,6 +244,40 @@ int32_t fwb_door_open(const char *path, size_t size) {
     }
     close(found);
     return fd < 0 ? -bad : fd;
+}
+
+// A disk with at least 2 GB free: a file takes about 1 GB at most. Files in tmpfs and ramfs are in memory, which is what they are to be kept out of.
+static bool roomy(int folder) {
+    struct statfs s;
+    return !fstatfs(folder, &s) && (uint32_t)s.f_type != 0x01021994 && (uint32_t)s.f_type != 0x858458f6 && (uint64_t)s.f_bavail * s.f_bsize >= 2ull << 30;
+}
+
+// A file to write and read for what's too large for memory. It never has a name, so the system frees it as soon as nobody has it open,
+// whatever ends us. /var/tmp is the place for large ones; /tmp is often memory, and so last.
+int32_t fwb_own_file(void) {
+    char cache[4096] = "", name[40];
+    const char *set = getenv("XDG_CACHE_HOME"), *home = getenv("HOME");
+    if (set && *set) snprintf(cache, sizeof cache, "%s", set);
+    else if (home && *home) snprintf(cache, sizeof cache, "%s/.cache", home);
+    const char *places[] = {getenv("TMPDIR"), "/var/tmp", cache, "/tmp"};
+    for (size_t i = 0; i < sizeof places / sizeof *places; i++) {
+        if (!places[i] || !*places[i]) continue;
+        int folder = open(places[i], O_RDONLY | O_DIRECTORY | O_CLOEXEC), fd = -1;
+        if (folder < 0) continue;
+        if (roomy(folder)) {
+            fd = openat(folder, ".", O_TMPFILE | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
+            uint64_t some;
+            // Not every file system can do that. There it has a name for a moment.
+            if (fd < 0 && syscall(SYS_getrandom, &some, sizeof some, 0) == sizeof some) {
+                snprintf(name, sizeof name, "blood-%016llx", (unsigned long long)some);
+                fd = openat(folder, name, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
+                if (fd >= 0) unlinkat(folder, name, 0);
+            }
+        }
+        close(folder);
+        if (fd >= 0) return fd;
+    }
+    return -ENOSPC;
 }
 
 // Where the file really is, all links followed: its length, or 0.

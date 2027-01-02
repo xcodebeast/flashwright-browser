@@ -126,7 +126,7 @@ priv fn fetch_callback(mut rt: js.Runtime, h: Handle, id: u32, arg: js.Value) {
     }
     if id == 9 { fetch_failure(mut rt,h,arg); fetch_unlisten(mut rt,h); return }
     try {
-        let bytes = source_bytes(mut rt,arg)?
+        let bytes: Vec<u8> = if rt.host.slots.request.at[h.ix].pieces.is_empty() { source_bytes(mut rt,arg)? } else { [] }
         fetch_start(mut rt,h,move bytes)?
     } catch { js.Throw { v } => { fetch_failure(mut rt,h,v); fetch_unlisten(mut rt,h) } }
 }
@@ -146,7 +146,7 @@ priv fn wire_request(rt: js.Runtime, r: Request, move body: Vec<u8>) -> net.Requ
     // substitute a script-supplied referrer for the real requesting page.
     net.Request { url:strip_fragment(r.url), fragment:base.own(r.url[r.url.find("#") ?? r.url.len()..]), method:r.method.clone(), dest:.Fetch, stream:true,
         referer_source:r.referrer.clone(), referer_policy:base.own(r.policy.text()),
-        blob_upload:r.blob_upload, disk_parts:r.disk_parts.clone(), force_preflight:r.streaming, non_replayable:r.streaming,
+        blob_upload:r.blob_upload, pieces:r.pieces.clone(), force_preflight:r.streaming, non_replayable:r.streaming,
         mode, credentials, redirect, cache, byte_fields:move byte_fields, headers:move headers, body:move body, referrer:requesting_page(rt.host.doc) }
 }
 
@@ -154,11 +154,13 @@ priv fn fetch_start(mut rt: js.Runtime, h: Handle, move bytes: Vec<u8>) fails { 
     let sig = value_handle(rt,Request_signal(rt,h))
     AbortSignal_throw_if_aborted(rt,sig)?
     if Request_keepalive(rt,h) {
-        if bytes.len() + rt.host.network.keepalive > 65536 { fail rt.type_error("Failed to fetch") }
-        rt.host.network.keepalive += bytes.len()
-        rt.host.slots.request.at[h.ix].quota = bytes.len()
+        let n = bytes.len() + net.pieces_len(rt.host.slots.request.at[h.ix].pieces)
+        if n + rt.host.network.keepalive > 65536 { fail rt.type_error("Failed to fetch") }
+        rt.host.network.keepalive += n
+        rt.host.slots.request.at[h.ix].quota = n
     }
     let req = wire_request(rt,rt.host.slots.request.at[h.ix],move bytes)
+    rt.host.slots.request.at[h.ix].pieces = []
     let obj = wrap_request(mut rt,h)
     let root = rt.root(obj)
     let snapshot = rt.host.slots.request.at[h.ix].snapshot
@@ -201,6 +203,17 @@ pub fn WindowOrWorkerGlobalScope_fetch(mut rt: js.Runtime, input: RequestInfo, i
         fetch_start(mut rt,h,[])?
     } else if rt.host.slots.request.at[h.ix].body.is_object() {
         // Known-length sources can be replayed after a redirect.
+        let stream = value_handle(rt,rt.host.slots.request.at[h.ix].body)
+        if stream_on_disk(rt.host.slots.readable_stream.at[stream.ix]) && !body_unusable(rt,rt.host.slots.request.at[h.ix].body) {
+            // Flashwright: what's on disk goes out from there.
+            rt.host.slots.request.at[h.ix].pieces = std.mem.take(mut rt.host.slots.readable_stream.at[stream.ix].parts)
+            rt.host.slots.readable_stream.at[stream.ix].disturbed = true
+            read_close(mut rt,stream)?
+            let body = fetch_ok(mut rt,js.UNDEFINED)
+            let ok = stream_native(mut rt,8,[req])
+            let _ = rt.then(body,ok,js.UNDEFINED)
+            return p
+        }
         let body = consume_body(mut rt,Ref { cls:CLS_REQUEST,ix:h.ix },2)?
         let ok = stream_native(mut rt,8,[req])
         let err = stream_native(mut rt,9,[req])
@@ -303,6 +316,16 @@ priv fn fetch_event(mut rt: js.Runtime, h: Handle, move ev: net.Event) fails { j
             let stream = value_handle(rt,v)
             rt.host.slots.readable_stream.at[stream.ix].due += due
             if rt.host.slots.readable_stream.at[stream.ix].ended { stream_told(mut rt.host, stream.ix); return }
+            // Flashwright: the answer of an object that is on disk.
+            if done && rt.host.network.lazy.remove(rt.host.slots.request.at[h.ix].id) is .Some(parts) {
+                let kind = rt.host.slots.readable_stream.at[stream.ix].consume_kind
+                if rt.host.slots.readable_stream.at[stream.ix].consumer.is_object() && (kind != 4 || parts.any({ x => x.path != "" })) {
+                    data = read_pieces(mut rt.host,parts) catch { _ => fail rt.type_error("Failed to fetch") }
+                } else {
+                    rt.host.slots.readable_stream.at[stream.ix].parts = parts.clone()
+                    if !rt.host.slots.readable_stream.at[stream.ix].consumer.is_object() { read_pull(mut rt,stream); return }
+                }
+            }
             if rt.host.slots.readable_stream.at[stream.ix].consumer.is_object() {
                 service_read(mut rt.host,raw,0)
                 consume_packet(mut rt,stream,move data,done)?
@@ -333,13 +356,14 @@ priv fn fetch_event(mut rt: js.Runtime, h: Handle, move ev: net.Event) fails { j
 pub fn Navigator_send_beacon(mut rt: js.Runtime, url: str, data: Option<BodyInit>) -> bool fails { js.Throw } {
     let target = request_url(mut rt,url)?
     if !target.starts_with("http:") && !target.starts_with("https:") { fail rt.type_error("Invalid beacon URL") }
-    let (bytes,mime) = if data is .Some(b) { extract_bytes(mut rt,b)? } else { (Vec.new<u8>(),"") }
-    let n = bytes.len()
+    let body = if data is .Some(b) { extract_bytes(mut rt,b)? } else { RawBody {} }
+    let RawBody { data: bytes, pieces, mime } = move body
+    let n = bytes.len() + net.pieces_len(pieces)
     if rt.host.network.keepalive + n > 65536 { return false }
     let mode: net.Mode = if mime.is_empty() || no_cors_safe("content-type",mime) { .NoCors } else { .Cors }
     let headers: Vec<net.Header> = []
     if !mime.is_empty() { headers.push(net.Header { name:"content-type",value:move mime }) }
-    let req = net.Request { url:move target,method:"POST",body:move bytes,headers:move headers,
+    let req = net.Request { url:move target,method:"POST",body:move bytes,pieces:move pieces,headers:move headers,
         mode,credentials:.Include,dest:.Fetch,referrer:requesting_page(rt.host.doc) }
     rt.host.network.keepalive += n
     let id = rt.host.fetch(move req,API_BEACON,n.to_u32())

@@ -220,3 +220,47 @@ test "a frame asked to go elsewhere in the turn in which its page comes goes the
     finish_frame_request(mut c, mut p, net.ReqId { raw: second }, .Some(head))
     assert c.frames[1].doc != 1 && c.frames[1].pending_request == 0
 }
+
+priv fn held_request(p: web.Page, raw: u64) -> Option<net.Request> {
+    for r in p.host.io.tap.held { if r.0.raw == raw { return .Some(r.1.clone()) } }
+    .None
+}
+
+test "a page that a form's POST brought is asked for with that again, unless it took another address" {
+    let c = Cdp {
+        id: "target", config: CdpPageConfig {}, objects: Map.new(), functions: Map.new()
+        net: NetLog { reqs: Map.new() }, streams: Map.new(), cover: Coverage { used: Set.new() }
+        trace: Trace { events: std.bytes.Bytes.new(), before: Map.new() }, tx: std.bytes.Bytes.new(), rng: 0
+    }
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    p.host.tools.on = true
+    let _ = p.set_content("", "http://localhost:9/form")
+    c.started = true
+    c.frames.push(FrameRec { doc: 0, id: "target", loader: "a", url: "http://localhost:9/form", seen: Steps { commit: true } })
+    p.host.io.tap.mode = .Hold
+    c.form = .Some(net.Request { url: "http://localhost:9/sent", method: "POST", body: std.bytes.of_str("a=1"),
+        headers: [net.Header { name: "content-type", value: "text/plain" }] })
+    let _ = navigate(mut c, mut p, 0, "http://localhost:9/sent", "", 0, 0)?
+    c.form = .None
+    // Who reloads it, what it did before, what the server is asked with, and what the page says it came by.
+    for (script, method, kind) in [("", "POST", "navigate"), ("location.reload()", "POST", "reload"), ("location.hash = 'x'", "POST", "reload"),
+        ("", "POST", "reload"), ("history.replaceState(1, '', location.href)", "GET", "reload"), ("", "GET", "reload")] {
+        let .Some(nav) = c.nav.clone() else { assert false }
+        let .Some(req) = held_request(p, nav.req) else { assert false }
+        assert c.form.is_none() && req.url.starts_with("http://localhost:9/sent")
+        c.net.reqs.insert(nav.req, ReqRec { id: nav.loader.clone(), frame: 0, loader: nav.loader.clone(), url: req.url.clone(), kind: "Document", req: req.clone(), body: std.bytes.Bytes.new() })
+        nav_head(mut c, mut p, net.Head { url: req.url.clone(), status: 200, status_text: "OK", protocol: "http/1.1", redirected: false, headers: [] })
+        assert p.evaluate("performance.getEntriesByType('navigation')[0].type")? == "\"$kind\""
+        let _ = p.evaluate(if script == "" { "1" } else { script })?
+        // As `sync_phases` does after each turn.
+        c.frames[0].url = p.host.doc.url.clone()
+        page_wishes(mut c, mut p)
+        if c.nav.is_none() {
+            provide { std.sys.Host, std.tasks.PoolTasks } { let _ = page_command(mut c, mut p, 1, 1, "Page.reload", std.json.Value.parse("{}")?)? }
+        }
+        let .Some(next) = c.nav.clone() else { assert false }
+        let .Some(again) = held_request(p, next.req) else { assert false }
+        assert again.method == method && again.body.is_empty() == (method == "GET") && again.cache is .NoCache
+    }
+}

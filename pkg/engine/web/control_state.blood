@@ -1,0 +1,120 @@
+/// Flashwright: what `:invalid`, `:placeholder-shown`, `:in-range` and their kind ask of form controls. Their attributes don't
+/// tell what somebody typed or a script set, so the page writes it into the document's `controls` before selectors
+/// that ask are matched. A page without such selectors does nothing of this.
+namespace web
+
+priv struct ControlLook {
+    version: u64 = 0
+    shape: u64 = 0
+    nodes: u64 = 0
+    /// Every control, form and fieldset, in the page or not.
+    list: Vec<base.NodeId> = []
+    /// Compiling a pattern costs much more than all the rest.
+    patterns: Map<u32, PatternLook> = Map.new()
+}
+priv struct PatternLook { pattern: str, value: str, fails: bool }
+priv struct RadioLook { name: str, owner: base.NodeId, top: base.NodeId, missing: bool }
+
+priv fn look_at_controls(mut h: Host) {
+    if h.view.controls.version == h.doc.version { return }
+    let look = std.mem.replace(mut h.view.controls, ControlLook {})
+    let fresh = look.shape != h.doc.shape || look.nodes != h.doc.nodes.len()
+    if fresh {
+        look.list = control_list(h.doc)
+        look.shape = h.doc.shape
+        look.nodes = h.doc.nodes.len()
+    }
+    if look.list.is_empty() { look.patterns.clear() }
+    h.view.controls = move look
+    let said: Map<u32, u8> = Map.new()
+    let bad: Set<u32> = Set.new()
+    let radios: Vec<RadioLook> = []
+    let groups: Vec<base.NodeId> = []
+    for i in 0..h.view.controls.list.len() {
+        let n = h.view.controls.list[i]
+        if html_tag(h.doc, n) is "form" | "fieldset" { groups.push(n); continue }
+        remember_pattern(mut h, n)
+        let bits = control_bits(h, n, mut radios)
+        if bits & dom.CONTROL_INVALID != 0 { note_owners(h.doc, n, mut bad) }
+        said.insert(n.ix, bits)
+    }
+    for n in groups { said.insert(n.ix, if bad.contains(n.ix) { dom.CONTROL_INVALID } else { dom.CONTROL_VALID }) }
+    for key in said.keys_view() {
+        // A new one gets its first style anyway.
+        if h.doc.controls.get_view(key) is .Some(was) && was.to_owned() != (said.get(key) ?? 0) { h.doc.note_state(base.NodeId { ix: key }, true) }
+    }
+    h.doc.controls = move said
+    h.view.controls.version = h.doc.version
+}
+
+priv fn control_list(d: dom.Document) -> Vec<base.NodeId> {
+    let out: Vec<base.NodeId> = []
+    for ix in 0..d.nodes.len().to_u32() {
+        let n = base.NodeId { ix }
+        if !(d.at(n).kind is .Element) || !(d.at(n).ns is .Html) { continue }
+        if html_custom_control(d, n) || html_tag(d, n) is "input" | "select" | "textarea" | "button" | "form" | "fieldset" { out.push(n) }
+    }
+    out
+}
+
+priv fn control_bits(h: Host, n: base.NodeId, mut radios: Vec<RadioLook>) -> u8 {
+    let input = h.doc.is_element(n, base.atom.INPUT)
+    let t = if input { input_type(h.doc, n) } else { "" }
+    let out: u8 = 0
+    if (h.doc.is_element(n, base.atom.TEXTAREA) || t is "text" | "search" | "tel" | "url" | "email" | "password" | "number")
+        && has_html(h.doc, n, "placeholder") && field_text(h, n).is_empty() { out |= dom.CONTROL_BLANK }
+    if !can_validate(h.doc, n) { return out }
+    let flags = if t == "radio" { radio_flags(h, n, mut radios) } else { validation_flags(h, n) }
+    out |= if flags == 0 { dom.CONTROL_VALID } else { dom.CONTROL_INVALID }
+    if flags & (UNDERFLOW | OVERFLOW) != 0 { out |= dom.CONTROL_OUT_OF_RANGE }
+    else if t == "range" || temporal(t) || t == "number" && (input_parse(t, ha(h.doc, n, "min")).is_finite() || input_parse(t, ha(h.doc, n, "max")).is_finite()) { out |= dom.CONTROL_IN_RANGE }
+    if h.html_api.fields.get_view(html_key(h, n)) is .Some(i) && h.html_api.data[i.to_owned()].used { out |= dom.CONTROL_USED }
+    out
+}
+
+/// As `validation_flags` says, but looking for the buttons of a group only once.
+priv fn radio_flags(h: Host, n: base.NodeId, mut radios: Vec<RadioLook>) -> u32 {
+    let flags: u32 = 0
+    if h.html_api.fields.get_view(html_key(h, n)) is .Some(i) && !h.html_api.data[i.to_owned()].error.is_empty() { flags |= CUSTOM_ERROR }
+    let name: view str = ha(h.doc, n, "name")
+    if name == "" { return flags }
+    let owner = form_owner(h.doc, n)
+    let top = html_tree_root(h.doc, n)
+    for r in radios { if r.owner == owner && r.top == top && r.name == name { return if r.missing { flags | MISSING_VALUE } else { flags } } }
+    let missing = choice_missing(h.doc, radio_group(h.doc, n))
+    radios.push(RadioLook { name: base.own(name), owner, top, missing })
+    if missing { flags | MISSING_VALUE } else { flags }
+}
+
+/// The form and the fieldsets a control makes invalid.
+priv fn note_owners(d: dom.Document, n: base.NodeId, mut bad: Set<u32>) {
+    let form = form_owner(d, n)
+    if form.is_some() { bad.insert(form.ix) }
+    let at = d.at(n).parent
+    while at.is_some() {
+        if d.is_element(at, base.atom.FIELDSET) { bad.insert(at.ix) }
+        at = d.at(at).parent
+    }
+}
+
+priv fn remember_pattern(mut h: Host, n: base.NodeId) {
+    if !h.doc.is_element(n, base.atom.INPUT) || !has_html(h.doc, n, "pattern") { return }
+    let pattern = base.own(ha(h.doc, n, "pattern"))
+    let value = history_input_value(h, n)
+    if h.view.controls.patterns.get_view(n.ix) is .Some(p) && p.pattern == pattern && p.value == value { return }
+    let fails = value != "" && control_pattern(pattern, pattern_values(h.doc, n, value))
+    h.view.controls.patterns.insert(n.ix, PatternLook { pattern, value, fails })
+}
+priv fn pattern_values(d: dom.Document, n: base.NodeId, value: str) -> Vec<str> {
+    if input_type(d, n) == "email" && has_html(d, n, "multiple") { value.split(",") } else { [base.own(value)] }
+}
+priv fn pattern_fails(h: Host, n: base.NodeId, value: str) -> bool {
+    let pattern: view str = ha(h.doc, n, "pattern")
+    if h.view.controls.patterns.get_view(n.ix) is .Some(p) && p.pattern == pattern && p.value == value { return p.fails }
+    control_pattern(pattern, pattern_values(h.doc, n, value))
+}
+
+/// Before a selector of a script is matched: whether it asks, and then how things are.
+priv fn look_for(mut h: Host, c: u32) {
+    if h.dom.compiled[c].asks { look_at_controls(mut h) }
+}

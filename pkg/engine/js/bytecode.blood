@@ -831,6 +831,13 @@ priv fn write_place(mut b: Builder, u: Unit, p: Place, src: u32, init: bool) {
     else { b.emit(p.op + 1, src, p.base, p.key) }
 }
 
+/// The name of `{name: target}`, or NIL for a computed key, a number, and a string that could be an index.
+priv fn plain_name(u: Unit, item: js.ast.Node) -> u32 {
+    if item.flags & js.ast.F_COMPUTED != 0 || !(u.tree.nodes[item.a].op is .Str) { return NIL }
+    let text = u.tree.str(u.tree.nodes[item.a].a)
+    if text.is_empty() || (text[0] >= 48 && text[0] <= 57) { NIL } else { u.tree.nodes[item.a].a }
+}
+
 priv fn pattern(mut b: Builder, u: Unit, id: u32, value: u32, init: bool) {
     if !b.error.is_empty() { return }
     let n = u.tree.nodes[id]
@@ -859,17 +866,23 @@ priv fn pattern(mut b: Builder, u: Unit, id: u32, value: u32, init: bool) {
                     pattern(mut b, u, item.a, r, init)
                 } else {
                     let k = b.reg()
-                    expr(mut b, u, item.a, k)
-                    b.emit(TO_KEY, k, k, 0)
-                    if rest { b.emit(APPEND, used, k, 0) }
+                    // Flashwright: a plain name gets a place that remembers where the property is, as in `value.name`.
+                    let name = plain_name(u, item)
+                    if name == NIL || rest {
+                        expr(mut b, u, item.a, k)
+                        b.emit(TO_KEY, k, k, 0)
+                        if rest { b.emit(APPEND, used, k, 0) }
+                    }
+                    let read = if name == NIL { INDEX } else { GET }
+                    if name != NIL { k = b.site(Value { bits: UNMADE | name.to_u64() }) }
                     let prop = u.tree.nodes[item.b]
                     let target = if prop.op is .PatDefault { prop.a } else { item.b }
                     if u.tree.nodes[target].op is .PatArray | .PatObject {
-                        b.emit(INDEX, r, value, k)
+                        b.emit(read, r, value, k)
                         pattern(mut b, u, item.b, r, init)
                     } else {
                         let p = place(mut b, u, target)
-                        b.emit(INDEX, r, value, k)
+                        b.emit(read, r, value, k)
                         if prop.op is .PatDefault {
                             let j = b.jump(JDEF, r)
                             expr(mut b, u, prop.b, r)
