@@ -48,7 +48,7 @@ uint64_t fwlp_quick(uint64_t *q, uint64_t words) {
 #define FUNC(n) ((const Func *)(q[Q_FUNCS] + (n) * q[Q_FUNC_BYTES]))
 /* `v` goes to the caller. */
 #define RETURN do { \
-    if (f->flags == FRAME_TEST) v = holds(H, v) ? TRUEV : FALSEV; else if (f->flags) { if (f->flags != FRAME_CONSTRUCT) { if (f->flags == (FRAME_RESUMED | FRAME_STEP)) goto ended; END; } if (!IS_OBJ(v)) { if (v != UNDEFINED || (v = S[2]) == EMPTY) END; } } \
+    if (f->flags == FRAME_TEST) v = holds(H, v) ? TRUEV : FALSEV; else if (f->flags) { if (f->flags != FRAME_CONSTRUCT) { if (f->flags & (FRAME_STEP | FRAME_NEXT)) goto ended; END; } if (!IS_OBJ(v)) { if (v != UNDEFINED || (v = S[2]) == EMPTY) END; } } \
     if (q[Q_FRAMES_N] - 1 <= q[Q_ENTRY] || f[-1].realm != q[Q_REALM]) END; \
     if (!in_unit(q, FUNC(f[-1].func)->unit)) END; \
     stack[f->dst] = v; q[Q_TOP] = f->window == NIL ? f->base : f->window; f--; q[Q_FRAMES_N]--; \
@@ -183,6 +183,7 @@ leap: /* On at `args`, with `argc` handlers left and `v` for the scope there. `t
 outside: { /* A built-in function that isn't here, called with `new` unless `v` is undefined: everything is ready for it, so quick_loop.blood calls it and comes back behind the
             * call, and nobody looks it up twice. */
     u32 which = native_kind(q, fn); if (fuel <= 1 || which == NATIVE_CALL || which == NATIVE_APPLY) END;
+    if (fn == ((const u64 *)q[Q_INTRINSICS])[I_GENERATOR_NEXT] && v == UNDEFINED) { if (!IS_OBJ(on)) END; if (argc) v = S[param ? param - 1 : args + 2]; to += (u32)(S - stack); args = 0; how = FRAME_NEXT; goto generate; }
     u64 *W = S + args; W[0] = fn; W[1] = on; if (param) W[2] = S[param - 1];
     fuel--; ip += place; f->pc = (u32)(ip - code);
     q[Q_OUTSIDE] = fn; q[Q_ARGS] = (u64)(W - stack) + 2; q[Q_ARGC] = argc; q[Q_TO] = (u64)(S - stack) + to; q[Q_TARGET] = v; END;
@@ -195,33 +196,40 @@ access: { /* `fn` is the getter of `on`, for register `to`, or the setter, which
     /* quick_loop.blood calls it, like the one at `outside`. */
     fuel--; ip += place; f->pc = (u32)(ip - code); q[Q_OUTSIDE] = fn; q[Q_ARGS] = on; q[Q_ARGC] = v; q[Q_TO] = n ? NIL : (u64)(S - stack) + to; q[Q_TARGET] = EMPTY; END;
 }
-/* Generators, for `for` and `of`: step_frame, save_frame and give_step of generator.blood. A generator is STATE, DATA, COUNT, PC, INPUT, MODE and ASYNC, and DATA lists its
+/* Generators: step_frame, save_frame and give_step of generator.blood. A generator is STATE, DATA, COUNT, PC, INPUT, MODE and ASYNC, and DATA lists its
  * registers and what its open `try` need. */
 resume: { /* NEXT with the register `args`, for register `to`. */
-    u64 keeps = S[args], it; if (!IS_OBJ(keeps) || H[(u32)keeps + 4] != ((const u64 *)q[Q_INTRINSICS])[I_GENERATOR_NEXT] || H[(u32)keeps + 5] == TRUEV || !IS_OBJ(it = H[(u32)keeps + 3]) || CLASS(H[(u32)it]) != C_GENERATOR) END;
+    u64 keeps = S[args], it; if (!IS_OBJ(keeps) || H[(u32)keeps + 4] != ((const u64 *)q[Q_INTRINSICS])[I_GENERATOR_NEXT] || H[(u32)keeps + 5] == TRUEV || !IS_OBJ(it = H[(u32)keeps + 3])) END;
+    on = it; v = UNDEFINED; args += (u32)(S - stack); to += (u32)(S - stack); how = FRAME_STEP;
+}
+generate: { /* `on` goes on with `v`, for the register `to` of the stack. With FRAME_STEP the one at `args` is told whether that is the end, with FRAME_NEXT there's an object that says it. */
+    u32 kind = how; u64 it = on; how = 0; if (CLASS(H[(u32)it]) != C_GENERATOR) END;
     u64 *g = H + (u32)it + 2; if ((g[0] != G_START && g[0] != G_YIELD) || g[6] != FALSEV) END;
     const u64 *list = H + (u32)g[1] + 1; u32 live = (u32)(g[2] >> 16), n = (u32)g[2] & 65535, base = (u32)q[Q_TOP], func = (u32)H[(u32)list[3] + 2]; const Func *made = FUNC(func); Handler *open = (Handler *)q[Q_HANDLERS_AT] + q[Q_HANDLERS];
     if (!in_unit(q, made->unit) || q[Q_FRAMES_N] >= q[Q_FRAMES_MAX] || base + made->regs > q[Q_ROOM] || q[Q_HANDLERS] + n > q[Q_HANDLERS_MAX]) END;
-    u32 asks = (u32)(S - stack); H[(u32)keeps + 5] = TRUEV; fuel--; f->pc = (u32)(ip - code) + place;
+    if (kind == FRAME_STEP) H[(u32)stack[args] + 5] = TRUEV;
+    fuel--; f->pc = (u32)(ip - code) + place;
     S = stack + base; for (u32 i = 0; i < live; i++) S[i] = list[i];
     for (u32 i = live; i < made->regs; i++) S[i] = UNDEFINED;
     list += live; for (u32 i = 0; i < n; i++, list += 3) open[i] = (Handler){(u32)q[Q_FRAMES_N], (u32)list[0], list[2], base + (u32)(list[1] >> 1), list[1] & 1};
-    if (g[0] != G_START) { S[(u32)g[4]] = UNDEFINED; S[(u32)g[5]] = UNDEFINED; }
+    if (g[0] != G_START) { S[(u32)g[4]] = v; S[(u32)g[5]] = UNDEFINED; }
     f++; q[Q_FRAMES_N]++; q[Q_TOP] = base + made->regs; g[0] = G_RUNNING;
-    *f = (Frame){NIL, base, (u32)q[Q_HANDLERS], (u32)g[3], base, func, asks + to, 0, FRAME_RESUMED | FRAME_STEP, (u32)q[Q_REALM], it, asks + args, made->first_site};
+    *f = (Frame){NIL, base, (u32)q[Q_HANDLERS], (u32)g[3], base, func, to, 0, FRAME_RESUMED | kind, (u32)q[Q_REALM], it, args, made->first_site};
     q[Q_HANDLERS] += n; sites = (const Site *)q[Q_SITES] + made->first_site; ip = code + f->pc; KNOWN(func); if (pos) goto machine; FETCH;
 }
 pause: { /* `v` is the next value, `to` and `args` are the registers for what comes back and how, and `argc` of them are alive. */
     u64 *g = H + (u32)f->new_target + 2; u32 n = (u32)q[Q_HANDLERS] - f->handler, all = argc + 3 * n, list = (u32)g[1], old = (u32)(g[2] >> 16) + 3 * ((u32)g[2] & 65535), room = (u32)H[list];
     if (room < all || q[Q_FRAMES_N] - 1 <= q[Q_ENTRY] || f[-1].realm != q[Q_REALM] || !in_unit(q, FUNC(f[-1].func)->unit)) END;
+    if (f->flags & FRAME_NEXT) { if ((v = step_result(q, v, FALSEV)) == EMPTY) END; } else H[(u32)stack[f->caller_realm] + 5] = FALSEV;
     u64 *at = H + list + 1; for (u32 i = 0; i < argc; i++) at[i] = S[i];
     const Handler *open = (const Handler *)q[Q_HANDLERS_AT] + f->handler; at += argc; for (u32 i = 0; i < n; i++, at += 3) { at[0] = open[i].pc; at[1] = (u64)(open[i].dst - f->base) * 2 + (open[i].cleanup != 0); at[2] = open[i].env; }
     for (u32 i = all; i < old && i < room; i++) *at++ = EMPTY;
-    g[0] = G_YIELD; g[2] = (u64)argc << 16 | n; g[3] = (u64)(ip - code) + place; g[4] = to; g[5] = args; q[Q_HANDLERS] = f->handler; H[(u32)stack[f->caller_realm] + 5] = FALSEV; goto given;
+    g[0] = G_YIELD; g[2] = (u64)argc << 16 | n; g[3] = (u64)(ip - code) + place; g[4] = to; g[5] = args; q[Q_HANDLERS] = f->handler; goto given;
 }
 ended: /* The generator has returned. */
     if (q[Q_FRAMES_N] - 1 <= q[Q_ENTRY] || f[-1].realm != q[Q_REALM] || !in_unit(q, FUNC(f[-1].func)->unit)) END;
-    { u64 *g = H + (u32)f->new_target + 2; g[0] = G_DONE; g[1] = UNDEFINED; } v = EMPTY;
+    if (!(f->flags & FRAME_NEXT)) v = EMPTY; else if ((v = step_result(q, v, TRUEV)) == EMPTY) END;
+    { u64 *g = H + (u32)f->new_target + 2; g[0] = G_DONE; g[1] = UNDEFINED; }
 given:
     stack[f->dst] = v; q[Q_TOP] = f->base; f--; q[Q_FRAMES_N]--; S = stack + f->base; sites = (const Site *)q[Q_SITES] + f->first_site; ip = code + f->pc; KNOWN(f->func); if (pos) goto machine; FETCH;
 test: { /* `fn` on `on` with `v`, as at `access`, for whether register `to` gets true. */

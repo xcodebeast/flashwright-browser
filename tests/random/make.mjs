@@ -48,7 +48,7 @@ export function program(seed) {
   const pick = l => l[rnd(l.length)], chance = p => rnd(100) < p, functions = [];
   const kind = () => { let r = rnd(15); for (const k in KINDS) if ((r -= KINDS[k]) < 0) return k; }, fresh = k => k + names++;
   const of = (c, k, write) => { const l = c.vars.filter(v => v[0] === k && !(write && c.fixed.has(v))); return l.length ? pick(l) : null; };
-  const call = (c, d) => { if (!functions.length || c.depth > 3) return n(c, d - 1); const f = pick(functions); const s = `${f.name}(${Array.from({ length: Math.max(0, f.args + (chance(15) ? rnd(3) - 1 : 0)) }, () => any(c, d - 1)).join(', ')})`; return f.kind === '*' && chance(70) ? `[...${s}]` : s; };
+  const call = (c, d) => { if (!functions.length || c.depth > 3) return n(c, d - 1); const f = pick(functions); const s = `${f.name}(${Array.from({ length: Math.max(0, f.args + (chance(15) ? rnd(3) - 1 : 0)) }, () => any(c, d - 1)).join(', ')})`; return f.kind !== '*' || chance(30) ? s : chance(65) ? `[...${s}]` : `((q, r, o) => { while (!(r = q.next(o.length)).done) o.push(r.value); o.push(r.value); return o; })(${s}, null, [])`; };
   // A number.
   const n = (c, d) => { if (globals.length && chance(c.sums ? 14 : 2)) return `${pick(['globalThis', 'globalThis', 'GLOBAL'])}.${pick(globals)}`; const v = of(c, 'n'); if (d <= 0 || size > 900) return v && chance(70) ? v : chance(75) ? pick(INTS) : pick(DOUBLES); size++;
     switch (rnd(22)) {

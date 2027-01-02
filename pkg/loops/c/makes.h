@@ -20,6 +20,8 @@ enum { I_GLOBAL, I_OBJECT, I_FUNCTION, I_ARRAY, I_STRING = 13, I_NUMBER };
 #define CALLER_KEY (BITS(T_STRING) | 576)
 #define ARGUMENTS_KEY (BITS(T_STRING) | 578)
 #define RETURN_KEY (BITS(T_STRING) | 544)
+#define VALUE_KEY (BITS(T_STRING) | 538)
+#define DONE_KEY (BITS(T_STRING) | 540)
 #define ITERATOR_KEY (BITS(T_SYMBOL) | 748)
 #define HF_WIDE 0x010000000000ull
 #define HF_ROPE 0x020000000000ull
@@ -459,6 +461,11 @@ ALSO u64 next_entry(u64 *q, u64 it, u64 next) {
         t[4] = i + 1; t[5] = H[p + 2] + 1; return k;
     }
     return NOTHING;
+}
+/* `iter_result`, or EMPTY when it's not for here. */
+ALSO u64 step_result(u64 *q, u64 v, u64 done) {
+    u32 s = root_shape(q, (u32)((const u64 *)q[Q_INTRINSICS])[I_OBJECT], C_OBJECT, 0, 4), o, at; if (!s || !(o = new_cell(q, s)) || !(at = grown(q, o, VALUE_KEY))) return EMPTY;
+    HEAP[at] = v; if (!(at = grown(q, o, DONE_KEY))) return EMPTY; HEAP[at] = done; return OBJ(o);
 }
 /* `quick_native`: the built-in function `fn` of `on` with `argc` arguments at `args`. EMPTY: not here. */
 ALSO u64 native(u64 *q, u64 fn, u64 on, const u64 *args, u32 argc) {
