@@ -774,9 +774,11 @@ static int crosses(const Made *m, const Node *n) { int how = 0; for (int k = 0; 
 static void registers(Made *m) {
     u64 *order = malloc(((size_t)m->n + 1) * sizeof *order); int32_t holder[2][32]; int n = 0; if (!order) abort();
     for (int i = 0; i < m->n; i++) { Node *x = N(i); x->reg = x->spill = -1; if (!x->dead && x->op != N_CONST && x->t != NONE && x->from >= 0) order[n++] = (u64)x->from << 32 | (u32)i; } /* By where they begin. */
+    for (int i = 0; i < m->n && !m->calling; i++) m->calling = !N(i)->dead && (N(i)->op == N_CALL || N(i)->op == N_PIECE);
+    for (int i = 0; i < m->ln; i++) if (!m->loops[i].calls && !(m->loops[i].writes >> M_STACK & 1)) m->calling = false; /* There every register counts. */
     qsort(order, (size_t)n, sizeof *order, by_start); memset(holder, 0xFF, sizeof holder);
     for (int o = 0; o < n; o++) {
-        int i = (int)(u32)order[o], real = N(i)->t == DBLS, best = -1; Node *x = N(i); const int8_t *pool = real ? opt_real : opt_whole; int32_t *in = holder[real]; int over = crosses(m, x);
+        int i = (int)(u32)order[o], real = N(i)->t == DBLS, best = -1; Node *x = N(i); const int8_t *pool = real ? opt_real : m->calling ? opt_calling : opt_whole; int32_t *in = holder[real]; int over = crosses(m, x);
         if (over == 1 || (over && real)) { spill(m, i); continue; }
         for (const int8_t *r = pool; *r >= 0; r++) if (in[*r] >= 0 && N(in[*r])->to <= x->from) in[*r] = -1;
 #define FOR_IT(r_) (!over || opt_kept >> (r_) & 1)
@@ -824,14 +826,14 @@ static Made_code make(u64 *q, Opt *o, u32 func, u32 entry) {
 u32 opt_after(const Made *m, u32 pc) { Step s = step_at(m, pc); return s.ends || pc + s.size >= m->end ? 0 : pc + s.size; }
 
 /* Watching. */
-u32 opt_heat = 8, opt_fail = 0;
+u32 opt_heat = 60, opt_fail = 0;
 enum { TRIES = 12, HEADS = 60 };
 /* Instructions that are watched, and how often code may leave. */
-static int32_t watched = 3000, leaves = 40;
+static int32_t watched = 1000, leaves = 40;
 #ifdef OPT_SAY
 static void say_watched(int n) { watched = n; }
 #endif
-void fwlp_opt(uint32_t heat, uint32_t fail) { opt_heat = heat; opt_fail = fail; watched = heat ? 3000 : 40; leaves = heat ? 40 : 2; }
+void fwlp_opt(uint32_t heat, uint32_t fail) { opt_heat = heat; opt_fail = fail; watched = heat ? 1000 : 40; leaves = heat ? 40 : 2; }
 static uint8_t kind_of(u64 v) { return IS_INT(v) ? SEEN_INT : IS_NUM(v) ? SEEN_DOUBLE : v == TRUEV || v == FALSEV ? SEEN_BOOL : IS_OBJ(v) ? SEEN_OBJECT : IS_STR(v) ? SEEN_STRING : NULLISH(v) ? SEEN_NULL : v == EMPTY ? SEEN_EMPTY : SEEN_OTHER; }
 void opt_free(Opt *o) { if (!o) return; for (int i = 0; i < UNITS; i++) free(o->units[i].places); free(o->pos); free(o->notes); free(o->heads); free(o); }
 static Opt *opt_of(u64 *q, u32 n) {

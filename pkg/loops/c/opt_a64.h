@@ -1,6 +1,7 @@
 /* Flashwright: Arm64 for opt.c. x20: the registers of the frame, x21: the heap, x22: the state, x24: the frame, x25: the fuel, as in the pieces; sp: what has no register, then room for what a call may change, then x30.
  * x8, x9, x16, x17 and v28 to v31 are for one instruction. pieces.c has its own rules for all the others, which count wherever this code is entered and left. */
 const int8_t opt_whole[] = {0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15, 19, 26, 27, 28, -1}, opt_real[] = {0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 8, 9, 10, 11, 12, 13, 14, 15, -1};
+const int8_t opt_calling[] = {0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15, 19, 26, 27, 28, -1};
 const u32 opt_kept = 1u << 19 | 1u << 26 | 1u << 27 | 1u << 28;
 /* For opt_code.h: registers for one instruction, and the one that says where code leaves. */
 enum { HEAP = 21, THE_STATE = 22, THE_FRAME = 24, FUEL = 25, LINK = 30, WHOLE_0 = S0, WHOLE_1 = S1, REAL_0 = F0, REAL_1 = F1, LEAVES_AT = 26, ASIDE_REAL = 16, ASIDE_ALL = 48 };

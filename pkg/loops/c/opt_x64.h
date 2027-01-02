@@ -1,6 +1,8 @@
 /* Flashwright: x86-64 for opt.c. rbx: the registers of the frame, r13: the heap, r14: the state, rsi: the fuel; rsp: what has no register, then room for what a call may change, then rbp.
  * rax, rcx, rdx and xmm13 to xmm15 are for one instruction. pieces.c has its own rules for all the others, which count wherever this code is entered and left. */
 const int8_t opt_whole[] = {R8, R9, R10, R11, R12, R15, RDI, RBP, -1}, opt_real[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, -1};
+/* Calls take all of them anyway, and r12, r15 and rdi are the frame's registers, its sites and the frame in the template code. */
+const int8_t opt_calling[] = {R8, R9, R10, R11, -1};
 const u32 opt_kept = 1u << R12 | 1u << R15 | 1u << RBP;
 /* For opt_code.h: registers for one instruction, and the one that says where code leaves. */
 enum { WHOLE_0 = RAX, WHOLE_1 = RCX, REAL_0 = X15, REAL_1 = X14, LEAVES_AT = RDX };
@@ -23,10 +25,11 @@ static void frame_of(X *x) { x->saves = x->m->spills; x->home = x->saves + 32; x
 /* In from a template, or from this code to one. */
 static void go_in_(X *x) {
     Buf *b = &x->j.b; byte(b, 0x48); byte(b, 0x81); byte(b, 0xec); word(b, (uint32_t)x->frame); if (x->m->used[0] >> RBP & 1) put(b, (P){MEM, ON_STACK + x->home, 0, 0}, RBP);
-    put(b, r_(RBX), R12); in(b, 0, 1, 0, 0x89, RDI, q_(Q_FRAME));
+    put(b, r_(RBX), R12); if (!x->m->calling) in(b, 0, 1, 0, 0x89, RDI, q_(Q_FRAME));
 }
 static void for_template(X *x) {
-    Buf *b = &x->j.b; put(b, r_(R12), RBX); get(b, RDI, q_(Q_FRAME)); get(b, R15, q_(Q_SITES)); byte(b, 0x49); byte(b, 0x81); byte(b, 0xc7); word(b, x->m->f->first_site * (u32)sizeof(Site));
+    Buf *b = &x->j.b; if (x->m->calling) return;
+    put(b, r_(R12), RBX); get(b, RDI, q_(Q_FRAME)); get(b, R15, q_(Q_SITES)); byte(b, 0x49); byte(b, 0x81); byte(b, 0xc7); word(b, x->m->f->first_site * (u32)sizeof(Site));
 }
 static void go_out(X *x) {
     Buf *b = &x->j.b; if (x->m->used[0] >> RBP & 1) get(b, RBP, (P){MEM, ON_STACK + x->home, 0, 0});
@@ -83,7 +86,7 @@ static void node_here(X *x, int i) {
         case N_PLAIN: get(b, RCX, A); get(b, RAX, r_(RCX)); byte(b, 0x48); byte(b, 0xc1); byte(b, 0xe8); byte(b, 48); alu(b, 5, RAX, (P){IMM, 0, T_SPECIAL, 0}); alu(b, 7, RAX, (P){IMM, 0, 1, 0}); to_exit(x, C_A, s); get(b, d, r_(RCX)); put(b, D, d); return;
         case N_SOME: missing_flags(x, n->a, 0); to_exit(x, C_E, s); get(b, d, r_(RDX)); put(b, D, d); return;
         case N_ARGUMENT: {
-            get(b, RCX, q_(Q_FRAME)); imm64(b, RAX, UNDEFINED); head(b, 0, 0, 0, 0x81, 7, 0, RCX); byte(b, 0x80 | 7 << 3 | RCX); word(b, offsetof(Frame, argc)); word(b, n->x); size_t none = hop(b, C_BE);
+            get(b, RCX, x->m->calling ? r_(RDI) : q_(Q_FRAME)); imm64(b, RAX, UNDEFINED); head(b, 0, 0, 0, 0x81, 7, 0, RCX); byte(b, 0x80 | 7 << 3 | RCX); word(b, offsetof(Frame, argc)); word(b, n->x); size_t none = hop(b, C_BE);
             from(b, 0, RAX, RCX, offsetof(Frame, args)); get(b, RDX, q_(Q_STACK)); head(b, 0, 1, 0, 0x8b, RAX, RAX, RDX); byte(b, 0x84); byte(b, 3 << 6 | RAX << 3 | RDX); word(b, n->x * 8); land(b, none); put(b, D, RAX); return;
         }
         case N_SHAPE: cell_in(b, 0, 0, 0, 0x81, 7, A, 0, RDX); word(b, n->x); to_exit(x, C_NE, s); return;
@@ -128,15 +131,17 @@ static void node_here(X *x, int i) {
         case N_LEAVE: to_exit(x, -1, s); return;
         case N_PIECE: if (n->k) go_out(x); else step_out(x); piece_here(x, n->x, true, (u32)n->k, s); return;
         case N_NATIVE: /* native_help(q, window, argc, 0). A test may not have it fail: it has done its work by then. */
-            put(b, (P){MEM, ON_STACK + x->saves, 0, 0}, RSI); get(b, RDI, r_(R14)); head(b, 0, 1, 0, 0x8d, RSI, 0, RBX); byte(b, 0x80 | (RSI & 7) << 3 | RBX); word(b, n->x * 8); get(b, RDX, (P){IMM, 0, (uint32_t)n->k, 0}); in(b, 0, 0, 0, 0xff, 2, q_(Q_NATIVE));
-            get(b, RSI, (P){MEM, ON_STACK + x->saves, 0, 0}); imm64(b, RCX, EMPTY); in(b, 0, 1, 0, 0x3b, RAX, r_(RCX)); jcc(j, C_E, TO_EXIT(s)); put(b, (P){MEM, (int)(n->k >> 32), 0, 0}, RAX); return;
+            put(b, (P){MEM, ON_STACK + x->saves, 0, 0}, RSI); if (x->m->calling) put(b, (P){MEM, ON_STACK + x->saves + 1, 0, 0}, RDI);
+            get(b, RDI, r_(R14)); head(b, 0, 1, 0, 0x8d, RSI, 0, RBX); byte(b, 0x80 | (RSI & 7) << 3 | RBX); word(b, n->x * 8); get(b, RDX, (P){IMM, 0, (uint32_t)n->k, 0}); in(b, 0, 0, 0, 0xff, 2, q_(Q_NATIVE));
+            get(b, RSI, (P){MEM, ON_STACK + x->saves, 0, 0}); if (x->m->calling) get(b, RDI, (P){MEM, ON_STACK + x->saves + 1, 0, 0});
+            imm64(b, RCX, EMPTY); in(b, 0, 1, 0, 0x3b, RAX, r_(RCX)); jcc(j, C_E, TO_EXIT(s)); put(b, (P){MEM, (int)(n->k >> 32), 0, 0}, RAX); return;
         case N_CALL: go_out(x); to_template(x, n->x); *PUSH(x->out.places, x->out.places_n, x->out.pcap) = (Resume){(u32)n->k, (u32)b->n}; go_in_(x); return;
     }
     j->failed = true;
 }
 /* A call of fwlp_help in the middle of an instruction: what it may change is put aside. */
 static void help_here(X *x, Slow s) {
-    J *j = &x->j; Buf *b = &j->b; const Ins *i = &j->i[s.ins]; patch(b, s.from - 4, b->n); u32 whole_ = (x->m->used[0] & (1u << R8 | 1u << R9 | 1u << R10 | 1u << R11 | 1u << RDI)) | 1u << RSI, real = x->m->used[1];
+    J *j = &x->j; Buf *b = &j->b; const Ins *i = &j->i[s.ins]; patch(b, s.from - 4, b->n); u32 whole_ = (x->m->used[0] & (1u << R8 | 1u << R9 | 1u << R10 | 1u << R11 | 1u << RDI)) | 1u << RSI | (x->m->calling ? 1u << RDI : 0), real = x->m->used[1];
 #define ASIDE(r_, real_) ((P){MEM, ON_STACK + x->saves + ((real_) ? 16 + (r_) : (r_)), 0, 0})
     for (int r = 0; r < 16; r++) { if (whole_ >> r & 1) put(b, ASIDE(r, 0), r); if (real >> r & 1) putd(b, ASIDE(r, 1), r); }
     P A = place(j, i->a), B = place(j, i->b); if (A.k == REG) A = ASIDE(A.r, 1);

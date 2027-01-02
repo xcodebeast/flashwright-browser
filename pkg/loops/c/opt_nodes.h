@@ -36,13 +36,14 @@ typedef struct {
     Node *nodes; int n, cap; Block *blocks; int bn, bcap; Loop *loops; int ln, lcap; Exit *exits; int en, ecap; Kept *kept; int kn, kcap; int32_t *phi; int pn, pcap;
     Reg *r; uint32_t mem[64], gen, next; int32_t at, state, grown, grown_by; uint32_t grown_shape, grown_ver, grown_gen; int32_t table[1024];
     struct { int o, v, block; u32 off, ver, gen; } last[M_KINDS + 1]; /* What was written last to each part of memory. */
-    Way *ways; int wn, wcap; float *weight; int32_t *spilled; int spills, spill_cap, *clobbers, clobbers_n, clobbers_cap; u32 used[2];
+    Way *ways; int wn, wcap; float *weight; int32_t *spilled; int spills, spill_cap, *clobbers, clobbers_n, clobbers_cap; u32 used[2]; bool calling; /* Mostly calls: the registers of the template code stay as they are. */
 } Made;
 /* Code that isn't placed yet. OUTER: its jumps to other code. PLACES: where it goes on at an instruction with everything in the frame. */
 typedef struct { u32 at; const uint8_t *to; } Outer;
 typedef struct { u32 pc, at; } Resume;
 typedef struct { uint8_t *p; size_t n; Outer *outer; int on, ocap; Resume *places; int places_n, pcap; u32 start; bool failed; } Made_code;
-/* As opt_whole, for doubles. */
+/* As opt_whole, for code that is `calling`, and for doubles. */
+extern const int8_t opt_calling[];
 extern const int8_t opt_real[];
 /* Those that a C function leaves alone. */
 extern const u32 opt_kept;
