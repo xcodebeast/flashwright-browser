@@ -46,13 +46,13 @@ async function round(sandbox) {
   const open = async (to, context) => {
     const p = await browser.open(to, context), call = `/who-${calls.size}`;
     const pid = await new Promise((found) => {
-      calls.set(call, (port) => {
+      // Linux may leave out a line of this list while others come and go, so it's read until the connection is there.
+      calls.set(call, (port) => found(wait('the page process', () => {
         const line = fs.readFileSync('/proc/net/tcp', 'utf8').split('\n').map((l) => l.trim().split(/\s+/)).find((l) => l[1]?.endsWith(`:${port.toString(16).toUpperCase().padStart(4, '0')}`));
-        found(fs.readdirSync(notes).find((n) => { try { return fs.readdirSync(`/proc/${n}/fd`).some((d) => { try { return fs.readlinkSync(`/proc/${n}/fd/${d}`) === `socket:[${line[9]}]`; } catch { return false; } }); } catch { return false; } }));
-      });
+        return line && fs.readdirSync(notes).find((n) => { try { return fs.readdirSync(`/proc/${n}/fd`).some((d) => { try { return fs.readlinkSync(`/proc/${n}/fd/${d}`) === `socket:[${line[9]}]`; } catch { return false; } }); } catch { return false; } });
+      })));
       void p.evaluate(`void (new Image().src = '${url.slice(0, -1)}${call}')`);
     });
-    assert.ok(pid, 'the page process');
     return { ...p, pid, note: `${notes}/${pid}` };
   };
   const context = () => browser.send('Target.createBrowserContext');
