@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // steady.mjs PROGRAM [SECONDS]: a page that makes garbage all the time, and always keeps some of the newest, comes to a size that it stays at. Linux.
-// 45 seconds without a pause make as much as minutes of a busy page. SECONDS for longer.
+// 45 seconds without a pause make as much as minutes of a busy page. SECONDS for longer. It makes no new nodes: those that a page replaces stay in
+// memory until it goes, which is another matter.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -8,17 +9,17 @@ import { startBrowser } from './browser.mjs';
 
 const seconds = +(process.argv[3] ?? 45);
 setTimeout(() => { console.error('steady: took far too long'); process.exit(1); }, (seconds + 60) * 1000).unref();
-const page = `<!doctype html><ul id=l></ul><p id=p></p><script>
+const page = `<!doctype html><ul id=l></ul><p id=p>-</p><script>
   const rows = new Map(), list = document.getElementById('l'); let turn = 0;
-  for (let i = 0; i < 200; i++) list.append(document.createElement('li'));
+  for (let i = 0; i < 200; i++) list.append(document.createElement('li')), list.lastChild.append('-');
   const row = (i) => ({ id: i, name: 'row ' + i, cells: [i, i * 2, { text: 'x' + (i & 1023) }], at: new Date(i) });
   for (let i = 0; i < 30000; i++) rows.set(i, row(i));
   // As a dashboard does: new rows for some old ones, a sorted and filtered list of all of them, and some text on the page.
   function step() {
     for (let i = 0; i < 1500; i++) rows.set((turn * 1500 + i * 7) % 30000, row(turn + i));
     const shown = [...rows.values()].filter((r) => r.id % 3).map((r) => ({ ...r, label: r.name + '!' })).sort((a, b) => a.id - b.id).slice(0, 200);
-    shown.forEach((r, i) => { if (i % 10 === turn % 10) list.children[i].textContent = r.label; });
-    document.getElementById('p').textContent = JSON.stringify(shown.slice(0, 20)).length;
+    shown.forEach((r, i) => { if (i % 10 === turn % 10) list.children[i].firstChild.data = r.label; });
+    document.getElementById('p').firstChild.data = JSON.stringify(shown.slice(0, 20)).length;
     turn++; setTimeout(step);
   }
 </script>`;
