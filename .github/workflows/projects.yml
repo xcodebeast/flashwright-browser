@@ -1,0 +1,91 @@
+name: Projects
+# Runs the Playwright suites of other open source projects in Chromium's headless shell and in this browser, on the branch projects, when
+# the message of the last commit pushed has [projects] in it, or [projects: NAME NAME] for some of them. tests/projects/README.md says more.
+# This is other people's code: it gets no secrets and may only read.
+on:
+  push:
+    branches: [floating-run]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[projects')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      jobs: ${{ steps.plan.outputs.jobs }}
+      trace: ${{ steps.plan.outputs.trace }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - id: plan
+        env:
+          MESSAGE: ${{ github.event.head_commit.message }}
+        run: node tests/projects/plan.mjs >>"$GITHUB_OUTPUT"
+  program:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+    steps:
+      # [program: RUN] takes the program of that run of branch.yml.
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          run=$(sed -nE 's/.*\[program: ([0-9]+)\].*/\1/p' <<<"$MESSAGE" | head -1)
+          gh run download "$run" -R "$GITHUB_REPOSITORY" -n flashwright-browser-linux-x64 -D out
+      - uses: actions/upload-artifact@v7
+        with:
+          name: flashwright-browser-linux-x64
+          path: out/
+          retention-days: 7
+  project:
+    needs: [plan, program]
+    name: ${{ matrix.job.label }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      # Other branches need GitHub's machines too.
+      max-parallel: 5
+      matrix:
+        job: ${{ fromJSON(needs.plan.outputs.jobs) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ matrix.job.repo }}
+          ref: ${{ matrix.job.commit }}
+          path: project
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: flashwright-browser-linux-x64
+          path: program
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.job.node }}
+          package-manager-cache: false
+      - run: |
+          unzip -q program/*.zip -d program
+          corepack enable
+      - run: node tests/projects/run.mjs "$NAME" "$SHARD" project program/flashwright-browser/flashwright-browser results
+        env:
+          NAME: ${{ matrix.job.name }}
+          SHARD: ${{ matrix.job.shard }}
+          TRACE: ${{ needs.plan.outputs.trace }}
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: 0
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: project-${{ matrix.job.label }}
+          path: results/
+          retention-days: 14
