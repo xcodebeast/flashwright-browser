@@ -54,11 +54,11 @@ INLINE u32 root_shape(const u64 *q, u32 proto, u32 cls, u32 hidden, u32 slots) {
 SLOW u32 more_room(u64 *q, u32 n) {
     u64 *H = HEAP, *young = (u64 *)q[Q_YOUNG], i = q[Q_RUNS_N], from = q[Q_BUMP], left = q[Q_BUMP_END] - from, run; u32 *lists = (u32 *)q[Q_FREE], at, len;
     if (n >= 1024 || (young && q[Q_YOUNG_N] >= q[Q_YOUNG_MAX])) return 0;
-    if (n / 2 < SMALL_LISTS && (at = lists[n / 2])) { lists[n / 2] = (u32)H[at + 1]; q[Q_HANDED] += len = n; }
+    if (n / 2 < SMALL_LISTS && (at = lists[n / 2])) { lists[n / 2] = (u32)H[at + 1]; q[Q_HANDED] += len = n; q[Q_OPENED] += n; }
     else {
         if (!i || left / 2 >= SMALL_LISTS || (len = (u32)((run = ((const u64 *)q[Q_RUNS])[i - 1]) >> 32)) < n) return 0;
         if (left) { H[from] = left; H[from + 1] = lists[left / 2]; lists[left / 2] = (u32)from; }
-        at = (u32)run; q[Q_RUNS_N] = i - 1; q[Q_HANDED] += from - q[Q_FROM]; q[Q_FROM] = at; q[Q_BUMP] = at + n; q[Q_BUMP_END] = at + len;
+        at = (u32)run; q[Q_RUNS_N] = i - 1; q[Q_OPENED] += len; q[Q_HANDED] += from - q[Q_FROM]; q[Q_FROM] = at; q[Q_BUMP] = at + n; q[Q_BUMP_END] = at + len;
     }
     if (young) young[q[Q_YOUNG_N]++] = (u64)at << 32 | (at + len);
     return at;
