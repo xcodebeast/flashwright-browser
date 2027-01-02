@@ -22,7 +22,8 @@ priv struct Metadata {
 }
 /// Flashwright: larger ones are only kept if the server said for how long.
 priv const BARE_MOST: u64 = 8_388_608
-priv struct CacheKeep { meta: Metadata, bytes: Vec<u8> = [], file: Option<FileMark> = .None }
+/// `place`: its body is in the file of cache_file.blood.
+priv struct CacheKeep { meta: Metadata, bytes: Vec<u8> = [], file: Option<FileMark> = .None, place: Option<Place> = .None }
 priv struct CacheSlot {
     keep: Option<CacheKeep> = .None
     has_nvs: bool = false
@@ -42,6 +43,8 @@ pub struct Cache {
     tail: u32 = NONE
     count: u64 = 0
     used: u64 = 0
+    /// Flashwright: how much is in memory that could be in a file: cache_file.blood.
+    loose: u64 = 0
     seq: u64 = 0
     by_url: Map<str, Vec<u32>> = Map.new()
     nvs_slots: Vec<u32> = []
@@ -174,7 +177,7 @@ priv fn Io.form_try(mut io: Io, j: u32) needs { std.sys.Fs, std.sys.Net, std.sys
 }
 
 priv fn charge(k: CacheKeep) -> u64 {
-    let n = k.meta.partition.len() + k.bytes.len() + k.meta.url.len() + k.meta.reason.len() + 256
+    let n = k.meta.partition.len() + body_len(k) + k.meta.url.len() + k.meta.reason.len() + 256
     for h in k.meta.headers { n += h.name.len() + h.value.len() + 48 }
     for h in k.meta.vary { n += h.name.len() + h.value.len() + 48 }
     n
@@ -198,6 +201,7 @@ priv fn Cache.unlink_slot(mut cache: Cache, s: u32) -> Option<CacheKeep> {
     cache.free.push(s)
     let item = std.mem.replace(mut cache.slots[si].keep, .None)
     if item is .Some(k) {
+        if is_loose(k) { cache.loose = cache.loose.saturating_sub(k.bytes.len()) }
         let remove_key = false
         if cache.by_url.index_of_opt(k.meta.url) is .Some(idx) {
             cache.by_url.with_value_mut(idx, { mut v =>
@@ -219,6 +223,7 @@ priv fn Cache.evict_oldest(mut cache: Cache) {
 
 priv fn Cache.save(mut cache: Cache, move kept: CacheKeep, write: bool) needs { std.sys.Fs } {
     let k = if write && !kept.meta.bare && !cache.shared.is_empty() && charge(kept) <= cache.limit { shared_write(cache.shared,move kept) } else { move kept }
+    if k.place.is_some() { k.bytes = [] }
     let n = charge(k)
     if n > cache.limit { return }
     if write && k.meta.disk && !cache.dir.is_empty() {
@@ -242,6 +247,7 @@ priv fn Cache.save(mut cache: Cache, move kept: CacheKeep, write: bool) needs { 
     for s in dup { let _ = cache.unlink_slot(s) }
     while cache.used > cache.limit - n || cache.count >= 1024 { cache.evict_oldest() }
     let has_nvs = has_header(k.meta.headers, "no-vary-search")
+    if is_loose(k) { cache.loose += k.bytes.len() }
     let url = k.meta.url.clone()
     cache.seq += 1
     let seq = cache.seq
@@ -364,7 +370,7 @@ pub fn Io.cache_try(mut io: Io, j: u32) -> bool needs { std.sys.Fs, std.sys.Net,
                 let range = header_all(sent,"range")
                 if cache_reusable(k.meta,io.jobs[ji].req,mode,io.unix) {
                     if k.meta.status == 200 && !range.is_empty() {
-                        let span = cache_range(range,k.bytes.len())
+                        let span = cache_range(range,body_len(k))
                         if has_header(k.meta.headers,"content-encoding") || span.is_none() {
                             io.cache.save(move k,false)
                             if mode == .OnlyIfCached { cache_miss(mut io,j); return true }
@@ -405,6 +411,10 @@ priv fn Io.cache_answer(mut io: Io, j: u32, move k: CacheKeep, write: bool) need
     if io.jobs[ji].cors && cors_refusal(k.meta.headers, io.job_origin(ji), io.jobs[ji].req.credentials) is .Some(why) {
         io.job_fail(j, .Cors, why)
         return
+    }
+    if k.place is .Some(p) {
+        let .Some(body) = move io.filed_body(p) else { io.job_fail(j, .Aborted, "net::ERR_CACHE_READ_FAILURE"); return }
+        k.bytes = move body
     }
     io.jobs[ji].hollow = false
     if !io.check_opaque(j,k.meta.status,k.meta.headers) {

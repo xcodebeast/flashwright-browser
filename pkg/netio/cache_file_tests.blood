@@ -1,0 +1,40 @@
+namespace net
+
+/// What who goes back to page `page` of 12 gets, in a cache that holds four of them, each of them in the file.
+priv fn filed_answer(page: u64) -> Option<Vec<u8>>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, Media, Window, Door }
+    fails { std.Malformed, std.sys.IoError } {
+    let events: std.sync.Channel<Event> = std.sync.Channel.unbounded()
+    defer events.release()
+    let sink = events.sink()
+    defer sink.release()
+    let boot: std.sync.Channel<Boot> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.close_drain(move boot, { move b => b.release() })
+    let io = io_open(Config { temp_dir: "/var/tmp", cache_bytes: 1_000_000 }, sink, boot)?
+    defer io.close()
+    let url = "https://example.test/$page"
+    let j = io.job_place(Job { req: Request { url: url.clone(), back: true }, url: std.url.parse(url)?, method: "GET", phase: .Waiting })
+    let partition = cache_partition(io, j.to_u64())
+    for i in 0..12 {
+        let meta = Metadata { url: "https://example.test/$i", reason: "OK", partition: partition.clone(), headers: [], vary: [], until: 0, disk: false, bare: true }
+        restore_entry(mut io.cache, CacheKeep { meta: move meta, bytes: Vec.filled(200_000, i.to_u8()) })
+        assert io.cache.loose == 200_000
+        io.file_loose()
+        assert io.cache.loose == 0 && !io.filed.none
+    }
+    // The file was full after ten, and is written from its start again.
+    assert io.filed.round && io.own_files.len_linear() == 1 && io.cache.count == 4
+    if !io.cache_try(j) { return .None }
+    assert events.try_recv() is .Ok(.Head { head, .. }) && head.protocol == "cache"
+    let .Ok(.Done { bytes, .. }) = move events.try_recv() else { assert false; return .None }
+    assert io.cache.count == 4 && io.cache.loose == 0
+    .Some(move bytes)
+}
+
+test "a kept answer comes back from the file it was put in" {
+    provide { std.sys.Host, Media.Absent, Window.Absent, Door.Absent } {
+        assert filed_answer(8)? == .Some(Vec.filled(200_000, 8u8))
+        assert filed_answer(11)? == .Some(Vec.filled(200_000, 11u8))
+        assert filed_answer(3)?.is_none()
+    }
+}

@@ -234,6 +234,8 @@ Going back or forward shows what the page had, as in Chrome: the document, its f
 `load` come from the cache whatever their age, also with `no-cache` or `must-revalidate`. The server is asked again
 for what had `no-store`, for what `Vary` no longer fits, and for everything while the cache is disabled. A page that
 a form's POST had brought isn't sent for again: without a kept answer going back fails with `net::ERR_CACHE_MISS`.
+What says nothing about caching is kept for this alone. Once a page has more than 2 MB of it, the larger answers go to a
+file without a name on disk.
 
 ## Launch arguments that change pages
 

@@ -1,0 +1,74 @@
+/// Flashwright: answers that only who goes back sees again (`Metadata.bare`) are many where a server says nothing about caching, and
+/// most are never asked for. The larger ones go to a file without a name (disk.blood) once there are some MB of them in memory.
+namespace net
+
+/// So much of them stays in memory. A page with less never has a file for them.
+priv const LOOSE_MOST: u64 = 2_097_152
+/// Smaller ones aren't worth a write.
+priv const FILED_LEAST: u64 = 16_384
+
+/// Where in the file a body is.
+@derive(Copy, Eq)
+priv struct Place { from: u64, len: u64 }
+
+/// The file: its number among the thread's own, or 0, and where the next body goes. It's written round and round.
+/// `none`: there's no disk for it, so everything stays in memory.
+priv struct Filed { file: u64 = 0, next: u64 = 0, round: bool = false, none: bool = false }
+
+priv fn body_len(k: CacheKeep) -> u64 { if k.place is .Some(p) { p.len } else { k.bytes.len() } }
+/// Whether it's in memory and could be in the file.
+priv fn is_loose(k: CacheKeep) -> bool { k.meta.bare && k.place.is_none() && k.bytes.len() >= FILED_LEAST }
+
+/// Puts what may go to the file there. Between the answers, so that none waits for it.
+priv fn Io.file_loose(mut io: Io) needs { std.sys.Fs, std.sys.Random, Door } {
+    if io.filed.file == 0 {
+        if !io.new_file() { io.filed.none = true; return }
+        io.filed.file = io.own_files.len_linear()
+        io.own_files[io.filed.file - 1].cache = true
+    }
+    let s = io.cache.head
+    while s != NONE && !io.filed.none {
+        let si = s.to_u64()
+        s = io.cache.slots[si].next
+        if move (std.mem.replace(mut io.cache.slots[si].keep, .None)) is .Some(k) {
+            if is_loose(k) {
+                let n = k.bytes.len()
+                if io.file_body(k.bytes) is .Some(from) {
+                    k.place = .Some(Place { from, len: n })
+                    k.bytes = []
+                    io.cache.loose = io.cache.loose.saturating_sub(n)
+                } else { io.filed.none = true }
+            }
+            io.cache.slots[si].keep = .Some(move k)
+        }
+    }
+}
+
+priv fn Io.file_body(mut io: Io, bytes: [u8]) -> Option<u64> needs { std.sys.Fs } {
+    let n = bytes.len()
+    // Twice what the cache holds, so what is written over is the oldest and nearly always gone already.
+    if io.filed.next + n > io.cache.limit * 2 { io.filed.next = 0; io.filed.round = true }
+    let from = io.filed.next
+    if io.filed.round { io.cache.drop_filed(from, from + n) }
+    if !write_piece(io.own_files[io.filed.file - 1].fd, from, bytes) { return .None }
+    io.filed.next = from + n
+    .Some(from)
+}
+
+/// Removes what has its body between `from` and `to`.
+priv fn Cache.drop_filed(mut cache: Cache, from: u64, to: u64) {
+    let gone: Vec<u32> = []
+    for i in 0..cache.slots.len() {
+        if cache.slots[i].keep is .Some(k) && k.place is .Some(p) && p.from < to && p.from + p.len > from { gone.push(i.to_u32()) }
+    }
+    for s in gone { let _ = cache.unlink_slot(s) }
+}
+
+priv fn Io.filed_body(io: Io, p: Place) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if io.filed.file == 0 { return .None }
+    let data = std.bytes.Bytes.with_capacity(p.len)
+    match try read_from(io.own_files[io.filed.file - 1].fd, p.from, p.len, mut data) {
+        .Ok(_) => .Some(std.bytes.Bytes.into_vec(move data))
+        .Err(_) => .None
+    }
+}
