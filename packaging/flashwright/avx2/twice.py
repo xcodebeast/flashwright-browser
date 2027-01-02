@@ -240,7 +240,8 @@ def twice(text, listed):
         at = f.end + 1
         if f.symbol in elsewhere:
             # The copy from another file is only there to be inlined, which would bring back the slow one.
-            traits = re.sub(r'\bcomdat\b|\balwaysinline\b', '', f.traits)
+            # A program with symbols has lines of the source in it, and a declaration may not have any behind it.
+            traits = re.sub(r'\bcomdat\b|\balwaysinline\b|!dbg !\d+', '', f.traits)
             out.append(f'declare {f.linkage.replace("available_externally ", "")}{f.gives}@{f.symbol}({f.takes}) {traits}')
             continue
         # It reads a byte of its own, whatever the function does with memory.
