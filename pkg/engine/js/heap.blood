@@ -114,6 +114,7 @@ pub fn Runtime.alloc_slow(mut rt: Runtime, words: u32) -> u32 {
         if at != 0 {
             rt.free_lists[class] = rt.heap[at + 1].to_u32()
             hand_out(mut rt, at, at + words)
+            refill(mut rt, words.to_u64())
             return at
         }
     }
@@ -133,11 +134,13 @@ pub fn Runtime.alloc_slow(mut rt: Runtime, words: u32) -> u32 {
                 hand_out(mut rt, at, at + len)
                 if words >= 1024 {
                     rt.retire(at + words, at + len)
+                    refill(mut rt, words.to_u64())
                     return at
                 }
                 rt.retire(rt.bump, rt.bump_end)
                 rt.bump = at + words
                 rt.bump_end = at + len
+                refill(mut rt, len.to_u64())
                 return at
             }
             if len > best { best = len }
@@ -174,6 +177,19 @@ priv fn hand_out(mut rt: Runtime, from: u32, to: u32) {
     }
 }
 
+/// Flashwright: `words` of free memory are in use again. They count towards the next collection like growth does.
+@inline
+priv fn refill(mut rt: Runtime, words: u64) {
+    rt.refilled += words
+    if due(rt) && !rt.gc_due { rt.want_gc() }
+}
+
+/// Flashwright: whether enough was allocated for a collection. What's left of an open run, which may be many megabytes, isn't in use yet.
+@inline
+priv fn due(rt: Runtime) -> bool {
+    rt.debt + rt.refilled.saturating_sub((rt.bump_end - rt.bump).to_u64()) * 8 > std.num.max(rt.gc_at, rt.gc_room)
+}
+
 /// Keep non-swept storage in the budget after collection. Charging only allocation
 /// debt lets repeated eval grow the unit, code and shape tables without a limit.
 priv fn charge_metadata(mut rt: Runtime, bytes: u64) {
@@ -205,7 +221,7 @@ pub fn Runtime.charge(mut rt: Runtime, bytes: u64) {
     let limit = if rt.asked { rt.read_heap } else { rt.heap_limit }
     // Ask once. While a native keeps the collection waiting, asking again would only empty the fuel, and
     // send each call and loop through `poll`.
-    if rt.debt > rt.gc_at && !rt.gc_due || rt.live_bytes + rt.debt > limit { rt.want_gc() }
+    if due(rt) && !rt.gc_due || rt.live_bytes + rt.debt > limit { rt.want_gc() }
 }
 
 /// Give words `from..to` back.
@@ -746,10 +762,12 @@ priv fn collection(mut rt: Runtime, partial: bool) {
     sweep(mut rt, partial)
     rt.gc_count += 1
     rt.debt = 0
+    rt.refilled = 0
     rt.gc_due = false
     rt.sifted_from = if partial { rt.entry.handed } else { 0 }
     rt.sifted_to = rt.handed
     if !partial { rt.gc_at = std.num.max(rt.gc_min, rt.live_bytes) }
+    rt.gc_room = std.num.min(fill_upwards(mut rt) * 8, rt.gc_at * 2)
     let size = std.perf.rss_bytes() ?? 0
     rt.gc_size = enough(size)
     rt.gc_ns += std.perf.now_ns() - t0
@@ -937,6 +955,20 @@ const NO_WORDS: [u64; 256] = [0; 256]
 
 /// 1.5 MB, less than the 2 MB that the kernel may back with a single page.
 priv const FIRST_WORDS: u64 = 196608
+
+/// Flashwright: the free runs at low places are filled first, so that the end of the heap becomes free and can go. Returns how many words
+/// of them may be filled before the next collection, which is nearly all.
+priv fn fill_upwards(mut rt: Runtime) -> u64 {
+    let n = rt.runs.len()
+    let words: u64 = 0
+    for i in 0..n { words += rt.runs[i] >> 32 }
+    for i in 0..n / 2 {
+        let low = rt.runs[i]
+        rt.runs[i] = rt.runs[n - 1 - i]
+        rt.runs[n - 1 - i] = low
+    }
+    words - words / 16
+}
 
 priv fn grow_words(mut rt: Runtime, n: u64) {
     let len = rt.heap.len()

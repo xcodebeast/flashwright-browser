@@ -21,8 +21,9 @@ typedef struct { uint32_t unit, index, start, regs, end, first_site, scalar, qui
 enum { FRAME_CONSTRUCT = 2, FRAME_RESUMED = 4, FRAME_TEST = 8, FRAME_STEP = 16, F_READY = 256, F_STRICT = 512, F_ARROW = 1024, F_MODULE = 2048, F_CTOR = 4096, F_ARGUMENTS = 8192, F_DERIVED = 16384, F_OWN_THIS = 32768 };
 _Static_assert(sizeof(Site) == 64 && sizeof(Frame) == 56 && sizeof(Shape) == 20 && sizeof(NameIC) == 20, "layouts");
 /* Words from Q_OWN on. HERE, FRAME, LAST_FRAME and FIRST_FRAME are addresses for the machine code of pieces.c, as Q_FRAMES_N and the like would take it a division. */
-enum { Q_HERE = Q_OWN, Q_FRAME, Q_LAST_FRAME, Q_FIRST_FRAME, Q_ENTRIES, Q_ENTRIES_N, Q_BASE, Q_READ, Q_WRITE, Q_TOP_PLACE, Q_SAME, Q_SWITCH, Q_MOD, Q_HEAT, Q_EXTRA, Q_NATIVE, Q_INSTANCE, Q_INDEX, Q_SET_INDEX, Q_END };
-_Static_assert((int)Q_END <= (int)Q_WORDS, "the state is too short");
+enum { Q_HERE = Q_OWN, Q_FRAME, Q_LAST_FRAME, Q_FIRST_FRAME, Q_ENTRIES, Q_ENTRIES_N, Q_BASE, Q_READ, Q_WRITE, Q_TOP_PLACE, Q_SAME, Q_SWITCH, Q_MOD, Q_HEAT, Q_EXTRA, Q_NATIVE, Q_INSTANCE, Q_INDEX, Q_SET_INDEX, Q_OPENED, Q_END };
+/* OPENED is for quick_loop.blood, which knows its place. */
+_Static_assert((int)Q_END <= (int)Q_WORDS && (int)Q_OPENED == 83, "the state is too short");
 /* What calls and returns need to know of a function that is machine code: CODE, or 0, and where in it each instruction is, from PC on. HEAT: how much others have run. */
 typedef struct { uint64_t code; uint32_t *pos; uint32_t regs, first_site, pc, flags, unit, heat; } Entry;
 /* Runs the top frame, and those it calls and returns to, up to the first instruction that isn't for here. Changes nothing for that one. With a single
