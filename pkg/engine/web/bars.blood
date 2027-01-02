@@ -2,6 +2,57 @@
 /// `PageOptions.bars` only, which a headless browser without `--hide-scrollbars` has.
 namespace web
 
+/// A text area has those that its text asks for, which no layout knows.
+priv fn measure_with_bars(mut h: Host, n: base.NodeId) {
+    if n.ix >= h.view.tree.of_node.len() || !h.view.tree.bars.on { measure_textarea(mut h, n); return }
+    let b = h.view.tree.of_node[n.ix]
+    if b >= h.view.tree.boxes.len() || h.view.tree.boxes[b].style >= h.view.styles.pool.len() { return }
+    let s: view css.ComputedStyle = h.view.styles.pool[h.view.tree.boxes[b].style]
+    let has = (if s.overflow_y is .Scroll { layout.BAR_V } else { 0u8 }) | (if s.overflow_x is .Scroll { layout.BAR_H } else { 0u8 })
+    let auto = (if s.overflow_y is .Auto { layout.BAR_V } else { 0u8 }) | (if s.overflow_x is .Auto { layout.BAR_H } else { 0u8 })
+    let left = h.view.styles.texts[s.text].direction is .Rtl
+    let look = h.view.styles.bar_style(n)
+    for _ in 0..4 {
+        let side = if has & layout.BAR_V != 0 { look.across } else { 0.0 }
+        h.view.tree.boxes[b].gutter_l = if left { side } else { 0.0 }
+        h.view.tree.boxes[b].gutter_r = if left { 0.0 } else { side }
+        h.view.tree.boxes[b].bar_b = if has & layout.BAR_H != 0 { look.down.to_u8() } else { 0 }
+        if has != 0 { h.view.tree.bars.of_box.insert(b, has) } else { h.view.tree.bars.of_box.remove(b) }
+        measure_textarea(mut h, n)
+        let x = h.view.tree.boxes[b]
+        let more = has | layout.needed(x, has & auto, look.across, look.down, x.client_width(), x.client_height()) & auto
+        if more == has { return }
+        has = more
+    }
+}
+
+/// The bars of fields, after each layout. A list of options scrolls by its rows.
+priv fn field_bars(mut h: Host) {
+    for b in 0..h.view.tree.boxes.len() {
+        let n = h.view.tree.boxes[b].node
+        if !(h.view.tree.boxes[b].kind is .Replaced) || n.is_none() { continue }
+        if h.doc.is_element(n, base.atom.TEXTAREA) { measure_with_bars(mut h, n) }
+        else if is_list_box(h.doc, n) {
+            let x = h.view.tree.boxes[b]
+            let rows = std.num.max(web.bind.integer(ha(h.doc, n, "size")) ?? 4, 1).to_f32()
+            h.view.tree.boxes[b].scroll_h = std.f32.max(x.client_height(), (x.client_height() - x.padding.t - x.padding.b) / rows * shown_rows(h, n).to_f32() + x.padding.t + x.padding.b)
+        }
+    }
+}
+
+priv fn shown_rows(h: Host, list: base.NodeId) -> u32 {
+    let out: u32 = 0
+    let at = h.doc.at(list).first
+    while at.is_some() {
+        if html_tag(h.doc, at) is "option" | "optgroup" {
+            if row_hidden(h, at) { at = h.doc.next_skipping(at, list); continue }
+            out += 1
+        }
+        at = h.doc.next_in(at, list)
+    }
+    out
+}
+
 /// Lay out again until every box has the bars that its content asks for.
 priv fn settle_bars(mut h: Host, sizes: Map<u32, layout.Replaced>, mut opts: layout.Options) {
     if !h.view.tree.bars.on { return }
@@ -15,6 +66,30 @@ priv fn settle_bars(mut h: Host, sizes: Map<u32, layout.Replaced>, mut opts: lay
         h.view.tree.relayout(h.doc, h.view.styles, mut h.db, sizes, opts)
     }
     h.view.scroll_bars = opts.barred.clone()
+    field_bars(mut h)
+}
+
+/// Bars that the root has whatever is in it, and its gutters, aren't part of `vw` and `vh`. True when those have changed.
+priv fn units_change(mut h: Host) -> bool {
+    let root = root_element(h.doc)
+    let id = css.style_id(h.view.styles, root, .None)
+    if id >= h.view.styles.pool.len() || frame_without_bars(h) { return false }
+    let look = h.view.styles.bar_style(root)
+    let gutter = h.view.styles.bar_gutter(root)
+    let w = if gutter == 2 { look.across * 2.0 } else if gutter == 1 || h.view.styles.pool[id].overflow_y is .Scroll { look.across } else { 0.0 }
+    let t = if h.view.styles.pool[id].overflow_x is .Scroll { look.down } else { 0.0 }
+    if h.view.css.media.bar_w == w && h.view.css.media.bar_h == t { return false }
+    h.view.css.media.bar_w = w
+    h.view.css.media.bar_h = t
+    true
+}
+
+/// `<iframe scrolling=no>`.
+priv fn frame_without_bars(h: Host) -> bool {
+    let up = h.view.parent
+    if up == NO_SLOT || up >= h.documents() || up == h.at || h.view.owner.ix >= h.parked[up].doc.nodes.len() { return false }
+    let how = lower(ha(h.parked[up].doc, h.view.owner, "scrolling"))
+    how is "no" | "noscroll" | "off"
 }
 
 /// A change that left every box where it was can still have moved what scrolls.
