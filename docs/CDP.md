@@ -236,7 +236,8 @@ These switches of Chrome do here what they do there:
 
 | Switch | Effect |
 |---|---|
-| `--disable-web-security` | Pages read other origins: fetch, frames, canvases, style sheets |
+| `--disable-web-security` | Pages read other origins: fetch, frames, canvases, style sheets. Public pages may ask this computer and its network |
+| `--ip-address-space-overrides=IP:PORT=public,…` | For tests: what answers there counts as `public`, `local` or `loopback`. As in Chrome, a page from further away may only ask addresses nearer by if it's a secure context and has the permission `local-network-access` |
 | `--disable-blink-features=AutomationControlled` | `navigator.webdriver` is `false` |
 | `--blink-settings=imagesEnabled=false` | Images aren't asked for. As in Chrome only the last `--blink-settings` counts, and one without `primaryPointerType=4` leaves pages without a mouse for media queries |
 | `--js-flags=--expose-gc` | `gc()` |
