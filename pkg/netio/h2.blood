@@ -53,6 +53,8 @@ priv struct H2Stream {
     closing: bool
     sent_end: bool = false
     answered: bool = false
+    /// Flashwright: its page has enough to read, so the server gets no more room: flow.blood.
+    held: bool = false
 }
 
 /// A header block that isn't complete yet.
@@ -164,6 +166,18 @@ pub fn H2.send(mut h: H2, id: u32, bytes: [u8], end: bool, mut out: std.bytes.By
     h.streams[i].closing = end
     let _ = h.flush(mut out)
     true
+}
+
+/// Flashwright: give the server no more room for a stream, or what it's owed.
+pub fn H2.wait(mut h: H2, id: u32, wait: bool, mut out: std.bytes.Bytes) {
+    let .Some(i) = h.find(id) else { return }
+    h.streams[i].held = wait
+    if !wait { h.more_room(i, mut out) }
+}
+priv fn H2.more_room(mut h: H2, i: u64, mut out: std.bytes.Bytes) {
+    if h.streams[i].held || h.streams[i].credit >= h.stream_window / 2 { return }
+    h2_number(mut out, 8, h.streams[i].id, h.stream_window - h.streams[i].credit)
+    h.streams[i].credit = h.stream_window
 }
 
 /// Give a stream up.
@@ -341,10 +355,7 @@ priv fn H2.data(mut h: H2, id: u32, flags: u8, p: [u8], mut out: std.bytes.Bytes
     if size > h.streams[i].credit { return h.broken(id, H2_FLOW, "the server sent more than the stream's window", mut out)? }
     h.streams[i].credit -= size
     let end = flags & 1 != 0
-    if end { h.complete(i, mut out) } else if h.streams[i].credit < h.stream_window / 2 {
-        h2_number(mut out, 8, id, h.stream_window - h.streams[i].credit)
-        h.streams[i].credit = h.stream_window
-    }
+    if end { h.complete(i, mut out) } else { h.more_room(i, mut out) }
     if a == b { return if end { .Some(.End { stream: id }) } else { .None } }
     h.idle = 0
     let bytes: Vec<u8> = []
