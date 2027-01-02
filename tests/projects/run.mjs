@@ -50,7 +50,7 @@ function installBrowsers({ cli }) {
 /** Playwright takes a browser whose user agent doesn't say "Headless" for one with a window, where page.pause() waits for a person.
  * Ours doesn't say it, and Flashwright knows that. Here a project's own Playwright is told, for both browsers alike. */
 function knowBothAreHeadless({ cli }) {
-  const core = path.dirname(createRequire(cli).resolve('playwright-core/package.json')), asks = /!\w+\.userAgent\.includes\((['"])Headless\1\)/g;
+  const core = path.dirname(createRequire(createRequire(cli).resolve('playwright/package.json')).resolve('playwright-core/package.json')), asks = /!\w+\.userAgent\.includes\((['"])Headless\1\)/g;
   const files = fs.readdirSync(path.join(core, 'lib'), { recursive: true }).filter(file => file.endsWith('.js')).map(file => path.join(core, 'lib', file));
   const asking = files.filter(file => fs.readFileSync(file, 'utf8').match(asks));
   if (!asking.length) throw new Error('Playwright no longer asks the user agent whether the browser has a window');
@@ -107,7 +107,7 @@ function runSuite({ cli }, browser, label, more = []) {
   const count = key => [...tests.values()].reduce((sum, test) => sum + test[key], 0);
   const run = { label, browser, ms, passed: count('passed'), failed: count('failed'), skipped: count('skipped'), errors: errors.map(e => plain(e.message ?? '')).slice(0, 5), tests: Object.fromEntries(tests) };
   fs.writeFileSync(path.join(out, `${label}.json`), JSON.stringify(run, null, 1));
-  console.log(`${label}: ${run.passed} passed, ${run.failed} failed, ${run.skipped} skipped in ${(ms / 1000).toFixed(1)} s`, run.errors.join('\n'));
+  console.log(`${label}: ${run.passed} passed, ${run.failed} failed, ${run.skipped} skipped in ${(ms / 1000).toFixed(1)} s`, run.errors.join('\n'), ...[...tests].filter(([, test]) => test.failed).slice(0, 20).map(([id]) => `\n  failed: ${id}`));
   return run;
 }
 
@@ -127,7 +127,8 @@ function skipsOnlyHere(runs) {
 
 function repeat(playwright, ids, runs, label) {
   const places = [...new Set(ids.map(id => runs.find(run => run.tests[id]).tests[id].at))].slice(0, MOST_REPEATED);
-  if (!places.length) return [];
+  // One line can stand for hundreds of tests. Repeating so many would take hours and say nothing new.
+  if (!places.length || ids.length > MOST_REPEATED) return [];
   return ['chromium', 'ours'].map(browser => runSuite(playwright, browser, `${label}-${browser}`, [...places.map(asFilter), `--repeat-each=${REPEATS}`]));
 }
 
