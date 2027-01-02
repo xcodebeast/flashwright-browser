@@ -155,8 +155,10 @@ if (process.platform === 'win32') {
 }
 // Scrollbars that take room, in a page whose text area looks for its font as the page does.
 const words = '<!doctype html><style>body{margin:0;font:16px Arial}</style>Some words<div style="height:900px"><textarea style="display:block;margin-top:100px">text</textarea></div>';
-async function picture(...args) {
-  const p = spawn(bin, ['--headless', '--remote-debugging-port=0', `--user-data-dir=${dir}/cdp${args.length}`, ...args, 'about:blank'], { timeout: 20000 });
+let profiles = 0;
+/** A page of 300 by 200 in a browser of its own, for `use`, which gets what sends commands to it. */
+async function inPage(html, args, use) {
+  const p = spawn(bin, ['--headless', '--remote-debugging-port=0', `--user-data-dir=${dir}/cdp${++profiles}`, ...args, 'about:blank'], { timeout: 20000 });
   try {
     const at = await new Promise((yes, no) => { let t = ''; p.stderr.on('data', (d) => { const m = /ws:\/\/\S+/.exec(t += d); if (m) yes(m[0]); }); p.on('close', () => no(new Error(t))); });
     const ws = new WebSocket(at), wait = new Map(); let n = 0;
@@ -165,15 +167,28 @@ async function picture(...args) {
     const send = (method, params, sessionId) => new Promise((yes, no) => { wait.set(++n, (r) => r.error ? no(new Error(r.error.message)) : yes(r.result)); ws.send(JSON.stringify({ id: n, method, params, sessionId })); });
     const { targetId } = await send('Target.createTarget', { url: 'about:blank' }), { sessionId: s } = await send('Target.attachToTarget', { targetId, flatten: true });
     await send('Emulation.setDeviceMetricsOverride', { width: 300, height: 200, deviceScaleFactor: 1, mobile: false }, s);
-    await send('Page.setDocumentContent', { frameId: (await send('Page.getFrameTree', {}, s)).frameTree.frame.id, html: words }, s);
-    const img = decode(Buffer.from((await send('Page.captureScreenshot', {}, s)).data, 'base64'));
-    return (x, y, w, h) => { let t = ''; for (let j = y; j < y + h; j++) t += Buffer.from(img.data.subarray((j * img.w + x) * 4, (j * img.w + x + w) * 4)).toString('latin1'); return t; };
+    await send('Page.setDocumentContent', { frameId: (await send('Page.getFrameTree', {}, s)).frameTree.frame.id, html }, s);
+    return await use((method, params = {}) => send(method, params, s));
   } finally { p.kill('SIGKILL'); }
+}
+async function picture(...args) {
+  return inPage(words, args, async (send) => {
+    const img = decode(Buffer.from((await send('Page.captureScreenshot')).data, 'base64'));
+    return (x, y, w, h) => { let t = ''; for (let j = y; j < y + h; j++) t += Buffer.from(img.data.subarray((j * img.w + x) * 4, (j * img.w + x + w) * 4)).toString('latin1'); return t; };
+  });
 }
 try {
   const [bars, none] = [await picture(), await picture('--hide-scrollbars')];
   check('scrollbars: they take room, and text beside them keeps its font', bars(0, 0, 150, 50) === none(0, 0, 150, 50) && bars(0, 0, 150, 50) !== bars(0, 50, 150, 50) && bars(285, 0, 15, 200) !== none(285, 0, 15, 200));
 } catch (e) { check('scrollbars', false, e.stack); }
+try {
+  // Playwright counts the position of a click or hover from this box.
+  const border = await inPage('<!doctype html><body style="margin:0;font:20px/30px Arial">some words <b>that go on and on until the second line</b>', [], async (send) => {
+    const { root } = await send('DOM.getDocument'), { nodeId } = await send('DOM.querySelector', { nodeId: root.nodeId, selector: 'b' });
+    return (await send('DOM.getBoxModel', { nodeId })).model.border;
+  });
+  check('cdp: the box of text holds all of its lines', border[0] === 0 && border[5] > 40, border.join());
+} catch (e) { check('cdp: the box of text', false, e.stack); }
 await depth(bin, check);
 server.close(); fs.rmSync(dir, { recursive: true, maxRetries: 10 });
 console.log(`${pass} passed, ${fail} failed`);
