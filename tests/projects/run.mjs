@@ -12,7 +12,9 @@ const project = JSON.parse(fs.readFileSync(new URL('projects.json', import.meta.
 const dir = path.resolve(dirArgument), cwd = path.join(dir, project.cwd ?? ''), out = path.resolve(outArgument), temp = process.env.RUNNER_TEMP ?? '/tmp';
 const REPEATS = 5, MOST_REPEATED = 60, LONGEST_RUN_MS = (project.minutes ?? 50) * 60_000;
 const browsers = { chromium: path.join(temp, 'browsers-chromium'), ours: path.join(temp, 'browsers-ours') };
-const env = { ...process.env, CI: 'true', FORCE_COLOR: '0', ...project.env };
+// A config can start its server with a program of the project, as a package's script does.
+const PATH = [path.join(cwd, 'node_modules/.bin'), process.env.PATH].join(path.delimiter);
+const env = { ...process.env, PATH, CI: 'true', FORCE_COLOR: '0', ...project.env };
 fs.mkdirSync(out, { recursive: true });
 
 function shell(command, where = dir) {
