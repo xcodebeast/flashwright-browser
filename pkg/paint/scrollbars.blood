@@ -74,9 +74,12 @@ priv fn bar_pair(mut p: Painter, mut db: fonts.FontDb, v: View, who: u32, port: 
         return
     }
     let ink = bar_ink(look, dark)
+    // Whole device pixels wide, whatever the scale.
+    let across = (look.across * v.scale).round() / v.scale
+    let down = (look.down * v.scale).round() / v.scale
     for upright in [false, true] {
         if has & (if upright { layout.BAR_V } else { layout.BAR_H }) == 0 { continue }
-        let at = layout.bar_rect(port, has, look.across, look.down, left, upright)
+        let at = layout.bar_rect(port, has, across, down, left, upright)
         let (shown, all) = if upright { (seen.h, x.scroll_h) } else { (seen.w, x.scroll_w) }
         // What begins at the far end counts from there and down.
         let from = if upright { sy } else { sx }
@@ -85,8 +88,8 @@ priv fn bar_pair(mut p: Painter, mut db: fonts.FontDb, v: View, who: u32, port: 
         paint_bar(mut p, at, upright, look.thin, ink, shown, all, from, hot)
     }
     if has == layout.BAR_V | layout.BAR_H {
-        let down = layout.bar_rect(port, has, look.across, look.down, left, true)
-        p.c.fill_rect(rect(down.x, down.bottom(), down.w, port.bottom() - down.bottom()), ink.track)
+        let side = layout.bar_rect(port, has, across, down, left, true)
+        p.c.fill_rect(rect(side.x, side.bottom(), side.w, port.bottom() - side.bottom()), ink.track)
     }
 }
 
@@ -105,7 +108,7 @@ priv fn paint_bar(mut p: Painter, at: base.Rect, upright: bool, thin: bool, ink:
     if parts.long <= 0.0 { return }
     let side: f32 = if thin { 2.0 } else { 3.0 }
     let r = if upright { rect(at.x + side, at.y + parts.from, at.w - 2.0 * side, parts.long) } else { rect(at.x + parts.from, at.y + side, parts.long, at.h - 2.0 * side) }
-    bar_thumb(mut p, r, if hot.part is .Thumb { ink.hot } else { ink.ink })
+    bar_thumb(mut p, r, if hot.part is .Thumb { ink.hot } else { ink.ink }, ink.track)
 }
 
 /// Whether one pixel of the page is one of the canvas here.
@@ -120,7 +123,15 @@ priv const ENDS_9: [[u8; 8]; 9] = [
 ]
 priv const ENDS_6: [[u8; 6]; 3] = [[24, 162, 232, 232, 162, 24], [167, 255, 255, 255, 255, 167], [240, 255, 255, 255, 255, 240]]
 
-priv fn bar_thumb(mut p: Painter, r: base.Rect, c: base.Color) {
+/// `c` over `ground`, rounded as Chromium's own blending of them is.
+priv fn covered(c: base.Color, ground: base.Color, cover: u8) -> base.Color {
+    if c.a != 255 || ground.a != 255 { return with_alpha(c, cover.to_f32() / 255.0) }
+    let a = cover.to_u32()
+    base.Color { r: over_part(c.r, ground.r, a), g: over_part(c.g, ground.g, a), b: over_part(c.b, ground.b, a), a: 255 }
+}
+priv fn over_part(ink: u8, ground: u8, a: u32) -> u8 { ((ink.to_u32() * (a + 1) >> 8) + (ground.to_u32() * (256 - a) >> 8)).to_u8() }
+
+priv fn bar_thumb(mut p: Painter, r: base.Rect, c: base.Color, ground: base.Color) {
     let thick = min2(r.w, r.h)
     let half: u32 = if thick == 9.0 { 4 } else { 3 }
     if !one_to_one(p) || thick != 9.0 && thick != 6.0 {
@@ -134,10 +145,10 @@ priv fn bar_thumb(mut p: Painter, r: base.Rect, c: base.Color) {
         let top = if below { r.bottom() - (rows - y).to_f32() } else { r.y + y.to_f32() }
         for x in 0..2 * half {
             let cover = if thick == 9.0 { ENDS_9[y][x] } else { ENDS_6[if y < 3 { y } else { 5 - y }][x] }
-            p.c.fill_rect(rect(if x < half { r.x + x.to_f32() } else { r.right() - (2 * half - x).to_f32() }, top, 1.0, 1.0), with_alpha(c, cover.to_f32() / 255.0))
+            p.c.fill_rect(rect(if x < half { r.x + x.to_f32() } else { r.right() - (2 * half - x).to_f32() }, top, 1.0, 1.0), covered(c, ground, cover))
         }
         let edge = thick == 9.0 && r.w == 9.0 && (y == 0 || y == 8)
-        p.c.fill_rect(rect(r.x + side, top, r.w - 2.0 * side, 1.0), if edge { with_alpha(c, 247.0 / 255.0) } else { c })
+        p.c.fill_rect(rect(r.x + side, top, r.w - 2.0 * side, 1.0), if edge { covered(c, ground, 247) } else { c })
     }
     let from = r.y + side + (if thick == 9.0 { 1.0 } else { 0.0 })
     p.c.fill_rect(ltrb(r.x, from, r.right(), r.bottom() - side), c)
@@ -169,7 +180,7 @@ priv fn bar_arrow(mut p: Painter, at: base.Rect, upright: bool, more: bool, thin
     let rows = shape.rows.to_u32()
     for i in 0..rows {
         // The one at the end stands on its head, and the widest row goes when it's pressed.
-        let wide = shape.first + 2.0 * (if more { rows - 1 - i } else { i }).to_f32()
+        let wide = shape.first + shape.step * (if more { rows - 1 - i } else { i }).to_f32()
         if pressed && i == (if more { 0 } else { rows - 1 }) { continue }
         let along = base_at + shape.from + i.to_f32()
         if along < base_at || along >= base_at + long { continue }
@@ -178,10 +189,25 @@ priv fn bar_arrow(mut p: Painter, at: base.Rect, upright: bool, more: bool, thin
     }
 }
 
-priv struct ArrowShape { from: f32, rows: f32, first: f32 }
+priv struct ArrowShape { from: f32, rows: f32, first: f32, step: f32 = 2.0 }
+
+/// Buttons too short for the rule, of 1 to 7 pixels: where the first row is, how many there are, the narrowest and by
+/// how much each next one is wider. Normal upright, normal level, thin upright, thin level.
+priv const SMALL_ARROWS: [[[u8; 4]; 7]; 4] = [
+    [[0, 1, 3, 2], [0, 1, 6, 2], [0, 2, 1, 4], [0, 3, 2, 2], [1, 3, 1, 2], [0, 4, 1, 2], [1, 4, 1, 2]]
+    [[0, 0, 0, 2], [0, 0, 0, 2], [0, 1, 5, 2], [0, 2, 4, 2], [0, 3, 1, 2], [0, 3, 2, 2], [0, 4, 1, 2]]
+    [[0, 1, 3, 2], [0, 1, 3, 2], [0, 2, 1, 2], [1, 2, 2, 2], [1, 3, 1, 2], [1, 3, 2, 2], [2, 3, 1, 2]]
+    [[0, 0, 0, 2], [0, 0, 0, 2], [0, 1, 3, 2], [0, 2, 2, 2], [0, 3, 1, 2], [0, 3, 2, 2], [1, 3, 1, 2]]
+]
 
 /// In a button that is `long` device pixels: where its first row is, how many there are, and how wide the narrowest is.
 priv fn arrow_shape(long: f32, thin: bool, upright: bool, more: bool, dots: f32) -> ArrowShape {
+    if dots == 1.0 && long >= 1.0 && long < 8.0 {
+        let s = SMALL_ARROWS[(if thin { 2 } else { 0 }) + (if upright { 0 } else { 1 })][long.to_u32() - 1]
+        let (from, rows) = (s[0].to_f32(), s[1].to_f32())
+        let wider: f32 = if more && !upright && !thin && long == 6.0 { 2.0 } else { 0.0 }
+        return ArrowShape { from: if more { long - rows - from } else { from }, rows, first: s[2].to_f32() + wider, step: s[3].to_f32() }
+    }
     let odd = long.to_u32() % 2 == 1
     let most = (if thin { 6.0 } else { 9.0 }) * dots
     // A short button has one that is as wide as it's long, as far as that can stand in the middle.
@@ -190,7 +216,7 @@ priv fn arrow_shape(long: f32, thin: bool, upright: bool, more: bool, dots: f32)
     let rows = std.f32.ceil(side / 2.0)
     let from = ((long - rows) / 2.0).floor()
     if thin && side.to_u32() % 2 == 0 { from = if more { max2((long / 2.0).floor() - 1.0, long - 7.0 * dots) } else { min2((((long / 2.0).floor() * 2.0 - rows) / 2.0).floor(), 4.0 * dots) } }
-    if !upright { from += if more { dots } else { -dots } }
+    if !upright { from += if more { 1.0 } else { -1.0 } }
     ArrowShape { from, rows, first: if side.to_u32() % 2 == 1 { 1.0 } else { 2.0 } }
 }
 
