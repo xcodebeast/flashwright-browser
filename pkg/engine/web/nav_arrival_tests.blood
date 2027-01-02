@@ -1,0 +1,141 @@
+namespace web
+
+/// What comes back for the navigation that the page has begun.
+priv fn answer_page(mut p: Page, url: str, html: str) fails { LoadError } {
+    let _ = pending_navigation(mut p)
+    assert p.host.view.phase is .Requested
+    let id = net.ReqId { raw: p.host.io.next_id }
+    p.host.on_event(.Head { id, head: net.Head { url: base.own(url), status: 200, status_text: "OK", protocol: "h2", redirected: false,
+        headers: [net.Header { name: "content-type", value: "text/html" }] } })
+    p.host.on_event(.Data { id, bytes: std.bytes.of_str(html) })
+    p.host.on_event(.Done { id, bytes: [] })
+    p.wait(.Load, 2000)?
+}
+
+priv fn arrival_page(url: str, html: str) -> Page fails { std.sys.IoError } {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false, width: 800.0, height: 600.0 })
+    let _ = p.set_content(html, base.own(url))
+    let _ = try p.wait(.Load, 2000)
+    move p
+}
+
+priv const TALL: str = "<!doctype html><style>body{margin:0}h2{margin:0;height:40px}</style><div id=g></div><div style='height:3000px'></div>"
+priv const END: str = "<div style='height:3000px'></div><script>var at = []; onload = () => { at.push(scrollY); g.style.height = '500px'; at.push(scrollY) }</script>"
+
+test "a page opens at what its address names, and stays there while it grows" {
+    // The places are Chrome's.
+    for v in [("#three", "<h2 id=three>t</h2>", "3000,3500"), ("#three", "<h2><a name=three>t</a></h2>", "3000,3500"), ("#drei%20%C3%A4", "<h2 id='drei ä'>t</h2>", "3000,3500"),
+        ("#three", "<h2 id=three style='scroll-margin-top:60px'>t</h2>", "2940,3440"), ("#three", "<style>html{scroll-padding-top:90px}</style><h2 id=three>t</h2>", "2910,3410"),
+        ("#three", "<h2 id=three style='display:none'>t</h2>", "0,0"), ("#other", "<h2 id=three>t</h2>", "0,0"), ("#top", "<h2>t</h2>", "0,0"),
+        ("#three", "<h2 id=three>t</h2><script>history.scrollRestoration = 'manual'; addEventListener('DOMContentLoaded', () => scrollTo(0, 77))</script>", "3000,3500")] {
+        let p = arrival_page("https://arrive.test/a${v.0}", "${TALL}${v.1}${END}")?
+        defer p.close()
+        assert p.evaluate("at.join()")? == "\"${v.2}\""
+    }
+}
+
+test "what an address names is the target, gets the focus or the way of Tab, and is opened" {
+    let p = arrival_page("https://arrive.test/a#in", "<!doctype html><style>:target{top:1px}</style><button id=a>a</button><details id=d><summary>s</summary><p id=in>t</p></details><button id=b>b</button><h2 id=h tabindex=-1>h</h2><button id=c>c</button>")?
+    defer p.close()
+    let now = "(document.querySelector(':target')?.id) + ' ' + getComputedStyle(h).top + ' ' + (document.activeElement.id || 'none')"
+    assert p.evaluate("d.open + ' ' + $now")? == "\"true in auto none\""
+    p.press("Tab")?
+    assert p.evaluate("document.activeElement.id")? == "\"b\""
+    assert p.evaluate("location.hash = 'h'; $now")? == "\"h 1px h\""
+    assert p.evaluate("history.pushState(1, '', '#in'); $now")? == "\"h 1px h\""
+    assert p.evaluate("location.hash = 'd'; $now")? == "\"d auto none\""
+    p.press("Shift+Tab")?
+    assert p.evaluate("document.activeElement.id")? == "\"a\""
+}
+
+test "back and forward go to where the page was, by what was in view, also in what pushState made" {
+    let html = "${TALL}<h2>t</h2>${END.replace("g.style.height = '500px'", "1")}<script>addEventListener('DOMContentLoaded', () => at.push(scrollY)); onpopstate = e => at.push('pop ' + e.state)</script>"
+    let p = arrival_page("https://arrive.test/a", html)?
+    defer p.close()
+    let _ = p.evaluate("scrollTo(0, 1000); history.pushState('two', '', '/b'); scrollTo(0, 2500); location.href = '/c'; 1")?
+    answer_page(mut p, "https://arrive.test/c", "<p>c")?
+    let _ = p.evaluate("history.back(); 1")?
+    p.wait(.Delay(5), 1000)?
+    // What's above is higher now.
+    answer_page(mut p, "https://arrive.test/b", html.replace("<div id=g>", "<div id=g style='height:200px'>"))?
+    assert p.evaluate("[at, scrollY, history.state].join()")? == "\"2700,2700,2700,2700,two\""
+    // The entry before is of the same document still.
+    let _ = p.evaluate("at = []; history.back(); 1")?
+    p.wait(.Function("at.length"), 1000)?
+    p.wait(.Delay(20), 1000)?
+    assert p.evaluate("[at, scrollY, location.pathname].join()")? == "\"pop null,1000,/a\""
+}
+
+test "a page that is shown again stays where a person scrolls while it loads" {
+    let p = arrival_page("https://arrive.test/a", "${TALL}${END}")?
+    defer p.close()
+    p.host.view.scroll_pending = .Some(ScrollSpot { at: base.Point { x: 0.0, y: 900.0 } })
+    assert p.evaluate("document.body.append('x'); scrollY")? == "900"
+    // A script's own offset doesn't count until the page has loaded.
+    assert p.evaluate("scrollTo(0, 50); document.body.append('x'); scrollY")? == "900"
+    take_over_scroll(mut p.host)
+    assert p.evaluate("scrollTo(0, 50); document.body.append('x'); scrollY")? == "50"
+}
+
+test "Tab goes on from where the focus or a press was last" {
+    let p = arrival_page("https://arrive.test/a", "<!doctype html><button id=a>a</button><p id=p>text</p><button id=b>b</button><div id=box><button id=c>c</button></div><button id=d>d</button>")?
+    defer p.close()
+    for v in [("b.focus(); b.blur()", "Tab", "c"), ("b.focus(); b.blur()", "Shift+Tab", "a"), ("c.focus(); box.remove()", "Tab", "d"), ("d.focus(); d.remove()", "Shift+Tab", "b")] {
+        let _ = p.evaluate("${v.0}; 1")?
+        p.press(v.1)?
+        assert p.evaluate("document.activeElement.id")? == "\"${v.2}\""
+    }
+    p.click("#p")?
+    p.press("Tab")?
+    assert p.evaluate("document.activeElement.id")? == "\"b\""
+}
+
+test "Enter follows a focused link of SVG" {
+    let p = arrival_page("https://arrive.test/a", "<svg width=50 height=50><a id=k href='#there'><rect width=50 height=50 /></a></svg>")?
+    defer p.close()
+    let _ = p.evaluate("k.focus(); 1")?
+    p.press("Enter")?
+    assert p.evaluate("location.hash")? == "\"#there\""
+}
+
+test "keys scroll the page, or the box that has the focus or the last press" {
+    let p = arrival_page("https://arrive.test/a", "<!doctype html><body style='margin:0'><input id=i><button id=b>b</button><div id=box style='height:100px;overflow:auto'><p id=in style='height:900px;margin:0'>x</p></div><div style='height:5000px;width:3000px'></div>")?
+    defer p.close()
+    // The steps are Chrome's.
+    for v in [("", "PageDown", "0,1525,200"), ("", "End", "0,4521,200"), ("", " ", "0,1525,200"), ("", "Shift+ ", "0,475,200"), ("", "ArrowDown", "0,1040,200"), ("", "ArrowRight", "40,1000,200"),
+        ("", "Home", "0,0,200"), ("b", "PageUp", "0,475,200"), ("b", " ", "0,1000,200"), ("i", "PageDown", "0,1525,200"), ("i", "ArrowDown", "0,1000,200"),
+        ("in", "PageDown", "0,1000,287"), ("in", "ArrowRight", "40,1000,200"), ("in", "Control+Home", "0,1000,0")] {
+        let _ = p.evaluate("document.activeElement.blur(); 1")?
+        p.host.view.scroll_start = if v.0 == "in" { html_by_id(p.host.doc, p.host.doc.root, "in") } else { base.NO_NODE }
+        let _ = p.evaluate("scrollTo(0, 1000); box.scrollTop = 200; ${if v.0 is "b" | "i" { "${v.0}.focus({preventScroll: true})" } else { "1" }}; 1")?
+        p.press(v.1)?
+        assert p.evaluate("[scrollX, scrollY, box.scrollTop].join()")? == "\"${v.2}\""
+    }
+}
+
+test "observers are told that skipped contents aren't there" {
+    let p = input_page("<details id=d><summary id=s>s</summary><p id=t>t</p></details><div id=v style='content-visibility:hidden'><p id=u>u</p></div><script>var seen = [], sized = []; const io = new IntersectionObserver(all => seen.push(...all.map(e => e.target.id + e.isIntersecting + (e.boundingClientRect.height > 0)))), ro = new ResizeObserver(all => sized.push(...all.map(e => e.target.id))); for (const e of [s, t, u]) { io.observe(e); ro.observe(e) }</script>")?
+    defer p.close()
+    p.wait(.Function("seen.length"), 2000)?
+    assert p.evaluate("seen.join() + ' ' + sized.join()")? == "\"struetrue,tfalsefalse,ufalsefalse s\""
+    let _ = p.evaluate("seen = []; sized = []; d.open = true; v.style.contentVisibility = 'visible'; 1")?
+    p.wait(.Function("seen.length"), 2000)?
+    assert p.evaluate("seen.join() + ' ' + sized.join()")? == "\"ttruetrue,utruetrue t,u\""
+}
+
+test "scripts of a document without a window don't run when they come into the page" {
+    let p = input_page("<div id=d></div>")?
+    defer p.close()
+    let _ = p.evaluate("""
+        var ran = [], text = n => '<script>ran.push("' + n + '")</' + 'script>', parse = (h, t = 'text/html') => new DOMParser().parseFromString(h, t);
+        d.append(parse('<body>' + text('html')).querySelector('script'));
+        d.append(document.importNode(parse('<body>' + text('copy')).querySelector('script'), true));
+        d.append(parse('<html xmlns="http://www.w3.org/1999/xhtml">' + text('xml') + '</html>', 'text/xml').querySelector('script'));
+        d.append(Document.parseHTMLUnsafe('<body>' + text('unsafe')).querySelector('script'));
+        d.append(parse('<template>' + text('template') + '</template>').querySelector('template').content);
+        { const made = document.createElement('script'); made.textContent = parse('<body>' + text('made')).querySelector('script').textContent; d.append(made) }
+        1
+        """)?
+    p.wait(.Delay(20), 1000)?
+    assert p.evaluate("ran.join()")? == "\"template,made\""
+}

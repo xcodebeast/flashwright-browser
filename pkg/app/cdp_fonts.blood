@@ -1,0 +1,57 @@
+/// `CSS.getPlatformFontsForNode`: the fonts that draw a node's text. Tests ask for it to see whether a page's own font is in use.
+namespace app
+
+priv struct FontUse { face: fonts.FaceId, glyphs: u64 }
+
+priv fn platform_fonts(mut h: web.Host, node: base.NodeId) -> str {
+    h.ensure_style()
+    let uses: Vec<FontUse> = []
+    for _round in 0..5 {
+        uses.clear()
+        for text in near_texts(h.doc, node) { count_glyphs(mut h, text, mut uses) }
+        // A font that wasn't read yet had another in its place.
+        if !h.load_missing_fonts() { break }
+    }
+    uses.sort_by { a, b => if a.glyphs > b.glyphs { .Less } else if a.glyphs < b.glyphs { .Greater } else { .Equal } }
+    let out: Vec<str> = []
+    for use_ in uses {
+        let info = h.db.info(use_.face)
+        let family = if info.families.is_empty() { "" } else { info.families[0].clone() }
+        out.push("{\"familyName\":${q(family)},\"postScriptName\":${q(info.postscript)},\"isCustomFont\":${h.db.is_web(use_.face)},\"glyphCount\":${use_.glyphs}}")
+    }
+    "{\"fonts\":[${std.text.join(out, ",")}]}"
+}
+
+/// The text in the node and in its children. Chromium looks no deeper.
+priv fn near_texts(d: dom.Document, node: base.NodeId) -> Vec<base.NodeId> {
+    if d.at(node).kind is .Text { return [node] }
+    let out: Vec<base.NodeId> = []
+    let child = d.at(node).first
+    while child.is_some() {
+        if d.at(child).kind is .Text { out.push(child) }
+        let inner = d.at(child).first
+        while inner.is_some() { if d.at(inner).kind is .Text { out.push(inner) }; inner = d.at(inner).next }
+        child = d.at(child).next
+    }
+    out
+}
+
+priv fn count_glyphs(mut h: web.Host, text: base.NodeId, mut uses: Vec<FontUse>) {
+    let id = css.style_id(h.view.styles, h.doc.at(text).parent, .None)
+    if id >= h.view.styles.pool.len() || h.view.styles.pool[id].display is .None { return }
+    let style = h.view.styles.texts[h.view.styles.pool[id].text].clone()
+    let words: Vec<str> = []
+    for word in h.doc.at(text).text.split_whitespace() { words.push(base.own(word)) }
+    if words.is_empty() { return }
+    let line = std.text.join(words, " ")
+    // Between two elements the space beside the text shows too.
+    let all = h.doc.at(text).text.clone()
+    if h.doc.at(text).prev.is_some() && all.trim_view().len() > 0 && all.byte(0) is ' ' | '\n' | '\t' { line = " $line" }
+    if h.doc.at(text).next.is_some() && all.byte(all.len() - 1) is ' ' | '\n' | '\t' { line.push(" ") }
+    let query = fonts.Query { families: style.families.clone(), weight: style.weight, stretch: style.stretch, slant: style.slant }
+    for span in h.db.label_spans(query, style.lang, line, style.direction is .Rtl) {
+        let run = h.db.shape(line[span.start..span.end], span.face, fonts.ShapeOptions { size: style.size })
+        let known = uses.find_index({ u => u.face == span.face })
+        if known is .Some(i) { uses[i].glyphs += run.glyphs.len() } else { uses.push(FontUse { face: span.face, glyphs: run.glyphs.len() }) }
+    }
+}
