@@ -230,30 +230,28 @@ priv fn response_headers(list: Vec<net.Header>) -> Vec<net.Header> {
 
 priv fn fetch_head(mut rt: js.Runtime, h: Handle, head: net.Head) {
     let manual = Request_redirect(rt,h) is .Manual && head.status is 301 | 302 | 303 | 307 | 308
-    let opaque = manual || head.opaque
-    let r = Response { status:0,kind:if manual { .Opaqueredirect } else { .Opaque } }
-    let headers = Headers { guard:"immutable" }
-    if manual { r.url = strip_fragment(head.url) }
-    if !opaque {
-        r.status = head.status
-        r.text = head.status_text.clone()
-        r.url = strip_fragment(head.url)
-        r.redirected = head.redirected
-        r.kind = if head.cors || !r.url.starts_with("data:") && fetch_origin(r.url) != frame_origin(rt.host, rt.host.at) { .Cors } else { .Basic }
-        headers.list = response_headers(head.headers)
-        if !null_status(head.status) && rt.host.slots.request.at[h.ix].method != "HEAD" {
-            let net_id = rt.host.slots.request.at[h.ix].id
-            let response_epoch = rt.host.cause.epoch
-            let stream = add_readable_stream(mut rt,ReadableStream { bytes:true,high:0.0,net_id,response_epoch,response_id:net_id })
-            r.body = wrap_readable_stream(mut rt,stream)
-            rt.host.slots.request.at[h.ix].received = r.body
-            let _ = rt.host.io.slow.insert(net_id)
-        }
+    let hidden = manual || head.opaque
+    let url = strip_fragment(head.url)
+    // What a service worker gave says itself whose it is.
+    let far = head.cors || !by_worker(head) && !url.starts_with("data:") && fetch_origin(url) != frame_origin(rt.host, rt.host.at)
+    let kind: ResponseType = if manual { .Opaqueredirect } else if hidden { .Opaque } else if far { .Cors } else { .Basic }
+    let body = js.NULL
+    if !manual && !null_status(head.status) && rt.host.slots.request.at[h.ix].method != "HEAD" {
+        let net_id = rt.host.slots.request.at[h.ix].id
+        let response_epoch = rt.host.cause.epoch
+        let stream = add_readable_stream(mut rt,ReadableStream { bytes:true,high:0.0,net_id,response_epoch,response_id:net_id })
+        body = wrap_readable_stream(mut rt,stream)
+        rt.host.slots.request.at[h.ix].received = body
+        // A page can't read a hidden one. It mustn't hold up the server by that.
+        if !hidden || rt.host.services.home { let _ = rt.host.io.slow.insert(net_id) }
     }
-    let fields = add_headers(mut rt,move headers)
-    r.headers = wrap_headers(mut rt,fields)
-    let res = add_response(mut rt,move r)
-    let v = wrap_response(mut rt,res)
+    let (status,text,redirected,list) = (head.status,head.status_text.clone(),head.redirected,response_headers(head.headers))
+    let v = if hidden { hidden_response(mut rt,SavedResponse { status,text:move text,url:move url,redirected,kind,fields:move list,present:false },body) } else {
+        let fields = add_headers(mut rt,Headers { guard:"immutable",list:move list })
+        let headers = wrap_headers(mut rt,fields)
+        let res = add_response(mut rt,Response { status,text:move text,url:move url,redirected,kind,headers,body })
+        wrap_response(mut rt,res)
+    }
     let p = rt.host.slots.request.at[h.ix].promise
     rt.resolve(p,v)
 }

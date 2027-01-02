@@ -25,6 +25,8 @@ priv struct PortEnd {
 priv struct PortLeft { holder: u64, name: u64, over: bool = false, kept: Vec<Letter> = [] }
 /// A message with its ports by our own numbers.
 priv struct Letter { op: u8, ports: Vec<u64> = [], rest: Vec<u8> = [] }
+/// What it counts as while it waits.
+priv fn Letter.cost(x: Letter) -> u64 { x.rest.len() + x.ports.len() * 8 + 64 }
 
 pub struct Ports {
     ends: Map<u64, PortEnd> = Map.new()
@@ -109,8 +111,9 @@ pub fn Homes.lost(mut h: Homes, letter: Letter) { for id in letter.ports { h.clo
 pub fn Homes.arrives(mut h: Homes, id: u64, move letter: Letter) {
     let waits = if h.ports.ends.get_view(id) is .Some(e) { e.holder == NOBODY || !e.left.is_empty() } else { h.lost(letter); return }
     if !waits { h.give(id, letter); return }
-    h.ports.waiting += letter.rest.len()
-    if h.ports.waiting > PORT_WAIT { h.ports.waiting -= letter.rest.len(); h.lost(letter); h.close_end(id); return }
+    // That the other end closed is said once, so it always fits.
+    if letter.op == web.SW_PORT && h.ports.waiting + letter.cost() > PORT_WAIT { h.lost(letter); h.close_end(id); return }
+    h.ports.waiting += letter.cost()
     let one: Vec<Letter> = []
     one.push(move letter)
     h.change_end(id) { mut e => e.held.append_move(std.mem.take(mut one)) }
@@ -130,15 +133,16 @@ pub fn Homes.hand_over(mut h: Homes, id: u64) {
         let next: Vec<Letter> = []
         let more = false
         h.change_end(id) { mut e =>
-            if e.holder != NOBODY && (e.left.is_empty() || e.left[e.left.len() - 1].over) {
-                let _ = e.left.try_pop()
-                let last = e.left.len()
-                more = last > 0
-                next = if more { std.mem.take(mut e.left[last - 1].kept) } else { std.mem.take(mut e.held) }
+            let n = e.left.len()
+            if e.holder != NOBODY && n == 0 { next = std.mem.take(mut e.held) }
+            if e.holder != NOBODY && n != 0 {
+                next = std.mem.take(mut e.left[n - 1].kept)
+                more = e.left[n - 1].over
+                if more { let _ = e.left.try_pop() }
             }
         }
         for letter in next {
-            h.ports.waiting -= std.num.min(h.ports.waiting, letter.rest.len())
+            h.ports.waiting -= letter.cost()
             h.give(id, letter)
         }
         if !more { return }
@@ -150,9 +154,9 @@ pub fn Homes.close_end(mut h: Homes, id: u64) {
     if e.holder != NOBODY { let _ = h.ports.names.remove((e.holder, e.name)) }
     for x in e.left {
         let _ = h.ports.names.remove((x.holder, x.name))
-        for letter in x.kept { h.ports.waiting -= std.num.min(h.ports.waiting, letter.rest.len()); h.lost(letter) }
+        for letter in x.kept { h.ports.waiting -= letter.cost(); h.lost(letter) }
     }
-    for letter in e.held { h.ports.waiting -= std.num.min(h.ports.waiting, letter.rest.len()); h.lost(letter) }
+    for letter in e.held { h.ports.waiting -= letter.cost(); h.lost(letter) }
     if !h.ports.ends.contains(e.peer) { return }
     h.change_end(e.peer) { mut other => other.peer = 0 }
     h.arrives(e.peer, Letter { op: web.SW_PORT_SHUT })
@@ -176,7 +180,8 @@ pub fn Homes.port_says(mut h: Homes, from: u64, ctx: str, c: web.ServiceCall) ->
             let at = h.left_by(id, from, c.call) ?? { h.lost(letter); return true }
             let last = if h.ports.ends.get_view(id) is .Some(e) { e.holder != NOBODY && at + 1 == e.left.len() } else { false }
             if last { h.give(id, letter); return true }
-            h.ports.waiting += letter.rest.len()
+            if h.ports.waiting + letter.cost() > PORT_WAIT { h.lost(letter); h.close_end(id); return true }
+            h.ports.waiting += letter.cost()
             let one: Vec<Letter> = []
             one.push(move letter)
             h.change_end(id) { mut e => e.left[at].kept.append_move(std.mem.take(mut one)) }

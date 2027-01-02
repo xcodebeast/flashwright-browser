@@ -8,6 +8,7 @@ namespace app
 priv const MAX_HOMES: u64 = 128
 /// A folder may have more from many sites.
 priv const MAX_KEPT_HOMES: u64 = 2048
+/// Each page or home by itself: one that asks too much is refused, and nobody else is.
 priv const HOME_CALLS: u64 = 4096
 priv const MAX_CLIENTS: u64 = 1024
 /// How long after a document came. Others put it off in the first half of that time. Measured in Chromium.
@@ -26,6 +27,8 @@ pub struct Home {
     origin: str
     /// The target of its process, if it has one.
     t: u32 = NONE_IX
+    /// It's about to get one.
+    starts: bool = false
     /// What pages know of it, and what its next process needs.
     state: Vec<u8> = []
     image: str = ""
@@ -122,7 +125,8 @@ pub fn Homes.to_page(mut h: Homes, t: u32, op: u8, home: u64, call: u64, rest: [
 
 /// See that home `i` has a process. It hears of its clients before anything else.
 priv fn Homes.rouse(mut h: Homes, i: u64) {
-    if h.list[i].t != NONE_IX || h.acts.any({ a => a is .Start { home } && home == h.list[i].number }) { return }
+    if h.list[i].t != NONE_IX || h.list[i].starts { return }
+    h.list[i].starts = true
     h.acts.push(.Start { home: h.list[i].number })
     h.list[i].told = ""
     h.list[i].said = 0
@@ -135,14 +139,16 @@ pub fn Homes.page_says(mut h: Homes, t: u32, ctx: str, body: [u8]) -> bool {
     match c.op {
         web.SW_REGISTER => h.register(t, ctx, c)
         web.SW_UPDATE | web.SW_PRELOAD => {
-            let .Some(number) = h.ask(t, c.call, c.home) else { return false }
+            if c.call >= PAGE_CALLS { return false }
+            let .Some(number) = h.ask(t, c.call, c.home) else { return true }
             let .Some(i) = h.mine(c.home, ctx) else { h.answer(number, "{\"error\":\"The registration was removed\"}"); return true }
             if h.list[i].gone { h.answer(number, "{\"error\":\"The registration was removed\"}"); return true }
             h.to_home(i, web.service_call(c.op, 0, number, c.rest))
             true
         }
         web.SW_UNREGISTER => {
-            let .Some(number) = h.ask(t, c.call, c.home) else { return false }
+            if c.call >= PAGE_CALLS { return false }
+            let .Some(number) = h.ask(t, c.call, c.home) else { return true }
             if h.mine(c.home, ctx) is .Some(i) && !h.list[i].gone { h.remove(i) }
             h.answer(number, "{}")
             true
@@ -191,9 +197,11 @@ priv fn Homes.to_nobody(mut h: Homes, from: u64, rest: [u8]) -> bool {
     true
 }
 
-/// Remember who asked. `None` if it can't be a question.
+/// Remember who asked. `None` if that page has too many questions already, which it's told.
 priv fn Homes.ask(mut h: Homes, page: u32, call: u64, home: u64) -> Option<u64> {
-    if call >= PAGE_CALLS || h.asks.len() >= HOME_CALLS { return .None }
+    let has: u64 = 0
+    h.asks.for_each { _, a => if a.page == page { has += 1 } }
+    if has >= HOME_CALLS { h.to_page(page, web.SW_ANSWERED, home, call, std.bytes.of_str("{\"error\":\"Too many questions at once\"}")); return .None }
     let number = h.fresh()
     h.asks.insert(number, HomeAsk { page, call, home })
     .Some(number)
@@ -207,7 +215,8 @@ priv fn Homes.register(mut h: Homes, t: u32, ctx: str, c: web.ServiceCall) -> bo
     let scope = j_str(v, "scope")
     let u = std.url.parse(scope) catch { std.Malformed { .. } => return false }
     if !(u.scheme is "http" | "https") { return false }
-    let .Some(number) = h.ask(t, c.call, 0) else { return false }
+    if c.call >= PAGE_CALLS { return false }
+    let .Some(number) = h.ask(t, c.call, 0) else { return true }
     let i = h.of_scope(ctx, scope) ?? {
         if h.list.count({ x => x.ctx == ctx && !x.aged }) >= MAX_HOMES || h.list.len() >= MAX_KEPT_HOMES { h.answer(number, "{\"error\":\"Too many registrations\"}"); return true }
         h.add(ctx, scope, u.origin())
@@ -272,8 +281,10 @@ priv fn Homes.fetch(mut h: Homes, t: u32, ctx: str, c: web.ServiceCall) -> bool 
     let client = std.bytes.load_u64_le(c.rest, 0)
     if client >= PAGE_CLIENTS { return false }
     let found = h.mine(c.home, ctx)
-    // It went while this was on its way.
-    if found.is_none() || h.fetches.len() >= HOME_CALLS { h.to_page(t, web.SW_FALLBACK, c.home, c.call, []); return true }
+    let has: u64 = 0
+    h.fetches.for_each { _, x => if x.page == t { has += 1 } }
+    // It went while this was on its way, or the page asks for too much at once.
+    if found.is_none() || has >= HOME_CALLS { h.to_page(t, web.SW_FALLBACK, c.home, c.call, []); return true }
     let i = found ?? 0
     let number = h.fresh()
     let rest = std.bytes.Bytes.with_capacity(c.rest.len())
@@ -445,9 +456,12 @@ pub fn Homes.home_says(mut h: Homes, t: u32, body: [u8]) -> bool {
             true
         }
         web.SW_NAVIGATE => {
-            if c.rest.len() < 8 || h.sent.len() >= HOME_CALLS { return false }
+            if c.rest.len() < 8 { return false }
             let call = std.bytes.load_u64_le(c.rest, 0)
-            let at = h.clients.find_index({ x => x.number == c.call && x.home == number }) ?? { h.to_home(i, web.service_call(web.SW_NAVIGATED, 0, call, std.bytes.of_str("{}"))); return true }
+            let has: u64 = 0
+            h.sent.for_each { _, a => if a.home == number { has += 1 } }
+            let wanted = if has < HOME_CALLS { h.clients.find_index({ x => x.number == c.call && x.home == number }) } else { .None }
+            let at = wanted ?? { h.to_home(i, web.service_call(web.SW_NAVIGATED, 0, call, std.bytes.of_str("{}"))); return true }
             let page = h.clients[at].page
             let asked = h.fresh()
             h.sent.insert(asked, HomeAsk { page, call, home: number })

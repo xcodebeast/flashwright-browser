@@ -110,6 +110,55 @@ test "moved twice before the first owner is done: the later owner's come first" 
     assert h.ports.waiting == 0
 }
 
+priv fn gives_back(mut h: Homes, page: u32, name: u64, text: str) -> bool {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(web.SW_PORT)
+    b.push_bytes(with_ports([], text))
+    port_call(mut h, page, web.SW_PORT_BACK, name, b)
+}
+/// Page 2 puts its end, which had "1" and "2" on their way to it, in a message over a port that is itself between two owners.
+/// Gives the names of that end and of the port whose former owner, page 1, isn't done.
+priv fn nested(mut h: Homes) -> (u64, u64) {
+    let (_, end) = joined(mut h)
+    let names: Vec<u64> = []
+    assert port_call(mut h, 1, web.SW_PORT, 1, with_ports([8], "near")) && sent_ports(mut h, mut names) == "2 near+1"
+    assert port_call(mut h, 1, web.SW_PORT, 1, with_ports([8 | AGAIN], "far")) && sent_ports(mut h, mut names) == "1 left, 2 far+1"
+    assert posts(mut h, 1, 7, "1") && posts(mut h, 1, 7, "2") && said_now(mut h) == "2 1, 2 2"
+    assert port_call(mut h, 2, web.SW_PORT, names[0], with_ports([end | AGAIN], "inside")) && said_now(mut h) == "2 left"
+    (end, 8)
+}
+
+test "what the last owner gives back before anybody has the end goes to who gets it" {
+    let h = Homes {}
+    let (end, late) = nested(mut h)
+    assert gives_back(mut h, 2, end, "1") && gives_back(mut h, 2, end, "2") && port_call(mut h, 2, web.SW_PORT_DONE, end, [])
+    assert posts(mut h, 1, 7, "3") && said_now(mut h) == "" && h.ports.waiting != 0
+    assert port_call(mut h, 1, web.SW_PORT_DONE, late, [])
+    assert said_now(mut h) == "2 inside+1, 2 1, 2 2, 2 3" && h.ports.waiting == 0
+}
+
+test "somebody gets the end before its last owner is done: what was given back comes before the rest of it" {
+    let h = Homes {}
+    let (end, late) = nested(mut h)
+    assert gives_back(mut h, 2, end, "1") && posts(mut h, 1, 7, "3") && said_now(mut h) == ""
+    assert port_call(mut h, 1, web.SW_PORT_DONE, late, []) && said_now(mut h) == "2 inside+1, 2 1"
+    assert gives_back(mut h, 2, end, "2") && said_now(mut h) == "2 2"
+    assert port_call(mut h, 2, web.SW_PORT_DONE, end, []) && said_now(mut h) == "2 3" && h.ports.waiting == 0
+}
+
+test "what waits has a limit, for empty messages and given back ones too" {
+    for back in [false, true] {
+        let h = Homes {}
+        let (end, _) = nested(mut h)
+        let ends = h.ports.ends.len()
+        h.ports.waiting = PORT_WAIT - 200
+        let much = false
+        for _ in 0..4 { much = if back { gives_back(mut h, 2, end, "") } else { posts(mut h, 1, 7, "") }; assert much }
+        // The end is no more, and its other one hears so.
+        assert h.ports.ends.len() == ends - 1 && said_now(mut h) == "1 shut" && h.ports.waiting <= PORT_WAIT
+    }
+}
+
 test "a process that ends closes its ends, and holds up nobody" {
     let h = Homes {}
     let (way, end) = joined(mut h)

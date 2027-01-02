@@ -10,7 +10,8 @@ priv fn service_route(mut h:Host, req:net.Request) -> u32 {
     if h.o.scripts && req.dest is .Document | .Frame { h.open_site(fetch_origin(req.url), "worker") }
     if h.tools.bypass_service || !h.o.scripts || h.services.registrations.is_empty() || h.platform.realm.worker_cls != 0 ||
        h.view.sandbox_scripts || h.view.opaque_origin || req.non_replayable ||
-       req.dest is .Worker | .WebSocket || req.dest == .Xhr && !req.stream ||
+       // More than a message to another process may have.
+       req.size() > WIRE_LIMIT || req.dest is .Worker | .WebSocket || req.dest == .Xhr && !req.stream ||
        h.services.fetches.len() >= 512 || h.services.work.len() >= 4000 { return NO_SLOT }
     let nav = req.dest is .Document | .Frame
     let reg = if nav { scope_match(h,req.url,true) } else { controlled_by(h) }
@@ -181,11 +182,13 @@ priv fn service_result(mut rt:js.Runtime, id:u64, op:u32, v:js.Value, handled:js
             let ref = unwrap(rt,v)
             if ref.cls != CLS_RESPONSE { fail rt.type_error("Expected a Response") }
             let h = Handle {ix:ref.ix}
-            if Response_type(rt,h) is .Opaque | .Opaqueredirect | .Error { fail rt.type_error("Invalid response type") }
-            let body = Body_body(rt,ref)
+            let body = whole_body(rt,ref)
             if body_unusable(rt,body) { fail rt.type_error("Response body already used") }
-            // Flashwright: fetch_redirect.blood
+            // Flashwright: fetch_answer.blood
             let saved = saved_response(rt,h)
+            let fits = if rt.host.services.fetches.get_view(id) is .Some(f) { answer_fits(f.req,saved.kind,saved.redirected) } else { false }
+            if !fits { fail rt.type_error("The page may not have this kind of response for its request") }
+            settle_location(mut saved)
             if rt.host.services.home {
                 home_head(mut rt.host,id,saved)
                 let asked = if rt.host.services.fetches.get_view(id) is .Some(f) { f.req.method != "HEAD" && (f.req.redirect == .Manual || !(saved.status is 301 | 302 | 303 | 307 | 308)) } else { false }
@@ -200,7 +203,7 @@ priv fn service_result(mut rt:js.Runtime, id:u64, op:u32, v:js.Value, handled:js
                 rt.resolve(handled,js.UNDEFINED)
                 return
             }
-            let p = consume_body(mut rt,ref,2)?
+            let p = consume_whole(mut rt,ref)?
             rt.resolve(handled,js.UNDEFINED)
             let ok = stream_native(mut rt,106,[js.Value.uint(id),v])
             let no = stream_native(mut rt,105,[js.Value.uint(id),handled])
@@ -221,15 +224,14 @@ priv fn service_answer(mut rt:js.Runtime, raw:u64, move answer:Option<SavedRespo
     let .Some(f) = rt.host.services.fetches.remove(raw) else { return }
     if !f.external && !rt.host.loads.contains(raw) { return }
     let id = net.ReqId {raw}
-    let url = strip_fragment(f.req.url)
     if !(rt.host.io.tap.mode is .Off) {
         let at = rt.host.io.now_ms()
         rt.host.io.tap.notes.push(.Start {id,req:f.req.clone(),held:false,at})
     }
     match move answer {
         .Some(r) => {
-            let SavedResponse {status,text,fields,bytes,..} = move r
-            let head = net.Head {status,status_text:move text,url:move url,headers:move fields,redirected:f.req.chain.hops > 0,protocol:"serviceworker"}
+            let head = worker_head(f.req,r)
+            let SavedResponse {bytes,..} = move r
             rt.host.service_emit(.Head {id,head:move head})
             if f.req.method == "HEAD" { rt.host.service_emit(.Done {id,bytes:[]}) }
             else if f.req.stream {
@@ -250,7 +252,7 @@ pub fn Host.service_emit(mut h:Host, move ev:net.Event) {
 /// navigation still needs a snapshot: committing it destroys the old heaps.
 /// The only JS root retained in the page map belongs to the worker realm.
 priv fn service_stream_start(mut rt:js.Runtime,raw:u64,ref:Ref) fails { js.Throw } {
-    let v = Body_body(rt,ref)
+    let v = whole_body(rt,ref)
     let stream = value_handle(rt,v)
     let _ = acquire_reader(mut rt,stream,false)?
     let reg = service_current(rt.host)
@@ -266,8 +268,7 @@ priv fn service_stream_start(mut rt:js.Runtime,raw:u64,ref:Ref) fails { js.Throw
         return
     }
     let saved = saved_response(rt,Handle {ix:ref.ix})
-    let head = net.Head {status:saved.status,status_text:saved.text.clone(),url:strip_fragment(f.req.url),
-        headers:saved.fields.clone(),redirected:saved.redirected || f.req.chain.hops > 0,protocol:"serviceworker"}
+    let head = worker_head(f.req,saved)
     if rt.host.io.tap.mode != .Off {
         let at = rt.host.io.now_ms()
         rt.host.io.tap.notes.push(.Start {id,req:f.req.clone(),held:false,at})

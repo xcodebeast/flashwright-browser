@@ -1,0 +1,124 @@
+namespace web
+
+/// A page at a.test whose worker passes on what it asks for. With `keep` in the address that goes through a cache, and with
+/// `made` the worker makes the answer itself, from what comes after that.
+priv fn passing_page() -> Page fails { std.sys.IoError, js.Throw } {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: true })
+    let _ = p.set_content("<p>x", "https://a.test/p")
+    let _ = p.evaluate("var seen = [], on = false; navigator.serviceWorker.oncontrollerchange = () => on = true; navigator.serviceWorker.register('/sw.js'); void 0") ?? ""
+    serve_script(mut p, """
+        onactivate = e => e.waitUntil(clients.claim());
+        onfetch = e => e.respondWith((async () => {
+          const u = e.request.url, made = u.split('made:')[1];
+          if (made) return new Response(decodeURIComponent(made), { headers: { 'content-type': e.request.destination === 'image' ? 'image/svg+xml' : 'text/javascript' } });
+          if (!u.includes('keep')) return fetch(e.request);
+          const c = await caches.open('v');
+          if (!await c.match(u)) await c.put(u, await fetch(e.request));
+          return c.match(u);
+        })());
+        """)
+    assert worker_wait(mut p, "on")
+    p
+}
+/// The worker's request is answered by another origin that doesn't let scripts read it.
+priv fn far_comes(mut p: Page, url: str, kind: str, body: str) {
+    let _ = p.pump(deadline_in(60))
+    let id = net.ReqId { raw: p.host.io.next_id }
+    p.host.on_event(.Head { id, head: net.Head { url: base.own(url), status: 200, status_text: "Fine", protocol: "h2", redirected: false, opaque: true
+        headers: [net.Header { name: "content-type", value: base.own(kind) }, net.Header { name: "x-secret", value: "1" }] } })
+    p.host.on_event(.Done { id, bytes: std.bytes.of_str(body) })
+}
+
+test "an answer fits a request by its kind, as Fetch says" {
+    let free = net.Request { url: "https://b.test/", mode: .NoCors, dest: .Image }
+    let cors = net.Request { url: "https://b.test/", mode: .Cors, dest: .Fetch }
+    let same = net.Request { url: "https://a.test/", mode: .SameOrigin, dest: .Fetch }
+    let manual = net.Request { url: "https://a.test/", mode: .Cors, dest: .Fetch, redirect: .Manual }
+    let page = net.Request { url: "https://a.test/", mode: .Navigate, dest: .Document, redirect: .Manual }
+    let frame = net.Request { url: "https://a.test/", mode: .Navigate, dest: .Frame }
+    for r in [free, cors, same, manual, page, frame] { assert answer_fits(r, .Basic, false) && answer_fits(r, .Default, false) && !answer_fits(r, .Error, false) }
+    assert answer_fits(free, .Opaque, false) && !answer_fits(cors, .Opaque, false) && !answer_fits(same, .Opaque, false) && !answer_fits(manual, .Opaque, false)
+    assert !answer_fits(page, .Opaque, false) && !answer_fits(frame, .Opaque, false)
+    assert answer_fits(page, .Opaqueredirect, false) && answer_fits(frame, .Opaqueredirect, false) && answer_fits(manual, .Opaqueredirect, false)
+    assert !answer_fits(free, .Opaqueredirect, false) && !answer_fits(cors, .Opaqueredirect, false)
+    assert answer_fits(cors, .Cors, false) && answer_fits(free, .Cors, false) && !answer_fits(same, .Cors, false)
+    // Redirected already: only for who follows redirects.
+    assert answer_fits(cors, .Basic, true) && answer_fits(free, .Opaque, true) && !answer_fits(manual, .Basic, true) && !answer_fits(page, .Basic, true) && !answer_fits(frame, .Basic, true)
+}
+
+test "a redirect counts from the address it came from" {
+    let r = SavedResponse { status: 302, text: "", url: "https://a.test/one/old", redirected: false, kind: .Opaqueredirect, fields: [net.Header { name: "Location", value: "new?x" }], present: false }
+    settle_location(mut r)
+    assert r.fields[0].value == "https://a.test/one/new?x"
+    let page = net.Request { url: "https://a.test/asked#part", mode: .Navigate, dest: .Document }
+    assert worker_head(page, r).url == "https://a.test/asked"
+    let script = net.Request { url: "https://a.test/asked", mode: .NoCors, dest: .Script }
+    assert worker_head(script, r).url == "https://a.test/one/old" && !worker_head(script, r).opaque
+}
+
+test "scripts learn nothing of another origin's answer that the worker passes on, also out of a cache" {
+    let p = passing_page()?
+    defer p.close()
+    let _ = p.evaluate("var ask = u => fetch(u, { mode: 'no-cors' }).then(async r => seen.push([r.type, r.status, r.statusText, r.ok, r.url, r.redirected, [...r.headers].length, r.body === null, await r.clone().text(), (await r.arrayBuffer()).byteLength].join()), e => seen.push(e.name)); void 0")?
+    for address in ["https://b.test/x", "https://b.test/keep"] {
+        let _ = p.evaluate("seen = []; ask('$address'); void 0")?
+        far_comes(mut p, address, "text/plain", "secret")
+        assert worker_wait(mut p, "seen.length == 1")
+        assert p.evaluate("seen[0]")? == "\"opaque,0,,false,,false,0,true,,0\""
+        assert p.evaluate("performance.getEntriesByType('resource').filter(x => x.name == '$address').map(x => [x.responseStart, x.decodedBodySize, x.transferSize, x.responseStatus].join()).join()")? == "\"0,0,0,0\""
+    }
+    let _ = p.evaluate("ask('https://b.test/keep'); void 0")?
+    assert worker_wait(mut p, "seen.length == 2")
+    assert p.evaluate("seen[1] == seen[0]")? == "true"
+    // Who asks by CORS gets none of it, not even that it's there.
+    let _ = p.evaluate("seen = []; fetch('https://b.test/keep').catch(e => seen.push(e.name)); void 0")?
+    assert worker_wait(mut p, "seen.length == 1")
+    assert p.evaluate("seen[0]")? == "\"TypeError\""
+}
+
+test "errors of a script say nothing when its answer is hidden, and everything when the worker made it" {
+    let p = passing_page()?
+    defer p.close()
+    let _ = p.evaluate("onerror = (m, f, l, c, e) => { seen.push(m + !!e); return true; }; var run = u => { const s = document.createElement('script'); s.src = u; document.head.append(s); }; void 0")?
+    for address in ["https://b.test/x.js", "https://b.test/keep.js", "https://a.test/own.js"] {
+        let _ = p.evaluate("seen = []; run('$address'); void 0")?
+        far_comes(mut p, address, "text/javascript", "throw new Error('secret')")
+        assert worker_wait(mut p, "seen.length == 1")
+        assert p.evaluate("seen[0]")? == "\"Script error.false\""
+    }
+    let _ = p.evaluate("seen = []; run('https://b.test/made:throw%20new%20Error(1)'); void 0")?
+    assert worker_wait(mut p, "seen.length == 1")
+    assert p.evaluate("seen[0]")? == "\"Uncaught Error: 1true\""
+}
+
+test "a picture whose answer is hidden taints a canvas, whatever its address, and one that the worker made doesn't" {
+    let p = passing_page()?
+    defer p.close()
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='2' height='2'><rect width='2' height='2'/></svg>"
+    let _ = p.evaluate("""
+        var show = u => { const i = new Image; i.onerror = () => seen.push('error'); i.onload = () => {
+          const c = document.createElement('canvas').getContext('2d');
+          c.drawImage(i, 0, 0);
+          try { c.getImageData(0, 0, 1, 1); seen.push('read'); } catch (e) { seen.push(e.name); }
+        }; i.src = u; };
+        void 0;
+        """)?
+    for address in ["https://b.test/i.svg", "https://b.test/keep.svg", "https://a.test/own.svg"] {
+        let _ = p.evaluate("seen = []; show('$address'); void 0")?
+        far_comes(mut p, address, "image/svg+xml", svg)
+        assert worker_wait(mut p, "seen.length == 1")
+        assert p.evaluate("seen[0]")? == "\"SecurityError\""
+    }
+    let _ = p.evaluate("seen = []; show('https://b.test/made:' + encodeURIComponent(\"$svg\")); void 0")?
+    assert worker_wait(mut p, "seen.length == 1")
+    assert p.evaluate("seen[0]")? == "\"read\""
+}
+
+test "a file that can't be read doesn't go to another process, and neither does its address" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let graph = WireGraph { nodes: [WireNode { kind: js.CLASS_HOST, parts: [net.Piece { path: "/home/me/secret.txt", len: 6 }], whole: true }] }
+    let bytes = sealed(mut p.host, [], mut graph)
+    // No ports, and nothing else.
+    assert bytes.len() == 8
+}

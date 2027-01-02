@@ -9,6 +9,23 @@ pub const PORT_SELF: u64 = 1u64 << 63
 /// What a message of a port begins with: what it is, which request a stream answers, and the number of that.
 priv const PORT_HEAD: u64 = 6
 
+/// Reads the files in a message. Another process can't open them, and mustn't have to believe an address of one. False if one
+/// can't be read, or all of it is too much.
+priv fn gather_files(mut h: Host, mut graph: WireGraph) -> bool {
+    let all = graph.bytes
+    for node in mut graph.nodes {
+        if node.parts.is_empty() { continue }
+        let b = fresh_blob(mut h, Blob { parts: std.mem.take(mut node.parts), disk: node.whole })
+        all += blob_len(b)
+        if b.gone || all > WIRE_LIMIT { return false }
+        let .Ok(bytes) = move (try read_pieces(mut h, b.parts)) else { return false }
+        node.data = move bytes
+        node.whole = false
+    }
+    graph.bytes = all
+    true
+}
+
 /// The bytes of a message for another process: its list of ports, `head`, how many of them are ports rather than streams,
 /// and the message. Its ports are `AWAY` already.
 priv fn sealed(mut h: Host, head: [u8], mut graph: WireGraph) -> Vec<u8> {
@@ -22,7 +39,7 @@ priv fn sealed(mut h: Host, head: [u8], mut graph: WireGraph) -> Vec<u8> {
         if t.write != NO_SLOT { at.write = list.len().to_u32(); list.push(link_entry(mut h, t.write)) }
         graph.transfers.insert(tag, at)
     }
-    let bytes = message_bytes(graph)
+    let bytes = if gather_files(mut h, mut graph) { message_bytes(graph) } else { [] }
     let b = std.bytes.Bytes.with_capacity(bytes.len() + head.len() + list.len() * 8 + 8)
     b.push_u32_le(list.len().to_u32())
     for entry in list { b.push_u64_le(entry) }
@@ -36,6 +53,7 @@ priv fn sealed(mut h: Host, head: [u8], mut graph: WireGraph) -> Vec<u8> {
 priv fn sealed_message(mut rt: js.Runtime, head: [u8], value: js.Value, transfer: [js.Value]) -> Vec<u8> fails { js.Throw } {
     let graph = prepare_graph(mut rt, value, transfer)?
     if stays_here(graph) is .Some(name) { fail dom_error(mut rt, "DataCloneError", "$name can't be sent to another process") }
+    if !gather_files(mut rt.host, mut graph) { fail dom_error(mut rt, "DataCloneError", "A file in the message can't be read") }
     commit_graph(mut rt, AWAY, transfer, mut graph)?
     sealed(mut rt.host, head, mut graph)
 }

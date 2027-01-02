@@ -28,12 +28,15 @@ priv struct HomeWish { scope: str, url: str, module: bool = false, page: str = "
 priv struct HandedRequest { url: str, method: str, headers: Vec<net.Header>, referrer: str, mode: net.Mode, credentials: net.Credentials, redirect: net.Redirect, dest: net.Dest }
 
 @derive(std.Json)
-priv struct HandedHead { status: u16, text: str, fields: Vec<net.Header>, redirected: bool = false }
+priv struct HandedHead { status: u16, text: str, fields: Vec<net.Header>, redirected: bool = false, kind: str = "error", url: str = "" }
 
 priv struct HomeQuestion { doc: u32, root: js.Root }
 
 /// Read bytes are given back in pieces of at least this size. A body that nobody waits for needs none of them.
 priv const CREDIT_STEP: u64 = 1_048_576
+
+/// More than a registration ever has at once. How many registrations there may be is for the front process to say.
+priv const MAX_VERSIONS: u64 = 8
 
 priv const JOB_ANSWERED: u32 = 30
 priv const JOB_PHASE: u32 = 31
@@ -91,7 +94,7 @@ priv fn mirror_state(mut h: Host, home: u64, s: HomeState, tell: bool) {
     for v in s.versions {
         let i = mirror_version(h, home, v.stamp)
         if i == NO_SLOT {
-            if h.services.registrations.len() >= 128 { return }
+            if h.services.registrations.count({ r => r.remote == home && r.phase != "redundant" }) >= MAX_VERSIONS { return }
             i = h.services.registrations.len().to_u32()
             let first = mirror_of(h, home)
             h.services.registrations.push(Registration { remote: home, stamp: v.stamp.clone(), url: v.url.clone(), scope: s.scope.clone(), origin: fetch_origin(s.scope), owner: NO_SLOT, module: v.module
@@ -381,6 +384,19 @@ priv fn tell_clients(mut h: Host, soon: str) {
 /// Give the request `raw` of document `doc` to the worker of `reg`.
 priv fn hand_over(mut h: Host, reg: u32, move req: net.Request, external: bool, raw: u64, doc: u32) {
     let nav = req.dest is .Document | .Frame
+    // Files stay here: the worker gets what's in them, and the request still has them if it goes on without the worker.
+    let read: Vec<u8> = []
+    if !req.pieces.is_empty() {
+        match move (try read_pieces(mut h, req.pieces)) {
+            .Ok(bytes) => read = move bytes
+            .Err(why) => {
+                let id = net.ReqId { raw }
+                if !(h.io.tap.mode is .Off) { note_start(mut h, id, req) }
+                h.service_emit(.Failed { id, kind: if why == .Gone { .NotFound } else { .Changed }, message: "A file of the request can't be read" })
+                return
+            }
+        }
+    }
     h.services.call += 1
     let call = h.services.call
     let client = if nav { h.services.seat += 1; h.services.seat } else { client_number(mut h, doc) }
@@ -388,11 +404,11 @@ priv fn hand_over(mut h: Host, reg: u32, move req: net.Request, external: bool, 
     let about = HandedRequest { url: req.url.clone(), method: req.method.clone(), headers: req.headers.clone(), referrer: req.referrer.clone()
         mode: req.mode, credentials: req.credentials, redirect: req.redirect, dest: req.dest }
     let text = std.json.encode<HandedRequest>(about)
-    let b = std.bytes.Bytes.with_capacity(text.len() + req.body.len() + 12)
+    let b = std.bytes.Bytes.with_capacity(text.len() + req.size() + 12)
     b.push_u64_le(client)
     b.push_u32_le(text.len().to_u32())
     b.push_str(text)
-    b.push_bytes(req.body)
+    b.push_bytes(if req.pieces.is_empty() { req.body } else { read })
     let home = h.services.registrations[reg].remote
     h.services.out.push(service_call(SW_FETCH, home, call, b))
     // Clients hear of it now, and not again when the worker lets it go.
@@ -475,16 +491,20 @@ priv fn handed_head(mut h: Host, raw: u64, rest: [u8]) {
         h.service_emit(.Failed { id, kind: .Protocol, message: "Service worker failed to respond" })
         return
     }
-    let saved = SavedResponse { status: head.status, text: head.text.clone(), url: "", redirected: head.redirected, kind: .Default, fields: head.fields.clone(), present: false }
+    let HandedHead { status, text, fields, redirected, kind, url } = move head
+    let saved = SavedResponse { status, text: move text, url: move url, redirected, kind: ResponseType.parse(kind) ?? .Error, fields: move fields, present: false }
     let .Some(f) = h.services.fetches.get_view(raw) else { return }
     let call = f.call
+    if !answer_fits(f.req, saved.kind, redirected) {
+        let _ = drop_handed(mut h, raw)
+        h.service_emit(.Failed { id, kind: .Protocol, message: "Service worker failed to respond" })
+        return
+    }
     if service_moved(mut h, raw, saved) { let _ = h.services.calls.remove(call); return }
     let i = h.services.fetches.index_of_opt(raw) ?? return
     let req = net.Request { url: "" }
     h.services.fetches.with_value_mut(i, { mut f => f.begun = true; req = f.req.clone() })
-    let nav = req.dest is .Document | .Frame
-    let HandedHead { status, text, fields, redirected } = move head
-    h.service_emit(.Head { id, head: net.Head { status, status_text: move text, url: strip_fragment(req.url), headers: move fields, redirected: req.chain.hops > 0 || redirected && !nav, protocol: "serviceworker" } })
+    h.service_emit(.Head { id, head: worker_head(req, saved) })
 }
 
 /// So many bytes of a body were handed to who asked for it.
