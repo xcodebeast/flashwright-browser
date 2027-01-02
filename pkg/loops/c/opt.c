@@ -815,14 +815,8 @@ static void registers(Made *m) {
     free(order);
 }
 
-#ifdef OPT_SAY
-#include OPT_SAY
-#endif
 /* The whole way, up to code that isn't placed yet. */
 static Made_code make(u64 *q, Opt *o, u32 func, u32 entry) {
-#ifdef OPT_SAY
-    say_start();
-#endif
     Made_code code = {.failed = true}; const Func *f = (const Func *)(q[Q_FUNCS] + func * q[Q_FUNC_BYTES]); Made *m = calloc(1, sizeof *m); if (!m) return code;
     m->q = q; m->f = f; m->o = o; m->code = (const u32 *)q[Q_CODE]; m->K = (const u64 *)q[Q_CONSTS]; m->H = (const u64 *)q[Q_HEAP]; m->sites = (const Site *)q[Q_SITES] + f->first_site;
     m->from = f->start; m->end = f->start + o->words; m->n_words = o->words; m->regs = o->regs; m->entry = entry; m->w = (int)(m->regs + 63) / 64; m->state = -1; m->next = 1; m->gen = ++m->next;
@@ -835,9 +829,6 @@ static Made_code make(u64 *q, Opt *o, u32 func, u32 entry) {
         for (int b = 0; b < m->bn && !m->failed; b++) if (meet(m, b)) fill_block(m, b);
     }
     if (!m->failed) { needed(m); spans(m); registers(m); code = opt_emit(m); }
-#ifdef OPT_SAY
-    say(m, func, &code);
-#endif
     for (int b = 0; b < m->bn; b++) { free(m->blocks[b].from); free(m->blocks[b].list); free(m->blocks[b].regs); free(m->blocks[b].mem); }
     free(m->live); free(m->nodes); free(m->blocks); free(m->loops); free(m->exits); free(m->kept); free(m->phi); free(m->ways); free(m->r); free(m->weight); free(m->spilled); free(m->clobbers); free(m); return code;
 }
@@ -849,23 +840,14 @@ u32 opt_heat = 60, opt_fail = 0;
 enum { TRIES = 12, HEADS = 60, OF_LOOPS = 15 };
 /* Instructions that are watched, and how often code may leave. */
 static int32_t watched = 1000, leaves = 40;
-#ifdef OPT_SAY
-static void say_watched(int n) { watched = n; }
-#endif
 void fwlp_opt(uint32_t heat, uint32_t fail) { opt_heat = heat; opt_fail = fail; watched = heat ? 1000 : 40; leaves = heat ? 40 : 2; }
 static uint8_t kind_of(u64 v) { return IS_INT(v) ? SEEN_INT : IS_NUM(v) ? SEEN_DOUBLE : v == TRUEV || v == FALSEV ? SEEN_BOOL : IS_OBJ(v) ? SEEN_OBJECT : IS_STR(v) ? SEEN_STRING : NULLISH(v) ? SEEN_NULL : v == EMPTY ? SEEN_EMPTY : SEEN_OTHER; }
 void opt_free(Opt *o) { if (!o) return; for (int i = 0; i < UNITS; i++) free(o->units[i].places); free(o->pos); free(o->notes); free(o->heads); free(o); }
 static Opt *opt_of(u64 *q, u32 n) {
-#ifdef OPT_SAY
-    crash_on();
-#endif
     Opt **at = machine_opt(q, n); if (!at) return NULL;
     if (*at) return *at;
     const Entry *e = (const Entry *)q[Q_ENTRIES] + n; const Func *f = (const Func *)(q[Q_FUNCS] + n * q[Q_FUNC_BYTES]); u32 end = f->scalar ? f->scalar : f->end, words = end - f->start; Opt *o = calloc(1, sizeof *o); if (!o) return NULL;
     *at = o;
-#ifdef OPT_SAY
-    if (!may_opt(n)) { o->off = 1; return o; }
-#endif
     o->words = words; o->regs = f->regs; o->from = f->start; o->begin = f->start + (f->quick & 255); o->code = e->code; if (f->regs > 256 || words > 5000 || opt_whole[0] < 0) { o->off = 1; return o; }
     return o;
 }
@@ -889,7 +871,7 @@ static void watch(u64 *q, u32 n, Opt *o, u32 at) { if (!prepare(q, n, o)) return
 static u32 loop_around(const Made *m, u32 pc);
 /* A check of instruction `pc` failed too often. What is noted next may help, but not twice, and not if it has to do with more shapes than it can know. */
 static void harder(const u64 *q, u32 n, Opt *o, u32 pc, u32 what) {
-    const Func *f = (const Func *)(q[Q_FUNCS] + n * q[Q_FUNC_BYTES]); Made m = {.q = q, .code = (const u32 *)q[Q_CODE]}; Step s = step_at(&m, pc); Note *x = o->notes + (pc - o->from); if (!(x->seen & 1)) return;
+    const Func *f = (const Func *)(q[Q_FUNCS] + n * q[Q_FUNC_BYTES]); Made m = {.q = (u64 *)q, .code = (const u32 *)q[Q_CODE]}; Step s = step_at(&m, pc); Note *x = o->notes + (pc - o->from); if (!(x->seen & 1)) return;
     if (what != NIL) { if (x->head && what < o->regs) { uint8_t *is = o->heads + (x->head - 1u) * o->regs + what; *is |= *is == SEEN_INT ? SEEN_DOUBLE : 0xFF; } return; }
     /* A whole number that got too large, or was none. */
     switch (s.op) {
@@ -910,9 +892,6 @@ static void tick(u64 *q, u32 n, u32 in, u32 times) {
     for (int i = 0; i < UNITS; i++) if (o->units[i].code && o->units[i].left < 0) {
         u32 at = o->units[i].at, why = o->units[i].why, left = (u32)(leaves - o->units[i].left), took = polls - o->units[i].since;
         if (opt_heat && left / 4 < took) { o->units[i].left = leaves; o->units[i].since = polls; continue; } /* Seldom enough. */
-#ifdef OPT_SAY
-        say_why(q, n, o, at, why);
-#endif
         harder(q, n, o, why, o->units[i].what); if (!unit_drop(q, n, o, o->units + i)) return;
         if (why == at || o->tries > 4) o->near = 1;
         if (++o->tries > TRIES) { o->off = 1; return; }
@@ -955,10 +934,7 @@ static bool install(u64 *q, u32 n, Opt *o, Unit *u, Made_code *c) {
     u->places[0] = u->at; u->places[1] = (u32)base + c->start; for (int i = 0; i < c->places_n; i++) { u->places[i * 2 + 2] = c->places[i].pc; u->places[i * 2 + 3] = (u32)base + c->places[i].at; }
     memcpy(u->bytes, old, (size_t)size); u->size = (uint8_t)size;
     if (!machine_write(q, to, c->p, c->n) || !machine_write(q, old, jump, (size_t)size)) return false;
-#ifdef OPT_SAY
-    said_where(n, u->at, to, c->n);
-#endif
-    u->places_n = (u32)c->places_n + 1; u->left = leaves; u->since = *machine_polls(q); u->code = (u64)(uintptr_t)to; e->code = o->code; places(q, n, o); return true;
+    u->places_n = (u32)c->places_n + 1; u->left = leaves; u->since = *machine_polls(q); u->code = (u64)(uintptr_t)to; e->code = o->code; places(q, n, o); q[Q_MADE]++; return true;
 }
 static void finish(u64 *q, u32 n, Opt *o) {
     Entry *e = (Entry *)q[Q_ENTRIES] + n; u32 at = o->at; e->code = o->code; o->left = 0;

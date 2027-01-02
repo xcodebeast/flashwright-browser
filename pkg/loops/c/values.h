@@ -5,7 +5,7 @@
 #ifndef MOD
 #include <math.h>
 #define MOD(l, r) numv(fmod(l, r))
-#define SLOW static __attribute__((noinline))
+#define SLOW static __attribute__((noinline)) __attribute__((unused))
 #endif
 #define COPY(to, from) __builtin_memcpy(&(to), &(from), 8)
 typedef uint64_t u64; typedef uint32_t u32;

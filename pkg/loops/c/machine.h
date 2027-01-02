@@ -10,8 +10,6 @@ Entry *machine_entry(u64 *q, u32 n);
 /* Machine code for function `n`. 0 when it can't have any. */
 int machine_make(u64 *q, u32 n);
 /* It has none from now on, until it has run enough again, which it nearly has. */
-void machine_drop(u64 *q, u32 n);
-static inline int marked(const u64 *marks, u32 pc) { return marks[pc >> 6] >> (pc & 63) & 1; }
 /* Runs from the place `q[Q_HERE]`, an address of machine code, until something isn't for it. Q_PC, Q_BASE, Q_FRAME and Q_FUEL say where it is, before and after. */
 void machine_run(u64 *q);
 void machine_free(Machine *m);

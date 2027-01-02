@@ -1,7 +1,6 @@
 /* Flashwright: x86-64 for loops.c. rbx is the frame; rax, rcx, rdx and xmm13 to xmm15 are for one instruction. */
 enum { RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11, R12, R13, R14, R15 };
 enum { X13 = 13, X14, X15 };
-static const int8_t gp_regs[] = {RSI, RDI, R8, R9, R10, R11, RBP, R12, R13, R14, R15, -1}, fp_regs[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, -1};
 static bool fits(void) { return __builtin_cpu_supports("sse4.1"); }
 
 static P r_(int r) { return (P){REG, r, 0, 0}; }
@@ -159,7 +158,7 @@ static void one(J *j, int k) {
         }
         case LOAD: case STORE: {
             static const uint8_t shifts[] = {0, 0, 0, 1, 1, 2, 2, 3, 3, 1, 2, 3, 3}; int kind = i->kind & 15, sh = shifts[kind];
-            int x = hold(b, B, RCX), base; if (!i->sure) { alu(b, 7, x, place(j, i->a + 1)); jcc(j, C_AE, NO(i->x)); } base = hold(b, A, RDX);
+            int x = hold(b, B, RCX), base; base = hold(b, A, RDX);
             if (i->op == LOAD) {
                 if (kind == FLOAT32) { in(b, 0, 0, 1, 0x57, d, r_(d)); el(b, 0xf3, 0, 1, 0x5a, d, base, x, sh); putd(b, D, d); break; }
                 if (kind == FLOAT64) { el(b, 0xf2, 0, 1, 0x10, d, base, x, sh); putd(b, D, d); break; }
@@ -178,38 +177,7 @@ static void one(J *j, int k) {
             if (kind == CLAMPED) { alu(b, 7, RAX, (P){IMM, 0, 255, 0}); size_t fine = hop(b, C_BE); in(b, 0, 0, 0, 0xc1, 7, r_(RAX)); byte(b, 31); in(b, 0, 0, 0, 0xf7, 2, r_(RAX)); land(b, fine); }
             el(b, sh == 1 ? 0x66 : 0, 0, 0, sh ? 0x89 : 0x88, RAX, base, x, sh); break;
         }
-        case TURN: in(b, 0, 0, 0, 0x83, 5, (P){MEM, j->slots, 0, 0}); byte(b, 1); jcc(j, C_NE, (int32_t)i->x); jmp(j, NO(i->a)); break;
-        case EXIT: jmp(j, NO(i->x)); break;
         default: j->failed = true;
     }
 }
-static void homes(J *j, bool back, bool all) { /* Registers to the frame, or back; not all: those a call may change. */
-    for (int s = 0; s < j->slots; s++) if (j->reg[s] >= 0) {
-        P m = {MEM, s, 0, 0}; int r = j->reg[s];
-        if (j->kind[s] & 1) { if (back) getd(&j->b, r, m); else putd(&j->b, m, r); } else if (all || (r != RBP && r < R12)) { if (back) get(&j->b, r, m); else put(&j->b, m, r); }
-    }
-}
 static void patch(Buf *b, size_t at, size_t to) { uint32_t d = (uint32_t)(to - at - 4); for (int k = 0; k < 4; k++) b->p[at + (size_t)k] = (uint8_t)(d >> (8 * k)); }
-static void emit(J *j) {
-    Buf *b = &j->b;
-    static const uint8_t begin[] = {0x53, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xec, 8, 0x48, 0x89, 0xfb}; /* push rbx, rbp, r12 to r15; sub rsp, 8; mov rbx, rdi */
-    for (size_t k = 0; k < sizeof begin; k++) byte(b, begin[k]);
-    homes(j, true, true);
-    for (int k = 0; k < j->n; k++) { j->at[k] = b->n; one(j, k); }
-    for (int k = 0; k < j->ns; k++) {
-        Slow s = j->slow[k]; const Ins *i = &j->i[s.ins]; patch(b, s.from - 4, b->n);
-        homes(j, false, false); getd(b, 0, (P){MEM, i->a, 0, 0}); if (uses[i->op] & 4) getd(b, 1, (P){MEM, i->b, 0, 0});
-        byte(b, 0xbf); word(b, (uint32_t)s.what); imm64(b, RAX, (uint64_t)(uintptr_t)fwlp_help); byte(b, 0xff); byte(b, 0xd0);
-        if (s.what == D2I) in(b, 0xf2, 1, 1, 0x2c, RAX, r_(0)); else getd(b, X15, r_(0));
-        homes(j, true, false); byte(b, 0xe9); word(b, 0); patch(b, b->n - 4, s.back);
-    }
-    int exits = 0; for (int k = 0; k < j->nf; k++) if (j->fix[k].to < 0 && -j->fix[k].to > exits) exits = -j->fix[k].to;
-    size_t *stub = calloc((size_t)exits + 1, sizeof *stub), *leave = calloc((size_t)exits + 1, sizeof *leave); if (!stub || !leave) abort();
-    for (int k = 0; k < j->nf; k++) if (j->fix[k].to < 0) stub[-1 - j->fix[k].to] = 1;
-    for (int e = 0; e < exits; e++) if (stub[e]) { stub[e] = b->n; byte(b, 0xb8); word(b, (uint32_t)e); byte(b, 0xe9); leave[e] = b->n; word(b, 0); }
-    size_t out = b->n; for (int e = 0; e < exits; e++) if (stub[e]) patch(b, leave[e], out);
-    homes(j, false, true);
-    static const uint8_t end[] = {0x48, 0x83, 0xc4, 8, 0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5d, 0x5b, 0xc3}; for (size_t k = 0; k < sizeof end; k++) byte(b, end[k]);
-    for (int k = 0; k < j->nf; k++) patch(b, j->fix[k].at, j->fix[k].to < 0 ? stub[-1 - j->fix[k].to] : j->at[j->fix[k].to]);
-    free(stub); free(leave);
-}

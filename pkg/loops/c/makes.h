@@ -277,7 +277,7 @@ ALSO int set_index_more(u64 *q, u64 o, u64 key, u64 v) {
 /* Which of quick.blood's functions the native `fn` is, or 0. */
 INLINE u32 native_kind(const u64 *q, u64 fn) { u64 raw = HEAP[(u32)fn + 2], m = raw & 4095, id = raw >> 12 & 65535; const uint8_t *known = (const uint8_t *)q[Q_NATIVES]; return !known || m >= 32 || id >= 128 ? 0 : known[m << 7 | id]; }
 /* The length of the typed array `v`, when that is what `s` asks for and the built-in getter would answer. EMPTY: not here, and also when `s` has nothing for
- * now: `dispatch` remembers the getter there, and hot_loop.blood asks for that. */
+ * now: `dispatch` remembers the getter there, and opt.c asks for that. */
 ALSO u64 typed_length(const u64 *q, const Site *s, u64 v) {
     static const uint8_t shifts[12] = {0, 0, 0, 1, 1, 2, 2, 3, 3, 1, 2, 3}; const u64 *H = HEAP, key = q[Q_LENGTH]; u32 o = (u32)v, shape = (u32)H[o], kind, pair = 0, p, at; u64 fn;
     if (s->key != key || !IS_OBJ(v) || CLASS(H[o]) != C_TYPED || s->slot != ACCESS_SLOT || s->epoch != (u32)q[Q_EPOCH]) return EMPTY;

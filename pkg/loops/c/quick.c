@@ -17,12 +17,11 @@
 
 uint64_t fwlp_quick(uint64_t *q, uint64_t words) {
     if (words == 1) { machine_free((Machine *)q[0]); return 0; }
-    if (words == JOB_WORDS) return fwlp_job(q);
     u64 *const H = (u64 *)q[Q_HEAP], *const stack = (u64 *)q[Q_STACK]; const u32 *const code = (const u32 *)q[Q_CODE]; const u64 *const K = (const u64 *)q[Q_CONSTS];
     Frame *f = (Frame *)q[Q_FRAMES] + q[Q_FRAMES_N] - 1; const u32 *ip = code + q[Q_PC]; u64 *S = stack + f->base; const Site *sites = (const Site *)q[Q_SITES] + f->first_site;
     int32_t fuel = (int32_t)q[Q_FUEL]; const u32 epoch = (u32)q[Q_EPOCH]; u32 ins, place; u64 v;
     /* Machine code of the function that runs, or NULL, and how many turns are left until somebody looks whether it should have some. */
-    Entry *mine; const u32 *pos; int32_t heat = (int32_t)q[Q_HEAT]; const u64 *const marks = opt_whole[0] >= 0 ? NULL : (const u64 *)q[Q_MARKS];
+    Entry *mine; const u32 *pos; int32_t heat = (int32_t)q[Q_HEAT];
 #define KNOWN(n) do { mine = (n) < q[Q_ENTRIES_N] ? (Entry *)q[Q_ENTRIES] + (n) : NULL; pos = mine ? mine->pos : NULL; } while (0)
 #define ALL_OF_THEM(X) \
     X(O_MOV, MOV) X(O_LOAD, LOAD) X(2, ADD) X(3, SUB) X(4, MUL) X(5, DIV) X(6, MOD) X(8, SHL) X(9, SAR) X(10, SHR) X(11, AND) X(12, OR) X(13, XOR) X(14, EQ) X(15, NE) X(16, SEQ) X(17, SNE) \
@@ -43,7 +42,6 @@ uint64_t fwlp_quick(uint64_t *q, uint64_t words) {
 #define GO(to) do { ip = code + (to); NEXT; } while (0)
 #define END goto out
 /* A jump back of a loop that has code of its own. */
-#define MARKED(at) (UNLIKELY(marks != NULL) && marked(marks, (u32)((at) - code)))
 /* A loop's next turn. */
 #define BACK(to) do { fuel--; ip = code + (to); if (pos) goto machine; if (UNLIKELY(--heat < 0)) goto hot; NEXT; } while (0)
 #define FUNC(n) ((const Func *)(q[Q_FUNCS] + (n) * q[Q_FUNC_BYTES]))
@@ -57,8 +55,7 @@ uint64_t fwlp_quick(uint64_t *q, uint64_t words) {
 } while (0)
     /* What a call needs; then `call`. */
     u32 args, argc, to, param, under = NIL, how = 0; u64 fn, on;
-    q[Q_LOOP] = machine_heat ? 0 : 2;
-    if (UNLIKELY(q[Q_FRESH])) { if (q[Q_FRESH] <= q[Q_ENTRIES_N]) machine_drop(q, (u32)q[Q_FRESH] - 1); q[Q_FRESH] = 0; }
+    q[Q_EAGER] = !machine_heat;
     KNOWN(f->func); if (pos) goto machine;
     if (UNLIKELY((heat -= 4) < 0)) goto hot;
     NEXT;
@@ -118,7 +115,7 @@ w_RARE:
             ip += 4; NEXT;
         }
         case O_LOOP_GT: {
-            u32 c = C; u64 r; v = S[A]; if (MARKED(ip) && fuel > 1) goto loop;
+            u32 c = C; u64 r; v = S[A];
             if (fuel <= 1 || !IS_INT(v) || (int32_t)v == INT32_MIN || (c < 128 ? c : c >= 0x80000000u ? c & 0x7FFFFFFF : NIL) == A) END;
             r = c < 128 ? S[c] : c < RHS_CONST ? INTV(c - 128) : c < 0x80000000u ? K[c & ~RHS_CONST] : S[c & 0x7FFFFFFF];
             if (!IS_INT(r)) END;
@@ -281,8 +278,6 @@ hot:
     heat = HEAT_TURNS; mine = machine_entry(q, f->func);
     if (!mine || mine->heat >= NO_CODE || (mine->heat += HEAT_TURNS) < machine_heat) NEXT;
     goto make;
-loop:
-    q[Q_LOOP] |= 1;
 out:
     q[Q_PC] = (u64)(ip - code); q[Q_FUEL] = (u64)(int64_t)fuel; q[Q_HEAT] = (u64)(int64_t)heat;
     return 0;

@@ -101,8 +101,6 @@ static int instruction(Draft *d, const u64 *q, const u32 *code, const u64 *K, u3
     d->pc = pc; V(a, a * 8); V(b, b * 8); V(c, c * 8); V(n, 0); V(m, 0); back = b <= pc; d->target = b;
     static const uint8_t binary[] = {P_add_r, P_sub_r, P_mul_r, P_div_r, P_mod_r, 0, P_shl_r, P_sar_r, P_shr_r, P_and_r, P_or_r, P_xor_r};
     static const uint8_t compares[] = {P_eq_r, P_ne_r, P_seq_r, P_sne_r, P_lt_r, P_le_r, P_gt_r, P_ge_r};
-    /* quick.c knows what to do with these. */
-    if (opt_whole[0] < 0 && q[Q_MARKS] && marked((const u64 *)q[Q_MARKS], pc)) return 0;
 #define JUMPS(name) piece(d, back ? P_##name##_back : P_##name); return 1
     switch (op) {
         case O_MOV: if (a != b) piece(d, P_mov); return 1;
@@ -208,14 +206,10 @@ int machine_make(u64 *q, u32 n) {
         if (j.to < from || j.to >= end || pos[j.to - from] == NONE) ok = 0; else aim(d.p, j.at, pos[j.to - from]);
     }
     if (ok && (ok = place_code(m, d.p, d.n))) { 
-#ifdef OPT_SAY
-        void said_where(u32 func, u32 entry, const uint8_t *to, size_t n); said_where(n, ~0u, to, d.n);
-#endif
         Entry *e = (Entry *)q[Q_ENTRIES] + n; *e = (Entry){(u64)to, pos, f->regs, f->first_site, from, f->quick, f->unit, 0}; } else free(pos);
     free(d.p); free(d.jumps); return ok;
 }
 
-void machine_drop(u64 *q, u32 n) { Entry *e = (Entry *)q[Q_ENTRIES] + n; Machine *m = (Machine *)q[Q_MACHINE]; if (!e->pos) return; free(e->pos); *e = (Entry){.heat = machine_heat}; if (n < m->opts_n) { opt_free(m->opts[n]); m->opts[n] = NULL; } }
 int machine_piece(const u64 *q, const Func *f, u32 pc, uint8_t **code, size_t *n, Jump **jumps, u32 *jumps_n) {
     Draft d = {.from = f->first_site}; if (!instruction(&d, q, (const u32 *)q[Q_CODE], (const u64 *)q[Q_CONSTS], pc, f->quick & F_STRICT)) { leaving(&d, pc); piece(&d, P_leave_at); }
     if (d.failed) { free(d.p); free(d.jumps); return 0; }
@@ -266,7 +260,6 @@ void machine_free(Machine *m) {
 #else
 Entry *machine_entry(u64 *q, u32 n) { (void)q; (void)n; return NULL; }
 int machine_make(u64 *q, u32 n) { (void)q; (void)n; return 0; }
-void machine_drop(u64 *q, u32 n) { (void)q; (void)n; }
 void machine_run(u64 *q) { (void)q; }
 void machine_free(Machine *m) { (void)m; }
 #endif

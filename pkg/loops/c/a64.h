@@ -1,6 +1,5 @@
 /* Flashwright: Arm64 for loops.c. x20 is the frame; x8, x9, x16, x17 and v28 to v31 are for one instruction. */
 enum { S0 = 8, S1 = 9, S2 = 16, S3 = 17, F0 = 28, F1, F2, F3, FRAME = 20 };
-static const int8_t gp_regs[] = {0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15, -1}, fp_regs[] = {0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, -1};
 static bool fits(void) { return true; }
 enum { C_EQ, C_NE, C_HS, C_LO, C_MI, C_PL, C_VS, C_VC, C_HI, C_LS, C_GE, C_LT, C_GT, C_LE };
 static const int whole_cc[] = {C_LT, C_LE, C_GT, C_GE, C_EQ, C_NE}, real_cc[] = {C_MI, C_LS, C_GT, C_GE, C_EQ, C_NE};
@@ -95,7 +94,7 @@ static void one(J *j, int k) {
         case LOAD: case STORE: {
             static const uint32_t loads[] = {0x38e06800, 0x38606800, 0x38606800, 0x78e07800, 0x78607800, 0xb8607800, 0xb8607800, 0, 0, 0, 0xbc607800, 0xfc607800, 0xf8607800},
                 stores[] = {0x38206800, 0x38206800, 0x38206800, 0x78207800, 0x78207800, 0xb8207800, 0xb8207800, 0, 0, 0, 0xbc207800, 0xfc207800, 0xf8207800};
-            int kind = i->kind & 15, x = hold(b, B, S1); if (!i->sure) { op3(b, 0x6b00001f, 0, x, hold(b, place(j, i->a + 1), S2)); jcc(j, C_HS, NO(i->x)); } int base = hold(b, A, S2);
+            int kind = i->kind & 15, x = hold(b, B, S1); int base = hold(b, A, S2);
             if (i->op == LOAD) { op3(b, loads[kind], d, base, x); if (kind == FLOAT32) op2(b, 0x1e22c000, d, d); if (kind == FLOAT32 || kind == FLOAT64) putd(b, D, d); else put(b, D, d); break; }
             int v;
             if (kind == FLOAT64) v = holdd(b, D, F0); else if (kind == FLOAT32) { op2(b, 0x1e624000, F0, holdd(b, D, F0)); v = F0; }
@@ -106,30 +105,6 @@ static void one(J *j, int k) {
             else v = hold(b, D, S0);
             op3(b, stores[kind], v, base, x); break;
         }
-        case TURN: { P turns = {MEM, j->slots, 0, 0}; get(b, S0, turns); op2(b, 0x71000400, S0, S0); put(b, turns, S0); jcc(j, C_NE, (int32_t)i->x); jmp(j, NO(i->a)); break; }
-        case EXIT: jmp(j, NO(i->x)); break;
         default: j->failed = true;
     }
-}
-static void homes(J *j, bool back) {
-    for (int s = 0; s < j->slots; s++) if (j->reg[s] >= 0) { P m = {MEM, s, 0, 0}; int r = j->reg[s]; if (j->kind[s] & 1) { if (back) getd(&j->b, r, m); else putd(&j->b, m, r); } else if (back) get(&j->b, r, m); else put(&j->b, m, r); }
-}
-static void emit(J *j) {
-    Buf *b = &j->b; word(b, 0xa9be7bfd); word(b, 0xf9000bf4); word(b, 0xaa0003f4); /* Saves x29, x30 and x20; x20 = x0 */
-    homes(j, true);
-    for (int k = 0; k < j->n; k++) { j->at[k] = b->n; one(j, k); }
-    for (int k = 0; k < j->ns; k++) {
-        Slow s = j->slow[k]; const Ins *i = &j->i[s.ins]; patch(b, s.from, b->n);
-        homes(j, false); getd(b, 0, (P){MEM, i->a, 0, 0}); if (uses[i->op] & 4) getd(b, 1, (P){MEM, i->b, 0, 0});
-        imm64(b, 0, (uint64_t)s.what); imm64(b, S0, (uint64_t)(uintptr_t)fwlp_help); op2(b, 0xd63f0000, 0, S0);
-        if (s.what == D2I) op2(b, 0x9e780000, S0, 0); else getd(b, F0, (P){REG, 0, 0, 0});
-        homes(j, true); word(b, 0x14000000); patch(b, b->n - 4, s.back);
-    }
-    int exits = 0; for (int k = 0; k < j->nf; k++) if (j->fix[k].to < 0 && -j->fix[k].to > exits) exits = -j->fix[k].to;
-    size_t *stub = calloc((size_t)exits + 1, sizeof *stub); if (!stub) abort();
-    for (int k = 0; k < j->nf; k++) if (j->fix[k].to < 0) stub[-1 - j->fix[k].to] = 1;
-    size_t out = b->n; homes(j, false); op3(b, 0x2a0003e0, 0, 0, S0); word(b, 0xf9400bf4); word(b, 0xa8c27bfd); word(b, 0xd65f03c0);
-    for (int e = 0; e < exits; e++) if (stub[e]) { stub[e] = b->n; imm64(b, S0, (uint64_t)e); word(b, 0x14000000); patch(b, b->n - 4, out); }
-    for (int k = 0; k < j->nf; k++) patch(b, j->fix[k].at, j->fix[k].to < 0 ? stub[-1 - j->fix[k].to] : j->at[j->fix[k].to]);
-    free(stub); if (b->n >= 1 << 20) j->failed = true; /* What conditional jumps reach. */
 }

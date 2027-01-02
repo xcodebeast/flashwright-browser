@@ -53,10 +53,9 @@ priv const Q_LATIN_N: u64 = 42
 priv const Q_LATIN_MAX: u64 = 43
 priv const Q_HANDLERS_AT: u64 = 44
 priv const Q_HANDLERS_MAX: u64 = 45
-/// Jumps back of loops that hot_loop.blood has code for, whether it is at one, and the function, plus 1, where that has changed.
-priv const Q_MARKS: u64 = 46
-priv const Q_LOOP: u64 = 47
-priv const Q_FRESH: u64 = 48
+/// How many functions and loops were compiled as a whole, and whether everything is to be compiled at once.
+priv const Q_MADE: u64 = 46
+priv const Q_EAGER: u64 = 47
 /// The native that it stopped to have called, or 0, with the places of its arguments and its result, and `new.target`. That's EMPTY for a getter or
 /// setter, of an object that's in ARGS then, and ARGC has what to set it to, or is EMPTY.
 priv const Q_OUTSIDE: u64 = 49
@@ -92,6 +91,17 @@ priv const QUICK_ARGUMENTS: u32 = 8192
 /// The constructor of a derived class, and whether its `this` is nowhere else than in its register.
 priv const QUICK_DERIVED: u32 = 16384
 priv const QUICK_OWN_THIS: u32 = 32768
+
+/// Not a list: writing to one asks each time whether it's shared, and this happens after every call of a native.
+pub struct QuickState { w: [u64; 84] = [0; 84] }
+pub struct QuickLoop {
+    /// What is shared with the code, in memory of its own: a heap moves from frame to frame and from thread to thread.
+    quick: std.Kept<QuickState> = std.Kept.new(QuickState {})
+    /// For tests: everything is compiled at once.
+    eager: bool = false
+}
+/// How many functions and loops were compiled as a whole so far.
+pub fn Runtime.compiled_loops(rt: Runtime) -> u64 { rt.loops.quick.w[Q_MADE] }
 
 /// New frames find room for this many at least.
 priv const QUICK_FRAMES: u64 = 32
@@ -144,12 +154,7 @@ priv fn run_quick(mut rt: Runtime, at: u64, pc: u32, entry: u64) -> u32 fails { 
             from = next
             continue
         }
-        if !rt.loops.asked { return next }
-        rt.loops.asked = false
-        let on = marked_loop(mut rt, next)
-        // `dispatch` does this one, so that it always goes on.
-        if on == NIL || on == next || rt.fuel <= 1 { return if on == NIL { next } else { on } }
-        from = on
+        return next
     }
 }
 
@@ -230,14 +235,8 @@ priv fn quick_part(mut rt: Runtime, at: u64, pc: u32, entry: u64) -> u32 {
     rt.loops.quick.w[Q_HANDLERS_AT] = std.mem.place_of(rt.handlers)
     if guards == 0 { rt.handlers.truncate(0) }
     rt.loops.quick.w[Q_HANDLERS_MAX] = rt.handlers.cap()
-    if rt.loops.eager || !rt.loops.marks.is_empty() {
-        while rt.loops.marks.len() * 64 <= rt.code.len() { rt.loops.marks.push(if rt.loops.eager { std.u64.MAX } else { 0 }) }
-    }
-    rt.loops.quick.w[Q_MARKS] = if rt.loops.marks.is_empty() { 0 } else { std.mem.place_of(rt.loops.marks) }
-    if rt.loops.fresh != 0 { rt.loops.quick.w[Q_FRESH] = rt.loops.fresh.to_u64(); rt.loops.fresh = 0 }
     let _ = std.mem.enter_code(at, mut rt.loops.quick.w)
-    rt.loops.asked = rt.loops.quick.w[Q_LOOP] & 1 != 0
-    rt.loops.eager = rt.loops.quick.w[Q_LOOP] & 2 != 0
+    rt.loops.eager = rt.loops.quick.w[Q_EAGER] != 0
     rt.top = rt.loops.quick.w[Q_TOP].to_u32()
     rt.fuel = rt.loops.quick.w[Q_FUEL].to_i64().to_i32()
     rt.bump = rt.loops.quick.w[Q_BUMP].to_u32()
@@ -269,11 +268,6 @@ priv fn quick_part(mut rt: Runtime, at: u64, pc: u32, entry: u64) -> u32 {
 
 /// The code gives back what it keeps.
 fn close_quick(mut rt: Runtime) {
-    if rt.loops.session != 0 {
-        let job: Vec<u64> = [rt.loops.session, 0, 0, 0, 0, 0]
-        let _ = std.mem.enter_code(rt.loops.at, mut job)
-        rt.loops.session = 0
-    }
     if rt.loops.quick.w[Q_MACHINE] == 0 { return }
     let kept: Vec<u64> = [rt.loops.quick.w[Q_MACHINE]]
     let _ = std.mem.enter_code(rt.loops.quick.w[Q_AT], mut kept)
