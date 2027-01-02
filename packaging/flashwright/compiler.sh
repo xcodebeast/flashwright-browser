@@ -22,7 +22,7 @@
 # - compiler.sooner.patch: it kept all it knew from checking while it wrote a program for another system, and for every type that a
 #   function reaches it kept how it had found it, which nothing reads any more. That was about a third of its memory.
 # - compiler.forget.patch: a compile on GitHub kept its answers for the next one, which another machine does. With BLOOD_QUERY_KEEP=0
-#   it doesn't.
+#   it doesn't, and the program is always the same as well, but not the same as with them: about 30 functions are inlined differently.
 #
 # With `fast` the compiler itself is optimized across its parts and for what it does most, as its makers release it: it takes a tenth
 # less for the program and a fifth less for the unit tests and Windows. But building it takes half an hour instead of six minutes,

@@ -1,0 +1,163 @@
+/// Flashwright: automatic hyphenation (`hyphens: auto`) with the dictionaries and by the rules of Chromium: Blink's
+/// hyphenation.cc and hyphenation_minikin.cc, and Android's Hyphenator.
+namespace layout
+
+/// A break that shows a hyphen, and one in the last word of a paragraph: it is only taken when that word starts its line.
+const BREAK_HYPHEN: u8 = 3
+const BREAK_LAST_WORD: u8 = 4
+
+@derive(Copy, Eq, Show)
+priv enum Hyphens { None, EnUs, EnGb, De, Es, Fr, It, Pt, Da }
+
+/// The dictionary for a `lang`. English of the world is British, `en` alone American.
+priv fn hyphens_for(lang: str) -> Hyphens {
+    let l = unorm.lower(lang)
+    match l {
+        "en" | "en-us" | "en-as" | "en-gu" | "en-mh" | "en-mp" | "en-pr" | "en-um" | "en-vi" => return .EnUs
+        _ => {}
+    }
+    if l.starts_with("en-us-") { return .EnUs }
+    if l.starts_with("de-1901") || l.starts_with("de-ch-1901") || l.starts_with("de-li-1901") { return .None }
+    let base: view str = l[0..l.find("-") ?? l.len()]
+    match base {
+        "en" => .EnGb
+        "de" => .De
+        "es" => .Es
+        "fr" => .Fr
+        "it" => .It
+        "pt" => .Pt
+        "da" => .Da
+        _ => .None
+    }
+}
+
+priv fn hyphen_word(d: [u8], at: u64) -> u32 { d[at].to_u32() | (d[at + 1].to_u32() << 8) | (d[at + 2].to_u32() << 16) | (d[at + 3].to_u32() << 24) }
+
+/// A letter's number in the dictionary, 0 for one it doesn't know.
+priv fn hyphen_letter(d: [u8], table: u64, ch: u32) -> u32 {
+    if hyphen_word(d, table) == 0 {
+        let from = hyphen_word(d, table + 4)
+        if ch < from || ch >= hyphen_word(d, table + 8) { return 0 }
+        return d[table + 12 + (ch - from).to_u64()].to_u32()
+    }
+    let lo: u64 = 0
+    let hi = hyphen_word(d, table + 4).to_u64()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let entry = hyphen_word(d, table + 8 + 4 * mid)
+        if entry >> 11 == ch { return entry & 0x7FF }
+        if entry >> 11 < ch { lo = mid + 1 } else { hi = mid }
+    }
+    0
+}
+
+/// Before which letters of `word` a hyphen may stand.
+priv fn hyphen_points(d: [u8], word: [u32]) -> Vec<bool> {
+    let n = word.len()
+    let out: Vec<bool> = Vec.filled(n, false)
+    if n < 5 || n + 2 > 64 { return out }
+    let codes: Vec<u32> = [0]
+    let table = hyphen_word(d, 8).to_u64()
+    for ch in word {
+        let code = if ch > 0xFFFF { 0u32 } else { hyphen_letter(d, table, ch) }
+        if code == 0 { return out }
+        codes.push(code)
+    }
+    codes.push(0)
+    let trie = hyphen_word(d, 12).to_u64()
+    let pats = hyphen_word(d, 16).to_u64()
+    let mask = hyphen_word(d, trie + 4)
+    let (link_shift, link_mask, pat_shift) = (hyphen_word(d, trie + 8), hyphen_word(d, trie + 12), hyphen_word(d, trie + 16))
+    let pool = pats + hyphen_word(d, pats + 8).to_u64()
+    let end = n - 2
+    let best: Vec<u8> = Vec.zeroed_u8(n)
+    for i in 0..n + 1 {
+        let node: u32 = 0
+        for j in i..n + 2 {
+            let entry = hyphen_word(d, trie + 24 + 4 * (node + codes[j]).to_u64())
+            if entry & mask != codes[j] { break }
+            node = (entry & link_mask) >> link_shift
+            let ix = hyphen_word(d, trie + 24 + 4 * node.to_u64()) >> pat_shift
+            if ix == 0 { continue }
+            let pat = hyphen_word(d, pats + 16 + 4 * ix.to_u64())
+            let len = (pat >> 26).to_u64()
+            // The marks end `shift` letters before this one.
+            let at = (j + 1).to_i64() - (len + ((pat >> 20) & 63).to_u64()).to_i64()
+            for k in 0..len {
+                let to = at + k.to_i64()
+                if to < 2 || to >= end.to_i64() { continue }
+                let v = d[pool + (pat & 0xFFFFF).to_u64() + k]
+                if v > best[to.to_u64()] { best[to.to_u64()] = v }
+            }
+        }
+    }
+    for i in 2..end { out[i] = best[i] & 1 == 1 }
+    out
+}
+
+priv fn hyphenated(which: Hyphens, word: [u32]) -> Vec<bool> {
+    match which {
+        .None => []
+        .EnUs => hyphen_points(HYPHENS_EN_US, word)
+        .EnGb => hyphen_points(HYPHENS_EN_GB, word)
+        .De => hyphen_points(HYPHENS_DE_1996, word)
+        .Es => hyphen_points(HYPHENS_ES, word)
+        .Fr => hyphen_points(HYPHENS_FR, word)
+        .It => hyphen_points(HYPHENS_IT, word)
+        .Pt => hyphen_points(HYPHENS_PT, word)
+        .Da => hyphen_points(HYPHENS_DA, word)
+    }
+}
+
+/// Opening brackets and quotation marks before a word, and all punctuation after it, don't belong to it.
+priv fn opens_word(ch: u32) -> bool { ch is ' ' | '(' | '[' | '{' | '"' | 39 | 0xA1 | 0xBF | 0xAB | 0xBB | 0x2039 | 0x203A || ch >= 0x2018 && ch <= 0x201F }
+priv fn ends_word(ch: u32) -> bool { ch <= ' ' || ch is '-' | '_' || ch >= 0x2010 && ch <= 0x2015 || letter_punct(ch) }
+
+/// Marks in `breaks` where the words of the text `from..to` may be hyphenated. They can reach over its edges. An entry
+/// stands for the place after its byte. Answers whether there is such a place.
+priv fn hyphen_breaks(text: str, mut breaks: Vec<u8>, from: u64, to: u64, lang: str) -> bool {
+    let which = hyphens_for(lang)
+    if which is .None { return false }
+    let bytes: [u8] = text
+    let found = false
+    let last = bytes.len()
+    while last > 0 && bytes[last - 1] is ' ' | '\n' | '\t' { last -= 1 }
+    let begin: u64 = 0
+    while begin < last && bytes[begin] is ' ' | '\n' | '\t' { begin += 1 }
+    let a = from
+    while a > 0 && breaks[a - 1] is 0 | BREAK_HYPHEN | BREAK_LAST_WORD { a -= 1 }
+    let letters: Vec<u32> = []
+    let places: Vec<u64> = []
+    while a < to {
+        let z = a + 1
+        while z < bytes.len() && breaks[z - 1] is 0 | BREAK_HYPHEN | BREAK_LAST_WORD { z += 1 }
+        letters.clear()
+        places.clear()
+        let i = a
+        while i < z {
+            let d = std.text.decode_char(text, i)
+            let ch = 0u32 + d.c
+            if !(letters.is_empty() && opens_word(ch)) { letters.push(ch); places.push(i) }
+            i += d.len
+        }
+        while letters.len() > 0 && ends_word(letters[letters.len() - 1]) { letters.truncate(letters.len() - 1); places.truncate(places.len() - 1) }
+        // English keeps names whole.
+        let named = letters.len() > 0 && which is .EnUs | .EnGb && is_capital(letters[0])
+        if letters.len() >= 5 && !named {
+            let points = hyphenated(which, letters)
+            let mark = if z >= last && a > begin { BREAK_LAST_WORD } else { BREAK_HYPHEN }
+            for k in 0..points.len() {
+                if points[k] && places[k] > from && places[k] < to { breaks[places[k] - 1] = mark; found = true }
+            }
+        }
+        a = z
+    }
+    found
+}
+
+priv fn is_capital(ch: u32) -> bool {
+    if ch < 128 { return ch >= 'A' && ch <= 'Z' }
+    let one: str = ""
+    one.push_char(std.text.Char(ch))
+    unorm.lower(one) != one
+}

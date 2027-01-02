@@ -1,0 +1,68 @@
+/// Flashwright: Chromium keeps the collapsed borders of a table in one list, row after row, each only as long as the last column with a
+/// border asks for (TableBorders::GetCellBorders). Past that, what stands for the end of a row is the start of a later one: a border
+/// before the first column of one row also makes room behind the last column of the row above.
+namespace layout
+
+priv fn line_styles(c: Ctx, s: css.Styles, b: u32) -> (bool, bool) {
+    if c.has(b, W_ANON) { return (false, false) }
+    let e = s.pool[c.t.boxes[b].style].border
+    let other = !(e[0].style is .None) || !(e[1].style is .None) || !(e[2].style is .None)
+    (!(e[3].style is .None), other)
+}
+
+/// The last of `cols` columns from `col` on that `b` needs edges for, counted from 1, or 0.
+priv fn edge_reach(c: Ctx, s: css.Styles, b: u32, col: u32, cols: u32) -> u32 {
+    let (before, other) = line_styles(c, s, b)
+    if other { col + cols } else if before { col + 1 } else { 0 }
+}
+
+priv fn bordered_columns(c: Ctx, s: css.Styles, b: u32, t: Table) -> u32 {
+    let cols = t.max.len().to_u32()
+    let n = edge_reach(c, s, b, 0, cols)
+    for i in 0..t.cells.len() {
+        if n >= cols { return cols }
+        let a = t.cells[i]
+        n = std.num.max(n, if a.cols > 1 || a.rows > 1 { a.col + a.cols } else { edge_reach(c, s, a.b, a.col, 1) })
+    }
+    for r in t.rows {
+        n = std.num.max(n, edge_reach(c, s, r, 0, cols))
+        let group = c.t.boxes[r].parent
+        if group != b { n = std.num.max(n, edge_reach(c, s, group, 0, cols)) }
+    }
+    for j in 0..t.columns.len().to_u32() {
+        n = std.num.max(n, edge_reach(c, s, t.columns[j], j, 1))
+        let group = c.t.boxes[t.columns[j]].parent
+        if group != b { n = std.num.max(n, edge_reach(c, s, group, j, 1)) }
+    }
+    std.num.min(n, cols)
+}
+
+priv fn spill_edges(c: Ctx, s: css.Styles, b: u32, t: Table, mut edges: Vec<base.Edges>, mut outer: base.Edges) {
+    if c.tx(b).rtl || t.cells.is_empty() { return }
+    let cols = t.max.len().to_u32()
+    let n = bordered_columns(c, s, b, t)
+    if n == 0 || n >= cols { return }
+    let per = n + 1
+    let rows = t.rows.len().to_u32()
+    // The edge before each column of each row.
+    let before: Vec<f32> = Vec.filled((rows * per).to_u64(), 0.0)
+    for i in 0..t.cells.len() {
+        let a = t.cells[i]
+        for r in a.row..a.row + a.rows {
+            if a.col < per { before[r * per + a.col] = fmax(before[r * per + a.col], edges[i].l) }
+            if a.col + a.cols < per { before[r * per + a.col + a.cols] = fmax(before[r * per + a.col + a.cols], edges[i].r) }
+        }
+    }
+    for i in 0..t.cells.len() {
+        let a = t.cells[i]
+        if a.col >= per || a.col + a.cols < per { continue }
+        for r in a.row..a.row + a.rows {
+            let at = r * per + a.col + a.cols
+            if at < rows * per { edges[i].r = fmax(edges[i].r, before[at]) }
+        }
+    }
+    for r in 0..rows {
+        let at = r * per + cols
+        if at < rows * per { outer.r = fmax(outer.r, before[at]) }
+    }
+}
