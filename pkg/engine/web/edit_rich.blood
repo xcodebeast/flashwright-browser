@@ -10,6 +10,12 @@ priv fn edit_ends(mut rt: js.Runtime, top: base.NodeId) -> (Bound, Bound) {
         if rt.host.doc.is_inclusive_ancestor(top, r.start.node) && rt.host.doc.is_inclusive_ancestor(top, r.end.node) {
             return if rt.host.dom.selection.backwards { (r.end, r.start) } else { (r.start, r.end) }
         }
+        // Flashwright: one that leaves the editor ends at its edge.
+        let back = rt.host.dom.selection.backwards
+        let anchor = if back { r.end } else { r.start }
+        if rt.host.doc.is_inclusive_ancestor(top, anchor.node) {
+            return (anchor, if back { first_place(rt.host.doc, top) } else { Bound { node: top, at: rt.host.doc.child_count(top) } })
+        }
     }
     let b = first_place(rt.host.doc, top)
     (b, b)
@@ -373,6 +379,7 @@ priv fn edit_bounds(mut rt: js.Runtime, top: base.NodeId, kind: str) -> (Bound, 
     if a == b && deletes {
         let c = caret_spots(mut rt.host, top)
         let k = key_index(rt, c, a)
+        if rule_beside(rt.host.doc, c, k, kind) is .Some(rule) { return (rule.at, rule.end) }
         let to = delete_reach(mut rt.host, c, k, kind)
         if to == k { return (a, b) }
         let lo = std.num.min(k, to)
@@ -384,6 +391,34 @@ priv fn edit_bounds(mut rt: js.Runtime, top: base.NodeId, kind: str) -> (Bound, 
         b = if last.kind is .Edge { range_place(rt.host.doc, c, hi, true, top) } else if last.ch is ISLAND | MARK && hi < c.list.len() && c.list[hi].kind is .Char { c.list[hi].at } else { last.end }
     }
     (a, b)
+}
+
+/// Flashwright: a rule is deleted by itself: the paragraphs around it stay apart.
+priv fn rule_beside(d: dom.Document, c: Spots, k: u64, kind: str) -> Option<Spot> {
+    if !(kind is "deleteContentBackward" | "deleteContentForward" | "deleteWordBackward" | "deleteWordForward") { return .None }
+    let on = kind.ends_with("Forward")
+    let i = k
+    for _ in 0..2 {
+        if if on { i >= c.list.len() } else { i == 0 } { return .None }
+        let s = c.list[if on { i } else { i - 1 }]
+        if s.kind is .Object { return if html_tag(d, d.child_at(s.at.node, s.at.at)) == "hr" { .Some(s) } else { .None } }
+        if !(s.kind is .Edge) { return .None }
+        if on { i += 1 } else { i -= 1 }
+    }
+    .None
+}
+
+priv fn delete_hr(mut rt: js.Runtime, top: base.NodeId, rule: Bound, caret: Bound) {
+    remove_node(mut rt, rt.host.doc.child_at(rule.node, rule.at))
+    let at = if caret.node == rule.node { into_block(mut rt, top, rule) } else { caret }
+    select_between(mut rt, at, at)
+    if at != caret { announce_selection(mut rt) }
+}
+
+/// Flashwright: the start of the paragraph that follows `b` at once.
+priv fn into_block(mut rt: js.Runtime, top: base.NodeId, b: Bound) -> Bound {
+    let next = rt.host.doc.child_at(b.node, b.at)
+    if next.is_some() && edit_block(rt.host.doc, next) && !edit_atomic(rt.host.doc, next) { first_place(rt.host.doc, next) } else { shown_place(mut rt, top, b) }
 }
 
 /// At the end of a text node a forward range starts in the following
@@ -419,6 +454,7 @@ priv fn rich_edit(mut rt: js.Runtime, top: base.NodeId, kind: str, data: str) ->
     let (a, b) = edit_bounds(mut rt, top, kind)
     let deletes = kind.starts_with("delete")
     let pending = std.mem.take(mut rt.host.events.input.pending)
+    if deletes && anchor == focus && a.node == b.node && a.at + 1 == b.at && html_tag(rt.host.doc, rt.host.doc.child_at(a.node, a.at)) == "hr" { delete_hr(mut rt, top, a, focus); return true }
     if a == b {
         if deletes { return delete_by_table(mut rt, top, a, kind.ends_with("Forward"))? }
         if after_joined_table(rt.host.doc, a) { a = first_place(rt.host.doc, rt.host.doc.child_at(a.node, a.at)); b = a }
@@ -484,7 +520,7 @@ priv fn rich_edit(mut rt: js.Runtime, top: base.NodeId, kind: str, data: str) ->
         at = shown_place(mut rt, top, at)
     }
     if kind is "insertText" && !data.contains("\n") { at = dress_typed(mut rt, top, at, data, std.mem.take(mut pending))? }
-    let end = if text_node(rt.host.doc, at.node) && at.at > 0 || markup_ends_at_rule(rt.host.doc, what, at) { at } else { shown_place(mut rt, top, settle_place(rt.host.doc, at)) }
+    let end = if text_node(rt.host.doc, at.node) && at.at > 0 || markup_ends_at_rule(rt.host.doc, what, at) { at } else if what == "insertHTML" { into_block(mut rt, top, settle_place(rt.host.doc, at)) } else { shown_place(mut rt, top, settle_place(rt.host.doc, at)) }
     select_between(mut rt, end, end)
     if kind is "insertParagraph" | "insertLineBreak" { rt.host.events.input.pending = move pending }
     // Flashwright: the caret can be there already, because it followed what was deleted around it.
