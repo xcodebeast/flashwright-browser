@@ -80,6 +80,8 @@ priv struct WorkerImage {
     csp_report: Vec<str> = []
     imports: Vec<WorkerImport> = []
     installed_ms: f64 = 0.0
+    /// Its `activate` event is over.
+    active: bool = true
 }
 
 pub fn worker_key(scope: str) -> str { "worker\n$scope" }
@@ -90,7 +92,7 @@ pub struct KeptWorker { pub scope: str, pub origin: str, pub stamp: u64, pub sta
 pub fn kept_worker(image: str) -> Option<KeptWorker> {
     let x = (try std.json.decode<WorkerImage>(image)).ok()?
     if fetch_origin(x.scope) != x.origin { return .None }
-    let state = HomeState { scope: x.scope.clone(), preload: x.preload, value: x.preload_value.clone(), versions: [HomeVersion { stamp: x.stamp.clone(), url: x.url.clone(), module: x.module, phase: "activated", claimed: x.claimed }] }
+    let state = HomeState { scope: x.scope.clone(), preload: x.preload, value: x.preload_value.clone(), versions: [HomeVersion { stamp: x.stamp.clone(), url: x.url.clone(), module: x.module, phase: if x.active { "activated" } else { "activating" }, claimed: x.claimed }] }
     .Some(KeptWorker { scope: x.scope.clone(), origin: x.origin.clone(), stamp: std.num.parse_u64(x.stamp) ?? 0, state: std.json.encode<HomeState>(state) })
 }
 
@@ -99,17 +101,22 @@ priv fn share_worker(mut h: Host, reg: u32) {
     if !h.tools.on && !h.services.home { return }
     let r: view Registration = h.services.registrations[reg]
     if r.phase != "activated" || r.removed { return }
+    let key = worker_key(r.scope)
+    let text = worker_image(r)
+    if h.services.home { h.services.out.push(service_call(SW_IMAGE, 0, std.num.parse_u64(r.stamp) ?? 0, std.bytes.of_str(text))); return }
+    h.share_out(move key, move text)
+}
+
+/// All that another process, or a later start of the browser, needs to run a version.
+priv fn worker_image(r: Registration) -> str {
     let image = WorkerImage { stamp: r.stamp.clone(), url: r.url.clone(), scope: r.scope.clone(), origin: r.origin.clone(), module: r.module,
-        source: r.source.clone(), claimed: r.claimed, preload: r.preload, preload_value: r.preload_value.clone(), imports: r.imports.clone(), installed_ms: r.installed_ms }
+        source: r.source.clone(), claimed: r.claimed, preload: r.preload, preload_value: r.preload_value.clone(), imports: r.imports.clone(), installed_ms: r.installed_ms, active: r.phase == "activated" }
     for p in r.csp {
         let parts: Vec<str> = []
         for rule in p.rules { parts.push(csp_text(rule)) }
         if p.report { image.csp_report.push(std.text.join(parts, "; ")) } else { image.csp.push(std.text.join(parts, "; ")) }
     }
-    let key = worker_key(image.scope)
-    let text = std.json.encode<WorkerImage>(image)
-    if h.services.home { h.services.out.push(service_call(SW_IMAGE, 0, std.num.parse_u64(r.stamp) ?? 0, std.bytes.of_str(text))); return }
-    h.share_out(move key, move text)
+    std.json.encode<WorkerImage>(image)
 }
 
 priv fn share_worker_gone(mut h: Host, reg: u32) {
@@ -144,9 +151,9 @@ priv fn receive_registration(mut h: Host, scope: str, body: str) {
     let policies: Vec<CspPolicy> = []
     csp_parse(image.csp, false, mut policies)
     csp_parse(image.csp_report, true, mut policies)
-    let WorkerImage { stamp, url, scope, origin, module, source, claimed, preload, preload_value, imports, installed_ms, .. } = move image
+    let WorkerImage { stamp, url, scope, origin, module, source, claimed, preload, preload_value, imports, installed_ms, active, .. } = move image
     let reg = add_version(mut h, Registration { stamp: move stamp, url: move url, scope: move scope, origin: move origin, owner: NO_SLOT, module, csp: move policies,
-        phase: "activated", source: move source, claimed, preload, preload_value: move preload_value, imports: move imports, installed_ms })
+        phase: if active || !h.services.home { "activated" } else { "activating" }, source: move source, claimed, preload, preload_value: move preload_value, imports: move imports, installed_ms })
     if known != NO_SLOT && h.services.registrations[known].phase == "activated" { service_replaced(mut h, known, reg) }
     service_clients(mut h, reg)
 }

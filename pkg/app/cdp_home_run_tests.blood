@@ -434,6 +434,48 @@ test "a worker that comes back for a debugger does nothing before that lets it r
     assert next.host.take_service_calls().any({ c => c[0] == web.SW_FALLBACK })
 }
 
+test "a version that became active when the browser ended is in the folder by then, and activates after the next start" {
+    let h = Homes {}
+    let a = apart_page()?
+    defer a.close()
+    let b = apart_page()?
+    defer b.close()
+    let home = home_page()?
+    defer home.close()
+    let _ = a.evaluate("navigator.serviceWorker.register('/sw.js'); void 0")?
+    carry(mut h, mut a, mut b, mut home, 2)
+    script_comes(mut home, "let n = 0; onactivate = e => { n++; e.waitUntil(clients.claim()); }; onfetch = e => e.respondWith(new Response('activated ' + n))")
+    // All that the home says until pages hear that it's on its way.
+    let image = ""
+    let told = false
+    for _ in 0..40 {
+        if told { break }
+        let _ = home.pump(web.deadline_in(2))
+        for body in home.host.take_service_calls() {
+            assert h.home_says(3, body)
+            if told { continue }
+            if body[0] == web.SW_KEEP { image = std.text.from_utf8_lossy(body[17..]) }
+            told = body[0] == web.SW_STATE && std.text.from_utf8_lossy(body[17..]).contains("\"activating\"")
+        }
+        for act in std.mem.take(mut h.acts) { if act is .ToHome { body, .. } { home.host.service_frame(body) } }
+    }
+    assert told && image != ""
+    let kept = web.kept_worker(image) ?? web.KeptWorker { scope: "", origin: "", stamp: 0, state: "" }
+    assert kept.state.contains("\"activating\"")
+    let after = Homes {}
+    after.found("one", kept, move image)
+    let c = apart_page()?
+    defer c.close()
+    let d = apart_page()?
+    defer d.close()
+    let next = home_page()?
+    defer next.close()
+    for body in after.greet("one") { c.host.service_frame(body) }
+    let _ = c.evaluate("var text = '', sw = navigator.serviceWorker; sw.oncontrollerchange = () => fetch('/x').then(r => r.text()).then(t => text = t); sw.register('/sw.js'); void 0")?
+    carry(mut after, mut c, mut d, mut next, 20)
+    assert c.evaluate("text + !!sw.controller")? == "\"activated 1true\""
+}
+
 test "a worker fetches objects that pages made, and hears when nobody has one" {
     let h = Homes {}
     let a = apart_page()?
