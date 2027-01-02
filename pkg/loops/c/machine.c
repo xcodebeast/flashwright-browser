@@ -207,7 +207,11 @@ int machine_make(u64 *q, u32 n) {
         if (j.what != W_target && j.what != W_other) { aim(d.p, j.at, (size_t)m->ways[j.what] - m->used); continue; }
         if (j.to < from || j.to >= end || pos[j.to - from] == NONE) ok = 0; else aim(d.p, j.at, pos[j.to - from]);
     }
-    if (ok && (ok = place_code(m, d.p, d.n))) { Entry *e = (Entry *)q[Q_ENTRIES] + n; *e = (Entry){(u64)to, pos, f->regs, f->first_site, from, f->quick, f->unit, 0}; } else free(pos);
+    if (ok && (ok = place_code(m, d.p, d.n))) { 
+#ifdef OPT_SAY
+        void said_where(u32 func, u32 entry, const uint8_t *to, size_t n); said_where(n, ~0u, to, d.n);
+#endif
+        Entry *e = (Entry *)q[Q_ENTRIES] + n; *e = (Entry){(u64)to, pos, f->regs, f->first_site, from, f->quick, f->unit, 0}; } else free(pos);
     free(d.p); free(d.jumps); return ok;
 }
 
@@ -222,6 +226,14 @@ int machine_write(u64 *q, uint8_t *to, const uint8_t *from, size_t n) {
     Machine *m = (Machine *)q[Q_MACHINE]; if (to == m->at + m->used) return place_code(m, from, n);
     if (code_write(m->at, m->size, (size_t)(to - m->at), from, n)) return 1;
     give_up(m); return 0;
+}
+int machine_aim(uint8_t *code, size_t at, const uint8_t *there, const uint8_t *to) { int64_t d = to - (there + at); if (d > 1 << 26 || d < -(1 << 26)) return 0; aim(code, at, at + (size_t)d); return 1; }
+int machine_jump(uint8_t jump[8], const uint8_t *there, const uint8_t *to) {
+#ifdef __x86_64__
+    jump[0] = 0xE9; return machine_aim(jump, 1, there, to) ? 5 : 0;
+#else
+    put32(jump, 0x14000000); return machine_aim(jump, 0, there, to) ? 4 : 0;
+#endif
 }
 uint8_t *machine_way(u64 *q, uint8_t what) { const Machine *m = (const Machine *)q[Q_MACHINE]; return m->at + m->ways[what]; }
 int machine_goes(uint8_t what) { return what == W_target ? GOES_TARGET : what == W_other ? GOES_OTHER : what == W_leave ? GOES_OUT : GOES_SHARED; }

@@ -178,14 +178,14 @@ static void one(J *j, int k) {
             if (kind == CLAMPED) { alu(b, 7, RAX, (P){IMM, 0, 255, 0}); size_t fine = hop(b, C_BE); in(b, 0, 0, 0, 0xc1, 7, r_(RAX)); byte(b, 31); in(b, 0, 0, 0, 0xf7, 2, r_(RAX)); land(b, fine); }
             el(b, sh == 1 ? 0x66 : 0, 0, 0, sh ? 0x89 : 0x88, RAX, base, x, sh); break;
         }
-        case TURN: in(b, 0, 0, 0, 0x83, 5, (P){MEM, j->slots, 0}); byte(b, 1); jcc(j, C_NE, (int32_t)i->x); jmp(j, NO(i->a)); break;
+        case TURN: in(b, 0, 0, 0, 0x83, 5, (P){MEM, j->slots, 0, 0}); byte(b, 1); jcc(j, C_NE, (int32_t)i->x); jmp(j, NO(i->a)); break;
         case EXIT: jmp(j, NO(i->x)); break;
         default: j->failed = true;
     }
 }
 static void homes(J *j, bool back, bool all) { /* Registers to the frame, or back; not all: those a call may change. */
     for (int s = 0; s < j->slots; s++) if (j->reg[s] >= 0) {
-        P m = {MEM, s, 0}; int r = j->reg[s];
+        P m = {MEM, s, 0, 0}; int r = j->reg[s];
         if (j->kind[s] & 1) { if (back) getd(&j->b, r, m); else putd(&j->b, m, r); } else if (all || (r != RBP && r < R12)) { if (back) get(&j->b, r, m); else put(&j->b, m, r); }
     }
 }
@@ -198,7 +198,7 @@ static void emit(J *j) {
     for (int k = 0; k < j->n; k++) { j->at[k] = b->n; one(j, k); }
     for (int k = 0; k < j->ns; k++) {
         Slow s = j->slow[k]; const Ins *i = &j->i[s.ins]; patch(b, s.from - 4, b->n);
-        homes(j, false, false); getd(b, 0, (P){MEM, i->a, 0}); if (uses[i->op] & 4) getd(b, 1, (P){MEM, i->b, 0});
+        homes(j, false, false); getd(b, 0, (P){MEM, i->a, 0, 0}); if (uses[i->op] & 4) getd(b, 1, (P){MEM, i->b, 0, 0});
         byte(b, 0xbf); word(b, (uint32_t)s.what); imm64(b, RAX, (uint64_t)(uintptr_t)fwlp_help); byte(b, 0xff); byte(b, 0xd0);
         if (s.what == D2I) in(b, 0xf2, 1, 1, 0x2c, RAX, r_(0)); else getd(b, X15, r_(0));
         homes(j, true, false); byte(b, 0xe9); word(b, 0); patch(b, b->n - 4, s.back);

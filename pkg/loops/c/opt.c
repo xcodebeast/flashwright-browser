@@ -661,7 +661,7 @@ static bool keeps(Made *m, const Note *n, const Step *s, const u64 *reads, const
         window = site->scratch; argc = site->parameter != 0; if (window + 2 + argc > m->regs) return false;
         int a = argc ? read(m, site->parameter - 1u) : -1; o = read(m, s->b); assign(m, window, v); assign(m, window + 1, o); if (argc) assign(m, window + 2, a);
     } else if (call) argc = s->c;
-    if (call) for (u32 k = 0; k < argc + 2; k++) keep(m, window + k); else for (u32 r = 0; r < m->regs; r++) if (HAS(reads, r)) keep(m, r);
+    if (call) for (u32 k = 0; k < argc + 2; k++) keep(m, window + k); else for (u32 r = 0; r < m->regs; r++) if (HAS(reads, r) || (r && r < 5)) keep(m, r); /* 1 to 4 are the scope, `this`, the function and the target of `new`, which new functions may take with them. */
     m->mem[M_STACK] = ++m->next; m->state = -1; i = state_now(m);
     plain(m, (Node){.op = call ? N_NATIVE : N_PIECE, .a = -1, .b = -1, .c = -1, .x = call ? window : m->pc, .k = call ? (u64)argc | (u64)s->a << 32 : 0}); N(m->n - 1)->state = i;
     for (u32 r = 0; r < m->regs; r++) if (HAS(writes, r)) m->r[r] = (Reg){-1, true, gives(s->op)};
@@ -782,6 +782,9 @@ static void registers(Made *m) {
 #endif
 /* The whole way, up to code that isn't placed yet. */
 static Made_code make(u64 *q, Opt *o, u32 func, u32 entry) {
+#ifdef OPT_SAY
+    say_start();
+#endif
     Made_code code = {.failed = true}; const Func *f = (const Func *)(q[Q_FUNCS] + func * q[Q_FUNC_BYTES]); Made *m = calloc(1, sizeof *m); if (!m) return code;
     m->q = q; m->f = f; m->o = o; m->code = (const u32 *)q[Q_CODE]; m->K = (const u64 *)q[Q_CONSTS]; m->H = (const u64 *)q[Q_HEAP]; m->sites = (const Site *)q[Q_SITES] + f->first_site;
     m->from = f->start; m->end = f->start + o->words; m->n_words = o->words; m->regs = o->regs; m->entry = entry; m->w = (int)(m->regs + 63) / 64; m->state = -1; m->next = 1; m->gen = ++m->next;
@@ -818,7 +821,11 @@ static Opt *opt_of(u64 *q, u32 n) {
     Opt **at = machine_opt(q, n); if (!at) return NULL;
     if (*at) return *at;
     const Entry *e = (const Entry *)q[Q_ENTRIES] + n; const Func *f = (const Func *)(q[Q_FUNCS] + n * q[Q_FUNC_BYTES]); u32 end = f->scalar ? f->scalar : f->end, words = end - f->start; Opt *o = calloc(1, sizeof *o); if (!o) return NULL;
-    *at = o; o->words = words; o->regs = f->regs; o->from = f->start; o->begin = f->start + (f->quick & 255); o->code = e->code; if (f->regs > 256 || words > 20000 || opt_whole[0] < 0) { o->off = 1; return o; }
+    *at = o;
+#ifdef OPT_SAY
+    if (!may_opt(n)) { o->off = 1; return o; }
+#endif
+    o->words = words; o->regs = f->regs; o->from = f->start; o->begin = f->start + (f->quick & 255); o->code = e->code; if (f->regs > 256 || words > 20000 || opt_whole[0] < 0) { o->off = 1; return o; }
     o->notes = calloc(words, sizeof *o->notes); o->pos = malloc(words * sizeof *o->pos); if (!o->notes || !o->pos) { o->off = 1; return o; }
     memcpy(o->pos, e->pos, words * sizeof *o->pos);
     Made m = {.q = q, .code = (const u32 *)q[Q_CODE], .from = f->start, .end = end, .regs = f->regs};
@@ -831,14 +838,18 @@ static void places(u64 *q, u32 n, const Opt *o) {
     Entry *e = (Entry *)q[Q_ENTRIES] + n; memcpy(e->pos, o->pos, o->words * sizeof *o->pos);
     for (int i = 0; i < UNITS; i++) for (u32 k = 0; o->units[i].code && k < o->units[i].places_n; k++) e->pos[o->units[i].places[k * 2] - o->from] = o->units[i].places[k * 2 + 1];
 }
-static bool unit_drop(u64 *q, u32 n, Opt *o, Unit *u) { if (!u->code) return true; u64 at = (u64)(uintptr_t)opt_template(o, u->at); free(u->places); uint8_t saved[8]; memcpy(saved, u->bytes, 8); *u = (Unit){0}; places(q, n, o); return machine_write(q, (uint8_t *)(uintptr_t)at, saved, 5); }
+static bool unit_drop(u64 *q, u32 n, Opt *o, Unit *u) { if (!u->code) return true; u64 at = (u64)(uintptr_t)opt_template(o, u->at); free(u->places); uint8_t saved[8], size = u->size; memcpy(saved, u->bytes, 8); *u = (Unit){0}; places(q, n, o); return machine_write(q, (uint8_t *)(uintptr_t)at, saved, size); }
 static void watch(u64 *q, u32 n, Opt *o, u32 at) { Entry *e = (Entry *)q[Q_ENTRIES] + n; e->code = 0; o->at = at; o->left = (u32)watched + (opt_heat ? o->words : 0); o->last = NIL; o->starts = 0; o->ticks = 0; }
 /* Ticks for function `n` at `pc`, or at its start with NIL. */
 static void tick(u64 *q, u32 n, u32 pc) {
     Entry *e = (Entry *)q[Q_ENTRIES] + n; if (n >= q[Q_ENTRIES_N] || !e->code) return;
     Opt *o = opt_of(q, n); if (!o || o->off) return;
     for (int i = 0; i < UNITS; i++) if (o->units[i].code && o->units[i].left < 0) {
-        u32 at = o->units[i].at, why = o->units[i].why; if (!unit_drop(q, n, o, o->units + i)) return;
+        u32 at = o->units[i].at, why = o->units[i].why;
+#ifdef OPT_SAY
+        say_why(q, n, o, at, why);
+#endif
+        if (!unit_drop(q, n, o, o->units + i)) return;
         if (why == at || o->tries > TRIES / 2) o->near = 1;
         if (++o->tries > TRIES) { o->off = 1; return; }
         watch(q, n, o, at); return;
@@ -868,15 +879,15 @@ void opt_now(u64 *q, const Frame *f, const u32 *ip) {
 }
 /* Puts the code of a unit where it can run. False: there's no machine code any more, and no Opt. */
 static bool install(u64 *q, u32 n, Opt *o, Unit *u, Made_code *c) {
-    Entry *e = (Entry *)q[Q_ENTRIES] + n; uint8_t *to = c->failed ? NULL : machine_room(q, c->n), jump[5] = {0xE9}; u32 next = 0; if (!to) return true;
+    Entry *e = (Entry *)q[Q_ENTRIES] + n; uint8_t *to = c->failed ? NULL : machine_room(q, c->n), jump[8]; u32 next = 0; if (!to) return true;
     for (u32 i = u->at + 1 - o->from; i < o->words && !next; i++) if (o->pos[i] != NIL) next = o->pos[i];
-    if (next && next - o->pos[u->at - o->from] < 5) return true;
-    for (int i = 0; i < c->on; i++) { int64_t d = c->outer[i].to - (to + c->outer[i].at + 4); int32_t v = (int32_t)d; if (v != d) return true; memcpy(c->p + c->outer[i].at, &v, 4); }
+    uint8_t *old = (uint8_t *)(uintptr_t)opt_template(o, u->at); int size = machine_jump(jump, old, to + c->start); if (!size || (next && next - o->pos[u->at - o->from] < (u32)size)) return true;
+    for (int i = 0; i < c->on; i++) if (!machine_aim(c->p, c->outer[i].at, to, c->outer[i].to)) return true;
     u->places = malloc(((size_t)c->places_n + 1) * 8); if (!u->places) return true;
     u64 base = (u64)(uintptr_t)to - o->code; if (base + c->n > UINT32_MAX) return true;
     u->places[0] = u->at; u->places[1] = (u32)base + c->start; for (int i = 0; i < c->places_n; i++) { u->places[i * 2 + 2] = c->places[i].pc; u->places[i * 2 + 3] = (u32)base + c->places[i].at; }
-    uint8_t *old = (uint8_t *)(uintptr_t)opt_template(o, u->at); int32_t way = (int32_t)(to + c->start - (old + 5)); memcpy(jump + 1, &way, 4); memcpy(u->bytes, old, 5);
-    if (!machine_write(q, to, c->p, c->n) || !machine_write(q, old, jump, 5)) return false;
+    memcpy(u->bytes, old, (size_t)size); u->size = (uint8_t)size;
+    if (!machine_write(q, to, c->p, c->n) || !machine_write(q, old, jump, (size_t)size)) return false;
 #ifdef OPT_SAY
     said_where(n, u->at, to, c->n);
 #endif

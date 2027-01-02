@@ -13,14 +13,14 @@
 
 typedef struct { size_t at; int32_t to; } Fix; /* `to`: an instruction, or -1 - exit. */
 typedef struct { uint8_t *p; size_t n, cap; Fix *pool; int pool_n, pool_cap; } Buf;
-/* Where a slot is. WIDE: nowhere, as it's the constant w. For opt_x64.h, r also says places on the machine stack, constants behind the code, and words of quick.h's state. */
+/* Where a slot is. WIDE: nowhere, as it's the constant w. For opt_code.h, r also says places on the machine stack, constants behind the code, and words of quick.h's state. */
 enum { ON_STACK = 0x10000, CONSTANT = 0x20000, STATE = 0x40000, WIDE_SLOT = 4 };
 typedef struct { enum { REG, MEM, IMM, WIDE } k; int r; uint32_t v; uint64_t w; } P;
 typedef struct { size_t from, back; int ins, what; } Slow; /* Out of line: a call. */
 typedef struct {
     Ins *i; int n, slots; uint8_t *kind; uint32_t *value; int8_t *reg;
     Buf b; size_t *at; Fix *fix; int nf, cf; Slow *slow; int ns, cs; bool failed;
-    int32_t *spill; uint64_t *wide; /* Of opt_x64.h: where a slot is without a register, and those that are WIDE. */
+    int32_t *spill; uint64_t *wide; /* Of opt_code.h: where a slot is without a register, and those that are WIDE. */
 } J;
 #define GROW(p, n, cap) do { if ((n) >= (cap)) { (cap) = (cap) ? (cap) * 2 : 64; (p) = realloc((p), (size_t)(cap) * sizeof *(p)); if (!(p)) abort(); } } while (0)
 static void byte(Buf *b, uint32_t x) { GROW(b->p, b->n, b->cap); b->p[b->n++] = (uint8_t)x; }
@@ -139,8 +139,8 @@ uint64_t fwlp_job(uint64_t *j) {
     if (j[JOB_PROGRAM_N]) j[JOB_CODE] = compile(j[JOB_SESSION], (const uint32_t *)(uintptr_t)j[JOB_PROGRAM], j[JOB_PROGRAM_N]);
     return j[JOB_CODE] ? run(j[JOB_SESSION], (uint32_t)j[JOB_CODE], (uint64_t *)(uintptr_t)j[JOB_FRAME]) : UINT32_MAX;
 }
-#ifdef __x86_64__
-#include "opt_x64.h"
+#if defined(__x86_64__) || defined(__aarch64__)
+#include "opt_code.h"
 #else
 const int8_t opt_whole[] = {-1}, opt_real[] = {-1};
 const u32 opt_kept = 0;

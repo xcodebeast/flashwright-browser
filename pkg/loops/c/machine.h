@@ -26,6 +26,9 @@ uint8_t machine_leave(void);
 /* Where the next `n` bytes of code go, or NULL. machine_write puts them there, or changes what's there already; 0: there's no machine code any more. */
 uint8_t *machine_room(u64 *q, size_t n);
 int machine_write(u64 *q, uint8_t *to, const uint8_t *from, size_t n);
+/* Has the jump whose way is at `at` in `code`, which will run at `there`, go to `to`. machine_jump writes one, and says how long it is. 0: that's too far. */
+int machine_aim(uint8_t *code, size_t at, const uint8_t *there, const uint8_t *to);
+int machine_jump(uint8_t jump[8], const uint8_t *there, const uint8_t *to);
 /* How often code without calls may still fill up its fuel by itself. */
 int32_t *machine_rounds(u64 *q);
 struct Opt **machine_opt(u64 *q, u32 n);

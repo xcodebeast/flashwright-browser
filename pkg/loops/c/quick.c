@@ -105,7 +105,7 @@ uint64_t fwlp_quick(uint64_t *q, uint64_t words) {
 #include "quick_ops.h"
 #undef SIZE
 #undef NEXT
-#define NEXT FETCH
+#define NEXT do { if (pos) goto machine; FETCH; } while (0)
 w_RARE:
     switch (ins >> 8 & 255) {
         case O_LOOP_ENV: {
