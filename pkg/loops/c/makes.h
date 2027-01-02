@@ -327,6 +327,7 @@ INLINE u32 divert(u64 *q, u64 *S, u64 v, u64 mode, u32 b, u32 c, u64 to) {
 ALSO u64 relation(const u64 *q, u32 op, u64 x, u64 f, u64 *own) {
     const u64 *H = HEAP; if (!IS_OBJ(f)) return EMPTY;
     if (op == O_IN) {
+        if (IS_INT(x) && CLASS(H[(u32)f]) == C_ARRAY) { u32 list = (u32)H[(u32)f + 1]; return (int32_t)x >= 0 && (u32)x < (u32)H[list] && H[list + 1 + (u32)x] != EMPTY ? TRUEV : EMPTY; }
         if (!IS_STR(x) || !(H[(u32)x] & HF_ATOM) || !named(q, x)) return EMPTY;
         for (u32 o = (u32)f, n = 0; o; o = SHAPES[(u32)H[o]].proto) { if (++n > 8 || CLASS(H[o]) != C_OBJECT || H[o] & HF_LAZY) return EMPTY; if (find_prop(q, (u32)H[o], x) != NIL) return TRUEV; }
         return FALSEV;
