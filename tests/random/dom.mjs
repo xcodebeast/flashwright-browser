@@ -35,6 +35,8 @@ async function run(seed) {
   const tree = (n, depth = 0) => name(n) + (n.shadowRoot && depth < 9 ? '^(' + [...n.shadowRoot.childNodes].map((c) => tree(c, depth + 1)) + ')' : '') + (n.firstChild && depth < 9 ? '(' + [...n.childNodes].map((c) => tree(c, depth + 1)) + ')' : '');
   const top = (n) => { let t = n; while (t.parentNode || t.host) t = t.parentNode ?? t.host; return t; };
   const keep = (what, see, node) => { if (held.length > 24) held.splice(rnd(held.length), 1); held.push({ what, see, node }); };
+  // Observers don't keep what they observe, so whether they tell of a removed node that nobody else has depends on when memory was collected.
+  const told = (v, n) => { const k = name(n), w = new WeakRef(n); return () => v.every((x) => name(x.target) === k) && (v.length || !root.contains(w.deref() ?? null)) ? 'ok' : 'wrong ' + k + ':' + v.map((x) => name(x.target)); };
   // The odd ways. Each says later what it sees; most of them don't have the node itself.
   const ways = {
     node: (n) => keep('node', () => tree(n), () => n),
@@ -55,8 +57,8 @@ async function run(seed) {
     later: (n) => { const k = ++made; waits.push(new Promise((f) => setTimeout((x) => { L.push('late' + k + tree(x)); f(); }, 0, n))); },
     selection: (n) => { const s = getSelection(); s.collapse(n, 0); if (rnd(2)) s.extend(root, root.childNodes.length); keep('selection', () => name(s.anchorNode) + s.anchorOffset + name(s.focusNode) + s.focusOffset); },
     watch: (n) => { const m = new MutationObserver((l) => L.push('seen' + l.slice(0, 6).map((r) => name(r.target) + [...r.addedNodes].map(name) + '|' + [...r.removedNodes].map(name) + '|' + name(r.previousSibling)))); m.observe(n, { childList: true, subtree: true, characterData: rnd(2) === 0 }); let old = []; keep('watch', () => { const l = m.takeRecords(); const r = old.map((x) => name(x.target) + [...x.removedNodes].map(tree)); if (l.length) old = l.slice(0, 5); return r + ''; }); },
-    visible: (n) => { if (n.nodeType === 1) { const v = []; frames = true; const o = new IntersectionObserver((l) => v.push(...l)); o.observe(n); keep('visible', () => v.map((x) => name(x.target)) + ''); } },
-    sized: (n) => { if (n.nodeType === 1) { const v = []; frames = true; const o = new ResizeObserver((l) => v.push(...l)); o.observe(n); keep('sized', () => v.map((x) => name(x.target)) + ''); } },
+    visible: (n) => { if (n.nodeType === 1) { const v = []; frames = true; const o = new IntersectionObserver((l) => v.push(...l)); o.observe(n); keep('visible', told(v, n)); } },
+    sized: (n) => { if (n.nodeType === 1) { const v = []; frames = true; const o = new ResizeObserver((l) => v.push(...l)); o.observe(n); keep('sized', told(v, n)); } },
     fragment: () => { const f = doc.createDocumentFragment(); f.append(make(), text()); keep('fragment', () => tree(f), () => f.firstChild); },
     parsed: () => { const d = new DOMParser().parseFromString('<title>t</title><div>' + markup(), 'text/html'), p = d.body.lastChild; keep('parsed', () => name(p) + name(p.ownerDocument.documentElement) + p.ownerDocument.title + tree(p.ownerDocument.body)); },
     template: () => { const t = doc.createElement('template'); t.innerHTML = markup(); const c = t.content; keep('template', () => tree(c) + name(c.ownerDocument.documentElement)); },
