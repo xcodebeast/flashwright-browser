@@ -227,11 +227,13 @@ pub fn XMLHttpRequest_response(mut rt: js.Runtime, this: Handle) -> js.Value fai
     let cached = rt.host.slots.xml_http_request.at[this.ix].result
     if !cached.is_empty() { return cached }
     if kind is .Document { return XMLHttpRequest_response_xml(mut rt,this)? }
-    let b = rt.host.slots.xml_http_request.at[this.ix].data.clone()
+    // Flashwright: nobody can ask for the bytes of a blob another way.
+    let b = if kind is .Blob { std.mem.take(mut rt.host.slots.xml_http_request.at[this.ix].data) } else { rt.host.slots.xml_http_request.at[this.ix].data.clone() }
     let v = if kind is .Json { rt.read_json(fetch_utf8(b)) ?? js.NULL }
         else if kind is .Blob {
             let mime = xhr_mime(rt.host.slots.xml_http_request.at[this.ix])
-            let blob = add_blob(mut rt,Blob { data:move b,mime })
+            let made = stored_blob(mut rt,Blob { data:move b,mime })
+            let blob = add_blob(mut rt,move made)
             wrap_blob(mut rt,blob)
         } else { rt.bytes_object(move b,false)? }
     rt.host.slots.xml_http_request.at[this.ix].result = v
@@ -394,30 +396,34 @@ pub fn XMLHttpRequest_send(mut rt: js.Runtime, this: Handle, data: js.Value) fai
     let i = this.ix
     let doc = unwrap(rt,data)
     let utf8 = false
-    let (b,mime) = if data.is_nullish() { (Vec.new<u8>(),"") }
+    let body = if data.is_nullish() { RawBody {} }
         else if doc.cls >= CLS_DOCUMENT && doc.cls <= CLS_DOCUMENT_END {
             utf8 = true
             let node = doc.as_node()
             if rt.host.doc.is_html(node) {
-                (std.bytes.of_str(html.serialize(rt.host.doc,node,false)),"text/html;charset=UTF-8")
+                RawBody { data:std.bytes.of_str(html.serialize(rt.host.doc,node,false)),mime:"text/html;charset=UTF-8" }
             } else {
-                (std.bytes.of_str(xml_markup(rt.host.doc,node,false)),"application/xml;charset=UTF-8")
+                RawBody { data:std.bytes.of_str(xml_markup(rt.host.doc,node,false)),mime:"application/xml;charset=UTF-8" }
             }
         } else {
             // XMLHttpRequestBodyInit does not include streams. As with other
             // unrecognized objects, send their USVString representation.
             let body = if doc.cls == CLS_READABLE_STREAM { BodyInit.Usv(rt.to_text(data)?) } else { BodyInit.from_js(mut rt,data)? }
             utf8 = body is .Usv(_) | .URLSearchParams(_)
-            extract_bytes(mut rt,body)?
+            let out = extract_bytes(mut rt,body)?
+            // Flashwright: a chosen file goes out as it is then.
+            if body is .Blob(f) { if rt.host.slots.blob.at[f.ix].disk { out.pieces = whole_file(rt.host.slots.blob.at[f.ix]) } }
+            out
         }
+    let RawBody { data: b, pieces, mime } = move body
     if !xhr_can_send(rt,this) { fail xhr_invalid(mut rt) }
     let method = rt.host.slots.xml_http_request.at[i].method.clone()
-    if method is "GET" | "HEAD" { b.clear(); mime = "" }
+    if method is "GET" | "HEAD" { b.clear(); pieces = []; mime = "" }
     let with_body = !data.is_nullish() && !(method is "GET" | "HEAD")
     let byte_fields = rt.host.slots.xml_http_request.at[i].headers.clone()
     let headers = xhr_request_headers(mut byte_fields,mime,utf8)
     let sync = rt.host.slots.xml_http_request.at[i].sync
-    let length = b.len()
+    let length = b.len() + net.pieces_len(pieces)
     let credentials: net.Credentials = if XMLHttpRequest_with_credentials(rt,this) { .Include } else { .SameOrigin }
     let upload = unwrap(rt,XMLHttpRequest_upload(rt,this))
     let force_preflight = false
@@ -428,9 +434,9 @@ pub fn XMLHttpRequest_send(mut rt: js.Runtime, this: Handle, data: js.Value) fai
             if !listener.removed { force_preflight = true; break }
         }
     }
-    let parts = std.mem.take(mut rt.host.network.body_files)
-    let blob_upload = parts.is_some()
-    let req = net.Request { blob_upload,disk_parts:move parts ?? [],force_preflight,url:strip_fragment(rt.host.slots.xml_http_request.at[i].url),method:move method,
+    let blob_upload = rt.host.network.body_files
+    rt.host.network.body_files = false
+    let req = net.Request { blob_upload,pieces:move pieces,force_preflight,url:strip_fragment(rt.host.slots.xml_http_request.at[i].url),method:move method,
         headers:move headers,byte_fields:move byte_fields,body:move b,dest:.Xhr,mode:.Cors,credentials,stream:!sync,
         timeout_ms:XMLHttpRequest_timeout(rt,this).to_u64(),referrer:requesting_page(rt.host.doc) }
     rt.host.slots.xml_http_request.at[i].sent = true
