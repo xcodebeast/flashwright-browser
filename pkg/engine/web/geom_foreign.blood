@@ -10,6 +10,8 @@ priv struct ForeignRoom {
     pass: u64 = 0
     fonts: u64 = 0
     size: base.Size = base.Size { w: 0.0, h: 0.0 }
+    /// How many pixels one of its units is, which its letters are measured for.
+    scale: f32 = 1.0
     /// One tree, or none yet: this content's, and the page's while this one is being asked.
     trees: Vec<layout.Tree> = []
     reads: InlineReads = InlineReads {}
@@ -51,10 +53,12 @@ priv fn enter_foreign(mut h: Host, n: base.NodeId) -> bool {
     if top.is_none() { return false }
     let b = fresh_box(mut h, top)
     if b == layout.NONE || !svg_drawn_in(h, f, top) { return false }
-    let (m, r) = paint.foreign_place(h.doc, h.view.styles, top, f, svg_area(h, b))
+    let area = svg_area(h, b)
+    let (m, r) = paint.foreign_area(h.doc, h.view.styles, mut h.db, top, f, area)
     let outer = box_matrix(h, b, layout.NONE).mul(m).mul(moved(r.x, r.y))
     let size = base.Size { w: r.w, h: r.h }
-    if !foreign_fresh(h, f, size) { solve_foreign(mut h, f, size) }
+    let scale = (outer.a * outer.d - outer.b * outer.c).abs().sqrt() * own_scale(h)
+    if !foreign_fresh(h, f, size, scale) { solve_foreign(mut h, f, size, scale) }
     h.view.foreign.outer = outer
     h.view.foreign.entered = true
     swap_foreign(mut h)
@@ -95,12 +99,12 @@ priv fn swap_foreign(mut h: Host) {
     h.view.foreign.scroll = scroll
 }
 
-priv fn foreign_fresh(h: Host, f: base.NodeId, size: base.Size) -> bool {
+priv fn foreign_fresh(h: Host, f: base.NodeId, size: base.Size, scale: f32) -> bool {
     let x: view ForeignRoom = h.view.foreign
-    x.of == f && x.version == h.doc.version && x.pass == h.view.style_pass && x.fonts == h.db.version && x.size == size && h.cssom.anims.is_empty()
+    x.of == f && x.version == h.doc.version && x.pass == h.view.style_pass && x.fonts == h.db.version && x.size == size && x.scale == scale && h.cssom.anims.is_empty()
 }
 
-priv fn solve_foreign(mut h: Host, f: base.NodeId, size: base.Size) {
+priv fn solve_foreign(mut h: Host, f: base.NodeId, size: base.Size, scale: f32) {
     let tree = empty_tree(size)
     let replaced = natural_sizes(h)
     // Each round loads the fonts the last one found missing, as the page's layout does.
@@ -109,10 +113,11 @@ priv fn solve_foreign(mut h: Host, f: base.NodeId, size: base.Size) {
         opts.viewport = size
         opts.seen = size
         opts.retain = false
+        opts.scale = scale
         tree = layout.run_inside(h.doc, f, h.view.styles, mut h.db, replaced.clone(), opts)
         // Paint and hit tests index the style of every box, the viewport's included.
         if !tree.boxes.is_empty() && tree.boxes[0].style == layout.NONE && !h.view.styles.pool.is_empty() { tree.boxes[0].style = 0 }
         if !h.load_missing_fonts() { break }
     }
-    h.view.foreign = ForeignRoom { of: if h.db.has_pending_fonts() { base.NO_NODE } else { f }, version: h.doc.version, pass: h.view.style_pass, fonts: h.db.version, size, trees: [move tree] }
+    h.view.foreign = ForeignRoom { of: if h.db.has_pending_fonts() { base.NO_NODE } else { f }, version: h.doc.version, pass: h.view.style_pass, fonts: h.db.version, size, scale, trees: [move tree] }
 }

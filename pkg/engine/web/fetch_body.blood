@@ -41,7 +41,8 @@ priv fn body_value(mut rt: js.Runtime, kind: u32, mime: str, move b: Vec<u8>, re
         } }
         2 | 3 => rt.bytes_object(move b,kind == 3)?
         4 => {
-            let h = add_blob(mut rt,Blob { data:move b,mime:base.own(mime) })
+            let blob = stored_blob(mut rt,Blob { data:move b,mime:base.own(mime) })
+            let h = add_blob(mut rt,move blob)
             wrap_blob(mut rt,h)
         }
         _ => form_parse(mut rt,b,mime)?
@@ -96,6 +97,21 @@ priv fn consume_body(mut rt: js.Runtime, r: Ref, kind: u32) -> js.Value fails { 
     }
     let h = value_handle(rt,body)
     let _ = acquire_reader(mut rt,h,false)?
+    if stream_on_disk(rt.host.slots.readable_stream.at[h.ix]) {
+        // Flashwright: all at once, or for a blob not at all.
+        rt.host.slots.readable_stream.at[h.ix].disturbed = true
+        let parts = std.mem.take(mut rt.host.slots.readable_stream.at[h.ix].parts)
+        if kind == 4 && !parts.any({ x => x.path != "" }) {
+            read_close(mut rt,h)?
+            let blob = add_blob(mut rt,Blob { parts:move parts,mime:move mime })
+            let v = wrap_blob(mut rt,blob)
+            return fetch_ok(mut rt,v)
+        }
+        let data = read_pieces(mut rt.host,parts) catch { _ => { let e = rt.type_error("Failed to fetch"); read_fail(mut rt,h,e.v); fail e } }
+        read_close(mut rt,h)?
+        let v = body_value(mut rt,kind,mime,move data)?
+        return fetch_ok(mut rt,v)
+    }
     let p = rt.new_promise()
     // A native network stream with an empty queue has no outstanding
     // script-visible chunks. Keep the reader lock, but consume incoming
@@ -128,13 +144,34 @@ priv fn consume_packet(mut rt: js.Runtime, h: Handle, move chunk: Vec<u8>, last:
         rt.charge(chunk.len())
         rt.host.slots.readable_stream.at[i].collected.append_move(move chunk)
     }
+    // Flashwright: a large blob goes to disk as it comes.
+    if rt.host.slots.readable_stream.at[i].consume_kind == 4 && rt.host.slots.readable_stream.at[i].collected.len() >= ON_DISK {
+        let parts = std.mem.take(mut rt.host.slots.readable_stream.at[i].parts)
+        let (from, file) = if parts.is_empty() { (0u64, 0u64) } else { let l = parts.len() - 1; (parts[l].len, parts[l].own) }
+        let more = std.mem.take(mut rt.host.slots.readable_stream.at[i].collected)
+        let len = more.len()
+        let (to, back) = store_bytes(mut rt.host,file,move more)
+        if to != 0 && to == file { let l = parts.len() - 1; parts[l].len = from + len }
+        else if to != 0 { parts.push(net.Piece { own:to,len }) }
+        else if from == 0 { rt.host.slots.readable_stream.at[i].collected = move back }
+        else { fail rt.type_error("Failed to fetch") }
+        rt.host.slots.readable_stream.at[i].parts = move parts
+    }
     if !last { return }
     let p = rt.host.slots.readable_stream.at[i].consumer
     rt.host.slots.readable_stream.at[i].consumer = js.UNDEFINED
     let kind = rt.host.slots.readable_stream.at[i].consume_kind
     let mime = std.mem.take(mut rt.host.slots.readable_stream.at[i].consume_mime)
     let bytes = std.mem.take(mut rt.host.slots.readable_stream.at[i].collected)
+    let parts = std.mem.take(mut rt.host.slots.readable_stream.at[i].parts)
     read_close(mut rt,h)?
+    if !parts.is_empty() {
+        if !bytes.is_empty() { parts.push(net.Piece.of(move bytes)) }
+        let blob = add_blob(mut rt,Blob { parts:move parts,mime })
+        let v = wrap_blob(mut rt,blob)
+        rt.resolve(p,v)
+        return
+    }
     let id = body_response(rt, i)
     let result = body_value(mut rt,kind,mime,move bytes,id) catch { js.Throw { v } => { rt.reject(p,v); return } }
     rt.resolve(p,result)

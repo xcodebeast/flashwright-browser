@@ -1,0 +1,72 @@
+/// Who hears of what is selected: in text fields, and for `selectionchange` also in the page.
+namespace web
+
+/// Flashwright: the inputs with a caret, whatever scripts may ask of it.
+priv fn has_caret(d: dom.Document, n: base.NodeId) -> bool {
+    d.is_element(n, base.atom.TEXTAREA) || d.is_element(n, base.atom.INPUT) && input_type(d, n) is "text" | "search" | "tel" | "email" | "url" | "password" | "number"
+}
+
+/// Flashwright: `selectionchange` comes in a task of its own, once for several changes. A field gets its own, as long as it isn't
+/// in a shadow tree, and the document what's left.
+priv fn selection_moved(mut h: Host, n: base.NodeId) {
+    let to = if n != dom.PAGE && shadow_host(h.doc, h.doc.root_of(n)).is_some() { dom.PAGE } else { n }
+    let due = false
+    for m in h.html_api.moved {
+        if m.0 == h.at && m.1 == to { return }
+        if m.0 == h.at { due = true }
+    }
+    h.html_api.moved.push((h.at, to))
+    if !due { h.schedule(.Selection, 0, 0, false) }
+}
+priv fn tell_moved(mut rt: js.Runtime) {
+    let doc = rt.host.at
+    let mine: Vec<base.NodeId> = []
+    for m in rt.host.html_api.moved { if m.0 == doc { mine.push(m.1) } }
+    rt.host.html_api.moved.retain { m => m.0 != doc }
+    for n in mine {
+        let to = node_target(rt.host.doc, n)
+        let _ = fire_event(mut rt, to, "selectionchange", n != dom.PAGE, false, false)
+        settle(mut rt)
+    }
+}
+
+/// Flashwright: select this much of field `n`. False when it was already.
+priv fn field_range(mut h: Host, n: base.NodeId, start: u32, end: u32, direction: str) -> bool {
+    let i = field_ix(mut h, n)
+    let same = h.html_api.data[i].start == start && h.html_api.data[i].end == end && h.html_api.data[i].direction == direction
+    // An explicit request matters to the default of a press even if it repeats the range. Only the events depend on a change.
+    h.html_api.data[i].selection_moves += 1
+    if same { return false }
+    h.html_api.data[i].start = start
+    h.html_api.data[i].end = end
+    h.html_api.data[i].direction = base.own(direction)
+    if has_caret(h.doc, n) { selection_moved(mut h, n) }
+    true
+}
+
+/// Flashwright: `select` for what a script selected comes with the next frame, each time, and for what the user did at once.
+priv fn field_selected(mut h: Host, n: base.NodeId) { h.html_api.selects.push((h.at, n)) }
+priv fn select_events(mut rt: js.Runtime) {
+    let doc = rt.host.at
+    let mine: Vec<base.NodeId> = []
+    for s in rt.host.html_api.selects { if s.0 == doc { mine.push(s.1) } }
+    if mine.is_empty() { return }
+    rt.host.html_api.selects.retain { s => s.0 != doc }
+    for n in mine { fire_select(mut rt, n); settle(mut rt) }
+}
+priv fn fire_select(mut rt: js.Runtime, n: base.NodeId) {
+    let to = node_target(rt.host.doc, n)
+    let _ = fire_event(mut rt, to, "select", true, false, false)
+}
+/// Nobody here listens at the end of a task: then no frame is needed for it.
+priv fn drop_selects(mut rt: js.Runtime) {
+    if rt.host.html_api.selects.is_empty() || rt.host.events.hears("select") || rt.host.doc.atoms.find("onselect").is_some() { return }
+    let doc = rt.host.at
+    rt.host.html_api.selects.retain { s => s.0 != doc }
+}
+priv fn user_selected(mut rt: js.Runtime, n: base.NodeId) {
+    if n.is_none() || !has_caret(rt.host.doc, n) { return }
+    let .Some(i) = rt.host.html_api.fields.lookup(html_key(rt.host, n)) else { return }
+    let some = rt.host.html_api.data[i].start < rt.host.html_api.data[i].end
+    if some { fire_select(mut rt, n) }
+}

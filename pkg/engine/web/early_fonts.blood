@@ -1,0 +1,107 @@
+/// Flashwright: to Chromium an SVG picture is a page of its own, on a screen with one pixel per CSS pixel. Laying one out tells
+/// the font code so, for all pages, until the page with the picture is laid out again (LayoutView::LayoutRoot,
+/// EmptyChromeClient::GetScreenInfo). A `data:` URL is ready at once, in the middle of styling. Fonts that a style needs right
+/// then, for `1ex` or for a field's line height, are made for that screen, and every text in the same font shares them.
+namespace web
+
+pub struct EarlyFonts {
+    /// The styles this was last done for.
+    priv pass: Option<u64> = .None
+    /// The fonts that exist, by `layout.font_kind`, and the pictures that were laid out.
+    priv made: Set<u64> = Set.new()
+    priv drawn: Set<str> = Set.new()
+    priv arrived: Set<u32> = Set.new()
+}
+
+priv fn note_early_fonts(mut h: Host) {
+    if !(h.o.scale > 1.0) || h.view.early.pass is .Some(p) && p == h.view.style_pass { return }
+    let first = h.view.early.pass.is_none()
+    if first && h.view.parent == NO_SLOT { h.db.forget_early() }
+    h.view.early.pass = .Some(h.view.style_pass)
+    let found = find_early(h,new_svgs(mut h,first))
+    for t in found.early {
+        let font = layout.early_font(mut h.db,h.view.styles.texts[t])
+        if font.kind != 0 { h.db.note_early(font) }
+    }
+    for k in found.made.items_view() { let _ = h.view.early.made.insert(k) }
+    for u in found.drawn.items_view() { let _ = h.view.early.drawn.insert(base.own(u)) }
+}
+
+priv struct FoundFonts { early: Vec<u32>, made: Set<u64>, drawn: Set<str> }
+
+/// The texts whose font is made for the other screen, in the order that Chromium styles the elements. `svg`: one was laid out
+/// before the first.
+priv fn find_early(h: Host, svg: bool) -> FoundFonts {
+    let plain = svg
+    let st: view css.Styles = h.view.styles
+    let measured = st.measured_styles()
+    // Most pages have none of this.
+    let svgs: Map<u32,Vec<str>> = Map.new()
+    for s in 0..st.pool.len() {
+        let urls: Vec<str> = []
+        style_pictures(st,s.to_u32(),mut urls)
+        urls.retain { u => is_data_svg(u) }
+        if !urls.is_empty() { svgs.insert(s.to_u32(),move urls) }
+    }
+    let parts: Map<u32,Vec<u32>> = Map.new()
+    st.pseudos.for_each { k, s => if svgs.contains(s) {
+        let list = parts.remove(k.0) ?? []
+        list.push(s)
+        parts.insert(k.0,move list)
+    } }
+    let early: Vec<u32> = []
+    let made: Set<u64> = Set.new()
+    let drawn: Set<str> = Set.new()
+    let n = h.doc.root
+    while n.is_some() {
+        let s = if n.ix < st.of_node.len() { st.of_node[n.ix] } else { css.NO_STYLE }
+        if s != css.NO_STYLE && h.doc.nodes[n.ix].kind is .Element {
+            let text = st.pool[s].text
+            if measured.contains(s) { font_made(h,text,plain,mut made,mut early) }
+            if !(st.pool[s].display is .None) {
+                let own: Vec<u32> = [s]
+                if parts.get_view(n.ix) is .Some(more) { for i in 0..more.len() { own.push(more[i]) } }
+                for p in own { if svgs.get_view(p) is .Some(urls) {
+                    for i in 0..urls.len() { if !h.view.early.drawn.contains(urls[i]) && drawn.insert(base.own(urls[i])) { plain = true } }
+                } }
+                let (asks, date) = field_font(h.doc,n)
+                if asks && st.texts[text].line_height is .Normal { font_made(h,text,plain,mut made,mut early) }
+                // The button of a date field has an SVG in it.
+                if date && drawn.insert("date") && !h.view.early.drawn.contains("date") { plain = true }
+            }
+        }
+        // What's in a box that doesn't show has no styles there.
+        let hidden = s != css.NO_STYLE && s < st.pool.len() && st.pool[s].display is .None
+        n = if hidden { h.doc.next_skipping(n,h.doc.root) } else { h.doc.next_in(n,h.doc.root) }
+    }
+    for t in st.texts { let _ = made.insert(layout.font_kind(t)) }
+    FoundFonts { early, made, drawn }
+}
+
+priv fn font_made(h: Host, text: u32, plain: bool, mut made: Set<u64>, mut early: Vec<u32>) {
+    let kind = layout.font_kind(h.view.styles.texts[text])
+    if !h.view.early.made.contains(kind) && made.insert(kind) && plain { early.push(text) }
+}
+
+/// Whether an SVG file arrived since the last styles. Backgrounds are only asked for while the first ones are made.
+priv fn new_svgs(mut h: Host, first: bool) -> bool {
+    let any = false
+    for i in 0..h.images.len() {
+        if !h.images[i].svg || !(h.images[i].state is .Done) || !h.view.early.arrived.insert(i.to_u32()) { continue }
+        if h.images[i].element_use || !first && !is_data_svg(h.images[i].url) { any = true }
+    }
+    any
+}
+
+priv fn is_data_svg(url: str) -> bool { url.len() > 18 && lower(url[..18]) == "data:image/svg+xml" }
+
+/// Whether an element is a field whose parts need its font for their own styles, and whether it's for a date or a time.
+priv fn field_font(d: dom.Document, n: base.NodeId) -> (bool, bool) {
+    if d.is_element(n,base.atom.SELECT) { return (true,false) }
+    if !d.is_element(n,base.atom.INPUT) { return (false,false) }
+    match input_type(d,n) {
+        "text" | "search" | "tel" | "url" | "email" | "password" | "number" => (true,false)
+        "date" | "month" | "week" | "time" | "datetime-local" => (true,true)
+        _ => (false,false)
+    }
+}

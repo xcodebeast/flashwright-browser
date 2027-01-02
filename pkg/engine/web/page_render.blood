@@ -157,6 +157,11 @@ priv fn request_layout(mut h:Host,reason:str,target:base.NodeId) -> bool {
     h.ensure_style()
     let t1 = now()
     if h.view.style_pass != passes { h.work.styles += 1; h.work.style_ns += t1 - t0 }
+    if h.view.styles.grows && fields_grew(mut h) {
+        h.view.tree = empty_tree(h.view.size)
+        h.view.layout_dirty = true
+        clean = false
+    }
     let dirty = h.view.layout_dirty
     let there = solve_requested(mut h,reason,target,clean)
     if dirty && !h.view.layout_dirty {
@@ -190,6 +195,7 @@ priv fn solve_requested(mut h:Host,reason:str,target:base.NodeId,clean:bool) -> 
         // Bound feedback independently of font fallback. Never change styles
         // after the last pass: the tree holds indices into this exact pool.
         for pass in 0..6 {
+            note_early_fonts(mut h)
             if pass < 5 && !h.view.styles.size_parents.is_empty() {
                 let metrics = layout.measure_size_parents(h.view.styles,mut h.db)
                 if h.view.css.font_feedback(h.view.styles,metrics) {
@@ -303,9 +309,14 @@ priv fn own_scale(h:Host) -> f32 { if h.o.ratio > 0.0 { h.o.ratio } else { h.o.s
 priv fn layout_options(h:Host) -> layout.Options {
     let max_boxes = box_limit(h)
     let opts = layout.Options { viewport:h.view.size, seen:if h.view.phone.is_some() { h.inner_size() } else { h.view.size }, scale:own_scale(h), phone:h.o.phone, max_boxes, cache_prefix:h.o.layout_mode is .Batch, retain:h.o.layout_mode is .Batch && h.view.scripts.realm != NO_SLOT, cache_lines:!(h.o.layout_mode is .Current), awake:h.view.sections.clone(), all_awake:awake_all(h) }
+    if !h.view.typed.is_empty() { opts.typed = h.view.typed.clone() }
     if !h.images.is_empty() {
         for s in 0..h.view.styles.pool.len().to_u32() {
             let style: view css.ComputedStyle = h.view.styles.pool[s]
+            if h.view.styles.texts[style.text].list_image is .Url(url) && h.image_ix.lookup(url) is .Some(i) {
+                let slot: view ImageSlot = h.images[i]
+                if slot.state is .Done { opts.generated.insert((s,layout.LIST_PICTURE),layout.Replaced { w:slot.w,h:slot.h,ratio:slot.ratio }) }
+            }
             for k in 0..style.content.len().to_u32() {
                 if style.content[k] is .Url(url) && h.image_ix.lookup(url) is .Some(i) {
                     let slot: view ImageSlot = h.images[i]
@@ -396,14 +407,7 @@ priv fn style_images(mut h: Host) -> bool {
     for i in 0..h.view.styles.of_node.len() {
         let s = h.view.styles.of_node[i]
         if s != css.NO_STYLE && seen.insert(s) {
-            let style: view css.ComputedStyle = h.view.styles.pool[s]
-            image_urls(style,mut urls)
-            if s < h.view.styles.resolved.len() && h.view.styles.resolved[s].props.get_view(css.prop.BORDER_IMAGE_SOURCE) is .Some(.Url(url)) {
-                urls.push(base.own(url))
-            }
-            if style.display is .ListItem && h.view.styles.texts[style.text].list_image is .Url(url) {
-                urls.push(base.own(url))
-            }
+            style_pictures(h.view.styles,s,mut urls)
         }
     }
     h.view.styles.pseudos.for_each { _, s => image_urls(h.view.styles.pool[s], mut urls) }
@@ -557,6 +561,13 @@ pub fn Host.size_frames(mut h: Host, notify: bool = false) {
     }
 }
 
+priv fn style_pictures(st: css.Styles, s: u32, mut out: Vec<str>) {
+    let style: view css.ComputedStyle = st.pool[s]
+    image_urls(style,mut out)
+    if s < st.resolved.len() && st.resolved[s].props.get_view(css.prop.BORDER_IMAGE_SOURCE) is .Some(.Url(url)) { out.push(base.own(url)) }
+    if style.display is .ListItem && st.texts[style.text].list_image is .Url(url) { out.push(base.own(url)) }
+}
+
 priv fn image_urls(s: css.ComputedStyle, mut out: Vec<str>) {
     for i in 0..s.bg_layers.len() {
         if s.bg_layers[i].image is .Url(u) { out.push(base.own(u)) }
@@ -602,17 +613,25 @@ pub fn Host.paint(mut h: Host, clip: base.Rect, backdrop: base.Color) -> raster.
         c.fill_rect(base.Rect { x: 0.0, y: 0.0, w, h: height }, backdrop)
         return c.finish()
     }
-    h.prepare_pictures(clip)
+    h.prepare_pictures(clip,true)
     let out = paint_bands(mut h, clip, backdrop)
+    h.return_frames()
     h.clock.mark("paint")
     out
 }
 
 /// Shared by the screen and paged paint devices after layout.
-pub fn Host.prepare_pictures(mut h: Host, clip: base.Rect) {
+/// Flashwright: with `lend` the documents of the frames are painted along with the page, and `return_frames` has to follow.
+/// Otherwise each is a picture.
+pub fn Host.prepare_pictures(mut h: Host, clip: base.Rect, lend: bool = false) {
     tree_in_order(mut h)
-    paint_frames(mut h, clip)
+    paint_frames(mut h, clip, lend)
     h.paint_cache.scene_for(h.at, h.view.style_pass)
+    fill_pictures(mut h)
+}
+
+/// What the elements of the current document show.
+priv fn fill_pictures(mut h: Host) {
     h.clock.start()
     h.pictures.by_node.clear()
     h.pictures.players.clear()
@@ -622,28 +641,18 @@ pub fn Host.prepare_pictures(mut h: Host, clip: base.Rect) {
     // Like frame pictures these belong to one document. Keep authored
     // value attributes and textarea children unchanged for forms and JS.
     h.pictures.editors.clear()
+    h.pictures.dates.clear()
+    let dates: Vec<base.NodeId> = []
     for key in h.html_api.fields.keys_view() {
         if key >> 32 != h.at { continue }
         let n = base.NodeId { ix:key.to_u32() }
         if n.ix >= h.view.tree.of_node.len() || h.view.tree.of_node[n.ix] == layout.NONE { continue }
         let .Some(ix) = h.html_api.fields.lookup(key) else { continue }
+        if h.html_api.data[ix].date != NO_SLOT && dated(h.doc,n) { dates.push(n) }
         if !h.html_api.data[ix].chosen.is_empty() { h.pictures.editors.insert(n.ix,h.html_api.data[ix].chosen.clone()); continue }
-        if !h.html_api.data[ix].dirty { continue }
-        let text: view str = h.html_api.data[ix].value
-        if h.doc.is_element(n,base.atom.TEXTAREA) {
-            h.pictures.editors.insert(n.ix,base.own(text))
-        } else if h.doc.is_element(n,base.atom.INPUT) {
-            let kind = input_type(h.doc,n)
-            if input_default_mode(kind) || kind == "file" { continue }
-            let value = field_text(h,n)
-            if kind == "password" {
-                let masked = ""
-                for _ in value.chars() { masked.push("•") }
-                value = move masked
-            }
-            h.pictures.editors.insert(n.ix,move value)
-        }
+        if shown_value(h,n,ix) is .Some(value) { h.pictures.editors.insert(n.ix,move value) }
     }
+    for n in dates { let text = date_shown(mut h,n); h.pictures.dates.insert(n.ix,move text) }
     let shown: Vec<(u32, u32)> = []
     let density: Map<u32,f32> = Map.new()
     h.view.images.for_each { node, use =>
@@ -669,8 +678,8 @@ pub fn Host.prepare_pictures(mut h: Host, clip: base.Rect) {
     h.clock.mark("image map")
 }
 
-/// Paint the frames of the current document that show in `clip`, each into a picture of its own.
-priv fn paint_frames(mut h: Host, clip: base.Rect) {
+/// Paint the frames of the current document that show in `clip`, each into a picture of its own, or have them ready for the page.
+priv fn paint_frames(mut h: Host, clip: base.Rect, lend: bool) {
     if h.view.frames.is_empty() { return }
     h.size_frames(true)
     let todo: Vec<(u32, u32)> = []
@@ -692,6 +701,12 @@ priv fn paint_frames(mut h: Host, clip: base.Rect) {
         // Scroll offsets belong to the frame's own document.
         area.x = h.view.scroll.x
         area.y = h.view.scroll.y
+        if lend && !sad {
+            let page = lend_frame(mut h, area)
+            h.enter(me)
+            keep_frame(mut h, todo[i].0, .Page(page))
+            continue
+        }
         if !paintable(area, h.o.scale) {
             h.note("frame too big to paint")
             h.enter(me)
@@ -701,15 +716,53 @@ priv fn paint_frames(mut h: Host, clip: base.Rect) {
         h.view.look = .None
         let map = if sad { failure_picture(area.w, area.h, h.o.scale) } else { h.paint(area, base.TRANSPARENT) }
         h.enter(me)
-        if h.view.frame_pictures.lookup(todo[i].0) is .Some(at) {
-            let _ = h.pictures.parts.remove(at)
-            h.pictures.items[at] = .Pixels(move map)
-        } else {
-            let at = h.pictures.items.len().to_u32()
-            h.pictures.items.push(.Pixels(move map))
-            h.view.frame_pictures.insert(todo[i].0, at)
-        }
+        keep_frame(mut h, todo[i].0, .Pixels(move map))
     }
+}
+
+priv fn keep_frame(mut h: Host, node: u32, move p: paint.Picture) {
+    if h.view.frame_pictures.lookup(node) is .Some(at) {
+        let _ = h.pictures.parts.remove(at)
+        h.pictures.items[at] = move p
+        return
+    }
+    h.view.frame_pictures.insert(node, h.pictures.items.len().to_u32())
+    h.pictures.items.push(move p)
+}
+
+/// Flashwright: hands the current document to the painter. Gives its place in `h.pictures.pages`.
+priv fn lend_frame(mut h: Host, part: base.Rect) -> u32 {
+    tree_in_order(mut h)
+    paint_frames(mut h, part, true)
+    fill_pictures(mut h)
+    paint_selection(mut h)
+    let at = h.pictures.pages.len().to_u32()
+    let shown = h.pictures.take_shown()
+    let none = empty_tree(h.view.size)
+    let tree = std.mem.replace(mut h.view.tree, move none)
+    let doc = std.Kept.open(std.mem.replace(mut h.doc, std.Kept.new(dom.Document.new())))
+    let styles = std.mem.replace(mut h.view.styles, no_styles())
+    let selection = std.mem.replace(mut h.paint_cache.selection, Map.new())
+    h.pictures.pages.push(paint.FramePage {
+        tree: move tree, doc: move doc, styles: move styles, shown: move shown, scope: h.at, part
+        selection: move selection, caret: h.paint_cache.caret, field_range: h.paint_cache.field_range
+    })
+    h.paint_cache.caret = .None
+    h.paint_cache.field_range = .None
+    at
+}
+
+/// Gives every frame its document back. The document that is current stays so.
+pub fn Host.return_frames(mut h: Host) {
+    if h.pictures.pages.is_empty() { return }
+    let lent = std.mem.take(mut h.pictures.pages)
+    for f in move lent {
+        let at = f.scope
+        h.parked[at].doc = std.Kept.new(move f.doc)
+        h.parked[at].view.tree = move f.tree
+        h.parked[at].view.styles = move f.styles
+    }
+    for i in 0..h.pictures.items.len() { if h.pictures.items[i] is .Page(_) { h.pictures.items[i] = .Broken } }
 }
 
 /// Forget the page and its frames, keeping system fonts and options: the start of a navigation.
@@ -769,7 +822,8 @@ pub fn Host.paint_options(h: Host, clip: base.Rect, scale: f32, backdrop: base.C
     let o = screen_paint(clip,scale,backdrop,h.o.print,h.o.lcd_text || h.db.striped())
     o.mobile = h.o.phone
     o.ratio = h.o.ratio
-    o.dark = h.o.dark
+    // StyleEngine::AdjustAboutBlankColorScheme: unless a script opened it.
+    o.night = h.o.dark && !h.o.print && h.doc.url == "about:blank" && h.view.parent == NO_SLOT && h.window_of(h.at) == 0
     o
 }
 
@@ -835,6 +889,8 @@ priv fn snapshot_ranges(mut p: Page) {
 pub fn paint_selection(mut h: Host) {
     follow_caret(mut h)
     place_caret(mut h)
+    let here = h.at
+    h.paint_cache.touch = if h.tools.field_touch is .Some(t) && t.0 == here { .Some(t.1) } else { .None }
     h.paint_cache.selection.clear()
     let handle = h.dom.selection.range
     let selected = h.view.selected_range
