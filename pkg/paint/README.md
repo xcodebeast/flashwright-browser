@@ -37,7 +37,7 @@ cache across bands of a tall page. One raster surface holds at most 2^26 pixels,
 bounds before drawing. `resolved.blood` lowers normalized CSS longhands when
 a typed paint field is not populated. `render.blood` walks each item by CSS
 phase, replaying ancestor overflow clips for positioned descendants. The
-viewport is anonymous and has no computed style. No scrollbars are drawn. Text selection uses selected byte intervals in
+viewport is anonymous and has no computed style. Scrollbars are drawn by `scrollbars.blood`, only when a headless browser runs without `--hide-scrollbars`. Text selection uses selected byte intervals in
 `Cache.selection`, supplied by the page before painting. Text transformed
 or collapsed during layout can still need offset remapping.
 

@@ -1,0 +1,360 @@
+/// Flashwright: a message as bytes, for another process of the same program. `WireGraph` is the form it has between two
+/// heaps of one process. Whatever comes back out of bytes is checked first: the other process may have been taken over, and
+/// must not be able to hurt this one.
+namespace web
+
+/// What a part of a message starts with: which of its fields follow.
+priv const HAS_SCALAR: u32 = 1
+priv const HAS_TEXT: u32 = 2
+priv const HAS_BIG: u32 = 4
+priv const HAS_INFO: u32 = 8
+priv const HAS_META: u32 = 16
+priv const HAS_MODIFIED: u32 = 32
+priv const HAS_PAIRS: u32 = 64
+priv const HAS_DATA: u32 = 128
+priv const HAS_EDGES: u32 = 256
+priv const HAS_ITEMS: u32 = 512
+priv const HAS_LENGTH: u32 = 1024
+priv const HAS_OFF: u32 = 2048
+priv const HAS_TAG: u32 = 4096
+
+priv const MEDIA_FILES: u8 = 1
+priv const MEDIA_PIXELS: u8 = 2
+priv const MEDIA_BITMAP: u8 = 3
+priv const MEDIA_PACKET: u8 = 4
+
+priv const SHAPE_POINT: u8 = 1
+priv const SHAPE_RECT: u8 = 2
+priv const SHAPE_MATRIX: u8 = 3
+priv const SHAPE_QUAD: u8 = 4
+
+/// Why a message can't go to another process, by the name of what's in it.
+priv fn stays_here(graph: WireGraph) -> Option<str> {
+    for m in graph.media {
+        match m {
+            .Surface { .. } => return .Some("OffscreenCanvas")
+            .Source(_) => return .Some("MediaSourceHandle")
+            _ => {}
+        }
+    }
+    .None
+}
+
+/// The bytes of `graph`. Its ports and streams go by number, and whoever sends it says which. Nothing when it holds what only
+/// the sender's own agent cluster may read: the receiver gets a `messageerror` then.
+priv fn message_bytes(graph: WireGraph) -> Vec<u8> {
+    if graph.close || graph.media.any({ m => m is .Frame(_) | .Sound(_) }) { return [] }
+    let b = std.bytes.Bytes.with_capacity(graph.bytes + graph.nodes.len() * 16 + 64)
+    b.push_u32_le(graph.names.len().to_u32())
+    for name in graph.names { wire_text(mut b, name) }
+    b.push_u32_le(graph.nodes.len().to_u32())
+    for node in graph.nodes { write_node(mut b, node) }
+    b.push_u32_le(graph.media.len().to_u32())
+    for item in graph.media { write_media(mut b, item) }
+    b.push_u32_le(graph.geometry.len().to_u32())
+    for item in graph.geometry { write_geometry(mut b, item) }
+    b.push_u32_le(graph.transfers.len().to_u32())
+    graph.transfers.for_each { tag, t =>
+        b.push_u32_le(tag)
+        b.push_u32_le(t.read)
+        b.push_u32_le(t.write)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn write_node(mut b: std.bytes.Bytes, n: WireNode) {
+    let has = 0u32
+    if !n.scalar.is_undefined() { has |= HAS_SCALAR }
+    if !n.text.is_empty() { has |= HAS_TEXT }
+    if !n.big.is_empty() { has |= HAS_BIG }
+    if !n.info.is_empty() { has |= HAS_INFO }
+    if !n.meta.is_empty() { has |= HAS_META }
+    if n.modified != 0 { has |= HAS_MODIFIED }
+    if !n.pairs.is_empty() { has |= HAS_PAIRS }
+    if !n.data.is_empty() { has |= HAS_DATA }
+    if !n.edges.is_empty() { has |= HAS_EDGES }
+    if !n.items.is_empty() { has |= HAS_ITEMS }
+    if n.length != 0 { has |= HAS_LENGTH }
+    if n.off != 0 { has |= HAS_OFF }
+    if n.tag != 0 { has |= HAS_TAG }
+    b.push_u32_le(n.kind.to_u32() | (has << 8))
+    if has & HAS_SCALAR != 0 { b.push_u64_le(n.scalar.bits) }
+    if has & HAS_TEXT != 0 {
+        b.push_u32_le(n.text.len().to_u32())
+        for unit in n.text { b.push_byte(unit.to_u8()); b.push_byte((unit >> 8).to_u8()) }
+    }
+    if has & HAS_BIG != 0 {
+        b.push_u32_le(n.big.len().to_u32())
+        for word in n.big { b.push_u64_le(word) }
+    }
+    if has & HAS_INFO != 0 { wire_text(mut b, n.info) }
+    if has & HAS_META != 0 { wire_text(mut b, n.meta) }
+    if has & HAS_MODIFIED != 0 { b.push_u64_le(n.modified.to_u64()) }
+    if has & HAS_PAIRS != 0 {
+        b.push_u32_le(n.pairs.len().to_u32())
+        for pair in n.pairs { b.push_u64_le(pair.0.bits); b.push_u64_le(pair.1.bits) }
+    }
+    if has & HAS_DATA != 0 { write_blob(mut b, n.data) }
+    if has & HAS_EDGES != 0 {
+        b.push_u32_le(n.edges.len().to_u32())
+        for edge in n.edges { b.push_u32_le(edge.0); b.push_u64_le(edge.1.bits) }
+    }
+    if has & HAS_ITEMS != 0 {
+        b.push_u32_le(n.items.len().to_u32())
+        for item in n.items { b.push_u64_le(item.bits) }
+    }
+    if has & HAS_LENGTH != 0 { b.push_u32_le(n.length) }
+    if has & HAS_OFF != 0 { b.push_u64_le(n.off) }
+    if has & HAS_TAG != 0 { b.push_u32_le(n.tag) }
+}
+
+priv fn write_blob(mut b: std.bytes.Bytes, data: [u8]) { b.push_u32_le(data.len().to_u32()); b.push_bytes(data) }
+
+priv fn write_media(mut b: std.bytes.Bytes, item: WireMedia) {
+    match item {
+        .Files(ids) => {
+            b.push_byte(MEDIA_FILES)
+            b.push_u32_le(ids.len().to_u32())
+            for id in ids { b.push_u32_le(id) }
+        }
+        .Pixels { w, h, format, space, view_id } => {
+            b.push_byte(MEDIA_PIXELS)
+            b.push_u32_le(w)
+            b.push_u32_le(h)
+            b.push_byte(if format is .RgbaFloat16 { 1 } else { 0 })
+            b.push_byte(color_space_number(space))
+            b.push_u32_le(view_id)
+        }
+        .Bitmap(image) => {
+            b.push_byte(MEDIA_BITMAP)
+            b.push_byte(color_space_number(image.space))
+            b.push_u32_le(image.bm.w)
+            b.push_u32_le(image.bm.h)
+            write_blob(mut b, image.bm.px)
+        }
+        .Packet { video, key, ts, lasts, data } => {
+            b.push_byte(MEDIA_PACKET)
+            b.push_byte((if video { 1 } else { 0 }) | (if key { 2 } else { 0 }) | (if lasts.is_some() { 4 } else { 0 }))
+            b.push_u64_le(ts.to_u64())
+            b.push_u64_le(lasts ?? 0)
+            write_blob(mut b, data)
+        }
+        // `stays_here` has turned these away.
+        _ => b.push_byte(0)
+    }
+}
+
+priv fn color_space_number(s: PredefinedColorSpace) -> u8 { match s { .Srgb => 0, .SrgbLinear => 1, .DisplayP3 => 2, .DisplayP3Linear => 3 } }
+priv fn color_space_of(n: u8) -> PredefinedColorSpace { match n { 1 => .SrgbLinear, 2 => .DisplayP3, 3 => .DisplayP3Linear, _ => .Srgb } }
+
+priv fn write_geometry(mut b: std.bytes.Bytes, item: WireGeometry) {
+    match item {
+        .Point(p) => { b.push_byte(SHAPE_POINT); for x in [p.x, p.y, p.z, p.w] { wire_f64(mut b, x) } }
+        .Rect(r) => { b.push_byte(SHAPE_RECT); for x in [r.x, r.y, r.width, r.height] { wire_f64(mut b, x) } }
+        .Matrix(m) => { b.push_byte(SHAPE_MATRIX); b.push_byte(if m.flat { 1 } else { 0 }); for x in m.m { wire_f64(mut b, x) } }
+        .Quad(ids) => { b.push_byte(SHAPE_QUAD); for id in ids { b.push_u32_le(id) } }
+    }
+}
+
+/// How many things of at least `size` bytes each follow. More than there are bytes left is a lie, found before any room is made.
+priv fn WireIn.count(mut w: WireIn, size: u64) -> u64 fails { std.Malformed } {
+    let n = w.u32().to_u64()
+    if w.at > w.bytes.len() || n * size > w.bytes.len() - w.at { fail std.Malformed { at: w.at } }
+    n
+}
+priv fn WireIn.exact(mut w: WireIn) -> Vec<u8> fails { std.Malformed } {
+    let n = w.count(1)?
+    w.at += n
+    std.slice.to_vec(w.bytes[w.at - n..w.at])
+}
+priv fn WireIn.string(mut w: WireIn) -> str fails { std.Malformed } { let b = w.exact()?; std.text.from_utf8_lossy(b) }
+
+/// A message from its bytes, which may hold anything. Only one whose every number fits what it stands for comes back, so
+/// that `wire_decode_ports` needs no checks of its own. `ports`: how many came along.
+priv fn message_graph(move bytes: Vec<u8>, ports: u64) -> WireGraph fails { std.Malformed } {
+    let w = WireIn { bytes: move bytes, at: 0 }
+    let graph = WireGraph { bytes: w.bytes.len() }
+    for _ in 0..w.count(4)? { graph.names.push(w.string()?) }
+    for _ in 0..w.count(4)? { graph.nodes.push(read_node(mut w)?) }
+    for _ in 0..w.count(5)? { graph.media.push(read_media(mut w)?) }
+    for _ in 0..w.count(17)? { graph.geometry.push(read_geometry(mut w)?) }
+    for _ in 0..w.count(12)? {
+        let tag = w.u32()
+        graph.transfers.insert(tag, StreamTicket { read: w.u32(), write: w.u32() })
+    }
+    if w.at != w.bytes.len() || graph.nodes.is_empty() || graph.nodes.len() > WIRE_NODES { fail std.Malformed { at: w.at } }
+    for i in 0..graph.nodes.len() { if !node_fits(graph, i, ports) { fail std.Malformed { at: w.at } } }
+    for item in graph.media { if !media_fits(graph, item) { fail std.Malformed { at: w.at } } }
+    for item in graph.geometry {
+        if item is .Quad(ids) { for id in ids { if !is_shape(graph, id, SHAPE_POINT) { fail std.Malformed { at: w.at } } } }
+    }
+    move graph
+}
+
+priv fn read_node(mut w: WireIn) -> WireNode fails { std.Malformed } {
+    let head = w.u32()
+    let has = head >> 8
+    let n = WireNode { kind: (head & 255).to_u8() }
+    if has & HAS_SCALAR != 0 { n.scalar = js.Value { bits: w.u64() } }
+    if has & HAS_TEXT != 0 { for _ in 0..w.count(2)? { let low = w.u8().to_u16(); n.text.push(low | (w.u8().to_u16() << 8)) } }
+    if has & HAS_BIG != 0 { for _ in 0..w.count(8)? { n.big.push(w.u64()) } }
+    if has & HAS_INFO != 0 { n.info = w.string()? }
+    if has & HAS_META != 0 { n.meta = w.string()? }
+    if has & HAS_MODIFIED != 0 { n.modified = w.u64().to_i64() }
+    if has & HAS_PAIRS != 0 { for _ in 0..w.count(16)? { let key = js.Value { bits: w.u64() }; n.pairs.push((key, js.Value { bits: w.u64() })) } }
+    if has & HAS_DATA != 0 { n.data = w.exact()? }
+    if has & HAS_EDGES != 0 { for _ in 0..w.count(12)? { let name = w.u32(); n.edges.push((name, js.Value { bits: w.u64() })) } }
+    if has & HAS_ITEMS != 0 { for _ in 0..w.count(8)? { n.items.push(js.Value { bits: w.u64() }) } }
+    if has & HAS_LENGTH != 0 { n.length = w.u32() }
+    if has & HAS_OFF != 0 { n.off = w.u64() }
+    if has & HAS_TAG != 0 { n.tag = w.u32() }
+    move n
+}
+
+priv fn read_media(mut w: WireIn) -> WireMedia fails { std.Malformed } {
+    match w.u8() {
+        MEDIA_FILES => {
+            let ids: Vec<u32> = []
+            for _ in 0..w.count(4)? { ids.push(w.u32()) }
+            .Files(move ids)
+        }
+        MEDIA_PIXELS => {
+            let width = w.u32()
+            let height = w.u32()
+            let format: ImageDataPixelFormat = if w.u8() == 1 { .RgbaFloat16 } else { .RgbaUnorm8 }
+            let space = color_space_of(w.u8())
+            .Pixels { w: width, h: height, format, space, view_id: w.u32() }
+        }
+        MEDIA_BITMAP => {
+            let space = color_space_of(w.u8())
+            let width = w.u32()
+            let height = w.u32()
+            let px = w.exact()?
+            .Bitmap(ImageBitmap { space, bm: raster.Bitmap { w: width, h: height, px: move px } })
+        }
+        MEDIA_PACKET => {
+            let flags = w.u8()
+            let ts = w.u64().to_i64()
+            let lasts = w.u64()
+            let data = w.exact()?
+            .Packet { video: flags & 1 != 0, key: flags & 2 != 0, ts, lasts: if flags & 4 != 0 { .Some(lasts) } else { .None }, data: move data }
+        }
+        _ => fail std.Malformed { at: w.at }
+    }
+}
+
+priv fn read_geometry(mut w: WireIn) -> WireGeometry fails { std.Malformed } {
+    match w.u8() {
+        SHAPE_POINT => { let x = w.f64(); let y = w.f64(); let z = w.f64(); .Point(DOMPointReadOnly { x, y, z, w: w.f64() }) }
+        SHAPE_RECT => { let x = w.f64(); let y = w.f64(); let width = w.f64(); .Rect(DOMRectReadOnly { x, y, width, height: w.f64() }) }
+        SHAPE_MATRIX => {
+            let m = DOMMatrixReadOnly { flat: w.u8() == 1 }
+            for i in 0..16 { m.m[i] = w.f64() }
+            .Matrix(m)
+        }
+        SHAPE_QUAD => {
+            let ids: [u32; 4] = [0; 4]
+            for i in 0..4 { ids[i] = w.u32() }
+            .Quad(ids)
+        }
+        _ => fail std.Malformed { at: w.at }
+    }
+}
+
+/// Whether `v` is something without a node, or names one that's there.
+priv fn value_fits(graph: WireGraph, v: js.Value) -> bool { if v.is_object() { v.ix() < graph.nodes.len() } else { wire_scalar(v) && number_fits(v) } }
+/// Of the numbers that aren't whole, only the ones the engine itself would write.
+priv fn number_fits(v: js.Value) -> bool { !v.is_double() || v.as_num() == v.as_num() || v == js.NAN }
+priv fn is_kind(graph: WireGraph, i: u32, kind: u8) -> bool { i < graph.nodes.len() && graph.nodes[i].kind == kind }
+/// Nothing, or a whole number that isn't below zero.
+priv fn size_fits(v: js.Value) -> bool { v.is_undefined() || (v.is_number() && v.as_num() >= 0.0 && v.as_num() <= 9007199254740991.0) }
+
+priv fn node_fits(graph: WireGraph, i: u64, ports: u64) -> bool {
+    let n: view WireNode = graph.nodes[i]
+    if !n.items.is_empty() && n.kind != js.CLASS_ARRAY { return false }
+    if !n.pairs.is_empty() && !(n.kind is js.CLASS_MAP | js.CLASS_SET) { return false }
+    if !n.edges.is_empty() && !(n.kind is js.CLASS_ARRAY | js.CLASS_OBJECT | js.CLASS_ERROR) { return false }
+    for item in n.items { if !item.is_empty() && !value_fits(graph, item) { return false } }
+    for pair in n.pairs { if !value_fits(graph, pair.0) || !value_fits(graph, pair.1) { return false } }
+    for edge in n.edges { if edge.0 >= graph.names.len() || !value_fits(graph, edge.1) { return false } }
+    match n.kind {
+        0 => wire_scalar(n.scalar) && number_fits(n.scalar)
+        1 | js.CLASS_OBJECT | js.CLASS_MAP | js.CLASS_SET | js.CLASS_ERROR => true
+        2 => n.big.is_empty() || n.big[n.big.len() - 1] != 0
+        3 => graph.transfers.contains(n.tag)
+        js.CLASS_ARRAY => (n.items.is_empty() || n.items.len() == n.length) && !n.edges.any({ e => graph.names[e.0] == "length" })
+        js.CLASS_ARRAY_BUFFER => size_fits(n.scalar) && (n.scalar.is_undefined() || n.scalar.as_num() >= n.data.len().to_f64())
+        js.CLASS_TYPED_ARRAY | js.CLASS_DATA_VIEW => view_fits(graph, n)
+        js.CLASS_BOOLEAN => is_kind(graph, n.length, 0) && graph.nodes[n.length].scalar.is_bool()
+        js.CLASS_NUMBER => is_kind(graph, n.length, 0) && graph.nodes[n.length].scalar.is_number()
+        js.CLASS_STRING => is_kind(graph, n.length, 1)
+        js.CLASS_BIGINT => is_kind(graph, n.length, 2)
+        js.CLASS_REGEXP => is_kind(graph, n.length, 1) && is_kind(graph, n.tag, 1)
+        js.CLASS_DATE => n.scalar.is_number() && number_fits(n.scalar)
+        js.CLASS_HOST => host_fits(graph, n, ports)
+        _ => false
+    }
+}
+
+priv fn view_fits(graph: WireGraph, n: WireNode) -> bool {
+    if !is_kind(graph, n.length, js.CLASS_ARRAY_BUFFER) || !size_fits(n.scalar) { return false }
+    if n.kind == js.CLASS_DATA_VIEW { return n.tag == 0 || js.view_width(n.tag).is_some() }
+    let .Some(width) = js.view_width(n.tag) else { return false }
+    n.off % width == 0 && (n.scalar.is_undefined() || n.scalar.as_num().to_u64() % width == 0)
+}
+
+priv fn host_fits(graph: WireGraph, n: WireNode, ports: u64) -> bool {
+    if n.tag > 65535 { return false }
+    let cls = n.tag.to_u16()
+    if cls == CLS_MESSAGE_PORT { return n.length < ports }
+    if cls is CLS_BLOB | CLS_FILE | CLS_DOM_EXCEPTION { return true }
+    if media_class(cls) {
+        if n.length >= graph.media.len() { return false }
+        return match graph.media[n.length] {
+            .Files(_) => cls == CLS_FILE_LIST
+            .Pixels { .. } => cls == CLS_IMAGE_DATA
+            .Bitmap(_) => cls == CLS_IMAGE_BITMAP
+            .Packet { video, .. } => cls == (if video { CLS_ENCODED_VIDEO_CHUNK } else { CLS_ENCODED_AUDIO_CHUNK })
+            _ => false
+        }
+    }
+    if !geometry_class(cls) || n.length >= graph.geometry.len() { return false }
+    match graph.geometry[n.length] {
+        .Point(_) => cls is CLS_DOM_POINT | CLS_DOM_POINT_READ_ONLY
+        .Rect(_) => cls is CLS_DOM_RECT | CLS_DOM_RECT_READ_ONLY
+        .Matrix(_) => cls is CLS_DOM_MATRIX | CLS_DOM_MATRIX_READ_ONLY
+        .Quad(_) => cls == CLS_DOM_QUAD
+    }
+}
+
+/// Whether node `i` is an object of geometry, of that shape.
+priv fn is_shape(graph: WireGraph, i: u32, shape: u8) -> bool {
+    if !is_kind(graph, i, js.CLASS_HOST) || !geometry_class(graph.nodes[i].tag.to_u16()) { return false }
+    match graph.geometry[graph.nodes[i].length] {
+        .Point(_) => shape == SHAPE_POINT
+        .Rect(_) => shape == SHAPE_RECT
+        .Matrix(_) => shape == SHAPE_MATRIX
+        .Quad(_) => shape == SHAPE_QUAD
+    }
+}
+
+priv fn media_fits(graph: WireGraph, item: WireMedia) -> bool {
+    match item {
+        .Files(ids) => ids.all({ id => is_kind(graph, id, js.CLASS_HOST) && graph.nodes[id].tag == CLS_FILE })
+        .Pixels { w, h, format, view_id, .. } => {
+            let half = format is .RgbaFloat16
+            if !is_kind(graph, view_id, js.CLASS_TYPED_ARRAY) { return false }
+            let n: view WireNode = graph.nodes[view_id]
+            let size = w.to_u64() * h.to_u64() * (if half { 8 } else { 4 })
+            // The list of names in typed.blood: 2 is Uint8ClampedArray, 9 is Float16Array.
+            n.tag == (if half { 9 } else { 2 }) && n.scalar.is_number() && n.scalar.as_num() == size.to_f64()
+        }
+        .Bitmap(image) => image.bm.px.len() == image.bm.w.to_u64() * image.bm.h.to_u64() * 4
+        _ => true
+    }
+}
+
+namespace js
+
+/// How many bytes an item of a typed array of this kind has.
+pub fn view_width(kind: u32) -> Option<u64> { if kind < WIDTHS.len() { .Some(WIDTHS[kind]) } else { .None } }

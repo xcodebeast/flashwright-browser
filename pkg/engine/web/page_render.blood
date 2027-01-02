@@ -84,6 +84,7 @@ pub fn Host.ensure_style(mut h: Host) {
             if h.doc.changes.len() != steps { h.doc.log_restyle() }
             h.view.css.restyle(mut h.doc, mut h.view.styles)
         }
+        if h.o.bars && units_change(mut h) { h.view.styles = h.view.css.style_all(mut h.doc) }
         if h.o.timings {
             h.clock.add(if whole { "style sheets" } else if h.view.styles.local_edit.is_some() { "style local" } else { "style other" },(now()-at)/1000)
             at = now()
@@ -124,6 +125,7 @@ pub fn Host.ensure_style(mut h: Host) {
             if h.o.trace_layout { trace_solved(mut h) }
             if h.o.check_layout { check_pass(h,true) }
         }
+        if h.o.bars && !h.view.layout_dirty && bars_differ(h) { h.view.layout_dirty = true }
         if h.o.timings { h.clock.add("style motion",(now()-at)/1000) }
         h.clock.mark("style")
     }
@@ -248,6 +250,7 @@ priv fn solve_requested(mut h:Host,reason:str,target:base.NodeId,clean:bool) -> 
                 h.clock.layouts.push(LayoutPass { reason:base.own(why), cause:move cause, ns, boxes:h.view.tree.boxes.len(),
                     changed:h.view.tree.changed_boxes(boxes,nodes), first:boxes.is_empty(), how:move how })
             }
+            if h.o.bars { settle_bars(mut h, sizes, mut opts) }
             h.view.layout_fonts = h.db.version
             h.view.layout_other = false
             h.view.layout_touched.clear()
@@ -259,7 +262,8 @@ priv fn solve_requested(mut h:Host,reason:str,target:base.NodeId,clean:bool) -> 
                 if box == layout.NONE { continue }
                 let b = h.view.tree.boxes[box]
                 let w = b.client_width() - b.padding.l - b.padding.r
-                let height = b.h - b.border.t - b.border.b - b.padding.t - b.padding.b
+                let height = b.client_height() - b.padding.t - b.padding.b
+                if h.o.bars { let room = passing_bars(h, node, box); w += room.w; height += room.h }
                 // Queries and cq units see an inline-size container's other
                 // axis nowhere. Its content changes that all the time: don't
                 // style the whole document again for it.
@@ -288,6 +292,7 @@ priv fn solve_requested(mut h:Host,reason:str,target:base.NodeId,clean:bool) -> 
         if !(reason is "resources" | "frame" | "paint" | "output") && fonts_at_hand(mut h) { more = true }
         if !more { break }
     }
+    if h.o.bars { field_bars(mut h) }
     if h.view.tree.cut && !h.view.cut_noted {
         h.view.cut_noted = true
         note_once(mut h, CUT_NOTE)
@@ -308,8 +313,9 @@ priv fn own_scale(h:Host) -> f32 { if h.o.ratio > 0.0 { h.o.ratio } else { h.o.s
 
 priv fn layout_options(h:Host) -> layout.Options {
     let max_boxes = box_limit(h)
-    let opts = layout.Options { viewport:h.view.size, seen:if h.view.phone.is_some() { h.inner_size() } else { h.view.size }, scale:own_scale(h), phone:h.o.phone, max_boxes, cache_prefix:h.o.layout_mode is .Batch, retain:h.o.layout_mode is .Batch && h.view.scripts.realm != NO_SLOT, cache_lines:!(h.o.layout_mode is .Current), awake:h.view.sections.clone(), all_awake:awake_all(h) }
+    let opts = layout.Options { viewport:h.view.size, seen:if h.view.phone.is_some() { h.inner_size() } else { h.view.size }, scale:own_scale(h), phone:h.o.phone, max_boxes, cache_prefix:h.o.layout_mode is .Batch && !h.o.bars, retain:h.o.layout_mode is .Batch && h.view.scripts.realm != NO_SLOT, cache_lines:!(h.o.layout_mode is .Current), awake:h.view.sections.clone(), all_awake:awake_all(h) }
     if !h.view.typed.is_empty() { opts.typed = h.view.typed.clone() }
+    if h.o.bars { opts.bars = true; opts.page_free = h.view.bars_away || frame_without_bars(h); if h.view.bars_root == root_element(h.doc) { opts.barred = h.view.scroll_bars.clone() } }
     if !h.images.is_empty() {
         for s in 0..h.view.styles.pool.len().to_u32() {
             let style: view css.ComputedStyle = h.view.styles.pool[s]
@@ -363,7 +369,7 @@ priv fn natural_sizes(h: Host) -> Map<u32, layout.Replaced> {
 /// Start what only styles and layout show the need for, in every document: images that styles name,
 /// lazy images near the viewport, and web fonts that text uses. True when anything was started.
 pub fn Host.start_late_loads(mut h: Host) -> bool {
-    if !h.o.visuals { return false }
+    if !h.o.visuals || unseen(h) { return false }
     let any = false
     let back = h.at
     // Parents come before their frames, so frames have their size by now.
@@ -380,11 +386,12 @@ pub fn Host.start_late_loads(mut h: Host) -> bool {
         // never be asked for geometry or a picture, and both ask first.
         if (!h.view.scripts.loaded || h.tools.on) && h.o.scripts && h.documents() == 1
             && (h.view.lazy.is_empty() || !drawn(h)) && h.view.styles.containers.is_empty()
-            && h.font.wants.is_empty() && !has_face_rules(h.view) { continue }
+            && h.font.wants.is_empty() && !has_face_rules(h.view) && !h.o.bars { continue }
         if h.o.layout_mode is .Broad && !needs_resource_layout(h) { continue }
         h.layout_for("resources")
         h.size_frames()
         if lazy_images(mut h) { any = true }
+        if h.o.bars && skin_images(mut h) { any = true }
         paint.want_svg_fonts(h.doc, h.view.styles, mut h.db)
         let _ = h.load_missing_fonts()
         if h.load_wanted_fonts() { any = true }
@@ -627,17 +634,18 @@ pub fn Host.prepare_pictures(mut h: Host, clip: base.Rect, lend: bool = false) {
     tree_in_order(mut h)
     paint_frames(mut h, clip, lend)
     h.paint_cache.scene_for(h.at, h.view.style_pass)
-    fill_pictures(mut h)
+    fill_pictures(mut h, clip)
 }
 
 /// What the elements of the current document show.
-priv fn fill_pictures(mut h: Host) {
+priv fn fill_pictures(mut h: Host, clip: base.Rect) {
     h.clock.start()
     h.pictures.by_node.clear()
     h.pictures.players.clear()
     h.pictures.captions.clear()
     h.pictures.menu = .None
     h.pictures.away = .None
+    if h.o.bars { h.pictures.hot_bar = h.view.hot_bar; field_bars(mut h); skin_pictures(mut h, clip) }
     // Like frame pictures these belong to one document. Keep authored
     // value attributes and textarea children unchanged for forms and JS.
     h.pictures.editors.clear()
@@ -734,7 +742,7 @@ priv fn keep_frame(mut h: Host, node: u32, move p: paint.Picture) {
 priv fn lend_frame(mut h: Host, part: base.Rect) -> u32 {
     tree_in_order(mut h)
     paint_frames(mut h, part, true)
-    fill_pictures(mut h)
+    fill_pictures(mut h, part)
     paint_selection(mut h)
     let at = h.pictures.pages.len().to_u32()
     let shown = h.pictures.take_shown()
@@ -824,6 +832,7 @@ pub fn Host.paint_options(h: Host, clip: base.Rect, scale: f32, backdrop: base.C
     o.ratio = h.o.ratio
     // StyleEngine::AdjustAboutBlankColorScheme: unless a script opened it.
     o.night = h.o.dark && !h.o.print && h.doc.url == "about:blank" && h.view.parent == NO_SLOT && h.window_of(h.at) == 0
+    if h.o.bars && !h.view.bars_away { o.port = base.Rect { x: h.view.scroll.x, y: h.view.scroll.y, w: h.view.size.w, h: h.view.size.h } }
     o
 }
 
@@ -932,6 +941,7 @@ priv fn ask_selection(mut h: Host, mut seen: Set<u32>, n: base.NodeId) {
 /// transitions start from them, and tell frames when their size is another. Returns whether a script
 /// ran for that.
 pub fn Page.present(mut p: Page) -> bool {
+    if unseen(p.host) { return false }
     let back = p.host.at
     let resized: Vec<u32> = []
     for d in 0u32..p.host.documents() {

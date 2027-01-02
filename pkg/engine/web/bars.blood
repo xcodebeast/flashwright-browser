@@ -1,0 +1,381 @@
+/// Flashwright: classic scrollbars in a page: `layout/bars.blood` says what room they take. All of this is for
+/// `PageOptions.bars` only, which a headless browser without `--hide-scrollbars` has.
+namespace web
+
+/// A text area has those that its text asks for, which no layout knows.
+priv fn measure_with_bars(mut h: Host, n: base.NodeId) {
+    if n.ix >= h.view.tree.of_node.len() || !h.view.tree.bars.on { measure_textarea(mut h, n); return }
+    let b = h.view.tree.of_node[n.ix]
+    if b >= h.view.tree.boxes.len() || h.view.tree.boxes[b].style >= h.view.styles.pool.len() { return }
+    let s: view css.ComputedStyle = h.view.styles.pool[h.view.tree.boxes[b].style]
+    let has = (if s.overflow_y is .Scroll { layout.BAR_V } else { 0u8 }) | (if s.overflow_x is .Scroll { layout.BAR_H } else { 0u8 })
+    let auto = (if s.overflow_y is .Auto { layout.BAR_V } else { 0u8 }) | (if s.overflow_x is .Auto { layout.BAR_H } else { 0u8 })
+    let left = h.view.styles.texts[s.text].direction is .Rtl
+    let look = h.view.styles.bar_style(n)
+    for _ in 0..4 {
+        let side = if has & layout.BAR_V != 0 { look.across } else { 0.0 }
+        h.view.tree.boxes[b].gutter_l = if left { side } else { 0.0 }
+        h.view.tree.boxes[b].gutter_r = if left { 0.0 } else { side }
+        h.view.tree.boxes[b].bar_b = if has & layout.BAR_H != 0 { look.down.to_u8() } else { 0 }
+        if has != 0 { h.view.tree.bars.of_box.insert(b, has) } else { h.view.tree.bars.of_box.remove(b) }
+        measure_textarea(mut h, n)
+        let x = h.view.tree.boxes[b]
+        let more = has | layout.needed(x, has & auto, look.across, look.down, x.client_width(), x.client_height()) & auto
+        if more == has { return }
+        has = more
+    }
+}
+
+/// The bars of fields, once a layout has its fonts: measuring a text area loads those that are missing, which the layout
+/// would then not hear of. A list of options scrolls by its rows.
+priv fn field_bars(mut h: Host) {
+    for b in 0..h.view.tree.boxes.len() {
+        let n = h.view.tree.boxes[b].node
+        if !(h.view.tree.boxes[b].kind is .Replaced) || n.is_none() { continue }
+        if h.doc.is_element(n, base.atom.TEXTAREA) { measure_with_bars(mut h, n) }
+        else if is_list_box(h.doc, n) {
+            let x = h.view.tree.boxes[b]
+            let rows = std.num.max(web.bind.integer(ha(h.doc, n, "size")) ?? 4, 1).to_f32()
+            h.view.tree.boxes[b].scroll_h = std.f32.max(x.client_height(), (x.client_height() - x.padding.t - x.padding.b) / rows * shown_rows(h, n).to_f32() + x.padding.t + x.padding.b)
+        }
+    }
+}
+
+priv fn shown_rows(h: Host, list: base.NodeId) -> u32 {
+    let out: u32 = 0
+    let at = h.doc.at(list).first
+    while at.is_some() {
+        if html_tag(h.doc, at) is "option" | "optgroup" {
+            if row_hidden(h, at) { at = h.doc.next_skipping(at, list); continue }
+            out += 1
+        }
+        at = h.doc.next_in(at, list)
+    }
+    out
+}
+
+/// Lay out again until every box has the bars that its content asks for.
+priv fn settle_bars(mut h: Host, sizes: Map<u32, layout.Replaced>, mut opts: layout.Options) {
+    if !h.view.tree.bars.on { return }
+    let more = false
+    // Each round takes some away until one has to add some, and from then on they only add. A page gets there in two or three.
+    for _ in 0..16 {
+        let want = h.view.tree.wanted_bars(h.doc, h.view.styles, more)
+        if layout.same_bars(want, opts.barred) { break }
+        for k in want.keys_view() { if (want.lookup(k) ?? 0) & ~(opts.barred.lookup(k) ?? 0) != 0 { more = true } }
+        opts.barred = move want
+        h.view.tree.relayout(h.doc, h.view.styles, mut h.db, sizes, opts)
+    }
+    h.view.scroll_bars = opts.barred.clone()
+    h.view.bars_root = root_element(h.doc)
+}
+
+/// What the bars of a box take that may come and go. Container queries don't count them, or they'd take turns with the bars.
+priv fn passing_bars(h: Host, n: base.NodeId, b: u32) -> base.Size {
+    let has = h.view.tree.bars.of_box.lookup(b) ?? 0
+    if has == 0 { return base.Size { w: 0.0, h: 0.0 } }
+    let style: view css.ComputedStyle = h.view.styles.pool[h.view.styles.of_node[n.ix]]
+    let look = h.view.styles.bar_style(n)
+    base.Size {
+        w: if has & layout.BAR_V != 0 && style.overflow_y is .Auto && h.view.styles.bar_gutter(n) == 0 { look.across } else { 0.0 }
+        h: if has & layout.BAR_H != 0 && style.overflow_x is .Auto { look.down } else { 0.0 }
+    }
+}
+
+/// Bars that the root has whatever is in it, and its gutters, aren't part of `vw` and `vh`. True when those have changed.
+priv fn units_change(mut h: Host) -> bool {
+    let root = root_element(h.doc)
+    let id = css.style_id(h.view.styles, root, .None)
+    if id >= h.view.styles.pool.len() || frame_without_bars(h) { return false }
+    let look = h.view.styles.bar_style(root)
+    let gutter = h.view.styles.bar_gutter(root)
+    let w = if gutter == 2 { look.across * 2.0 } else if gutter == 1 || h.view.styles.pool[id].overflow_y is .Scroll { look.across } else { 0.0 }
+    let t = if h.view.styles.pool[id].overflow_x is .Scroll { look.down } else { 0.0 }
+    if h.view.css.media.bar_w == w && h.view.css.media.bar_h == t { return false }
+    h.view.css.media.bar_w = w
+    h.view.css.media.bar_h = t
+    true
+}
+
+/// `<iframe scrolling=no>`.
+priv fn frame_without_bars(h: Host) -> bool {
+    let up = h.view.parent
+    if up == NO_SLOT || up >= h.documents() || up == h.at || h.view.owner.ix >= h.parked[up].doc.nodes.len() { return false }
+    let how = lower(ha(h.parked[up].doc, h.view.owner, "scrolling"))
+    how is "no" | "noscroll" | "off"
+}
+
+/// A change that left every box where it was can still have moved what scrolls.
+priv fn bars_differ(h: Host) -> bool {
+    h.view.tree.bars.on && !layout.same_bars(h.view.tree.wanted_bars(h.doc, h.view.styles, false), h.view.scroll_bars)
+}
+
+/// The viewport without the bars of the page.
+pub fn port_size(h: Host) -> base.Size {
+    let size = h.view.size
+    if !h.o.bars || h.view.tree.boxes.is_empty() { return size }
+    let e = h.view.tree.boxes[0].border
+    let has = h.view.tree.bars.of_box.lookup(0) ?? 0
+    // A gutter without a bar in it isn't taken off here, as in Chromium.
+    if has & layout.BAR_V != 0 { size.w = std.f32.max(size.w - e.r, 0.0) }
+    size.h = std.f32.max(size.h - e.b, 0.0)
+    size
+}
+
+/// Lay the page out without bars of its own, or with them again.
+pub fn page_bars_away(mut h: Host, away: bool) {
+    if h.view.bars_away == away { return }
+    h.view.bars_away = away
+    h.view.layout_dirty = true
+}
+
+// ---- The mouse on them
+
+/// A place on a bar.
+@derive(Copy)
+priv struct BarSpot {
+    what: Scroller
+    upright: bool
+    part: paint.BarPart
+    /// The point, in the border box of what scrolls.
+    at: base.Point
+    /// How far the content scrolls for each pixel that the thumb moves.
+    ratio: f32
+}
+
+/// A button went down on a bar, and is still down. Until it's up, the page hears nothing of the mouse.
+@derive(Copy)
+priv struct BarGrab {
+    doc: u32
+    node: base.NodeId
+    spot: BarSpot
+    from: base.Point
+    offset: base.Point
+    /// Whether the pointer is still on what was pressed.
+    on: bool = true
+    began: Option<f64> = .None
+    /// Since when it has scrolled on by itself, and from where.
+    going: Option<(f64, f32)> = .None
+}
+
+/// What a button scrolls by, how long it waits before it goes on, and how much of a step each millisecond after that is.
+priv const BAR_LINE: f32 = 40.0
+priv const BAR_WAIT: f64 = 250.0
+priv const BAR_PACE: f64 = 0.02
+/// How long a step takes, and how far it still goes once the button is up.
+priv const BAR_STEP: f64 = 200.0
+priv const BAR_AFTER: f64 = 16.667
+
+priv fn inside(r: base.Rect, p: base.Point) -> bool { p.x >= r.x && p.y >= r.y && p.x < r.right() && p.y < r.bottom() }
+
+/// The border of what scrolls, its bars, how they look, and whether the vertical one is at the left.
+priv fn bars_around(h: Host, s: Scroller) -> Option<(base.Rect, u8, css.BarStyle, bool)> {
+    match s {
+        .Viewport => {
+            let has = h.view.tree.bars.of_box.lookup(0)?
+            let root = root_element(h.doc)
+            let (_, _, body) = layout.page_overflow(h.doc, h.view.styles, root)
+            .Some((base.Rect { x: 0.0, y: 0.0, w: h.view.size.w, h: h.view.size.h }, has, h.view.styles.view_bar_style(root, body), false))
+        }
+        .Box(n) => {
+            let b = h.view.tree.of_node[n.ix]
+            let has = h.view.tree.bars.of_box.lookup(b)?
+            let x: view layout.LBox = h.view.tree.boxes[b]
+            let port = base.Rect { x: x.border.l, y: x.border.t, w: x.w - x.border.l - x.border.r, h: x.h - x.border.t - x.border.b }
+            .Some((port, has, h.view.styles.bar_style(n), x.gutter_l > x.gutter_r))
+        }
+        // Phones have none that take room.
+        .Look => .None
+    }
+}
+
+/// What of a bar of `s` is at `p`, a point of its border box or of the viewport.
+priv fn bar_spot(h: Host, s: Scroller, p: base.Point) -> Option<BarSpot> {
+    let (port, has, look, left) = bars_around(h, s)?
+    for upright in [true, false] {
+        if has & (if upright { layout.BAR_V } else { layout.BAR_H }) == 0 { continue }
+        let r = layout.bar_rect(port, has, look.across, look.down, left, upright)
+        if !inside(r, p) { continue }
+        let (all, seen) = size_of(h, s)
+        let now = scroll_offset(h, s)
+        let (whole, shown, now_at) = if upright { (all.h, seen.h, now.y) } else { (all.w, seen.w, now.x) }
+        let long = if upright { r.h } else { r.w }
+        let along = if upright { p.y - r.y } else { p.x - r.x }
+        let more = whole.round() - shown.round()
+        let back = h.view.tree.boxes[match s { .Box(n) => h.view.tree.of_node[n.ix], _ => 0 }].scroll_back & (if upright { 2 } else { 1 }) != 0
+        let parts = layout.bar_parts(long, bar_cuts(h, look, upright, long), shown, whole, if back { now_at + more } else { now_at }, h.o.scale)
+        let room = parts.track_long - parts.long
+        let part = if more < 1.0 { paint.BarPart.None }
+            else if along < parts.less { paint.BarPart.Less } else if along >= long - parts.more { paint.BarPart.More }
+            else if along < parts.from { paint.BarPart.Before } else if along < parts.from + parts.long { paint.BarPart.Thumb } else { paint.BarPart.After }
+        return .Some(BarSpot { what: s, upright, part, at: p, ratio: if room > 0.0 { more / room } else { 0.0 } })
+    }
+    .None
+}
+
+/// The bar at a point of the viewport, where `n` is what the mouse is over.
+priv fn bar_under(mut h: Host, n: base.NodeId, p: base.Point) -> Option<BarSpot> {
+    if !h.o.bars || n.is_none() { return .None }
+    h.ensure_layout()
+    if h.view.tree.boxes.is_empty() { return .None }
+    if n == root_element(h.doc) && bar_spot(h, .Viewport, p) is .Some(s) { return .Some(s) }
+    if n.ix >= h.view.tree.of_node.len() || !scroll_container(h, n) { return .None }
+    let m = turned_back(box_matrix(h, h.view.tree.of_node[n.ix], layout.NONE))?
+    bar_spot(h, .Box(n), m.apply(p.x, p.y))
+}
+
+/// Nothing of the page is under its own bars.
+priv fn on_page_bar(h: Host, x: f32, y: f32) -> bool { h.o.bars && !h.view.tree.boxes.is_empty() && bar_spot(h, .Viewport, base.Point { x, y }).is_some() }
+
+/// The part under the pointer looks different.
+priv fn light_bar(mut h: Host, spot: Option<BarSpot>, pressed: bool) {
+    let hot = paint.HotBar {}
+    if spot is .Some(s) { hot = paint.HotBar { node: match s.what { .Box(n) => n.ix, _ => layout.THE_PAGE }, vertical: s.upright, part: s.part, pressed } }
+    if h.view.hot_bar == hot { return }
+    h.view.hot_bar = hot
+    h.cssom.moves += 1
+}
+
+/// True when the press was on a bar. The page hears of it, but can't prevent what it does.
+priv fn bar_press(mut rt: js.Runtime, n: base.NodeId, p: Pointer) -> bool {
+    let spot = bar_under(mut rt.host, n, p.at) ?? return false
+    // With the right button, or nothing to scroll, it's only held.
+    if p.button == 2 { spot.part = .None }
+    rt.host.events.input.bar = .Some(BarGrab { doc: rt.host.at, node: n, spot, from: p.at, offset: scroll_offset(rt.host, spot.what) })
+    rt.host.events.input.bar_was = .None
+    rt.host.view.bar_held = true
+    let (compat, _, _) = input_down(mut rt, n, p.count)
+    rt.host.events.input.compat = compat
+    focus_window(mut rt)
+    if p.button == 2 && !(std.os.target() is .Windows) { let _ = mouse_notify(mut rt, n, "contextmenu", 0, base.NO_NODE) }
+    light_bar(mut rt.host, .Some(spot), true)
+    if spot.part is .Less | .More | .Before | .After && still_scrolls(rt.host, spot.what) { bar_scroll(mut rt, spot) }
+    true
+}
+
+priv fn still_scrolls(h: Host, s: Scroller) -> bool { match s { .Box(n) => connected(h.doc, n) && scroll_container(h, n), _ => true } }
+
+/// Which way a press goes, by how much at first: a line, or most of what shows. 0 when the thumb is there.
+priv fn bar_step(mut h: Host, s: BarSpot) -> f32 {
+    h.ensure_layout()
+    let (_, seen) = size_of(h, s.what)
+    let page = std.f32.max((if s.upright { seen.h } else { seen.w }) * 0.875, 1.0)
+    match s.part {
+        .Less => -BAR_LINE
+        .More => BAR_LINE
+        .Before | .After => if bar_spot(h, s.what, s.at) is .Some(now) { if now.part is .Before { -page } else if now.part is .After { page } else { 0.0 } } else { 0.0 }
+        _ => 0.0
+    }
+}
+
+priv fn bar_scroll(mut rt: js.Runtime, s: BarSpot) {
+    let by = bar_step(mut rt.host, s)
+    if by == 0.0 { return }
+    let to = scroll_offset(rt.host, s.what)
+    // A quick second press goes on from where the first one leads.
+    for x in rt.host.cssom.smooth {
+        if x.doc != rt.host.at { continue }
+        for leg in x.legs { if leg.box == s.what { to = leg.to } }
+    }
+    if s.upright { to.y += by } else { to.x += by }
+    let _ = start_scroll(mut rt, [(s.what, to)], .Smooth)
+    for x in mut rt.host.cssom.smooth {
+        if x.doc != rt.host.at { continue }
+        for leg in mut x.legs { if leg.box == s.what && leg.last == leg.from { leg.start = std.f64.NAN; leg.duration = BAR_STEP } }
+    }
+}
+
+/// The mouse moved while it holds a bar.
+priv fn bar_move(mut rt: js.Runtime, g: BarGrab, p: Pointer) {
+    rt.host.events.input.point = p.at
+    if !still_scrolls(rt.host, g.spot.what) { return }
+    if g.spot.part is .Thumb {
+        let by = (if g.spot.upright { p.at.y - g.from.y } else { p.at.x - g.from.x }) * g.spot.ratio
+        let to = scroll_offset(rt.host, g.spot.what)
+        if g.spot.upright { to.y = (g.offset.y + by).round() } else { to.x = (g.offset.x + by).round() }
+        let _ = scroll_to(mut rt.host, g.spot.what, to)
+        return
+    }
+    let next = g
+    let under = bar_under(mut rt.host, match g.spot.what { .Box(n) => n, _ => root_element(rt.host.doc) }, p.at)
+    next.on = if under is .Some(u) { u.upright == g.spot.upright && (u.part == g.spot.part || g.spot.part is .Before | .After && u.part is .Before | .After | .Thumb) } else { false }
+    if under is .Some(u) { if next.on { next.spot.at = u.at } }
+    if !next.on { next.going = .None }
+    rt.host.events.input.bar = .Some(next)
+}
+
+/// The button went up, wherever the pointer is now: `n`.
+priv fn bar_release(mut rt: js.Runtime, g: BarGrab, n: base.NodeId, p: Pointer) {
+    bar_move(mut rt, g, p)
+    let_bar_go(mut rt.host)
+    let from = rt.host.events.input.pressed
+    rt.host.events.input.pressed = base.NO_NODE
+    let target = if connected(rt.host.doc, g.node) { g.node } else { base.NO_NODE }
+    let _ = input_up(mut rt, from, target, rt.host.events.input.clicks, rt.host.events.input.compat)
+    pointer_target(mut rt, n, p.at, false)
+    let spot = bar_under(mut rt.host, n, p.at)
+    light_bar(mut rt.host, spot, false)
+}
+
+priv fn let_bar_go(mut h: Host) {
+    let g = h.events.input.bar ?? return
+    h.events.input.bar = .None
+    if !(g.spot.part is .None) { h.events.input.bar_was = .Some(g) }
+    if h.at == g.doc { h.view.bar_held = false } else if g.doc < h.documents() { h.parked[g.doc].view.bar_held = false }
+}
+
+/// Whether a bar needs the next frame.
+priv fn bar_due(h: Host) -> bool {
+    if h.events.input.bar_was is .Some(g) { if g.doc == h.at { return true } }
+    if h.events.input.bar is .Some(g) { g.doc == h.at && g.on && g.spot.part is .Less | .More | .Before | .After } else { false }
+}
+
+/// Scrolling doesn't end before the button is up.
+priv fn bar_keeps(h: Host, s: Scroller) -> bool { if h.events.input.bar is .Some(g) { g.doc == h.at && g.spot.what == s && !(g.spot.part is .None) } else { false } }
+
+/// The first frame after the button went up. What scrolled on by itself still goes a little, and a script hears once that it's over.
+priv fn bar_over(mut rt: js.Runtime) {
+    let g = rt.host.events.input.bar_was ?? return
+    if g.doc != rt.host.at { return }
+    rt.host.events.input.bar_was = .None
+    if !still_scrolls(rt.host, g.spot.what) { return }
+    let to = scroll_offset(rt.host, g.spot.what)
+    if g.on && g.going.is_some() {
+        let more = bar_step(mut rt.host, g.spot) * (BAR_AFTER * BAR_PACE).to_f32()
+        if g.spot.upright { to.y += more } else { to.x += more }
+        if more != 0.0 && scroll_to(mut rt.host, g.spot.what, to) { return }
+    }
+    let n = match g.spot.what { .Box(m) => m, _ => rt.host.doc.root }
+    if to == g.offset || still_moving(rt.host, n) || rt.host.cssom.scrolled.contains((rt.host.at, n)) { return }
+    let target = node_target(rt.host.doc, n)
+    let _ = fire_event(mut rt, target, "scrollend", g.spot.what is .Viewport, false, false)
+    settle(mut rt)
+}
+
+/// Each frame: one that is held goes on, as long as there's more and the thumb hasn't come to the pointer.
+priv fn bar_tick(mut rt: js.Runtime, stamp: f64) {
+    bar_over(mut rt)
+    if !bar_due(rt.host) { return }
+    let g = rt.host.events.input.bar ?? return
+    let since = g.began ?? stamp
+    g.began = .Some(since)
+    if stamp - since >= BAR_WAIT && still_scrolls(rt.host, g.spot.what) {
+        let step = bar_step(mut rt.host, g.spot)
+        let to = scroll_offset(rt.host, g.spot.what)
+        let (when, at) = g.going ?? (since + BAR_WAIT, if g.spot.upright { to.y } else { to.x })
+        g.going = .Some((when, at))
+        if step != 0.0 {
+            let there = at + step * ((stamp - when) * BAR_PACE).to_f32()
+            if g.spot.upright { to.y = there } else { to.x = there }
+            let _ = scroll_to(mut rt.host, g.spot.what, to)
+        }
+    }
+    rt.host.events.input.bar = .Some(g)
+}
+
+/// The document whose bar the mouse holds: it hears of the mouse wherever that goes.
+pub fn Page.held_bar(p: Page) -> Option<u32> {
+    if !p.host.o.bars { return .None }
+    for doc in 0..p.host.documents() { if frame_view(p.host, doc).bar_held { return .Some(doc) } }
+    .None
+}

@@ -1,0 +1,525 @@
+/// Two pages and the home of their worker, in one process: `Homes` between them decides as in the front process.
+namespace app
+
+priv const PLACE: str = "https://a.test/p"
+
+priv fn apart_page() -> web.Page fails { std.sys.IoError } {
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+    let _ = p.set_content("<p>x", PLACE)
+    p.host.services_apart()
+    p
+}
+priv fn home_page() -> web.Page fails { std.sys.IoError } { web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false }) }
+
+/// Carry messages between pages 1 and 2 and the home in process 3, and let each run, `turns` times.
+priv fn carry(mut h: Homes, mut a: web.Page, mut b: web.Page, mut home: web.Page, turns: u64 = 12) {
+    for _ in 0..turns {
+        // The first page of a browser has number 0.
+        for p in 0u32..2 {
+            let calls = if p == 0 { a.host.tell_service_clients(); a.host.take_service_calls() } else { b.host.tell_service_clients(); b.host.take_service_calls() }
+            for body in calls { assert h.page_says(p, "one", body) }
+        }
+        home.host.tell_service_clients()
+        for body in home.host.take_service_calls() { assert h.home_says(3, body) }
+        for act in std.mem.take(mut h.acts) {
+            match act {
+                .Start { home: number } => {
+                    let i = h.at(number) ?? continue
+                    h.list[i].t = 3
+                    let _ = home.set_content("", h.list[i].scope)
+                    home.host.begin_home(h.list[i].scope, h.list[i].image, false)
+                }
+                .Stop { .. } | .Keep { .. } => {}
+                .ToHome { body, .. } => home.host.service_frame(body)
+                .ToPage { t, body } => if t == 0 { a.host.service_frame(body) } else { b.host.service_frame(body) }
+                .ToAll { body, .. } => { a.host.service_frame(body); b.host.service_frame(body) }
+            }
+        }
+        let _ = a.pump(web.deadline_in(2))
+        let _ = b.pump(web.deadline_in(2))
+        let _ = home.pump(web.deadline_in(2))
+    }
+}
+
+/// The script that the home asked for comes.
+priv fn script_comes(mut home: web.Page, source: str) {
+    let id = net.ReqId { raw: home.host.io.next_id }
+    home.host.on_event(.Head { id, head: net.Head { url: "https://a.test/sw.js", status: 200, status_text: "OK", protocol: "h2", redirected: false,
+        headers: [net.Header { name: "content-type", value: "application/javascript" }] } })
+    home.host.on_event(.Done { id, bytes: std.bytes.of_str(source) })
+}
+
+test "one worker for two pages: both see it install, get its answers and share its globals" {
+    let h = Homes {}
+    let a = apart_page()?
+    defer a.close()
+    let b = apart_page()?
+    defer b.close()
+    let home = home_page()?
+    defer home.close()
+    let listen = """
+        var log = '', sw = navigator.serviceWorker;
+        sw.oncontrollerchange = () => log += 'control ';
+        sw.ready.then(r => log += r.active.state + ' ');
+        void 0;
+        """
+    let _ = a.evaluate(listen)?
+    let _ = b.evaluate(listen)?
+    let _ = a.evaluate("""
+        sw.register('/sw.js').then(r => {
+          log += (r.installing ? 'installing' : 'none') + ' ';
+          r.onupdatefound = () => log += 'found ';
+          r.installing.onstatechange = e => log += e.target.state + ' ';
+        }).catch(e => log += e);
+        void 0;
+        """)?
+    carry(mut h, mut a, mut b, mut home, 2)
+    assert h.list.len() == 1 && h.list[0].t == 3
+    script_comes(mut home, """
+        let served = 0;
+        self.addEventListener('install', e => e.waitUntil(Promise.resolve()));
+        self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));
+        self.addEventListener('fetch', e => { if (e.request.url.includes('count')) e.respondWith(new Response('n' + ++served + [e.request.mode, e.request.credentials, e.request.redirect], { headers: { 'x-by': 'worker' } })); });
+        """)
+    carry(mut h, mut a, mut b, mut home)
+    assert a.evaluate("log")? == "\"installing found installed activating control activating activated \""
+    assert b.evaluate("log")? == "\"activating control \""
+    let ask = "var text = ''; fetch('/count', { credentials: 'include', redirect: 'manual' }).then(r => r.text().then(t => text = t + r.headers.get('x-by')), e => text = e.name); void 0"
+    let _ = a.evaluate(ask)?
+    carry(mut h, mut a, mut b, mut home)
+    let _ = b.evaluate(ask)?
+    carry(mut h, mut a, mut b, mut home)
+    assert a.evaluate("text")? == "\"n1cors,include,manualworker\"" && b.evaluate("text")? == "\"n2cors,include,manualworker\""
+    assert h.fetches.is_empty() && h.of_page.is_empty() && h.asks.is_empty()
+    // What the worker lets go, the page asks for itself.
+    let before = b.host.io.next_id
+    let _ = b.evaluate("fetch('/other'); void 0")?
+    carry(mut h, mut a, mut b, mut home)
+    assert b.host.io.next_id == before + 1 && b.host.active == 1 && h.fetches.is_empty()
+}
+
+test "a page that was claimed asks the worker at once, before its own event had a turn" {
+    let h = Homes {}
+    let a = apart_page()?
+    defer a.close()
+    let b = apart_page()?
+    defer b.close()
+    let home = home_page()?
+    defer home.close()
+    let _ = a.evaluate("var on = false, text = '', sw = navigator.serviceWorker; sw.oncontrollerchange = () => on = true; sw.register('/sw.js'); void 0")?
+    carry(mut h, mut a, mut b, mut home, 2)
+    script_comes(mut home, "onactivate = e => e.waitUntil(clients.claim()); onfetch = e => e.respondWith(new Response('worker'))")
+    let seen = ""
+    for _ in 0..40 {
+        if seen != "" { break }
+        let _ = home.pump(web.deadline_in(2))
+        for body in home.host.take_service_calls() { assert h.home_says(3, body) }
+        for act in std.mem.take(mut h.acts) {
+            if act is .ToHome { body, .. } { home.host.service_frame(body) }
+            if act is .ToPage { t, body } && t == 0 { a.host.service_frame(body) }
+            if act is .ToAll { body, .. } {
+                a.host.service_frame(body)
+                if std.text.from_utf8_lossy(body).contains("\"claimed\":true") {
+                    seen = a.evaluate("fetch('/x').then(r => r.text()).then(t => text = t, e => text = e.name); [on, !!sw.controller] + ''")?
+                } else { let _ = a.pump(web.deadline_in(2)) }
+            }
+        }
+    }
+    assert seen == "\"false,true\""
+    carry(mut h, mut a, mut b, mut home)
+    assert a.evaluate("text + on")? == "\"workertrue\""
+}
+
+test "a body waits for its reader, and ends in the worker when that goes" {
+    let h = Homes {}
+    let a = apart_page()?
+    defer a.close()
+    let b = apart_page()?
+    defer b.close()
+    let home = home_page()?
+    defer home.close()
+    let _ = a.evaluate("var got = 0, reader, sw = navigator.serviceWorker, on = false; sw.oncontrollerchange = () => on = true; sw.register('/sw.js'); void 0")?
+    carry(mut h, mut a, mut b, mut home, 2)
+    script_comes(mut home, """
+        let made = 0, why = '';
+        self.onactivate = e => e.waitUntil(clients.claim());
+        self.onfetch = e => e.respondWith(new Response(new ReadableStream({
+          pull(c) { made++; c.enqueue(new Uint8Array(4 << 20)); },
+          cancel(r) { why = 'canceled'; },
+        })));
+        self.onmessage = e => e.source.postMessage({ made, why });
+        """)
+    carry(mut h, mut a, mut b, mut home)
+    assert a.evaluate("on")? == "true"
+    let _ = a.evaluate("""
+        var heard; sw.onmessage = e => heard = e.data;
+        fetch('/long').then(r => reader = r.body.getReader());
+        void 0;
+        """)?
+    carry(mut h, mut a, mut b, mut home, 60)
+    let _ = a.evaluate("sw.controller.postMessage(''); void 0")?
+    carry(mut h, mut a, mut b, mut home)
+    let ahead = a.evaluate("heard.made")?
+    assert ahead == "14" || ahead == "15"
+    let _ = a.evaluate("(async () => { while (got < 40 << 20) { const r = await reader.read(); got += r.value.length; } })(); void 0")?
+    carry(mut h, mut a, mut b, mut home, 400)
+    assert a.evaluate("got >= 40 << 20")? == "true"
+    let _ = a.evaluate("reader.cancel(); void 0")?
+    carry(mut h, mut a, mut b, mut home)
+    let _ = a.evaluate("sw.controller.postMessage(''); void 0")?
+    carry(mut h, mut a, mut b, mut home)
+    assert a.evaluate("heard.why")? == "\"canceled\""
+    assert a.evaluate("heard.made > 15")? == "true"
+    assert h.fetches.is_empty()
+}
+
+test "an origin that is cleared while its worker installs leaves the page without one" {
+    let h = Homes {}
+    let a = apart_page()?
+    defer a.close()
+    let b = apart_page()?
+    defer b.close()
+    let home = home_page()?
+    defer home.close()
+    let _ = a.evaluate("var log = ''; navigator.serviceWorker.register('/sw.js').then(() => log = 'there', e => log = e.name); void 0")?
+    carry(mut h, mut a, mut b, mut home, 2)
+    a.clear_workers("https://a.test")
+    carry(mut h, mut a, mut b, mut home)
+    assert h.list.is_empty() && h.asks.is_empty()
+    assert a.evaluate("log")? == "\"TypeError\""
+    let _ = a.evaluate("var n = -1; navigator.serviceWorker.getRegistrations().then(r => n = r.length); void 0")?
+    carry(mut h, mut a, mut b, mut home, 2)
+    assert a.evaluate("n")? == "0"
+}
+
+/// Page `a` with the worker `source`, active and in control.
+priv fn worker_page(mut h: Homes, mut a: web.Page, mut b: web.Page, mut home: web.Page, source: str) fails { std.sys.IoError } {
+    let listen = "var got = [], ports = [], on = false, sw = navigator.serviceWorker; sw.oncontrollerchange = () => on = true; sw.onmessage = e => { got.push(e.data); ports.push(...e.ports); }; sw.onmessageerror = e => got.push('error ' + e.data); void 0"
+    let _ = a.evaluate(listen) ?? ""
+    let _ = b.evaluate(listen) ?? ""
+    let _ = a.evaluate("sw.register('/sw.js'); void 0") ?? ""
+    carry(mut h, mut a, mut b, mut home, 2)
+    script_comes(mut home, "self.onactivate = e => e.waitUntil(clients.claim()); $source")
+    carry(mut h, mut a, mut b, mut home)
+    assert (a.evaluate("on") ?? "") == "true" && (b.evaluate("on") ?? "") == "true"
+}
+
+test "a page takes no answer that its request may not have, whatever the worker's process says" {
+    let h = Homes {}
+    let a = apart_page()?
+    defer a.close()
+    let b = apart_page()?
+    defer b.close()
+    let home = home_page()?
+    defer home.close()
+    worker_page(mut h, mut a, mut b, mut home, "onfetch = e => e.respondWith(new Promise(() => {}))")?
+    let _ = a.evaluate("var seen = []; for (const mode of ['cors', 'no-cors']) fetch('/x?' + mode, { mode }).then(async r => seen.push([mode, r.type, r.status, [...r.headers].length, await r.text()].join()), e => seen.push(mode + ' ' + e.name)); void 0")?
+    carry(mut h, mut a, mut b, mut home)
+    assert h.fetches.len() == 2
+    for k in h.fetches.keys() {
+        let .Some(x) = h.fetches.get_view(k) else { continue }
+        let head = std.bytes.of_str("{\"status\":200,\"text\":\"\",\"fields\":[{\"name\":\"x-secret\",\"value\":\"1\"}],\"kind\":\"opaque\",\"url\":\"https://b.test/x\"}")
+        for (op, rest) in [(web.SW_HEAD, head), (web.SW_DATA, std.bytes.of_str("secret")), (web.SW_END, [])] { a.host.service_frame(web.service_call(op, x.home, x.call, rest)) }
+    }
+    let _ = a.pump(web.deadline_in(20))
+    let _ = a.pump(web.deadline_in(20))
+    assert a.evaluate("seen.sort().join(' ')")? == "\"cors TypeError no-cors,opaque,0,0,\""
+}
+
+test "ports go to the worker and on to another page, and no message is lost or comes early" {
+    let h = Homes {}
+    let a = apart_page()?
+    defer a.close()
+    let b = apart_page()?
+    defer b.close()
+    let home = home_page()?
+    defer home.close()
+    worker_page(mut h, mut a, mut b, mut home, """
+        let kept;
+        self.onmessage = async e => {
+          const port = e.ports[0];
+          if (e.data === 'answer') port.onmessage = m => port.postMessage('re ' + m.data);
+          if (e.data === 'pass') for (const c of await clients.matchAll()) if (c.id !== e.source.id) c.postMessage('here', [port]);
+          if (e.data === 'keep') kept = port;
+          if (e.data === 'start') kept.onmessage = m => e.source.postMessage(m.data);
+        };
+        """)?
+    let _ = a.evaluate("""
+        var heard = [], one = new MessageChannel(), two = new MessageChannel();
+        one.port1.onmessage = e => heard.push(e.data);
+        one.port1.postMessage('early');
+        sw.controller.postMessage('answer', [one.port2]);
+        one.port1.postMessage('late');
+        two.port1.onmessage = e => heard.push(e.data);
+        for (let i = 0; i < 3; i++) two.port1.postMessage(i);
+        sw.controller.postMessage('pass', [two.port2]);
+        for (let i = 3; i < 6; i++) two.port1.postMessage(i);
+        void 0;
+        """)?
+    carry(mut h, mut a, mut b, mut home)
+    assert a.evaluate("heard.join()")? == "\"re early,re late\""
+    let _ = a.evaluate("two.port1.postMessage(6); void 0")?
+    carry(mut h, mut a, mut b, mut home)
+    let _ = b.evaluate("var heard = []; ports[0].onmessage = e => heard.push(e.data); ports[0].postMessage('back'); void 0")?
+    carry(mut h, mut a, mut b, mut home)
+    assert b.evaluate("heard.join()")? == "\"0,1,2,3,4,5,6\""
+    assert a.evaluate("heard.at(-1)")? == "\"back\""
+    // Both ends in the worker, and what came before it listened.
+    let _ = a.evaluate("var c = new MessageChannel(); c.port1.postMessage('first'); sw.controller.postMessage('keep', [c.port2]); sw.controller.postMessage('answer', [c.port1]); sw.controller.postMessage('start'); void 0")?
+    carry(mut h, mut a, mut b, mut home)
+    assert a.evaluate("got.join()")? == "\"first\""
+    let _ = a.evaluate("one.port1.close(); two.port1.close(); void 0")?
+    let _ = b.evaluate("ports[0].close(); void 0")?
+    carry(mut h, mut a, mut b, mut home)
+    assert h.ports.ends.len() == 2 && h.ports.waiting == 0
+}
+
+test "streams, buffers and what can't be read go between a page and the worker" {
+    let h = Homes {}
+    let a = apart_page()?
+    defer a.close()
+    let b = apart_page()?
+    defer b.close()
+    let home = home_page()?
+    defer home.close()
+    worker_page(mut h, mut a, mut b, mut home, """
+        self.onmessage = async e => {
+          if (e.data.read) { const r = e.data.read.getReader(); let all = ''; for (let x; !(x = await r.read()).done;) all += x.value; e.source.postMessage(all); }
+          if (e.data.write) { const w = e.data.write.getWriter(); await w.write('one'); await w.close(); }
+          if (e.data.give) { let i = 0; const s = new ReadableStream({ pull(c) { c.enqueue('s' + i++); }, cancel(why) { e.source.postMessage('canceled ' + why); } }); e.source.postMessage({ s }, [s]); }
+          if (e.data.buffer) { new Uint8Array(e.data.buffer)[0]++; e.source.postMessage(e.data.buffer, [e.data.buffer]); }
+        };
+        self.onmessageerror = e => e.source.postMessage('no ' + e.data);
+        """)?
+    let _ = a.evaluate("""
+        var i = 0, wrote = [], tell = (v, t) => sw.controller.postMessage(v, t);
+        var s = new ReadableStream({ pull(c) { i < 3 ? c.enqueue('p' + i++) : c.close(); } }), w = new WritableStream({ write(x) { wrote.push(x); }, close() { wrote.push('closed'); } });
+        tell({ read: s }, [s]);
+        void 0;
+        """)?
+    carry(mut h, mut a, mut b, mut home, 30)
+    assert a.evaluate("got.join()")? == "\"p0p1p2\""
+    let _ = a.evaluate("tell({ write: w }, [w]); tell({ give: 1 }, []); void 0")?
+    carry(mut h, mut a, mut b, mut home, 30)
+    assert a.evaluate("wrote.join()")? == "\"one,closed\""
+    let _ = a.evaluate("var r = got.at(-1).s.getReader(), part; r.read().then(x => { part = x.value; r.cancel('enough'); }); void 0")?
+    carry(mut h, mut a, mut b, mut home, 30)
+    assert a.evaluate("part + ' ' + got.at(-1)")? == "\"s0 canceled enough\""
+    let _ = a.evaluate("var u = new Uint8Array([1, 2]).buffer; tell({ buffer: u }, [u]); void 0")?
+    carry(mut h, mut a, mut b, mut home)
+    assert a.evaluate("[u.byteLength, ...new Uint8Array(got.at(-1))].join()")? == "\"0,2,2\""
+    let _ = a.evaluate("tell(new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]))); void 0")?
+    carry(mut h, mut a, mut b, mut home)
+    assert a.evaluate("got.at(-1)")? == "\"no null\""
+    assert h.ports.ends.is_empty() && h.ports.names.is_empty()
+}
+
+test "a channel has pages and workers of all processes, and a page that leaves takes its ports along" {
+    let h = Homes {}
+    let a = apart_page()?
+    defer a.close()
+    let b = apart_page()?
+    defer b.close()
+    let home = home_page()?
+    defer home.close()
+    worker_page(mut h, mut a, mut b, mut home, "let kept; self.onmessage = e => { kept = e.ports[0]; const c = self.c = new BroadcastChannel('news'); c.onmessage = m => c.postMessage('worker heard ' + m.data); };")?
+    let _ = a.evaluate("var m = new MessageChannel(), heard = [], c = new BroadcastChannel('news'); c.onmessage = e => heard.push(e.data); sw.controller.postMessage('', [m.port2]); void 0")?
+    let _ = b.evaluate("var heard = [], c = new BroadcastChannel('news'), other = new BroadcastChannel('else'); c.onmessage = other.onmessage = e => heard.push(e.data); void 0")?
+    carry(mut h, mut a, mut b, mut home)
+    let _ = b.evaluate("c.postMessage('hi'); void 0")?
+    carry(mut h, mut a, mut b, mut home)
+    assert a.evaluate("heard.join()")? == "\"hi,worker heard hi\"" && b.evaluate("heard.join()")? == "\"worker heard hi\""
+    assert h.ports.ends.len() == 2
+    let _ = a.set_content("<p>next", PLACE)
+    carry(mut h, mut a, mut b, mut home)
+    assert h.ports.ends.is_empty()
+}
+
+test "a newer version waits while pages use the older one, and takes them over when it asks for that" {
+    let h = Homes {}
+    let a = apart_page()?
+    defer a.close()
+    let b = apart_page()?
+    defer b.close()
+    let home = home_page()?
+    defer home.close()
+    worker_page(mut h, mut a, mut b, mut home, "self.onmessage = e => e.source.postMessage('one');")?
+    let _ = a.evaluate("var reg, states = []; sw.register('/next.js').then(r => { reg = r; r.installing.onstatechange = e => states.push(e.target.state); }); void 0")?
+    carry(mut h, mut a, mut b, mut home, 2)
+    script_comes(mut home, "self.onmessage = e => e.data === 'skip' ? self.skipWaiting() : e.source.postMessage('two');")
+    carry(mut h, mut a, mut b, mut home)
+    assert a.evaluate("[states, !!reg.waiting, reg.active.state, reg.waiting !== sw.controller].join()")? == "\"installed,true,activated,true\""
+    // One page less doesn't change that, and neither does asking again for the script that waits.
+    let _ = b.set_content("<p>next", "https://b.test/")
+    carry(mut h, mut a, mut b, mut home)
+    let _ = a.evaluate("on = false; sw.register('/next.js'); sw.controller.postMessage(''); void 0")?
+    carry(mut h, mut a, mut b, mut home)
+    assert a.evaluate("[states, got, on].join()")? == "\"installed,one,false\""
+    let _ = a.evaluate("reg.waiting.postMessage('skip'); void 0")?
+    carry(mut h, mut a, mut b, mut home)
+    let _ = a.evaluate("sw.controller.postMessage(''); void 0")?
+    carry(mut h, mut a, mut b, mut home)
+    assert a.evaluate("[states, got, on, reg.waiting].join()")? == "\"installed,activating,activated,one,two,true,\""
+    assert home.host.running_workers().len() == 1
+}
+
+test "a waiting version becomes active when the last page of the older one goes" {
+    let h = Homes {}
+    let a = apart_page()?
+    defer a.close()
+    let b = apart_page()?
+    defer b.close()
+    let home = home_page()?
+    defer home.close()
+    worker_page(mut h, mut a, mut b, mut home, "")?
+    let _ = a.evaluate("sw.register('/next.js'); void 0")?
+    carry(mut h, mut a, mut b, mut home, 2)
+    script_comes(mut home, "self.onmessage = e => e.source.postMessage('two');")
+    carry(mut h, mut a, mut b, mut home)
+    let _ = a.set_content("<p>next", "https://b.test/")
+    carry(mut h, mut a, mut b, mut home)
+    assert std.text.from_utf8_lossy(h.list[0].state).contains("\"installed\"")
+    let _ = b.set_content("<p>next", "https://b.test/")
+    carry(mut h, mut a, mut b, mut home)
+    let state = std.text.from_utf8_lossy(h.list[0].state)
+    assert state.contains("next.js") && state.contains("\"activated\"") && !state.contains("sw.js") && !state.contains("\"installed\"")
+}
+
+test "what a page asks while the worker activates waits for that, and a worker without work says so" {
+    let h = Homes {}
+    let a = apart_page()?
+    defer a.close()
+    let b = apart_page()?
+    defer b.close()
+    let home = home_page()?
+    defer home.close()
+    let _ = a.evaluate("var log = [], sw = navigator.serviceWorker; sw.oncontrollerchange = () => { log.push(sw.controller.state); fetch('/x').then(r => r.text()).then(t => log.push(t)); }; sw.register('/sw.js'); void 0")?
+    carry(mut h, mut a, mut b, mut home, 2)
+    home.host.services.idle_ms = 0.0
+    script_comes(mut home, """
+        let go;
+        self.onactivate = e => e.waitUntil(clients.claim().then(() => new Promise(r => go = r)));
+        self.onmessage = () => go();
+        self.onfetch = e => e.respondWith(new Response('mine'));
+        """)
+    carry(mut h, mut a, mut b, mut home)
+    assert a.evaluate("log.join()")? == "\"activating\"" && h.fetches.len() == 1 && !h.list[0].idle
+    let _ = a.evaluate("sw.controller.postMessage(''); void 0")?
+    carry(mut h, mut a, mut b, mut home)
+    assert a.evaluate("log.join()")? == "\"activating,mine\"" && h.fetches.is_empty() && h.list[0].idle
+}
+
+test "a worker that removes its registration can still answer, and ends then" {
+    let h = Homes {}
+    let a = apart_page()?
+    defer a.close()
+    let b = apart_page()?
+    defer b.close()
+    let home = home_page()?
+    defer home.close()
+    let _ = a.evaluate("var got = [], sw = navigator.serviceWorker, reg; sw.onmessage = e => got.push(e.data); sw.register('/sw.js').then(r => reg = r); void 0")?
+    carry(mut h, mut a, mut b, mut home, 2)
+    script_comes(mut home, "self.onmessage = e => e.waitUntil((async () => { const was = await registration.unregister(); await new Promise(r => setTimeout(r, 5)); e.source.postMessage('removed ' + was); })());")
+    carry(mut h, mut a, mut b, mut home)
+    let _ = a.evaluate("reg.active.postMessage(''); void 0")?
+    carry(mut h, mut a, mut b, mut home)
+    assert a.evaluate("got.join()")? == "\"removed true\"" && h.list.len() == 1 && h.list[0].gone
+    carry(mut h, mut a, mut b, mut home, 60)
+    assert h.list.is_empty()
+}
+
+test "a worker that comes back for a debugger does nothing before that lets it run" {
+    let h = Homes {}
+    let a = apart_page()?
+    defer a.close()
+    let b = apart_page()?
+    defer b.close()
+    let home = home_page()?
+    defer home.close()
+    worker_page(mut h, mut a, mut b, mut home, "")?
+    let (scope, image, number) = (h.list[0].scope.clone(), h.list[0].image.clone(), h.list[0].number)
+    // A folder that keeps the image tells pages the same of it.
+    let kept = web.kept_worker(image) ?? web.KeptWorker { scope: "", origin: "", stamp: 0, state: "" }
+    assert kept.scope == scope && kept.stamp == h.list[0].stamp && web.service_call(web.SW_STATE, number, 0, std.bytes.of_str(kept.state)) == h.list[0].state
+    let next = home_page()?
+    defer next.close()
+    let _ = next.set_content("", scope)
+    next.host.begin_home(scope, image, true)
+    assert asked_for(mut h, 1, number, 5000)
+    for act in std.mem.take(mut h.acts) { if act is .ToHome { body, .. } { next.host.service_frame(body) } }
+    for _ in 0..4 { let _ = next.pump(web.deadline_in(2)) }
+    let there = next.host.running_workers()
+    assert there.len() == 1 && there[0].paused
+    assert !next.host.take_service_calls().any({ c => c[0] == web.SW_FALLBACK })
+    assert next.host.resume_worker(there[0].serial)
+    for _ in 0..4 { let _ = next.pump(web.deadline_in(2)) }
+    assert next.host.take_service_calls().any({ c => c[0] == web.SW_FALLBACK })
+}
+
+test "a version that became active when the browser ended is in the folder by then, and activates after the next start" {
+    let h = Homes {}
+    let a = apart_page()?
+    defer a.close()
+    let b = apart_page()?
+    defer b.close()
+    let home = home_page()?
+    defer home.close()
+    let _ = a.evaluate("navigator.serviceWorker.register('/sw.js'); void 0")?
+    carry(mut h, mut a, mut b, mut home, 2)
+    script_comes(mut home, "let n = 0; onactivate = e => { n++; e.waitUntil(clients.claim()); }; onfetch = e => e.respondWith(new Response('activated ' + n))")
+    // All that the home says until pages hear that it's on its way.
+    let image = ""
+    let told = false
+    for _ in 0..40 {
+        if told { break }
+        let _ = home.pump(web.deadline_in(2))
+        for body in home.host.take_service_calls() {
+            assert h.home_says(3, body)
+            if told { continue }
+            if body[0] == web.SW_KEEP { image = std.text.from_utf8_lossy(body[17..]) }
+            told = body[0] == web.SW_STATE && std.text.from_utf8_lossy(body[17..]).contains("\"activating\"")
+        }
+        for act in std.mem.take(mut h.acts) { if act is .ToHome { body, .. } { home.host.service_frame(body) } }
+    }
+    assert told && image != ""
+    let kept = web.kept_worker(image) ?? web.KeptWorker { scope: "", origin: "", stamp: 0, state: "" }
+    assert kept.state.contains("\"activating\"")
+    let after = Homes {}
+    after.found("one", kept, move image)
+    let c = apart_page()?
+    defer c.close()
+    let d = apart_page()?
+    defer d.close()
+    let next = home_page()?
+    defer next.close()
+    for body in after.greet("one") { c.host.service_frame(body) }
+    let _ = c.evaluate("var text = '', sw = navigator.serviceWorker; sw.oncontrollerchange = () => fetch('/x').then(r => r.text()).then(t => text = t); sw.ready.then(r => r.active.postMessage('wakes it')); void 0")?
+    carry(mut after, mut c, mut d, mut next, 20)
+    assert c.evaluate("text + !!sw.controller")? == "\"activated 1true\""
+}
+
+test "a worker fetches objects that pages made, and hears when nobody has one" {
+    let h = Homes {}
+    let a = apart_page()?
+    defer a.close()
+    let b = apart_page()?
+    defer b.close()
+    let home = home_page()?
+    defer home.close()
+    let _ = a.evaluate("navigator.serviceWorker.register('/sw.js'); void 0")?
+    carry(mut h, mut a, mut b, mut home, 2)
+    script_comes(mut home, """
+        onactivate = e => e.waitUntil(clients.claim());
+        onfetch = e => { const at = new URL(e.request.url).searchParams.get('at'); if (at) e.respondWith(fetch(at).then(async r => new Response(r.headers.get('content-type') + ' ' + await r.text()), x => new Response(x.name))); };
+        """)
+    carry(mut h, mut a, mut b, mut home)
+    let _ = b.evaluate("""
+        var texts = [], address = URL.createObjectURL(new Blob(['from b'], { type: 'text/x' }));
+        const ask = at => fetch('/get?at=' + encodeURIComponent(at)).then(r => r.text()).then(t => texts.push(t));
+        ask(address).then(() => ask(location.origin.replace('https', 'blob:https') + '/none')).then(() => { URL.revokeObjectURL(address); return ask(address); });
+        void 0;
+        """)?
+    carry(mut h, mut a, mut b, mut home, 30)
+    assert b.evaluate("texts")? == "[\"text/x from b\",\"TypeError\",\"TypeError\"]"
+    assert h.wanted.is_empty() && h.fetches.is_empty()
+}
