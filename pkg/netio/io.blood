@@ -37,6 +37,10 @@ priv struct Job {
     retries: u32 = 0
     uploaded: u64 = 0
     upload_open: bool = false
+    /// Flashwright: disk.blood. The body goes out from disk, and this is what follows in it.
+    from_disk: bool = false
+    piece: u64 = 0
+    piece_at: u64 = 0
     rel: SiteRel = .Same
     /// The chain left the page's origin and came through another, so `Origin` is "null".
     tainted: bool = false
@@ -149,6 +153,11 @@ pub linear struct Io {
     names: Names
     /// Flashwright: those of a kept profile that the page has open.
     kept_files: Vec<std.os.Fd>
+    /// Flashwright: disk.blood. Jobs whose bodies are on their way, with their requests, and the files for them and for blobs.
+    sending: Vec<(u64, u64)> = []
+    open_pieces: Vec<OpenPiece>
+    own_files: Vec<OwnFile>
+    untidy: bool = false
 }
 
 /// Random bytes from the system, taken in blocks.
@@ -294,7 +303,7 @@ priv fn io_open(config: net.Config, events: std.sync.Sink<net.Event>, boot: std.
         }
     }
     Io {
-        font_lock: Vec.new_linear<std.os.Fd>(), kept_files: Vec.new_linear<std.os.Fd>()
+        font_lock: Vec.new_linear<std.os.Fd>(), kept_files: Vec.new_linear<std.os.Fd>(), open_pieces: Vec.new_linear<OpenPiece>(), own_files: Vec.new_linear<OwnFile>()
         config: config.clone(), events: events.share(), bell: .None, poller: move opened
         jobs: [], free_jobs: [], ids: Map.new()
         groups: [], group_of: std.SecureMap.with_key(sip), dirty: []
@@ -320,8 +329,9 @@ priv fn refuse_all(cmds: std.sync.Channel<net.Cmd>, events: std.sync.Sink<net.Ev
     while move (try cmds.recv()) is .Ok(c) {
         match c {
             .Quit => return
-            .Start { id, .. } | .ReadFile { id, .. } | .OpenKept { id, .. } | .ReadKept { id, .. } | .ReadUpload { id, .. } | .WsOpen { id, .. } => { let _ = events.send(.Failed { id, kind: .Connect, message: "networking could not start: $why" }) }
+            .Start { id, .. } | .ReadFile { id, .. } | .OpenKept { id, .. } | .ReadKept { id, .. } | .ReadUpload { id, .. } | .Look { id, .. } | .ReadPieces { id, .. } | .WsOpen { id, .. } => { let _ = events.send(.Failed { id, kind: .Connect, message: "networking could not start: $why" }) }
             .Cookie { id, .. } => { let _ = events.send(.Cookies { id, text: "" }) }
+            .Store { id, bytes, .. } => { let _ = events.send(.Stored { id, file: 0, bytes: bytes.clone() }) }
             .BeginPage {id,..} => { let _ = events.send(.Done {id,bytes:[]}) }
             .SnapshotHttp(id) => { let _ = events.send(.Done { id, bytes: [] }) }
             .AllCookies(id) | .CookieChanges(id) => { let _ = events.send(.CookieList { id, cookies: [] }) }
@@ -337,10 +347,12 @@ pub fn Io.close(move io: Io) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.
     if io.media != 0 { Media.close(io.media) }
     if io.window != 0 { Window.close(io.window) }
     for i in 0..io.conns.len_linear() { io.conn_shut(i.to_u32(), true) }
-    let Io { events, bell, poller, conns, lookups, root_checks, font_lock, names, kept_files, .. } = move io
+    let Io { events, bell, poller, conns, lookups, root_checks, font_lock, names, kept_files, open_pieces, own_files, .. } = move io
     let Names { fd: resolver, .. } = move names
     Vec.drain_with(move resolver, { move fd => std.sys.Net.close_quiet(move fd) })
     Vec.drain_with(move kept_files, { move fd => std.sys.Fs.close_quiet(move fd) })
+    Vec.drain_with(move open_pieces, { move p => { let OpenPiece { fd, .. } = move p; close_all(move fd) } })
+    Vec.drain_with(move own_files, { move f => { let OwnFile { fd, .. } = move f; close_all(move fd) } })
     Vec.drain_with(move font_lock, { move fd => std.sys.Fs.close_quiet(move fd) })
     Vec.drain_with(move root_checks, { move item => { let RootCheck { child, .. } = move item; child.abort() } })
     Vec.drain_with(move conns, { move c => c.discard() })
@@ -356,6 +368,7 @@ priv fn io_loop(mut io: Io, cmds: std.sync.Channel<net.Cmd>)
     while true {
         if !io.root_checks.is_empty_linear() { io.poll_roots() }
         io.settle()
+        if !io.sending.is_empty() { io.send_bodies() } else if io.untidy { io.tidy_files() }
         io.now = std.sys.Clock.now()
         let wait: Option<u64> = if io.next == std.u64.MAX { .None } else { .Some(if io.next > io.now { io.next - io.now } else { 0 }) }
         evs.clear()
@@ -504,7 +517,10 @@ priv fn Io.command(mut io: Io, move c: net.Cmd)
     match move c {
         .ParkPage(ticket) => park_page(mut io,ticket)
         .BeginPage {id,previous,config} => begin_page(mut io,id,previous,move config)
-        .Start { id, req } => io.job_start(id, move req)
+        .Start { id, req } => {
+            if !req.pieces.is_empty() && (try check_body(mut req)) is .Err(e) { let (kind, why) = piece_error(e); io.refuse(id, kind, why); return }
+            io.job_start(id, move req)
+        }
         .PreflightAnswer { parent, status, headers } => {
             if io.ids.get_cloned(parent.raw) is .Some(j) && io.jobs[j].preflight && io.jobs[j].req.inspect {
                 if io.preflight_answer(j.to_u64(), status, headers) is .Some(why) {
@@ -564,6 +580,23 @@ priv fn Io.command(mut io: Io, move c: net.Cmd)
                 .None => io.emit(.Failed { id, kind: .NotFound, message: "can't read $path" })
             }
         }
+        .Look { id, path } => {
+            match try look(path) {
+                .Ok(found) => io.emit(.Looked { id, len: found.0, modified_us: found.1 })
+                .Err(e) => io.emit(.Failed { id, kind: .NotFound, message: "$e" })
+            }
+        }
+        .ReadPieces { id, pieces } => {
+            match move (try io.read_pieces(pieces)) {
+                .Ok(bytes) => io.emit(.Done { id, bytes: std.bytes.Bytes.into_vec(move bytes) })
+                .Err(e) => { let (kind, why) = piece_error(e); io.emit(.Failed { id, kind, message: why }) }
+            }
+        }
+        .Store { id, file, bytes } => {
+            let number = io.store(file, bytes)
+            io.emit(.Stored { id, file: number, bytes: if number == 0 { move bytes } else { [] } })
+        }
+        .Forget(files) => io.forget(files)
         .LoadCache { id, name } => { let bytes = load_profile(io.config, name); io.emit(.Done { id, bytes: move bytes }) }
         // Flashwright: behind a door it's asked for instead, since pages in the sandbox can't write for all others.
         .SaveCache { name, bytes } => if Door.ask(name) == NO_DOOR { save_profile(io.config, name, bytes) }
