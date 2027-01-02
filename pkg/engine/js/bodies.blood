@@ -1,0 +1,273 @@
+/// Flashwright: the array methods that call a script back, as scripts of their own. The natives in array.blood leave compiled code for each
+/// element. Here the loop, the callback and everything between them are ordinary instructions, so all of it can be compiled.
+///
+/// Only for what's usual: an ordinary array without holes at the end, a callback that is a script, nothing for its `this`. Nobody can tell
+/// which of the two ran: these do the same steps in the same order, and no stack trace shows them, as it shows no native.
+namespace js
+
+/// An array with the functions of `BODIES`, once this realm needed one.
+priv const F_BODIES: u32 = 76
+
+/// Elements and calls until the functions are made. A page that hardly runs scripts never has them.
+priv const BODY_HEAT: u32 = 512
+
+// The ids of array.blood, in the order of what `BODIES` gives.
+priv const BODY_IDS: [u8; 13] = [20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 19, 33]
+
+/// `this` is the array and `r` a new one: with room for the result, or for sorting with what is to be sorted. `$append` adds to it
+/// whatever a script did to prototypes, and without a value it adds a hole. `each` is for maps and sets, with an iterator of entries, which
+/// `$next` asks in the same way.
+///
+/// `sort` compares the same pairs in the same order as lib_sort.blood, where the why is.
+priv const BODIES: str = """
+(function () { 'use strict';
+function map(f, r) { var o = this, n = o.length, i = 0; for (; i < n; i++) if (i in o) $$append(r, f(o[i], i, o)); else $$append(r); return r }
+function filter(f, r) { var o = this, n = o.length, i = 0, v; for (; i < n; i++) if (i in o) { v = o[i]; if (f(v, i, o)) $$append(r, v) } return r }
+function some(f) { var o = this, n = o.length, i = 0; for (; i < n; i++) if (i in o && f(o[i], i, o)) return true; return false }
+function every(f) { var o = this, n = o.length, i = 0; for (; i < n; i++) if (i in o && !f(o[i], i, o)) return false; return true }
+function forEach(f) { var o = this, n = o.length, i = 0; for (; i < n; i++) if (i in o) f(o[i], i, o) }
+function find(f) { var o = this, n = o.length, i = 0, v; for (; i < n; i++) { v = o[i]; if (f(v, i, o)) return v } }
+function findIndex(f) { var o = this, n = o.length, i = 0; for (; i < n; i++) if (f(o[i], i, o)) return i; return -1 }
+function reduce(f, r, v, i) { var o = this, n = o.length; for (; i < n; i++) if (i in o) v = f(v, o[i], i, o); return v }
+function reduceRight(f, r, v, i) { var o = this; for (; i >= 0; i--) if (i in o) v = f(v, o[i], i, o); return v }
+function findLast(f) { var o = this, i = o.length - 1, v; for (; i >= 0; i--) { v = o[i]; if (f(v, i, o)) return v } }
+function findLastIndex(f) { var o = this, i = o.length - 1; for (; i >= 0; i--) if (f(o[i], i, o)) return i; return -1 }
+function insert(f, a, from, start, to) {
+  for (var i = start === from ? start + 1 : start, p, l, r, m, k; i < to; i++) {
+    p = a[i]; l = from; r = i;
+    while (l < r) { m = l + (r - l >> 1); if (+f(p, a[m]) < 0) r = m; else l = m + 1 }
+    for (k = i; k > l; k--) a[k] = a[k - 1];
+    a[l] = p
+  }
+}
+function run(f, a, from, to) {
+  if (from + 1 === to) return 1;
+  var falls = +f(a[from + 1], a[from]) < 0, at = from + 2, l, r, v;
+  while (at < to && +f(a[at], a[at - 1]) < 0 === falls) at++;
+  if (falls) for (l = from, r = at - 1; l < r; l++, r--) { v = a[l]; a[l] = a[r]; a[r] = v }
+  return at - from
+}
+function beyond(f, x, key, left) { return left ? +f(x, key) < 0 : !(+f(key, x) < 0) }
+function gallop(f, a, key, base, len, hint, left) {
+  var last = 0, offset = 1, most, from, m;
+  if (beyond(f, a[base + hint], key, left)) {
+    most = len - hint;
+    while (offset < most && beyond(f, a[base + hint + offset], key, left)) { last = offset; offset = offset * 2 + 1; if (offset > most) offset = most }
+    if (offset > most) offset = most;
+    offset += hint; last += hint + 1
+  } else {
+    most = hint + 1;
+    while (offset < most && !beyond(f, a[base + hint - offset], key, left)) { last = offset; offset = offset * 2 + 1; if (offset > most) offset = most }
+    if (offset > most) offset = most;
+    from = hint + 1 - offset; offset = hint - last; last = from
+  }
+  while (last < offset) { m = last + (offset - last >> 1); if (beyond(f, a[base + m], key, left)) last = m + 1; else offset = m }
+  return offset
+}
+function depth(start, len, next, n) {
+  var l = 2 * start + len, r = l + len + next, d = 0;
+  for (;;) { d++; if (l >= n) { l -= n; r -= n } else if (r >= n) return d; l *= 2; r *= 2 }
+}
+function part(a, from, n) { var r = [], i = 0; for (; i < n; i++) $$append(r, a[from + i]); return r }
+function merge(f, a, runs, x, s) {
+  var from = runs[x], la = runs[x + 1], base = runs[x + 3], lb = runs[x + 4], i;
+  runs[x + 1] = la + lb; runs[x + 2] = runs[x + 5];
+  for (i = x + 6; i < runs.length; i++) runs[i - 3] = runs[i];
+  runs.length -= 3;
+  i = gallop(f, a, a[base], from, la, 0, false); from += i; la -= i;
+  if (la === 0) return;
+  lb = gallop(f, a, a[from + la - 1], base, lb, lb - 1, true);
+  if (lb === 0) return;
+  if (la <= lb) up(f, a, from, la, base, lb, s); else down(f, a, from, la, base, lb, s)
+}
+function up(f, a, from, la, base, lb, s) {
+  var t = part(a, from, la), d = from, i = 0, j = base, wins = 0, losses = 0, fast = false, again = false, k;
+  a[d++] = a[j++]; lb--;
+  while (lb > 0 && la > 1) {
+    if (!fast) {
+      if (+f(a[j], t[i]) < 0) { a[d] = a[j++]; lb--; losses++; wins = 0 } else { a[d] = t[i++]; la--; wins++; losses = 0 }
+      d++;
+      if (lb > 0 && la > 1 && (wins >= s.low || losses >= s.low)) { fast = again = true; s.low++ }
+      continue
+    }
+    if (!again && wins < 7 && losses < 7) { s.low++; fast = false; wins = losses = 0; continue }
+    again = false; if (s.low > 1) s.low--;
+    wins = gallop(f, t, a[j], i, la, 0, false);
+    for (k = 0; k < wins; k++) a[d + k] = t[i + k];
+    d += wins; i += wins; la -= wins;
+    if (la <= 1) break;
+    a[d++] = a[j++];
+    if (--lb === 0) break;
+    losses = gallop(f, a, t[i], j, lb, 0, true);
+    for (k = 0; k < losses; k++) a[d + k] = a[j + k];
+    d += losses; j += losses; lb -= losses;
+    if (lb === 0) break;
+    a[d++] = t[i++]; la--
+  }
+  if (lb === 0 || la === 0) for (k = 0; k < la; k++) a[d + k] = t[i + k];
+  else { for (k = 0; k < lb; k++) a[d + k] = a[j + k]; a[d + lb] = t[i] }
+}
+function down(f, a, from, la, base, lb, s) {
+  var t = part(a, base, lb), d = base + lb, i = from + la, j = lb, wins = 0, losses = 0, fast = false, again = false, k;
+  a[--d] = a[--i]; la--;
+  while (la > 0 && lb > 1) {
+    if (!fast) {
+      d--;
+      if (+f(t[j - 1], a[i - 1]) < 0) { a[d] = a[--i]; la--; wins++; losses = 0 } else { a[d] = t[--j]; lb--; losses++; wins = 0 }
+      if (la > 0 && lb > 1 && (wins >= s.low || losses >= s.low)) { fast = again = true; s.low++ }
+      continue
+    }
+    if (!again && wins < 7 && losses < 7) { s.low++; fast = false; wins = losses = 0; continue }
+    again = false; if (s.low > 1) s.low--;
+    wins = la - gallop(f, a, t[j - 1], from, la, la - 1, false);
+    for (k = 0; k < wins; k++) a[--d] = a[--i];
+    la -= wins;
+    if (la === 0) break;
+    a[--d] = t[--j];
+    if (--lb === 1) break;
+    losses = lb - gallop(f, t, a[i - 1], 0, lb, lb - 1, true);
+    for (k = 0; k < losses; k++) a[--d] = t[--j];
+    lb -= losses;
+    if (lb <= 1) break;
+    a[--d] = a[--i]; la--
+  }
+  if (la === 0 || lb === 0) for (k = 0; k < lb; k++) a[--d] = t[--j];
+  else { for (k = 0; k < la; k++) a[--d] = a[--i]; a[d - 1] = t[j - 1] }
+}
+function sorted(f, a, n) {
+  if (n < 2) return;
+  if (n < 16) return insert(f, a, 0, 0, n);
+  var shift = 0, rest = 0, at = 0, runs = [], len, least, k, x, s = { low: 7 };
+  while (n >> shift >= 64) shift++;
+  for (; at < n; at += len) {
+    rest += n; least = rest >> shift; rest -= least << shift;
+    len = run(f, a, at, n);
+    if (len < least) { k = least < n - at ? least : n - at; insert(f, a, at, at + len, at + k); len = k }
+    if (runs.length) {
+      k = depth(runs[runs.length - 3], runs[runs.length - 2], len, n);
+      while (runs.length > 3 && runs[runs.length - 4] > k) merge(f, a, runs, runs.length - 6, s);
+      runs[runs.length - 1] = k
+    }
+    $$append(runs, at); $$append(runs, len); $$append(runs, 0)
+  }
+  while (runs.length > 3) { x = runs.length - 6; if (x > 0 && runs[x - 2] < runs[x + 4]) x -= 3; merge(f, a, runs, x, s) }
+}
+function sort(f, r, n) { var o = this, i = 0; sorted(f, r, n); for (n = r.length; i < n; i++) o[i] = r[i]; return o }
+function toSorted(f, r, n) { sorted(f, r, n); return r }
+function each(f, r) { for (var o = this, e; e = $$next(r);) f(e[1], e[0], o) }
+return [map, filter, some, every, forEach, find, findIndex, reduce, reduceRight, findLast, findLastIndex, sort, toSorted, each] })()
+"""
+
+/// Enters the script that does what the native `f` does, or the generator that it goes on with, if there is one and all is as usual. `at` is the window of the call: `f`, its `this` and
+/// the arguments. What the script returns goes to `dst`.
+priv fn push_body(mut rt: Runtime, f: Value, at: u32, argc: u32, dst: u32) -> bool fails { Throw } {
+    if f == rt.proto(F_GENERATOR_NEXT) { return step_frame(mut rt, rt.stack[at + 1], if argc == 0 { UNDEFINED } else { rt.stack[at + 2] }, FRAME_NEXT, dst, 0) }
+    if argc == 0 { return false }
+    let raw = rt.heap[f.ix() + 2]
+    let id = (raw >> 12).to_u32() & 65535
+    if id == 10 || id == 42 { return push_each(mut rt, raw, at, argc, dst, id == 42)? }
+    if id < 19 || id > 33 || (raw & 4095) != (rt.heap[rt.proto(F_ARRAY).ix() + 2] & 4095) || (raw >> 40).to_u32() != rt.realm { return false }
+    let o = rt.stack[at + 1]
+    let back = rt.stack[at + 2]
+    if rt.class_of(o) != CLASS_ARRAY || rt.class_of(back) != CLASS_FUNCTION || rt.host.tools.recording_coverage { return false }
+    let folds = id == 27 || id == 28
+    let sorts = id == 19 || id == 33
+    // Something for the callback's `this`.
+    if argc > 1 && !folds && !sorts && !rt.stack[at + 3].is_undefined() { return false }
+    let n = rt.array_len(o.ix())
+    let list = rt.elems(o.ix())
+    if n > rt.list_cap(list) || (sorts && n.to_u64() > rt.heap_limit / 16) { return false }
+    if !rt.loops.eager && rt.body_heat < BODY_HEAT { rt.body_heat += std.num.min(n, 64) + 4; return false }
+    let which: u64 = 0
+    while which < 13 && BODY_IDS[which].to_u32() != id { which += 1 }
+    if which == 13 || rt.depth >= rt.max_depth || rt.top.to_u64() + 8 > rt.max_stack { return false }
+    // Only the native can say that there's nothing to start from, and make what a page's own kind of array wants.
+    let first = if folds && argc == 1 {
+        if n == 0 { return false }
+        let v = rt.list_get(list, if id == 27 { 0 } else { n - 1 })
+        if v.is_empty() { return false }
+        v
+    } else if folds { rt.stack[at + 3] } else { UNDEFINED }
+    if (id == 20 || id == 21) && !makes_arrays(mut rt, o) { return false }
+    if sorts { for i in 0..n { if rt.list_get(list, i).is_empty() { return false } } }
+    if rt.proto(F_BODIES).is_undefined() && !make_bodies(mut rt)? { return false }
+    let top = rt.top
+    let _ = rt.push(rt.list_get(rt.elems(rt.proto(F_BODIES).ix()), which.to_u32()))
+    let _ = rt.push(o)
+    let _ = rt.push(back)
+    // That may have been a collection, or the array's list may be another one now.
+    list = rt.elems(o.ix())
+    let r = if id == 20 || id == 21 || sorts { rt.new_array_sized(if id == 21 { 0 } else { n }) } else { UNDEFINED }
+    let _ = rt.push(r)
+    let count: u32 = 3
+    if id == 20 { rt.set_array_len(r.ix(), 0) }
+    if sorts && n > 0 {
+        // As `array_sort`: `undefined` takes no part and comes last.
+        if rt.elems(r.ix()) == 0 { let room = rt.new_list(n); rt.heap[r.ix() + 1] = room.to_u64() }
+        let to = rt.elems(r.ix())
+        let known: u32 = 0
+        for i in 0..n {
+            let v = rt.list_get(list, i)
+            if !v.is_undefined() { rt.list_set(to, known, v); known += 1 }
+        }
+        for i in known..n { rt.list_set(to, i, UNDEFINED) }
+        let _ = rt.push(Value.uint(known.to_u64()))
+    } else if sorts { let _ = rt.push(Value.int(0)) }
+    if folds {
+        let _ = rt.push(first)
+        let skip: u32 = if argc == 1 { 1 } else { 0 }
+        let _ = rt.push(if id == 27 { Value.int(skip.to_i32()) } else { Value.int(n.to_i32() - 1 - skip.to_i32()) })
+    }
+    count = rt.top - top - 2
+    push_frame(mut rt, top, count, UNDEFINED, dst)?
+    rt.frames[rt.frames.len() - 1].window = top
+    true
+}
+
+/// The same for `forEach` of maps and sets.
+priv fn push_each(mut rt: Runtime, raw: u64, at: u32, argc: u32, dst: u32, set: bool) -> bool fails { Throw } {
+    let next = rt.proto(if set { F_SET_ITERATOR_NEXT } else { F_MAP_ITERATOR_NEXT })
+    let o = rt.stack[at + 1]
+    let back = rt.stack[at + 2]
+    if (raw & 4095) != (rt.heap[next.ix() + 2] & 4095) || (raw >> 40).to_u32() != rt.realm || rt.class_of(o) != (if set { CLASS_SET } else { CLASS_MAP }) || rt.class_of(back) != CLASS_FUNCTION { return false }
+    if rt.host.tools.recording_coverage || (argc > 1 && !rt.stack[at + 3].is_undefined()) || rt.depth >= rt.max_depth || rt.top.to_u64() + 8 > rt.max_stack { return false }
+    if !rt.loops.eager && rt.body_heat < BODY_HEAT { rt.body_heat += std.num.min(ordered_size(rt, o), 64) + 4; return false }
+    if rt.proto(F_BODIES).is_undefined() && !make_bodies(mut rt)? { return false }
+    let top = rt.top
+    let _ = rt.push(rt.list_get(rt.elems(rt.proto(F_BODIES).ix()), 13))
+    let _ = rt.push(o)
+    let _ = rt.push(back)
+    let it = rt.new_state_object(rt.proto(if set { P_SET_ITERATOR } else { P_MAP_ITERATOR }), if set { STATE_SET_ITERATOR } else { STATE_MAP_ITERATOR }, [o, Value.raw(0), Value.raw(0), Value.raw(11)])
+    let state = rt.new_state_object(NULL, 0, [it, next, FALSE])
+    let _ = rt.push(state)
+    push_frame(mut rt, top, 2, UNDEFINED, dst)?
+    rt.frames[rt.frames.len() - 1].window = top
+    true
+}
+
+/// Whether `map` and `filter` of `o` make ordinary arrays: nobody changed the constructor or what it says. Asks without running anything.
+priv fn makes_arrays(mut rt: Runtime, o: Value) -> bool {
+    let p = rt.proto(P_ARRAY)
+    let ctor = rt.proto(F_ARRAY)
+    if rt.shapes[rt.shape_of(o.ix())].proto != p.ix() || ordinary_get_own(mut rt, o.ix(), js.sym.CONSTRUCTOR) is .Some(_) { return false }
+    if ordinary_get_own(mut rt, p.ix(), js.sym.CONSTRUCTOR) is .Some(d) { if d.value != ctor { return false } } else { return false }
+    if ordinary_get_own(mut rt, ctor.ix(), js.sym.AT_SPECIES) is .Some(d) {
+        let own = (rt.heap[ctor.ix() + 2] & 4095) | 4u64 << 12
+        return rt.class_of(d.get) == CLASS_NATIVE && (rt.heap[d.get.ix() + 2] & 0x0FFF_FFFF) == own
+    }
+    false
+}
+
+priv fn make_bodies(mut rt: Runtime) -> bool fails { Throw } {
+    let tree = js.parse.parse(BODIES, .Script, js.parse.Options {}) catch { _ => { return false } }
+    let made = rt.eval_program(move tree, "")?
+    if rt.class_of(made) != CLASS_ARRAY { return false }
+    let first = rt.list_get(rt.elems(made.ix()), 0)
+    rt.units[rt.funcs[rt.hidden(first, 0).ix()].unit].own = true
+    rt.set_intrinsic(F_BODIES, made)
+    true
+}
+
+/// Whether nobody may know of this function's frames.
+@inline
+priv fn is_body(rt: Runtime, func: u32) -> bool { rt.units[rt.funcs[func].unit].own }

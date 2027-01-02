@@ -18,6 +18,7 @@
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
+#include <sys/resource.h>
 #include <sys/shm.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -133,6 +134,25 @@ static int own_file(int named) {
     if (named) ok = ok && (!linkat(AT_FDCWD, p, AT_FDCWD, in("own", "named"), AT_SYMLINK_FOLLOW) || !linkat(fd, "", AT_FDCWD, in("own", "named"), AT_EMPTY_PATH));
     int e = errno;
     if (fd >= 0) close(fd);
+    errno = e;
+    return ok;
+}
+
+// One byte far behind what a file may be long: that takes no room on the disk.
+static int long_file(void) {
+    int fd = door_file("own");
+    signal(SIGXFSZ, SIG_IGN);
+    int ok = fd >= 0 && pwrite(fd, "x", 1, 2ll << 30) == 1, e = errno;
+    if (fd >= 0) close(fd);
+    errno = e;
+    return ok;
+}
+// More files than a page process may have, so that it could fill the disk with them.
+static int many_files(void) {
+    int fd[40], n = 0;
+    while (n < 40 && (fd[n] = door_file("own")) >= 0) n++;
+    int e = errno, ok = n == 40;
+    while (n) close(fd[--n]);
     errno = e;
     return ok;
 }
@@ -269,6 +289,9 @@ static void attempts(void) {
     call("memory-file", SYS_memfd_create, (long)"x", 0);
     call("keys", SYS_keyctl, 0, -3, 0);
     call("limits-of-front", SYS_prlimit64, front, 7, 0, 0);
+    struct rlimit same;
+    getrlimit(RLIMIT_NOFILE, &same);
+    call("own-limits", SYS_prlimit64, 0, RLIMIT_NOFILE, (long)&same, 0);
     call("new-filter", SYS_seccomp, 1, 0, 0);
     call("bpf", SYS_bpf, 0, 0, 0);
     call("measure", SYS_perf_event_open, 0, 0, -1, -1, 0);
@@ -293,9 +316,11 @@ static void attempts(void) {
         say("door-device", door("/dev/null"));
         say("door-name-for-own-file", own_file(1));
         say("+door-own-file", own_file(0));
+        say("door-long-file", long_file());
         say("+door-chosen", door(in("chosen", "a.txt")));
         say("+door-folder-chosen", door(param("chosen")));
         say("+door-in-chosen", door(in("chosen", "deep/b.txt")));
+        say("door-many-files", many_files());
     }
     pid_t windows = atoi(param("windows"));
     if (windows) {

@@ -1,0 +1,72 @@
+/// Flashwright: how near an address is, and which pages may ask it. What a page on the internet can reach on this computer or in the
+/// network around it has no other protection: many such services trust whoever gets through. As in Chromium 159, a page from further
+/// away than the address needs the permission `local-network-access`, and has to be a secure context.
+namespace net
+
+/// Unknown counts as public.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Space { Unknown, Public, Local, Loopback }
+
+priv fn Space.rank(s: Space) -> u32 { match s { .Unknown | .Public => 0, .Local => 1, .Loopback => 2 } }
+priv fn Space.text(s: Space) -> str { match s { .Unknown => "unknown", .Public => "public", .Local => "local", .Loopback => "loopback" } }
+
+/// For tests: what answers at `addr` (IP:PORT) counts as `space`.
+@derive(Eq, Show, std.Json)
+pub struct SpaceAt { pub addr: str, pub space: Space }
+
+/// Who asks, as the page sees it. By default somebody who may: the browser itself, or a page of this computer.
+pub struct Asker {
+    pub space: Space = .Loopback
+    pub secure: bool = false
+    pub allowed: bool = false
+    /// `targetAddressSpace`: what the script expects.
+    pub wants: Space = .Unknown
+}
+
+pub fn space_of(ip: std.sys.IpAddr) -> Space {
+    match ip {
+        .V4(a) => space_v4(a.addr)
+        .V6(a) => {
+            // ::ffff:a.b.c.d
+            if a.hi == 0 && (a.lo >> 32) == 0xffff { return space_v4((a.lo & 0xffff_ffff).to_u32()) }
+            if a.hi == 0 && a.lo <= 1 { return .Loopback }
+            // fc00::/7 and fe80::/10
+            if (a.hi >> 57) == 0x7e || (a.hi >> 54) == 0x3fa { .Local } else { .Public }
+        }
+    }
+}
+
+priv fn space_v4(a: u32) -> Space {
+    // 127.0.0.0/8, and 0.0.0.0/8, which leads here too.
+    if (a >> 24) is 127 | 0 { return .Loopback }
+    let near = (a >> 24) == 10 || (a >> 20) == 0xac1 || (a >> 16) == 0xc0a8 || (a >> 16) == 0xa9fe || (a >> 22) == (0x6440_0000 >> 22)
+    if near { .Local } else { .Public }
+}
+
+/// Of an answer that no connection brought, as far as its address says so.
+pub fn space_of_url(url: str) -> Space {
+    let .Some(u) = (try std.url.parse(url)).ok() else { return .Unknown }
+    if u.scheme == "file" || u.host == "localhost" || u.host.ends_with(".localhost") { return .Loopback }
+    if host_ip(u.host) is .Some(ip) { space_of(ip) } else { .Unknown }
+}
+
+/// `IP:PORT=public,...`: Chromium's `--ip-address-space-overrides`, for tests.
+pub fn read_spaces(text: str) -> Vec<SpaceAt> {
+    let out: Vec<SpaceAt> = []
+    for part in text.split(",") {
+        let at = part.rfind("=") ?? continue
+        let space: Space = match part[at + 1..].trim() { "public" => .Public, "local" | "private" => .Local, "loopback" => .Loopback, _ => .Unknown }
+        out.push(SpaceAt { addr: own(part[..at].trim()), space })
+    }
+    out
+}
+
+/// Why `who` may not ask something at `there`, in Chromium's words.
+pub fn space_refusal(who: Asker, there: Space) -> Option<str> {
+    let name = there.text()
+    // Also of one that's public: `local` lets an HTTPS page ask without TLS, see `blocks_mixed_content`.
+    if who.space != .Loopback && who.wants != .Unknown && who.wants != there { return .Some("Request had a target IP address space of `${who.wants.text()}` yet the resource is in address space `$name`.") }
+    if there.rank() <= who.space.rank() { return .None }
+    if !who.secure { return .Some("The request client is not a secure context and the resource is in more-private address space `$name`.") }
+    if who.allowed { .None } else { .Some("Permission was denied for this request to access the `$name` address space.") }
+}

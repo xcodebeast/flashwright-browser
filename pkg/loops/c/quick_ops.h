@@ -69,6 +69,8 @@ L(SETINDEX): {
     STEP;
 }
 L(MAKE): if ((v = makes(q, S, f, ins & 127, A, B, C)) == EMPTY) END; S[A] = v == NOTHING ? EMPTY : v; STEP;
+L(NEXT_OF): if ((v = makes(q, S, f, ins & 127, A, B, C)) != EMPTY) { S[A] = v == NOTHING ? EMPTY : v; STEP; } if (C || fuel <= 1) END; args = B; to = A; place = SIZE; goto resume;
+L(PAUSE): if (!(f->flags & (FRAME_STEP | FRAME_NEXT))) END; v = S[A]; args = B; argc = C; to = A; place = SIZE; goto pause;
 L(INSTANCEOF): { /* With a class's own test, whose frame says that its value becomes true or false. */
     u32 c = C; if (c >= 128) END; v = S[B]; on = S[c]; u64 r = relation(q, O_INSTANCEOF, v, on, &fn); if (r == EMPTY) END; if (r != NOTHING) { S[A] = r; STEP; } to = A; place = SIZE; goto test;
 }

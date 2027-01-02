@@ -12,7 +12,7 @@ typedef struct { u64 key; u32 slot, flags; } Prop;
 typedef struct { u32 from, to; u64 key; u32 flags; } Transition;
 typedef struct { u32 frame, pc; u64 env; u32 dst; uint8_t cleanup; } Handler;
 _Static_assert(sizeof(Prop) == 16 && sizeof(Transition) == 24 && sizeof(Handler) == 24, "layouts");
-enum { PF_WRITABLE = 1, PF_ENUMERABLE = 2, PF_ACCESSOR = 8, SF_DICT = 1, SF_NO_EXTEND = 2, SF_INDEXES = 4, C_NATIVE = 19, C_STATE = 41, K_LIST = 1, CHARS = 4, STATE_ARRAY_ITERATOR = 1, SMALL_LISTS = 33 };
+enum { PF_WRITABLE = 1, PF_ENUMERABLE = 2, PF_ACCESSOR = 8, SF_DICT = 1, SF_NO_EXTEND = 2, SF_INDEXES = 4, C_NATIVE = 19, C_STATE = 41, K_LIST = 1, CHARS = 4, STATE_ARRAY_ITERATOR = 1, STATE_MAP_ITERATOR = 3, STATE_SET_ITERATOR, I_MAP_NEXT = 74, I_GENERATOR_NEXT = 77, C_GENERATOR = 40, G_START = 1, G_RUNNING, G_YIELD, G_DONE = 5, SMALL_LISTS = 33 };
 enum { C_HOST = 43, C_MAP = 31, C_SET, C_PROXY = 39, PLAIN = 7, NATIVE_CALL = 14, NATIVE_HAS_INSTANCE, NATIVE_TYPED_LENGTH, NATIVE_MAP_GET = 19, NATIVE_MAP_SET, NATIVE_MAP_HAS, NATIVE_SET_HAS, NATIVE_SET_ADD, NATIVE_APPLY, NATIVE_MAP_DELETE, NATIVE_SET_DELETE, NATIVE_SLICE, NATIVE_SUBSTRING, NATIVE_INDEX_OF, NATIVE_INCLUDES, NATIVE_STARTS_WITH,
     NATIVE_ENDS_WITH, NATIVE_LOWER, NATIVE_UPPER, NATIVE_TRIM, NATIVE_POP, NATIVE_FIND, NATIVE_HAS, NATIVE_AT, NATIVE_CLZ32, NATIVE_NOT_A_NUMBER, NATIVE_FINITE, NATIVE_CODE_POINT_AT, NATIVE_LAST_INDEX_OF, NATIVE_IS, NATIVE_OWN, NATIVE_KEYS, NATIVE_VALUES, C_ARGUMENTS = 27, C_PLAIN_ARGUMENTS, HIDDEN = 5, I_ARRAY_VALUES = 66, I_ARRAY_ITERATOR = 20 };
 enum { I_GLOBAL, I_OBJECT, I_FUNCTION, I_ARRAY, I_STRING = 13, I_NUMBER };
@@ -20,6 +20,8 @@ enum { I_GLOBAL, I_OBJECT, I_FUNCTION, I_ARRAY, I_STRING = 13, I_NUMBER };
 #define CALLER_KEY (BITS(T_STRING) | 576)
 #define ARGUMENTS_KEY (BITS(T_STRING) | 578)
 #define RETURN_KEY (BITS(T_STRING) | 544)
+#define VALUE_KEY (BITS(T_STRING) | 538)
+#define DONE_KEY (BITS(T_STRING) | 540)
 #define ITERATOR_KEY (BITS(T_SYMBOL) | 748)
 #define HF_WIDE 0x010000000000ull
 #define HF_ROPE 0x020000000000ull
@@ -330,6 +332,7 @@ INLINE u32 divert(u64 *q, u64 *S, u64 v, u64 mode, u32 b, u32 c, u64 to) {
 ALSO u64 relation(const u64 *q, u32 op, u64 x, u64 f, u64 *own) {
     const u64 *H = HEAP; if (!IS_OBJ(f)) return EMPTY;
     if (op == O_IN) {
+        if (IS_INT(x) && CLASS(H[(u32)f]) == C_ARRAY) { u32 list = (u32)H[(u32)f + 1]; return (int32_t)x >= 0 && (u32)x < (u32)H[list] && H[list + 1 + (u32)x] != EMPTY ? TRUEV : EMPTY; }
         if (!IS_STR(x) || !(H[(u32)x] & HF_ATOM) || !named(q, x)) return EMPTY;
         for (u32 o = (u32)f, n = 0; o; o = SHAPES[(u32)H[o]].proto) { if (++n > 8 || CLASS(H[o]) != C_OBJECT || H[o] & HF_LAZY) return EMPTY; if (find_prop(q, (u32)H[o], x) != NIL) return TRUEV; }
         return FALSEV;
@@ -444,6 +447,25 @@ ALSO u64 listing(u64 *q, u64 v, int values) {
     list = (u32)H[o + 1] + 1; for (u32 i = 0; i < count; i++) if (LISTED(i)) H[list++] = values ? H[slot_at(q, from, shape, p[i].slot)] : p[i].key;
 #undef LISTED
     return OBJ(o);
+}
+/* `collection_next` for the iterator `it` with its original `next`, without what it does at the end. NOTHING: that's here. EMPTY: not for here. */
+ALSO u64 next_entry(u64 *q, u64 it, u64 next) {
+    u64 *H = HEAP, *t = H + (u32)it, on, serial, kind, data; u32 i, n, o, p; if (CLASS(t[0]) != C_STATE || (kind = t[2] - STATE_MAP_ITERATOR) > 1 || next != ((const u64 *)q[Q_INTRINSICS])[I_MAP_NEXT + kind]) return EMPTY;
+    if (!IS_OBJ(on = t[3]) || CLASS(H[(u32)on]) != (kind ? C_SET : C_MAP)) return EMPTY;
+    const u64 *m = H + (u32)on + 2; data = (u32)m[0] + (u32)m[1] + 1; n = (u32)m[2]; i = (u32)t[4]; serial = t[5];
+    if (i > n || (i && H[data + i * 3ull - 1] >= serial)) { u32 hi = n; i = 0; while (hi > i) { u32 mid = (hi + i) / 2; if (H[data + mid * 3ull + 2] < serial) i = mid + 1; else hi = mid; } }
+    for (; i < n; i++) {
+        if (H[p = (u32)data + i * 3] == EMPTY) continue;
+        u64 k = H[p], v = H[p + 1];
+        if (t[6] == 11) { if (!(o = new_array(q, 2))) return EMPTY; u32 list = (u32)H[o + 1] + 1; H[list] = k; H[list + 1] = v; k = OBJ(o); } else if (t[6] == 12) k = v;
+        t[4] = i + 1; t[5] = H[p + 2] + 1; return k;
+    }
+    return NOTHING;
+}
+/* `iter_result`, or EMPTY when it's not for here. */
+ALSO u64 step_result(u64 *q, u64 v, u64 done) {
+    u32 s = root_shape(q, (u32)((const u64 *)q[Q_INTRINSICS])[I_OBJECT], C_OBJECT, 0, 4), o, at; if (!s || !(o = new_cell(q, s)) || !(at = grown(q, o, VALUE_KEY))) return EMPTY;
+    HEAP[at] = v; if (!(at = grown(q, o, DONE_KEY))) return EMPTY; HEAP[at] = done; return OBJ(o);
 }
 /* `quick_native`: the built-in function `fn` of `on` with `argc` arguments at `args`. EMPTY: not here. */
 ALSO u64 native(u64 *q, u64 fn, u64 on, const u64 *args, u32 argc) {
@@ -576,7 +598,7 @@ ALSO u64 makes(u64 *q, u64 *S, const Frame *f, u32 op, u32 a, u32 b, u32 c) {
         }
         case O_CLOSE_ITER: { /* Nothing to do for an iterator that is at its end, or that has no `return`. */
             u64 state = S[a], it; if (!IS_OBJ(state) || H[(u32)state + 5] == TRUEV) return state;
-            if (!IS_OBJ(it = H[(u32)state + 3]) || CLASS(H[(u32)it]) != C_STATE || H[(u32)it + 2] != STATE_ARRAY_ITERATOR) return EMPTY;
+            if (!IS_OBJ(it = H[(u32)state + 3]) || CLASS(H[(u32)it]) != C_STATE || (H[(u32)it + 2] != STATE_ARRAY_ITERATOR && H[(u32)it + 2] - STATE_MAP_ITERATOR > 1)) return EMPTY;
             n = 0; for (o = (u32)it; o; o = SHAPES[(u32)H[o]].proto) if (++n > 5 || (CLASS(H[o]) != C_OBJECT && o != (u32)it) || find_prop(q, (u32)H[o], RETURN_KEY) != NIL) return EMPTY;
             return state;
         }
@@ -596,8 +618,9 @@ ALSO u64 makes(u64 *q, u64 *S, const Frame *f, u32 op, u32 a, u32 b, u32 c) {
             return shape;
         }
         case O_RESUME: if (S[a + 1] != UNDEFINED) return EMPTY; S[0] = S[a]; return S[a]; /* `finally` after nothing special. */
-        case O_NEXT: { /* The next element of an array, for its own iterator. */
-            u64 state = S[b], it, list, i, v; if (!IS_OBJ(state) || c > 1 || (c == 1 && H[(u32)state + 5] == TRUEV) || H[(u32)state + 4] != q[Q_ARRAY_NEXT] || !IS_OBJ(it = H[(u32)state + 3])) return EMPTY;
+        case O_NEXT: { /* The next element of an array, a map or a set, for its own iterator. */
+            u64 state = S[b], it, list, i, v; if (!IS_OBJ(state) || c > 1 || (c == 1 && H[(u32)state + 5] == TRUEV) || !IS_OBJ(it = H[(u32)state + 3])) return EMPTY;
+            if (H[(u32)state + 4] != q[Q_ARRAY_NEXT]) { if ((v = next_entry(q, it, H[(u32)state + 4])) != NOTHING) return v; H[(u32)it + 3] = UNDEFINED; H[(u32)state + 5] = TRUEV; return c ? UNDEFINED : NOTHING; }
             u32 t = (u32)it; if (CLASS(H[t]) != C_STATE || H[t + 2] != STATE_ARRAY_ITERATOR || H[t + 5] != 3 || !IS_OBJ(list = H[t + 3]) || CLASS(H[(u32)list]) != C_ARRAY || !IS_INT(i = H[t + 4])) return EMPTY;
             if ((u32)i >= (u32)H[(u32)list + 2] && IS_INT(H[(u32)list + 2])) { H[t + 3] = UNDEFINED; H[(u32)state + 5] = TRUEV; return c ? UNDEFINED : NOTHING; }
             u32 l = (u32)H[(u32)list + 1]; if ((u32)i >= (u32)H[l] || (v = H[l + 1 + (u32)i]) == EMPTY) return EMPTY;

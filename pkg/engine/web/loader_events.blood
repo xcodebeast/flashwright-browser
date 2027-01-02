@@ -464,7 +464,7 @@ priv fn declare_refresh(mut h: Host, r: Refresh) {
     let here = h.at
     if bars_data(mut h, here, u) { return }
     let queued = (r.seconds, u.clone(), navigation_source(h))
-    if h.view.phase is .Complete { h.view.refresh = .Some(move queued) } else { h.view.declared = .Some(move queued) }
+    if h.view.phase is .Complete { h.view.refresh = .Some(move queued); h.view.declared_refresh = true } else { h.view.declared = .Some(move queued) }
     h.view.arrival = .Replace
 }
 
@@ -472,12 +472,36 @@ priv fn maybe_complete(mut h: Host) {
     if !(h.view.phase is .Interactive) || !h.view.scripts.dom_ready || h.view.pending > 0 { return }
     h.view.phase = .Complete
     let declared = std.mem.take(mut h.view.declared)
-    if h.view.refresh.is_none() { h.view.refresh = move declared }
+    if h.view.refresh.is_none() {
+        h.view.declared_refresh = declared.is_some()
+        h.view.refresh = move declared
+    }
     h.platform.realm.timing.complete = elapsed_ms(h)
     if !h.o.scripts { arrive_still(mut h) }
     // With scripts the child window and frame element receive load before
     // the parent may transition to complete.
     if h.view.parent != NO_SLOT && !h.o.scripts { left_frame(mut h) }
+}
+
+/// Flashwright: whether the current frame has to load once more, since a script sent it elsewhere or had it reload before its
+/// `load` was over. As in Chromium the page around it waits for that too, but not for a `<meta>` refresh or a form.
+priv fn loads_again(p: Page) -> bool {
+    let v: view View = p.host.view
+    if p.host.tools.out.is_none() || v.retired { return false }
+    if v.refresh is .Some(r) { return r.0 == 0.0 && !v.declared_refresh }
+    let ix = v.scripts.realm
+    ix < p.runtimes.len_linear() && p.runtimes[ix].host.events.navigation.is_some()
+}
+
+/// Flashwright: nothing is under way for the frame with the document `doc`. If the page around it waited, because the frame
+/// was to load once more, that came to nothing: a download, an answer without a document, or a `beforeunload` that objected.
+pub fn Page.let_load(mut p: Page, doc: u32) {
+    if doc >= p.host.documents() || !frame_view(p.host, doc).waited_for || p.is_sent_on(doc) { return }
+    let back = p.host.at
+    p.host.enter(doc)
+    p.host.view.waited_for = false
+    if !p.host.view.retired { left_frame(mut p.host) }
+    p.host.enter(back)
 }
 
 /// Tell the parent document that this frame is as loaded as it will be.

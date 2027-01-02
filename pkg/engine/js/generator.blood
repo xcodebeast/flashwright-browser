@@ -52,6 +52,7 @@ priv fn install_generators(mut rt: Runtime) {
             Def { name: "return", id: first + 1, len: 1 }
             Def { name: "throw", id: first + 2, len: 1 }
         ])
+        if !async { let next = rt.get(g, js.sym.NEXT) ?? UNDEFINED; rt.set_intrinsic(F_GENERATOR_NEXT, next) }
     }
 }
 
@@ -181,6 +182,20 @@ priv fn resume_frame(mut rt: Runtime, g: Value, mode: Value, input: Value) -> Va
     }
     rt.depth += 1
     defer { rt.depth -= 1 }
+    lay_frame(mut rt, g, mode, input, FRAME_RESUMED, 0, 0)
+    let v = run_frames(mut rt, depth, handler) catch { Throw { v } => { finish_generator(mut rt, g); fail Throw { v } } }
+    if rt.hidden(g, G_STATE).ix() == G_RUNNING { finish_generator(mut rt, g) }
+    v
+}
+
+/// The frame of `g` as it was left, or for its start, at the top of the stack. There's room for it.
+priv fn lay_frame(mut rt: Runtime, g: Value, mode: Value, input: Value, flags: u32, dst: u32, state: u32) {
+    let base = rt.top
+    let depth = rt.frames.len()
+    let handler = rt.handlers.len()
+    let list = rt.hidden(g, G_DATA).ix()
+    let func = rt.hidden(rt.list_get(list, 3), 0).ix()
+    let regs = rt.funcs[func].regs
     rt.top = base + regs
     rt.reserve_stack(rt.top)
     let saved = rt.hidden(g, G_COUNT).bits
@@ -202,13 +217,49 @@ priv fn resume_frame(mut rt: Runtime, g: Value, mode: Value, input: Value) -> Va
     }
     record_hit(mut rt, func)
     rt.frames.push(Frame {
-        pc: rt.hidden(g, G_PC).ix(), base, func, dst: 0, args: base, argc: 0, handler: handler.to_u32()
-        flags: FRAME_RESUMED, realm: rt.realm, new_target: g, first_site: rt.funcs[func].first_site
+        pc: rt.hidden(g, G_PC).ix(), base, func, dst, args: base, argc: 0, handler: handler.to_u32()
+        flags, realm: rt.realm, new_target: g, first_site: rt.funcs[func].first_site, caller_realm: state
     })
     rt.set_hidden(g, G_STATE, Value.raw(G_RUNNING.to_u64()))
-    let v = run_frames(mut rt, depth, handler) catch { Throw { v } => { finish_generator(mut rt, g); fail Throw { v } } }
-    if rt.hidden(g, G_STATE).ix() == G_RUNNING { finish_generator(mut rt, g) }
-    v
+}
+
+/// Flashwright: goes on with the generator `g` in a frame of the script that asks, instead of a run of its own. `how` is FRAME_STEP or FRAME_NEXT. False when
+/// that's for `generator_step`, which also says what is wrong.
+priv fn step_frame(mut rt: Runtime, g: Value, input: Value, how: u32, dst: u32, state: u32) -> bool {
+    if rt.class_of(g) != CLASS_GENERATOR || rt.hidden(g, G_ASYNC) != FALSE || rt.frames.len() >= 15999 { return false }
+    let at = rt.hidden(g, G_STATE).ix()
+    if at != G_START && at != G_YIELD && at != G_DELEGATE { return false }
+    let info = rt.funcs[rt.hidden(rt.list_get(rt.hidden(g, G_DATA).ix(), 3), 0).ix()]
+    if rt.top.to_u64() + info.regs.to_u64() > rt.max_stack || rt.units[info.unit].realm != rt.realm { return false }
+    lay_frame(mut rt, g, UNDEFINED, input, FRAME_RESUMED | how, dst, state)
+    true
+}
+
+/// What such a frame, which is gone by now, gives its caller: `v`, which it paused with, or ended with (`state` is G_DONE then).
+priv fn give_step(mut rt: Runtime, frame: Frame, v: Value, state: u32) fails { Throw } {
+    if frame.flags & FRAME_NEXT != 0 {
+        let out = if state == G_DELEGATE { v } else { rt.iter_result(v, state == G_DONE) }
+        rt.stack[frame.dst] = out
+        return
+    }
+    // What NEXT keeps says it's done until there is a value, so that nobody closes the generator when getting one fails.
+    let keeps = rt.stack[frame.caller_realm]
+    let x = v
+    if state == G_DELEGATE {
+        let done = rt.get(v, js.sym.DONE)?
+        if rt.truthy(done) { rt.stack[frame.dst] = EMPTY; return }
+        x = rt.get(v, js.sym.VALUE)?
+    }
+    if state == G_DONE { rt.stack[frame.dst] = EMPTY; return }
+    rt.set_hidden(keeps, 3, FALSE)
+    rt.stack[frame.dst] = x
+}
+
+/// The frames from `from` on end with an exception, and so do generators among them.
+priv fn drop_frames(mut rt: Runtime, from: u64) {
+    for i in from..rt.frames.len() {
+        if rt.frames[i].flags & (FRAME_STEP | FRAME_NEXT) != 0 { let g = rt.frames[i].new_target; finish_generator(mut rt, g) }
+    }
 }
 
 priv fn generator_step(mut rt: Runtime, g: Value, id: u32, x: Value) -> Value fails { Throw } {
