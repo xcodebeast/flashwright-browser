@@ -35,6 +35,9 @@ pub struct Conn {
     connected_ns: u64 = 0
     ready_ns: u64 = 0
     dispatched: bool = false
+    /// Flashwright: where its server is, and of each dial. Through a proxy that stays unknown.
+    space: net.Space = .Unknown
+    spaces: Vec<net.Space> = []
     live: bool
     gen: u32
     group: u32
@@ -236,6 +239,15 @@ pub fn Io.conn_resolved(mut io: Io, ci: u32, addrs: Vec<std.sys.IpAddr>) needs {
     io.conn_dial(ci)
 }
 
+priv fn Io.space_at(io: Io, c: u64, ip: std.sys.IpAddr, port: u16) -> net.Space {
+    if io.conns[c].via != .Direct { return .Unknown }
+    if !io.config.spaces.is_empty() {
+        let name = if ip is .V6(_) { "[${ip.text()}]:$port" } else { "${ip.text()}:$port" }
+        if io.config.spaces.find_index({ s => s.0 == name }) is .Some(i) { return io.config.spaces[i].1 }
+    }
+    net.space_of(ip)
+}
+
 /// Start the next address, if there is one. Fails the connection when none is left.
 priv fn Io.conn_dial(mut io: Io, ci: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     let c = ci.to_u64()
@@ -246,7 +258,7 @@ priv fn Io.conn_dial(mut io: Io, ci: u32) needs { std.sys.Net, std.sys.Poll, std
         match move (try std.sys.Net.connect_start(std.sys.SocketAddr.from_ip(ip, port))) {
             .Err(e) => { io.conns[c].why = std.text.show(e.kind) }
             .Ok(s) => match move s {
-                .Connected { fd } => { io.conn_connected(ci, move fd, false); return }
+                .Connected { fd } => { io.conns[c].space = io.space_at(c, ip, port); io.conn_connected(ci, move fd, false); return }
                 .InProgress { fd } => {
                     let token = conn_token(ci, io.conns[c].gen, io.conns[c].dials.len_linear())
                     let ok = try std.sys.Poll.register_fd(mut io.poller, fd.borrow(), token, std.sys.Interest.of(.Writable))
@@ -254,6 +266,8 @@ priv fn Io.conn_dial(mut io: Io, ci: u32) needs { std.sys.Net, std.sys.Poll, std
                     let slot = Vec.new_linear<std.os.Fd>()
                     slot.push_linear(move fd)
                     io.conns[c].dials.push_linear(move slot)
+                    let space = io.space_at(c, ip, port)
+                    io.conns[c].spaces.push(space)
                     io.conns[c].stagger_ns = io.now + STAGGER_NS
                     io.soon(io.conns[c].stagger_ns)
                     return
@@ -277,7 +291,7 @@ pub fn Io.conn_event(mut io: Io, ci: u32, attempt: u32, gen: u32, readable: bool
         if io.conns[c].stage != .Dialing || a >= io.conns[c].dials.len_linear() { return }
         let .Ok(fd) = move (try io.conns[c].dials[a].pop_linear()) else { return }
         match try std.sys.Net.connect_finish(fd) {
-            .Ok(_) => io.conn_connected(ci, move fd, true)
+            .Ok(_) => { io.conns[c].space = io.conns[c].spaces[a]; io.conn_connected(ci, move fd, true) }
             .Err(e) => {
                 let _ = try std.sys.Poll.deregister_fd(mut io.poller, fd.borrow())
                 std.sys.Net.close_quiet(move fd)
