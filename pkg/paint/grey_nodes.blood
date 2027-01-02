@@ -11,6 +11,9 @@ priv const BY_OTHER: u8 = 8
 
 /// How far past its edges Chromium paints what scrolls or is about to move (kPixelDistanceToRecord).
 priv const AHEAD: f32 = 4000.0
+/// The same for boxes of up to that many pixels.
+priv const AHEAD_SMALL: f32 = 1024.0
+priv const SMALL: f32 = 100000.0
 
 /// A transform, or a place that something is counted from.
 @derive(Copy)
@@ -22,6 +25,8 @@ priv struct Turn {
     /// The nearest one that does more than a move or that is animated, and how far this one moves things in there.
     plane: u32
     by: base.Point
+    /// Where Chromium counts from in there: the corner of the nearest box with a transform node of its own.
+    zero: base.Point
     why: u8
     /// The nearest one with a layer for its own sake, and the nearest that scrolls.
     boss: u32
@@ -126,7 +131,7 @@ priv fn add_turn(mut g: Grid, up: u32, m: base.Affine, why: u8, roams: bool = fa
     let at = g.turns.len().to_u32()
     let moved = !roams && m.a == 1.0 && m.b == 0.0 && m.c == 0.0 && m.d == 1.0
     let by = if moved { base.Point { x: p.by.x + m.e, y: p.by.y + m.f } } else { base.Point { x: 0.0, y: 0.0 } }
-    g.turns.push(Turn { up, deep: p.deep + 1, to_page: p.to_page.mul(m), plane: if moved { p.plane } else { at }, by, why, boss: if why == 0 { p.boss } else { at }
+    g.turns.push(Turn { up, deep: p.deep + 1, to_page: p.to_page.mul(m), plane: if moved { p.plane } else { at }, by, zero: p.zero, why, boss: if why == 0 { p.boss } else { at }
         roller: p.roller, roll: NONE, stick: NONE, hidden: p.hidden, greys: p.greys, roams: p.roams || roams, stuck: p.stuck })
     at
 }
@@ -154,7 +159,7 @@ priv fn lay_grid(mut db: fonts.FontDb, v: View, dense: bool) -> Grid {
     let n = v.tree.boxes.len()
     let g = Grid { own: Vec.filled(n,0), inner: Vec.filled(n,0), free: Vec.filled(n,0), fast: Vec.filled(n,0), dense }
     let all = rect(0.0 - FAR,0.0 - FAR,2.0 * FAR,2.0 * FAR)
-    g.turns.push(Turn { up: NONE, deep: 0, to_page: base.IDENTITY, plane: 0, by: base.Point { x: 0.0, y: 0.0 }, why: 0, boss: NONE, roller: 0, roll: NONE, stick: NONE, hidden: false, greys: false, roams: false, stuck: false })
+    g.turns.push(Turn { up: NONE, deep: 0, to_page: base.IDENTITY, plane: 0, by: base.Point { x: 0.0, y: 0.0 }, zero: base.Point { x: 0.0, y: 0.0 }, why: 0, boss: NONE, roller: 0, roll: NONE, stick: NONE, hidden: false, greys: false, roams: false, stuck: false })
     g.fences.push(Fence { up: NONE, deep: 0, turn: 0, r: all, shown: all, tight: true, halo: 0.0, near: NONE })
     g.fxs.push(Fx { up: NONE, deep: 0, turn: 0, clip: 0, direct: false, blend: false, isolates: false, fringes: false, harms: false, heavy: false, box: NONE, part: 0 })
     place_view(mut g,v)
@@ -279,6 +284,7 @@ priv fn lay_node(mut g: Grid, mut db: fonts.FontDb, v: View, b: u32, s: css.Comp
         liked = why != 0 || other || sticky || hints & 31 != 0 || bits != 0 || hidden
         if why != 0 || pinned || sticky || moves || contained || svg || !s.backdrop_filters.is_empty() || hints & 15 != 0 || bits != 0 || held {
             spot.turn = add_turn(mut g,spot.turn,base.IDENTITY,why)
+            g.turns[spot.turn].zero = base.Point { x: whole.x, y: whole.y }
             fresh = true
         }
         if sticky {
@@ -293,8 +299,10 @@ priv fn lay_node(mut g: Grid, mut db: fonts.FontDb, v: View, b: u32, s: css.Comp
             t.hidden = hidden
             t.greys = t.greys || hints & 1 != 0 || bits & css.LAYER_MOVES != 0
             g.turns[spot.turn] = t
-            cull = if invert(m) is .Some(i) { map_rect(i,cull) } else { EMPTY }
-            if other { cull = grow(cull,AHEAD) }
+            if !endless(cull) {
+                cull = if invert(m) is .Some(i) { map_rect(i,cull) } else { EMPTY }
+                if other { cull = grow(cull,AHEAD) }
+            }
         }
         if !s.clip_path.is_empty() && shape_bounds(v,b,s,r) is .Some(q) { spot.clip = add_fence(mut g,spot.clip,spot.turn,q,snap(q,v.scale),false); fresh = true; apart = true }
     }
@@ -302,7 +310,7 @@ priv fn lay_node(mut g: Grid, mut db: fonts.FontDb, v: View, b: u32, s: css.Comp
     if item || leaf || root {
         let blends = v.scene.items[ix].blend_backdrop && item || root
         let direct = leaf || hints & 2 != 0 || bits & css.LAYER_FADES != 0 || !s.backdrop_filters.is_empty()
-        let scaled = item && !inline && hints & 1 == 0 && bits & css.LAYER_MOVES == 0 && !(box.kind is .Replaced) && !preserve_depth(v.css,box.style,s) && only_scales(s)
+        let scaled = item && !inline && hints & 1 == 0 && bits & css.LAYER_MOVES == 0 && !(box.kind is .Replaced) && !preserve_depth(v.css,box.style,s) && only_scales(s) && s.backdrop_filters.is_empty() && !holds_backdrop(v,ix)
         if direct || blends || item && (s.opacity != 1.0 || s.blend != 0 || masked || scaled) {
             let out = if lets_out(g,v,b,s) { NONE } else { spot.clip }
             let heavy = direct || hints & 1 != 0 || item && !inline && in_space(v,box.style) && !s.transform.is_empty()
@@ -333,17 +341,41 @@ priv fn lay_node(mut g: Grid, mut db: fonts.FontDb, v: View, b: u32, s: css.Comp
         g.fxs[spot.fx].harms = !keeps_subpixels(s.filters) || bits & css.LAYER_FILTERS != 0
         g.fxs[spot.fx].heavy = !s.filters.is_empty() && visible(text_style(v,b))
         let halo = filter_reach(s)
-        if halo > 0.0 { let p = g.fences[spot.clip]; spot.clip = add_fence(mut g,spot.clip,spot.turn,p.r,p.shown,p.tight,halo); g.fences[spot.clip].r = grow(p.r,FAR); g.fences[spot.clip].shown = grow(p.shown,FAR) }
+        if halo > 0.0 { let p = g.fences[spot.clip]; spot.clip = add_fence(mut g,spot.clip,spot.turn,p.r,p.shown,p.tight,halo); g.fences[spot.clip].r = grow(p.r,FAR); g.fences[spot.clip].shown = grow(p.shown,FAR)
+            // Something that's out of sight can have a shadow that isn't (ShouldUseInfiniteCullRect).
+            cull = rect(0.0 - FAR,0.0 - FAR,2.0 * FAR,2.0 * FAR)
+        }
         fresh = true
     }
-    if apart { cull = cull.intersect(g.fences[spot.clip].shown) }
-    if !fresh && (held || moving || svg) { spot.turn = add_turn(mut g,spot.turn,base.IDENTITY,if moving { BY_OTHER } else { 0 }); fresh = true }
+    if apart && !endless(cull) { cull = cull.intersect(g.fences[spot.clip].shown) }
+    if !fresh && (held || moving || svg) {
+        spot.turn = add_turn(mut g,spot.turn,base.IDENTITY,if moving { BY_OTHER } else { 0 })
+        g.turns[spot.turn].zero = base.Point { x: whole.x, y: whole.y }
+        fresh = true
+    }
     if fresh { g.own[b] = add_stand(mut g,spot,cull) }
     g.inner[b] = g.own[b]
     place_content(mut g,mut db,v,b,s,spot,cull,port,liked || moving)
     // The containers of what's placed in it. An effect is around all of them.
     if holds_placed(v,s,b,false) { g.free[b] = g.inner[b] } else if fresh && (free.at.fx != spot.fx || apart) { g.free[b] = add_stand(mut g,Spot { turn: free.at.turn, clip: if apart { spot.clip } else { free.at.clip }, fx: spot.fx, iso: free.at.iso },if apart { free.cull.intersect(cull) } else { free.cull }) }
     if holds_placed(v,s,b,true) { g.fast[b] = g.inner[b] } else if fresh && (fast.at.fx != spot.fx || apart) { g.fast[b] = add_stand(mut g,Spot { turn: fast.at.turn, clip: if apart { spot.clip } else { fast.at.clip }, fx: spot.fx, iso: fast.at.iso },if apart { fast.cull.intersect(cull) } else { fast.cull }) }
+}
+
+priv fn endless(r: base.Rect) -> bool { r.w >= FAR }
+
+/// What's painted ahead of what shows of something that scrolls by that much (CullRect::ApplyScrollTranslation).
+priv fn ahead_of(seen: base.Rect, frame: base.Rect, wide: f32, high: f32) -> base.Rect {
+    if wide <= 0.0 && high <= 0.0 { return seen }
+    if !overlaps(seen,frame) { return EMPTY }
+    let far = if frame.w * frame.h <= SMALL { AHEAD_SMALL } else { AHEAD }
+    let (x, y) = (if wide > 0.0 { far } else { 0.0 },if high > 0.0 { far } else { 0.0 })
+    if x > 0.0 && y > 0.0 {
+        x = far / 2.0 + max2(far / 2.0 - high,0.0)
+        y = far / 2.0 + max2(far / 2.0 - wide,0.0)
+    }
+    x = min2(max2(x,AHEAD_SMALL),max2(wide,0.0))
+    y = min2(max2(y,AHEAD_SMALL),max2(high,0.0))
+    ltrb(frame.x - x,frame.y - y,frame.right() + x,frame.bottom() + y)
 }
 
 /// What the content of a box is in besides: its edges, and the place that scrolls.
@@ -361,7 +393,7 @@ priv fn place_content(mut g: Grid, mut db: fonts.FontDb, v: View, b: u32, s: css
     if cut {
         if is_round(inner) { spot.clip = add_fence(mut g,spot.clip,spot.turn,inner.r,snap(inner.r,v.scale),false) }
         spot.clip = add_fence(mut g,spot.clip,spot.turn,inner.r,snap(inner.r,v.scale),true)
-        cull = cull.intersect(inner.r)
+        if !endless(cull) { cull = cull.intersect(inner.r) }
     }
     if s.perspective && !(box.kind is .Inline) {
         spot.turn = add_turn(mut g,spot.turn,base.IDENTITY,0)
@@ -385,8 +417,7 @@ priv fn place_content(mut g: Grid, mut db: fonts.FontDb, v: View, b: u32, s: css
         g.turns[spot.turn].roll = g.rolls.len().to_u32()
         g.rolling.insert(b,g.rolls.len().to_u32())
         g.rolls.push(Roll { box: b, turn: spot.turn, clip: spot.clip, all, frame, back, on, free: field || s.overflow_x is .Auto | .Scroll || s.overflow_y is .Auto | .Scroll, liked: liked || hints & 16 != 0 })
-        let (dx, dy) = (if back.x + on.x > 0.0 { AHEAD } else { 0.0 },if back.y + on.y > 0.0 { AHEAD } else { 0.0 })
-        cull = ltrb(cull.x - dx,cull.y - dy,cull.right() + dx,cull.bottom() + dy).intersect(all)
+        if !endless(cull) { cull = ahead_of(cull,frame,back.x + on.x,back.y + on.y).intersect(all) }
     }
     if s.contain & 4 != 0 || s.contain & 10 == 10 { spot.iso = b }
     if spot != from { g.inner[b] = add_stand(mut g,spot,cull) }
@@ -405,6 +436,20 @@ priv fn scroll_port(mut db: fonts.FontDb, v: View, b: u32) -> u8 {
     }
     if !clips(v,b) { return 0 }
     if scrolls(v,b) || holds_scroll(v,b) || v.tree.boxes[b].scroll_x != 0.0 || v.tree.boxes[b].scroll_y != 0.0 { 1 } else { 0 }
+}
+
+/// Whether something in an item changes what's behind it.
+priv fn holds_backdrop(v: View, ix: u32) -> bool {
+    let todo: Vec<u32> = [ix]
+    while todo.len() > 0 {
+        let i = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        for k in v.scene.items[i].kids {
+            if !style(v,v.scene.items[k].box).backdrop_filters.is_empty() { return true }
+            todo.push(k)
+        }
+    }
+    false
 }
 
 /// Only its size changes (NeedsEffectFor2DScaleTransform).
