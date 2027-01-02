@@ -4,6 +4,8 @@ namespace web
 
 /// From here on a blob is on disk. Smaller ones are quicker in memory.
 priv const ON_DISK: u64 = 16_777_216
+/// One message to the I/O thread has so many bytes at most: a file is full at 1 GB, and may not get much longer than that.
+priv const STORE_MOST: u64 = 268_435_456
 /// Files that nothing has any more are kept for so long: a message or a navigation may be on its way with one.
 priv const FORGET_NS: u64 = 5_000_000_000
 
@@ -35,17 +37,39 @@ priv fn read_pieces(mut h: Host, pieces: Vec<net.Piece>) -> Vec<u8> fails { Blob
     bytes
 }
 
-/// Adds to an own file, or a new one. The number of the file, or 0 and the bytes again.
-priv fn store_bytes(mut h: Host, file: u64, move bytes: Vec<u8>) -> (u64, Vec<u8>) {
-    if h.io.waker.is_none() { return (0, bytes) }
+priv fn join_piece(mut parts: Vec<net.Piece>, move p: net.Piece) {
+    let last = parts.len()
+    if last != 0 && p.own != 0 && parts[last - 1].own == p.own && parts[last - 1].from + parts[last - 1].len == p.from { parts[last - 1].len += p.len }
+    else { parts.push(move p) }
+}
+
+/// Puts bytes on disk, into `file` if that has room, and where they are into `parts`. What didn't go there comes back.
+priv fn store_bytes(mut h: Host, mut parts: Vec<net.Piece>, file: u64, move bytes: Vec<u8>) -> Vec<u8> {
+    if bytes.len() <= STORE_MOST { return store_some(mut h, mut parts, file, move bytes) }
+    let (at, to): (u64, u64) = (0, file)
+    while at < bytes.len() {
+        let end = std.num.min(at + STORE_MOST, bytes.len())
+        let some = bytes.slice(at, end)
+        if !store_some(mut h, mut parts, to, move some).is_empty() { return bytes.slice(at, bytes.len()) }
+        to = last_file(parts)
+        at = end
+    }
+    []
+}
+priv fn last_file(parts: Vec<net.Piece>) -> u64 { if parts.is_empty() { 0 } else { parts[parts.len() - 1].own } }
+priv fn store_some(mut h: Host, mut parts: Vec<net.Piece>, file: u64, move bytes: Vec<u8>) -> Vec<u8> {
+    if h.io.waker.is_none() { return bytes }
     let n = bytes.len()
     let id = h.io.local_id()
     h.io.send(.Store { id, file, bytes: move bytes })
-    let .Some(.Stored { file: to, bytes: back, .. }) = move kept_answer(mut h, id) else { return (0, []) }
-    if to == 0 { return (0, back) }
-    if h.own_files.find_index({ f => f.file == to }) is .Some(i) { h.own_files[i].size += n; h.own_files[i].seen = now() }
-    else { h.own_files.push(OwnFile { file: to, size: n, seen: now() }) }
-    (to, [])
+    let .Some(.Stored { file: to, bytes: back, .. }) = move kept_answer(mut h, id) else { return [] }
+    if to == 0 { return back }
+    let i = h.own_files.find_index({ f => f.file == to }) ?? h.own_files.len()
+    if i == h.own_files.len() { h.own_files.push(OwnFile { file: to, size: 0, seen: 0 }) }
+    join_piece(mut parts, net.Piece { own: to, from: h.own_files[i].size, len: n })
+    h.own_files[i].size += n
+    h.own_files[i].seen = now()
+    []
 }
 
 priv fn blob_len(b: Blob) -> u64 { b.data.len() + net.pieces_len(b.parts) }
@@ -111,16 +135,10 @@ pub fn Maker.add(mut m: Maker, mut h: Host, bytes: [u8]) {
 }
 priv fn Maker.store(mut m: Maker, mut h: Host) {
     let bytes = std.mem.replace(mut m.text, std.bytes.Bytes.new()).into_vec()
-    let len = bytes.len()
-    let (file, back) = store_bytes(mut h, m.file, move bytes)
+    let back = store_bytes(mut h, mut m.parts, m.file, move bytes)
     // No room: from here on it's in memory, as far as that goes.
-    if file == 0 { m.text = std.bytes.Bytes.from_vec(move back); m.full = true; return }
-    m.file = file
-    let at = h.own_files.find_index({ f => f.file == file }) ?? return
-    let size = h.own_files[at].size
-    let last = m.parts.len()
-    if last != 0 && m.parts[last - 1].own == file && m.parts[last - 1].from + m.parts[last - 1].len == size - len { m.parts[last - 1].len += len }
-    else { m.parts.push(net.Piece { own: file, from: size - len, len }) }
+    if !back.is_empty() { m.text = std.bytes.Bytes.from_vec(move back); m.full = true; return }
+    m.file = last_file(m.parts)
 }
 pub fn Maker.add_parts(mut m: Maker, parts: Vec<net.Piece>) {
     if parts.is_empty() { return }
@@ -141,8 +159,10 @@ pub fn Maker.done(mut m: Maker) -> (Vec<u8>, Vec<net.Piece>) {
 priv fn stored_blob(mut rt: js.Runtime, move b: Blob) -> Blob {
     if b.data.len() < ON_DISK { return b }
     let len = b.data.len()
-    let (file, back) = store_bytes(mut rt.host, 0, std.mem.take(mut b.data))
-    if file == 0 { b.data = move back } else { b.parts = [net.Piece { own: file, len }]; rt.charge(len / 8) }
+    let back = store_bytes(mut rt.host, mut b.parts, 0, std.mem.take(mut b.data))
+    if b.parts.is_empty() { b.data = move back; return b }
+    if !back.is_empty() { b.parts.push(net.Piece.of(move back)) }
+    rt.charge(len / 8)
     b
 }
 
