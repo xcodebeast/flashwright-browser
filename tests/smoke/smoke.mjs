@@ -189,6 +189,13 @@ try {
   });
   check('cdp: the box of text holds all of its lines', border[0] === 0 && border[5] > 40, border.join());
 } catch (e) { check('cdp: the box of text', false, e.stack); }
+try {
+  const shot = await inPage('<!doctype html><body style="margin:0;height:900px;background:red"><script>onscroll = () => { document.body.style.background = "lime"; };</script>', [], async (send) => {
+    await send('Runtime.evaluate', { expression: 'scrollTo(0, 99)' });
+    return decode(Buffer.from((await send('Page.captureScreenshot')).data, 'base64'));
+  });
+  check('cdp: the page has heard of its last scroll when its picture is taken', shot.data[0] === 0 && shot.data[1] === 255, [...shot.data.subarray(0, 4)].join());
+} catch (e) { check('cdp: a picture after a scroll', false, e.stack); }
 await depth(bin, check);
 server.close(); fs.rmSync(dir, { recursive: true, maxRetries: 10 });
 console.log(`${pass} passed, ${fail} failed`);
