@@ -40,11 +40,11 @@ Texts that a page needs only when it uses them are stored behind all keys of the
 
 All numbers are little-endian. An empty text takes a key away, and everything below it (`KEY\n...`). The number is higher than that of every change before, whoever wrote it. A browser that is killed while it writes leaves an incomplete change at the end, which readers ignore and the next writer cuts off. Pages check only the last change against its checksum; the front process checks all of a file when it has to read it. Once a file is more than 4 MB over twice what still counts, it's written anew and put in the old one's place.
 
-The front process writes, before it tells other pages. Pages open a site's files themselves, each the first time they need it, and from then on take the changes that come with higher numbers. A navigation needs only the one with the workers. A page keeps a file open and reads bodies from it when a script asks for them, also after a tidied one has taken its place. So a page costs nothing for what it doesn't use, and the front process holds no copy.
+The front process writes, before it tells other pages. Pages open a site's files themselves, each the first time they need it, and from then on take the changes that come with higher numbers. Service workers are different: the front process reads all `.worker` files when the context gets its first page, since pages have to know of a worker before they ask for anything, and keeps their scripts for the processes they run in. A page keeps a file open and reads bodies from it when a script asks for them, also after a tidied one has taken its place. So a page costs nothing for what it doesn't use, and the front process holds no copy of anything else.
 
 ## More than one browser
 
-Several browsers can use one folder at the same time. What each of them stores is kept, and none sees what the others stored since it opened a site. Chromium's headless shell also opens such a folder, but loses data. WebDriver sessions take a folder for themselves, as with ChromeDriver.
+Several browsers can use one folder at the same time. What each of them stores is kept, and none sees what the others stored since it opened a site, or for service workers since it started. Chromium's headless shell also opens such a folder, but loses data. WebDriver sessions take a folder for themselves, as with ChromeDriver.
 
 ## Chromium's profiles
 

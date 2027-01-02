@@ -1,9 +1,16 @@
 namespace web
 
 priv fn clone_error(mut rt: js.Runtime) -> js.Throw { dom_error(mut rt, "DataCloneError", "Value could not be cloned.") }
+/// Flashwright: a port with something wrong, and where it is in the list, as in Chromium.
+priv fn port_error(mut rt: js.Runtime, place: u64, wrong: str) -> js.Throw { dom_error(mut rt, "DataCloneError", "Port at index $place $wrong.") }
+priv fn twice_error(mut rt: js.Runtime, item: js.Value, place: u64) -> js.Throw {
+    if item.is_object() && unwrap(rt, item).cls == CLS_MESSAGE_PORT { dom_error(mut rt, "DataCloneError", "Message port at index $place is a duplicate of an earlier port.") } else { clone_error(mut rt) }
+}
+priv fn left_out(mut rt: js.Runtime) -> js.Throw { dom_error(mut rt, "DataCloneError", "A MessagePort could not be cloned because it was not transferred.") }
 /// The same, naming what it was: a function by its text, an object of the platform by its class.
 priv fn not_cloned(mut rt: js.Runtime, v: js.Value) -> js.Throw {
     let r = if v.is_object() { unwrap(rt, v) } else { NO_REF }
+    if r.cls == CLS_MESSAGE_PORT { return left_out(mut rt) }
     if r.cls == CLS_MEDIA_SOURCE_HANDLE { return closed_clone(mut rt, r.cls) }
     let what = if r.cls != 0 { "${IFACES[r.cls].name} object" }
         else if v.is_symbol() { let d = rt.get_str(v, "description") ?? js.UNDEFINED; "Symbol(${if d.is_string() { rt.to_utf8(d) } else { "" }})" }
@@ -202,13 +209,14 @@ priv fn transfer_message(mut rt: js.Runtime, value: js.Value, transfer: [js.Valu
     let ids: Set<u32> = Set.new()
     let ports: Vec<js.Value> = []
     let seen: Map<u32, js.Value> = Map.new()
-    for item in transfer {
-        if !ids.insert(item.ix()) { fail clone_error(mut rt) }
+    for at in 0..transfer.len() {
+        let item = transfer[at]
+        if !ids.insert(item.ix()) { fail twice_error(mut rt, item, at) }
         let r = unwrap(rt, item)
         if item.is_object() && tickets.lookup(item.ix()) is .Some(t) {
             seen.insert(item.ix(),receive_stream(mut rt,t)?)
         } else if r.cls == CLS_MESSAGE_PORT {
-            if rt.host.slots.message_port.at[r.ix].closed { fail clone_error(mut rt) }
+            if rt.host.slots.message_port.at[r.ix].closed { fail port_error(mut rt, at, "is already neutered") }
             let h = add_message_port(mut rt, MessagePort {})
             let v = wrap_message_port(mut rt, h)
             seen.insert(item.ix(), v)
@@ -246,6 +254,7 @@ priv fn transfer_message(mut rt: js.Runtime, value: js.Value, transfer: [js.Valu
         let port = std.mem.replace(mut rt.host.slots.message_port.at[r.ix], MessagePort { closed: true })
         if port.route != NO_SLOT { own_route(mut rt,port.route,ports[i]) }
         port.started = false
+        // What had come for it waits until the new port starts.
         rt.host.slots.message_port.at[to.ix] = move port
         i += 1
     }

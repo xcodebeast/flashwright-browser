@@ -1,13 +1,13 @@
 namespace web
 
 pub struct MessageChannel { priv first: js.Value = js.NULL, priv second: js.Value = js.NULL }
-pub struct MessagePort { priv route: u32 = NO_SLOT, priv worker: u32 = NO_SLOT, priv remote_doc: u32 = 0, priv remote: u32 = 0, priv peer: js.Value = js.NULL, priv closed: bool = false, priv started: bool = false, priv pending: Vec<js.Value> = [] }
+pub struct MessagePort { priv route: u32 = NO_SLOT, priv worker: u32 = NO_SLOT, priv remote_doc: u32 = 0, priv remote: u32 = 0, priv peer: js.Value = js.NULL, priv closed: bool = false, priv started: bool = false, priv events: Vec<js.Value> = [], priv taken: u64 = 0 }
 pub struct BroadcastChannel { priv name: str = "", priv closed: bool = false, priv id: u64 = 0 }
 
 pub fn MessageChannel.trace(c: MessageChannel, mut m: Trace) { m.value(c.first); m.value(c.second) }
 pub fn MessagePort.trace(p: MessagePort, mut m: Trace) {
     m.value(p.peer)
-    for event in p.pending { m.value(event) }
+    for event in p.events { m.value(event) }
 }
 
 pub fn MessageChannel_new(mut rt: js.Runtime) -> Handle {
@@ -32,10 +32,35 @@ priv fn message_object(mut rt: js.Runtime, data: js.Value, origin: str, source: 
 }
 
 pub fn MessagePort_start(mut rt: js.Runtime, this: Handle) {
+    if rt.host.slots.message_port.at[this.ix].started { return }
     rt.host.slots.message_port.at[this.ix].started = true
-    let events = std.mem.take(mut rt.host.slots.message_port.at[this.ix].pending)
+    let waiting = rt.host.slots.message_port.at[this.ix].events.len() - rt.host.slots.message_port.at[this.ix].taken
+    if waiting == 0 { return }
     let target = wrap_message_port(mut rt, this)
-    for event in events { win_event(mut rt, target, "message", event) }
+    for _ in 0..waiting { win_job(mut rt, 15, [target], 0) }
+}
+
+/// Flashwright: what comes for a port is the port's own until one of its turns delivers it. So it goes along when the port is moved.
+priv fn port_gets(mut rt: js.Runtime, port: Ref, event: js.Value) { rt.host.slots.message_port.at[port.ix].events.push(event) }
+
+/// Deliver the oldest event of a port that has started.
+priv fn port_turn(mut rt: js.Runtime, target: js.Value) fails { js.Throw } {
+    let port = unwrap(rt, target)
+    let p: view MessagePort = rt.host.slots.message_port.at[port.ix]
+    let at = p.taken
+    if p.closed || !p.started || at >= p.events.len() { return }
+    let event = p.events[at]
+    if at + 1 == p.events.len() {
+        rt.host.slots.message_port.at[port.ix].events.clear()
+        rt.host.slots.message_port.at[port.ix].taken = 0
+    } else {
+        rt.host.slots.message_port.at[port.ix].events[at] = js.NULL
+        rt.host.slots.message_port.at[port.ix].taken = at + 1
+    }
+    if event.is_object() { deliver_event(mut rt, port, "message", event)?; return }
+    let none = rt.new_array([])
+    let e = message_object(mut rt, js.NULL, "", js.NULL, none)
+    deliver_event(mut rt, port, "messageerror", e)?
 }
 
 pub fn MessagePort_close(mut rt: js.Runtime, this: Handle) {
@@ -48,14 +73,23 @@ pub fn MessagePort_close(mut rt: js.Runtime, this: Handle) {
 
 pub fn MessagePort_post_message(mut rt: js.Runtime, this: Handle, message: js.Value, transfer: Vec<js.Value>) fails { js.Throw } {
     let source = wrap_message_port(mut rt, this)
-    if transfer.contains(source) { fail clone_error(mut rt) }
+    if transfer.find_index({ v => v == source }) is .Some(at) { fail port_error(mut rt, at, "contains the source port") }
     let route = rt.host.slots.message_port.at[this.ix].route
     if route < rt.host.platform.routes.len() {
         let target = route ^ 1
+        let name = rt.host.platform.routes[route].name
+        if name != 0 {
+            let body = sealed_message(mut rt, [0, 0, 0, 0, 0, 0], message, transfer)?
+            rt.host.services.out.push(service_call(SW_PORT, 0, name, body))
+            settle_moves(mut rt)
+            return
+        }
         let doc = rt.host.platform.routes[target].doc
         if doc == NO_SLOT { return }
+        let before = rt.host.platform.routes[target].turn.to_u64()
         let graph = worker_graph(mut rt,doc,message,transfer)?
-        post_worker(mut rt.host,doc,WorkerMail { kind: .Routed, target, worker: NO_SLOT, graph: move graph })
+        post_worker(mut rt.host,doc,WorkerMail { kind: .Routed, target, worker: NO_SLOT, before, graph: move graph })
+        settle_moves(mut rt)
         return
     }
     let worker = rt.host.slots.message_port.at[this.ix].worker
@@ -70,7 +104,8 @@ pub fn MessagePort_post_message(mut rt: js.Runtime, this: Handle, message: js.Va
     if !target.is_object() || ports.contains(target) { return }
     let list = web.bind.array(mut rt, move ports, true)
     let e = message_object(mut rt, data, "", js.NULL, list)
-    win_event(mut rt, target, "message", e)
+    port_gets(mut rt, unwrap(rt, target), e)
+    win_job(mut rt, 15, [target], 0)
 }
 pub fn MessagePort_post_message_2(mut rt: js.Runtime, this: Handle, message: js.Value, opts: StructuredSerializeOptions) fails { js.Throw } {
     MessagePort_post_message(mut rt, this, message, opts.transfer)?
@@ -80,42 +115,93 @@ pub fn BroadcastChannel_new(mut rt: js.Runtime, move name: str) -> Handle {
     rt.host.platform.realm.broadcast_id = rt.host.platform.realm.broadcast_id.wrapping_add(1)
     let id = rt.host.platform.realm.broadcast_id
     rt.host.platform.realm.broadcasts.insert(name.clone(), id)
+    listen_far(mut rt.host, name)
     add_broadcast_channel(mut rt, BroadcastChannel { name: move name, id })
 }
 pub fn BroadcastChannel_name(rt: js.Runtime, this: Handle) -> str { rt.host.slots.broadcast_channel.at[this.ix].name.clone() }
 pub fn BroadcastChannel_close(mut rt: js.Runtime, this: Handle) { rt.host.slots.broadcast_channel.at[this.ix].closed = true }
 pub fn BroadcastChannel_post_message(mut rt: js.Runtime, this: Handle, message: js.Value) fails { js.Throw } {
     if rt.host.slots.broadcast_channel.at[this.ix].closed { fail win_error(mut rt, "InvalidStateError", "Channel is closed") }
-    let data = clone_value(mut rt, message)?
+    let graph = WireGraph {}
+    let _ = wire_encode(mut rt, mut graph, message, 0)?
     let name = BroadcastChannel_name(rt, this)
     let origin = doc_location_origin(rt.host.doc)
     // Take the destination snapshot at send time. An object constructed
     // while the delivery task waits must not see an older message.
     let doc = rt.host.at
-    let destinations: Vec<(u32, u64)> = []
     if origin != "null" {
-        for d in 0u32..rt.host.documents() {
-            if d == doc { continue }
-            rt.host.enter(d)
-            if rt.host.platform.realm.broadcasts.lookup(name) is .Some(limit) && doc_location_origin(rt.host.doc) == origin {
-                destinations.push((d, limit))
-            }
-        }
-        rt.host.enter(doc)
+        cast_far(mut rt.host, name, origin, graph)
+        let _ = cast_near(mut rt.host, name, origin, graph, doc)
     }
-    if !destinations.is_empty() {
-        let graph = WireGraph {}
-        let _ = wire_encode(mut rt, mut graph, data, 0)?
-        if graph.bytes * destinations.len() > 33554432 { fail clone_error(mut rt) }
-        for dest in destinations {
-            let mail = WorkerMail { kind: .Broadcast, worker: NO_SLOT, channel: name.clone(), origin: origin.clone(), before: dest.1, graph: graph.clone() }
-            post_worker(mut rt.host, dest.0, move mail)
-        }
-    }
-    broadcast_here(mut rt, data, name, origin, this.ix, rt.host.platform.realm.broadcast_id)?
+    broadcast_here(mut rt, graph, name, origin, this.ix, rt.host.platform.realm.broadcast_id)?
 }
 
-priv fn broadcast_here(mut rt: js.Runtime, data: js.Value, name: str, origin: str, skip: u32, limit: u64) fails { js.Throw } {
+/// To every document of this process except `from`. Whether there is one.
+priv fn cast_near(mut h: Host, name: str, origin: str, graph: WireGraph, from: u32) -> bool {
+    let back = h.at
+    let found = false
+    for d in 0u32..h.documents() {
+        if d == from { continue }
+        h.enter(d)
+        let .Some(before) = h.platform.realm.broadcasts.lookup(name) else { continue }
+        if doc_location_origin(h.doc) != origin { continue }
+        found = true
+        post_worker(mut h, d, WorkerMail { kind: .Broadcast, worker: NO_SLOT, channel: base.own(name), origin: base.own(origin), before, graph: graph.clone() })
+    }
+    h.enter(back)
+    found
+}
+
+/// Flashwright: a channel with a listener hears what others say on it, so it stays until it's closed, even if no
+/// script can get to it any more. During a collection.
+pub fn mark_channels(mut rt: js.Runtime) {
+    let heard: Vec<u32> = []
+    for ix in 0u32..rt.host.slots.broadcast_channel.at.len().to_u32() {
+        let o = rt.host.slots.broadcast_channel.obj[ix]
+        if o == NO_OBJ || rt.host.slots.broadcast_channel.at[ix].closed || !has_listener(rt.host, Ref { cls: CLS_BROADCAST_CHANNEL, ix }) { continue }
+        heard.push(o)
+    }
+    for o in heard { rt.mark_cell(o) }
+}
+
+priv fn channel_key(origin: str, name: str) -> str { "$origin\n$name" }
+
+/// Flashwright: the front process sends on what other processes say on this channel. Without one, all pages are here.
+priv fn listen_far(mut h: Host, name: str) {
+    if !h.services.apart && !h.services.home { return }
+    let origin = doc_location_origin(h.doc)
+    if origin == "null" { return }
+    let key = channel_key(origin, name)
+    if h.services.channels.contains(key) { return }
+    h.services.out.push(service_call(SW_CHANNEL, 0, 0, std.bytes.of_str(key)))
+    let _ = h.services.channels.insert(key)
+}
+priv fn cast_far(mut h: Host, name: str, origin: str, graph: WireGraph) {
+    if !h.services.apart && !h.services.home { return }
+    let key = channel_key(origin, name)
+    let whole = graph.clone()
+    let bytes = if stays_here(graph) is .None && gather_files(mut h, mut whole) { message_bytes(whole) } else { [] }
+    let b = std.bytes.Bytes.with_capacity(bytes.len() + key.len() + 4)
+    b.push_u32_le(key.len().to_u32())
+    b.push_str(key)
+    b.push_bytes(bytes)
+    h.services.out.push(service_call(SW_CAST, 0, 0, b))
+}
+/// Another process said something on a channel.
+priv fn cast_frame(mut h: Host, rest: [u8]) {
+    if rest.len() < 4 { return }
+    let end = 4 + std.bytes.load_u32_le(rest, 0).to_u64()
+    if end > rest.len() { return }
+    let key = std.text.from_utf8_lossy(rest[4..end])
+    let cut = key.find("\n") ?? return
+    let graph = message_graph(std.slice.to_vec(rest[end..]), 0) ?? WireGraph { lost: true }
+    if cast_near(mut h, key[cut + 1..], key[..cut], graph, NO_SLOT) { return }
+    let _ = h.services.channels.remove(key)
+    h.services.out.push(service_call(SW_DEAF, 0, 0, std.bytes.of_str(key)))
+}
+
+/// Flashwright: what couldn't come along is a message without data, as in Chromium.
+priv fn broadcast_here(mut rt: js.Runtime, graph: WireGraph, name: str, origin: str, skip: u32, limit: u64) fails { js.Throw } {
     let order: Vec<(u64, u32)> = []
     for ix in 0u32..rt.host.slots.broadcast_channel.at.len().to_u32() {
         let c: view BroadcastChannel = rt.host.slots.broadcast_channel.at[ix]
@@ -126,9 +212,10 @@ priv fn broadcast_here(mut rt: js.Runtime, data: js.Value, name: str, origin: st
     for pair in order {
         let ix = pair.1
         let target = wrap_broadcast_channel(mut rt, Handle { ix })
-        let copy = clone_value(mut rt, data)?
+        let copy = graph.clone()
+        let data = if graph.lost { js.NULL } else { wire_decode(mut rt, mut copy)? }
         let list = rt.new_array([])
-        let e = message_object(mut rt, copy, origin, js.NULL, list)
+        let e = message_object(mut rt, data, origin, js.NULL, list)
         win_event(mut rt, target, "message", e)
     }
 }

@@ -38,21 +38,34 @@ priv struct SavedResponse {
     bytes: Vec<u8> = []
 }
 
+/// What the answer is, even if scripts may not know.
 priv fn saved_response(rt: js.Runtime, h: Handle) -> SavedResponse {
     let r: view Response = rt.host.slots.response.at[h.ix]
+    if r.real is .Some(x) { let real = x.clone(); real.present = r.real_body.is_object(); return real }
     let fields = rt.host.slots.headers.at[value_handle(rt,r.headers).ix].list.clone()
     SavedResponse { status:r.status,text:r.text.clone(),url:r.url.clone(),redirected:r.redirected,
         kind:r.kind,fields:move fields,present:r.body.is_object() }
 }
 priv fn restore_response(mut rt: js.Runtime, move x: SavedResponse) -> js.Value fails { js.Throw } {
     let SavedResponse {status,text,url,redirected,kind,fields,present,bytes} = move x
-    let h = add_headers(mut rt,Headers { guard:"immutable",list:move fields })
-    let headers = wrap_headers(mut rt,h)
     let body = if present {
         let s = bytes_stream(mut rt,move bytes)?
         wrap_readable_stream(mut rt,s)
     } else { js.NULL }
+    if kind is .Opaque | .Opaqueredirect { return hidden_response(mut rt,SavedResponse {status,text:move text,url:move url,redirected,kind,fields:move fields,present},body) }
+    let h = add_headers(mut rt,Headers { guard:"immutable",list:move fields })
+    let headers = wrap_headers(mut rt,h)
     let r = add_response(mut rt,Response {status,text:move text,url:move url,redirected,kind,headers,body})
+    wrap_response(mut rt,r)
+}
+
+/// The object for an answer that scripts may not read. Of a redirect they know where they asked.
+priv fn hidden_response(mut rt: js.Runtime, move real: SavedResponse, body: js.Value) -> js.Value {
+    let h = add_headers(mut rt,Headers { guard:"immutable" })
+    let headers = wrap_headers(mut rt,h)
+    let kind = real.kind
+    let url = if kind is .Opaqueredirect { real.url.clone() } else { "" }
+    let r = add_response(mut rt,Response {status:0,url:move url,kind,headers,real:.Some(move real),real_body:body})
     wrap_response(mut rt,r)
 }
 
@@ -243,12 +256,14 @@ priv fn cache_commit(mut rt: js.Runtime, dest: Handle, move batch: Vec<CacheItem
 pub fn Cache_put(mut rt: js.Runtime, this: Handle, request: RequestInfo, response: Handle) -> js.Value fails { js.Throw } {
     let key = cache_key(mut rt,request)?
     let CacheKey {url,method,headers} = move key
-    if method != "GET" || !(url.starts_with("https://") || url.starts_with("http://")) || Response_status(rt,response) == 206 {
+    if method != "GET" || !(url.starts_with("https://") || url.starts_with("http://")) {
         fail rt.type_error("Response cannot be cached")
     }
     let saved = saved_response(rt,response)
+    if saved.status == 206 { fail rt.type_error("Response cannot be cached") }
     let vary:Vec<str> = []
-    if fetch_header(saved.fields,"vary") is .Some(list) {
+    // What a hidden answer varies by is hidden too.
+    if !(saved.kind is .Opaque) && fetch_header(saved.fields,"vary") is .Some(list) {
         for part in list.split(",") {
             let name = std.text.ascii_lower_str(part.trim())
             if name == "*" { fail rt.type_error("Vary cannot include *") }
@@ -256,7 +271,7 @@ pub fn Cache_put(mut rt: js.Runtime, this: Handle, request: RequestInfo, respons
         }
     }
     let item = CacheItem { url:move url,request:move headers,vary:move vary,response:move saved }
-    let p = consume_body(mut rt,Ref {cls:CLS_RESPONSE,ix:response.ix},2)?
+    let p = consume_whole(mut rt,Ref {cls:CLS_RESPONSE,ix:response.ix})?
     let temp = add_cache(mut rt,Cache { staging:[move item] })
     let snapshot = wrap_cache(mut rt,temp)
     let target = wrap_cache(mut rt,this)
