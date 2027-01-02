@@ -1,0 +1,62 @@
+/// Flashwright
+namespace web
+
+/// Evaluates each of `steps` in a page with `html`. After each, all nodes that nobody holds are taken back.
+priv fn rounds(html: str, steps: [str]) -> Vec<str> fails { std.sys.IoError } {
+    let p = arrival_page("https://reuse.test/", html)?
+    defer p.close()
+    let out: Vec<str> = []
+    for s in steps {
+        out.push(p.evaluate(s) catch { ScriptError { .. } => "threw" })
+        p.reuse_nodes(0, [])
+    }
+    out
+}
+
+test "a list that is rendered anew uses the same numbers again" {
+    let p = arrival_page("https://reuse.test/", "<ul id=l></ul>")?
+    defer p.close()
+    let sizes: Vec<u64> = []
+    for _i in 0..6 {
+        let _ = p.evaluate("l.innerHTML = Array.from({length: 50}, (_, i) => '<li class=a><b>' + i + '</b><input value=' + i + '></li>').join(''); l.lastChild.onclick = () => {}; l.offsetHeight")?
+        p.reuse_nodes(0, [])
+        sizes.push(p.host.doc.nodes.len())
+    }
+    assert sizes[5] == sizes[2]
+}
+
+test "what scripts hold of removed nodes stays what it was" {
+    let more = "box.innerHTML = '<i>new</i>'.repeat(40); for (let i = 0; i < 40; i++) document.createTextNode('new');"
+    let got = rounds("<div id=box><p k=1 class='a b' style='top:1px'>one<b k=2>two</b></p></div><div id=other></div>", [
+        "var p = box.firstChild, b = p.lastChild, r = document.createRange(), w = document.createTreeWalker(p), c = p.classList, s = p.style, a = p.getAttributeNode('k'), l = p.childNodes, it = document.createNodeIterator(p), e; p.addEventListener('x', v => e = v); b.dispatchEvent(new Event('x', {bubbles: true})); r.setStart(b.firstChild, 1); r.setEnd(b.firstChild, 2); w.currentNode = b; it.nextNode(); new MutationObserver(m => window.seen = m).observe(box, {childList: true}); p.remove(); p = b = null; 1"
+        more, more
+        "[r.toString(), w.currentNode.outerHTML, c.value, s.top, a.ownerElement.outerHTML, l.length, it.nextNode().data, e.target.outerHTML, e.composedPath === undefined, seen[0].removedNodes[0].outerHTML.length].join('|')"
+        "document.body.append(w.currentNode.parentNode); w = c = s = a = l = it = e = null; seen = null; r.detach(); 1", more
+        "document.body.lastChild.outerHTML + r.startContainer.data"])?
+    let whole = "<p k=\\\"1\\\" class=\\\"a b\\\" style=\\\"top:1px\\\">one<b k=\\\"2\\\">two</b></p>"
+    assert got[3] == "\"w|<b k=\\\"2\\\">two</b>|a b|1px|$whole|2|one|<b k=\\\"2\\\">two</b>|false|61\""
+    assert got[6] == "\"${whole}two\""
+}
+
+test "the state of a field goes with it, and a new one has none" {
+    let got = rounds("<div id=box></div>", [
+        "box.innerHTML = '<input id=f><details id=d></details>'; f.value = 'typed'; f.focus(); f.setCustomValidity('no'); d.open = true; box.scrollTop = 1; 1", "box.innerHTML = ''; 1", "1"
+        "box.innerHTML = '<input id=f><details id=d></details>'; [f.value, f.validity.valid, document.activeElement === document.body, d.open].join()"])?
+    assert got[3] == "\",true,true,false\""
+}
+
+test "a client's id says whether its node is still there" {
+    let p = arrival_page("https://reuse.test/", "<div id=box><p>a</p></div>")?
+    defer p.close()
+    let n = p.host.doc.find(p.host.doc.root, base.atom.P)
+    let id = node_id(p.host.doc, 0, n)
+    assert p.node_of_id(id)?.1 == n && id == n.ix.to_u64() + 1
+    let _ = p.evaluate("box.innerHTML = ''; 1")?
+    p.reuse_nodes(0, [(0, n)])
+    assert p.node_of_id(id)?.1 == n
+    p.reuse_nodes(0, [])
+    assert p.node_of_id(id).is_none()
+    let _ = p.evaluate("box.append(...Array.from({length: 20}, (_, i) => document.createElement('p'))); 1")?
+    assert p.node_of_id(id).is_none() && !p.host.doc.unused(n)
+    assert p.node_of_id(node_id(p.host.doc, 0, n))?.1 == n && node_id(p.host.doc, 0, n) != id
+}

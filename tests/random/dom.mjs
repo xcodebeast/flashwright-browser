@@ -12,7 +12,7 @@ async function run(seed) {
   let state = (seed * 2654435761 >>> 0) || 1, made = 0; const L = [], rnd = (n) => { state ^= state << 13; state ^= state >>> 17; state ^= state << 5; return (state >>> 0) % n; };
   const pick = (l) => l[rnd(l.length)], own = new Map(), held = [], doc = document, root = doc.body.appendChild(doc.createElement('main')), style = doc.head.appendChild(doc.createElement('style'));
   style.textContent = '.c0 { color: rgb(1, 2, 3) } .c1 { height: 7px } .c2::before { content: "b" } .c3 { display: none } .c4 { overflow: auto; height: 20px } @keyframes k { to { opacity: .5 } } .c5 { animation: k 90s } li:nth-child(odd) { padding: 1px } input:invalid { margin: 3px }';
-  const other = new DOMParser().parseFromString('<p k=other>o</p>', 'text/html'), late = [];
+  const other = new DOMParser().parseFromString('<p k=other>o</p>', 'text/html'), late = [], waits = [];
   class El extends HTMLElement { connectedCallback() { L.push('+' + name(this)); } disconnectedCallback() { L.push('-' + name(this)); } adoptedCallback() { L.push('~' + name(this)); } }
   if (!customElements.get('x-' + seed)) customElements.define('x-' + seed, El);
   // A node is known by what it was given when it was made, not by who holds it.
@@ -51,7 +51,7 @@ async function run(seed) {
     attributes: (n) => { const a = n.attributes; if (a) keep('attributes', () => a.length + a.getNamedItem('k')?.value); },
     closure: (n) => { const e = new Event('x', { bubbles: true, composed: true }); let path; n.addEventListener('x', (v) => { path = v.composedPath(); }); n.dispatchEvent(e); keep('closure', () => name(e.target) + path.map(name)); },
     listener: (n) => { const k = ++made; n.addEventListener('ping', (v) => L.push('ping' + k + name(v.target) + name(v.currentTarget))); if (rnd(2)) n.setAttribute?.('onping', ''); },
-    later: (n) => { const k = ++made; setTimeout(() => L.push('late' + k + tree(n)), rnd(4)); },
+    later: (n) => { const k = ++made; waits.push(new Promise((f) => setTimeout((x) => { L.push('late' + k + tree(x)); f(); }, 0, n))); },
     selection: (n) => { const s = getSelection(); s.collapse(n, 0); if (rnd(2)) s.extend(root, root.childNodes.length); keep('selection', () => name(s.anchorNode) + s.anchorOffset + name(s.focusNode) + s.focusOffset); },
     watch: (n) => { const m = new MutationObserver((l) => L.push('seen' + l.slice(0, 6).map((r) => name(r.target) + [...r.addedNodes].map(name) + '|' + [...r.removedNodes].map(name) + '|' + name(r.previousSibling)))); m.observe(n, { childList: true, subtree: true, characterData: rnd(2) === 0 }); let old = []; keep('watch', () => { const l = m.takeRecords(); const r = old.map((x) => name(x.target) + [...x.removedNodes].map(tree)); if (l.length) old = l.slice(0, 5); return r + ''; }); },
     visible: (n) => { if (n.nodeType === 1) { const v = []; const o = new IntersectionObserver((l) => v.push(...l)); o.observe(n); keep('visible', () => v.map((x) => name(x.target)) + ''); } },
@@ -83,7 +83,7 @@ async function run(seed) {
     for (let i = 2 + rnd(7); i--;) {
       try { if (rnd(5) < 2) { const w = pick(names); ways[w](alive()); } else pick(acts)(); } catch (e) { L.push(e.name); }
     }
-    await new Promise((f) => rnd(3) ? setTimeout(f) : requestAnimationFrame(() => setTimeout(f)));
+    await new Promise((f) => rnd(3) ? setTimeout(f) : requestAnimationFrame(() => setTimeout(f))); await Promise.all(waits.splice(0));
     L.push(`== ${turn} ${tree(root)}`);
     for (const h of held) { let s; try { s = h.see(); } catch (e) { s = e.name; } L.push(h.what + ' ' + s); }
   }
