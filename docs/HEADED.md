@@ -4,7 +4,7 @@
 
 ## Differences from headed Chromium
 
-- **Scrollbars take no room.** They lie over the page and are drawn only in the window. A page has the same layout with and without a window, and screenshots don't show them.
+- **Scrollbars take no room.** They lie over the page and are drawn only in the window. A page has the same layout with and without a window, and screenshots don't show them. That stays so when a client leaves out `--hide-scrollbars`, which Playwright passes only to headless browsers.
 - **One page, one window.** There are no tabs.
 - **A test's page keeps its size.** If the desktop gives a window another size than it asked for, as tiling desktops do, a page with a set viewport stays as it is. Without one (`viewport: null`) it follows its window.
 - **A test's clicks don't reach the desktop.** Only what a person does in a window can put something on the desktop's clipboard or open a file dialog. Otherwise a run would overwrite what you've just copied.

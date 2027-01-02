@@ -1,0 +1,68 @@
+namespace web
+
+/// A page with classic scrollbars, 400 by 300.
+priv fn bar_page(content: str) -> Page fails { std.sys.IoError } {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false, width: 400.0, height: 300.0, bars: true })
+    let _ = p.set_content("<!doctype html><style>body{margin:0}</style>$content", "https://bars.test/")
+    move p
+}
+
+/// The numbers are Chromium's.
+test "a scrollbar takes its room from what scrolls" {
+    let p = bar_page("""
+<style>section>*{width:100px;height:60px;overflow:auto} i{display:block;width:20px;height:200px} .w i{width:300px}</style>
+<section><div id=v><i></i></div><div id=both class=w><i></i></div><div id=cross><i style='width:90px'></i></div><div id=fits><i style='height:60px'></i></div>
+<div id=rtl dir=rtl><i></i></div><div id=thin style='scrollbar-width:thin'><i></i></div><div id=none style='scrollbar-width:none'><i></i></div>
+<div id=shrinks style='display:inline-block;width:auto;height:60px'><i></i></div><div id=shown style='overflow:scroll'></div></section>
+""")?
+    defer p.close()
+    let sizes = p.evaluate("[...document.querySelectorAll('section>*')].map(e=>[e.id,e.offsetWidth,e.clientWidth,e.clientHeight,e.clientLeft].join(' ')).join()")?
+    assert sizes == "\"v 100 85 60 0,both 100 85 45 0,cross 100 85 45 0,fits 100 100 60 0,rtl 100 85 60 15,thin 100 90 60 0,none 100 100 60 0,shrinks 35 20 60 0,shown 100 85 45 0\""
+    // The page has one as well, which media queries and innerWidth count in.
+    assert p.evaluate("[innerWidth,document.documentElement.clientWidth,matchMedia('(min-width:400px)').matches,document.elementFromPoint(390,150)].join()")? == "\"400,385,true,\""
+}
+
+test "a scrollbar is held, not the page under it" {
+    let p = bar_page("<div id=x tabindex=0 style='width:100px;height:100px;overflow:auto'><p style='margin:0;height:1000px'>text</div>")?
+    defer p.close()
+    let _ = p.evaluate("var log=[];for(const k of ['pointerdown','mousedown','selectstart','mousemove','pointermove','pointerup','mouseup','click'])x.addEventListener(k,e=>log.push(e.type))")?
+    let n = p.find("#x")?
+    let .Some(heap) = p.open_heap(0) else { assert false; return }
+    // The mouse comes to it before it's pressed. The thumb is at its least length, 17, in a track of 64. It moves by 20 of the 47 that are left.
+    user_down(mut p.runtimes[heap.ix], n, Pointer { at: base.Point { x: 92.0, y: 25.0 }, buttons: 1 })
+    user_move(mut p.runtimes[heap.ix], n, Pointer { at: base.Point { x: 300.0, y: 45.0 }, buttons: 1 })
+    user_up(mut p.runtimes[heap.ix], n, Pointer { at: base.Point { x: 92.0, y: 45.0 } })
+    p.close_heap(heap)
+    assert p.evaluate("log.join()+' '+Math.round(x.scrollTop)+' '+(document.activeElement===x)")? == "\"pointermove,mousemove,pointerdown,mousedown,pointerup,mouseup 383 true\""
+}
+
+test "rules give scrollbars their size" {
+    let p = bar_page("""
+<style>div{width:100px;height:60px;overflow:auto} i{display:block;height:200px} .a::-webkit-scrollbar{width:8px} .b::-webkit-scrollbar:vertical{width:8px} .c::-webkit-scrollbar{display:none}</style>
+<div class=a><i></i></div><div class=b><i></i></div><div class=c><i></i></div><div class=a style='scrollbar-width:thin'><i></i></div>
+""")?
+    defer p.close()
+    assert p.evaluate("[...document.querySelectorAll('div')].map(e=>e.clientWidth).join()")? == "\"92,85,100,90\""
+}
+
+/// The first needs a bar without one, and none with one. The second is as large as its box, the third by one more. The fourth has one in the other. The last fits beside one only in height, which gives it both.
+test "a box whose content fits only beside a scrollbar keeps it" {
+    let p = bar_page("""
+<style>div{overflow:auto} i{display:block}</style>
+<div style='width:100px;height:100px'><i style='width:100%;aspect-ratio:100/101'></i></div><div style='width:100px;height:60px'><i style='width:100px;height:60px'></i></div>
+<div style='width:100px;height:60px'><i style='width:100px;height:61px'></i></div><div style='width:140px;height:100px'><div style='height:101px'><i style='width:140px;height:50px'></i></div></div>
+<div style='width:100px;height:100px'><i style='width:100%;aspect-ratio:1/1.1'></i><i style='width:90px;height:5px'></i></div>
+""")?
+    defer p.close()
+    let sizes = "[...document.querySelectorAll('div')].map(e=>[e.clientWidth,e.clientHeight,e.firstElementChild.offsetHeight].join(' ')).join()"
+    let first = p.evaluate(sizes)?
+    assert first == "\"85 100 86,100 60 60,85 45 61,125 100 101,125 86 50,85 85 94\""
+    // Also when it's asked again after a change, and after the box had room for a while.
+    assert p.evaluate("document.querySelector('i').style.color='red';$sizes")? == first
+    assert p.evaluate("let d=document.querySelector('div').style;d.height='200px';document.body.offsetHeight;d.height='100px';$sizes")? == first
+    // A page as large as its viewport has none, also when what was there before had one or both.
+    for before in ["<p style='width:900px;height:900px'>", "<p style='width:900px;height:9px'>", "<p style='height:900px'>"] {
+        let _ = p.evaluate("var b=document.body;b.style.margin=0;b.innerHTML=\"$before\";b.offsetHeight;b.innerHTML='<p style=\"margin:0;width:100vw;height:100vh\">';0")?
+        assert p.evaluate("var r=document.documentElement;r.clientWidth==innerWidth&&r.clientHeight==innerHeight")? == "true"
+    }
+}
