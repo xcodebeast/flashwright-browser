@@ -167,7 +167,7 @@ static int plain(Made *m, Node n) { n.state = -1; n.dep = n.dep ? n.dep : -1; n.
 /* The frame as it has to be for the template code to go on at `pc`. */
 static int state_of(Made *m, const Reg *r, u32 pc, bool counts) {
     int first = m->kn; for (u32 i = 0; i < m->regs; i++) if (r[i].v >= 0 && !r[i].clean && alive(m, pc, i)) *PUSH(m->kept, m->kn, m->kcap) = (Kept){(int32_t)i, r[i].v};
-    *PUSH(m->exits, m->en, m->ecap) = (Exit){pc, (u32)first, (u32)(m->kn - first), counts}; return m->en - 1;
+    *PUSH(m->exits, m->en, m->ecap) = (Exit){pc, (u32)first, (u32)(m->kn - first), NIL, counts}; return m->en - 1;
 }
 static int state_now(Made *m) { if (m->state < 0) m->state = state_of(m, m->r, m->pc, true); return m->state; }
 /* A value that depends on nothing but its operands and a part of memory: the same as one before, if there is one, or else in front of all loops that don't change it. CHECKS: it may leave. */
@@ -286,6 +286,13 @@ static u32 name_place(const Made *m, u32 b, u32 c, bool read, u32 *cell, u32 *ow
     u32 p = top_place(m->H, NULL, m->q, b, c, read); const NameIC *n = (const NameIC *)m->q[Q_NAMES] + b; *cell = (u32)m->q[Q_LEXICAL]; *owner = n->owner ? n->module ? n->module : (u32)m->q[Q_GLOBAL] : 0; return p;
 }
 static bool numbers(uint8_t k) { return k && !(k & ~SEEN_NUMBER); }
+/* Built-in functions that need no call, as makes.h numbers them. */
+enum { CODE_AT = 1, IMUL = 3, SQRT, FLOOR, CEIL, ABS, LEAST, MOST_OF, TYPED_LENGTH = 16, ROUND, TRUNC };
+/* The getter that `length` of a typed array calls at this site, when it's the built-in one. 0: not that. */
+static u32 typed_getter(const Made *m, const Note *n, const Site *s) {
+    if (s->key != m->q[Q_LENGTH] || n->kind < KIND_TYPED || n->kind == KIND_SEVERAL || s->slot != ACCESS_SLOT || s->epoch != (u32)m->q[Q_EPOCH] || !s->holder || !s->inherited) return 0;
+    u64 pair = m->H[s->holder], fn = m->H[(u32)pair + 1]; return IS_OBJ(fn) && CLASS(m->H[(u32)fn]) == C_NATIVE && opt_native(m->q, (u32)fn) == TYPED_LENGTH ? (u32)fn : 0;
+}
 /* What can be compared by its bits: nothing that is equal to something with others. */
 static bool by_bits(uint8_t k) { return k && !(k & ~(SEEN_OBJECT | SEEN_NULL | SEEN_BOOL)); }
 static uint8_t noted_operand(const Made *m, u32 c, uint8_t noted) {
@@ -294,7 +301,6 @@ static uint8_t noted_operand(const Made *m, u32 c, uint8_t noted) {
 }
 static bool compares(u32 k, uint8_t x, uint8_t y) { return (numbers(x) && numbers(y)) || (k >= 14 && k <= 15 && (by_bits(x) || by_bits(y))) || (k >= 12 && k <= 13 && ((x == SEEN_OBJECT && y == SEEN_OBJECT) || (x == SEEN_BOOL && y == SEEN_BOOL))); }
 /* What a call is that needs none: a function of Math or of strings that it always was, with what it takes. 0: a call. */
-enum { CODE_AT = 1, IMUL = 3, SQRT, FLOOR, CEIL, ABS, LEAST, MOST_OF, ROUND = 17, TRUNC };
 static u32 arguments_of(const Made *m, const Step *s) { return s->op == O_INVOKE ? (m->sites + s->c)->parameter != 0 : s->c; }
 static u32 argument(const Made *m, const Step *s, u32 i) { return s->op == O_INVOKE ? (m->sites + s->c)->parameter - 1u : s->b + 2 + i; }
 static u32 builtin(const Made *m, const Note *n, const Step *s) {
@@ -321,7 +327,7 @@ static bool simple(const Made *m, u32 pc, const Step *s, u64 *writes) {
         case O_SET_SCOPED: *writes |= 1ull << (s->c < ENV_INLINE ? part_of(ENV_FIRST + s->c) : part_of(OVERFLOW_OFFSET | (1 + s->c - ENV_INLINE))); return true;
         case O_TOP: return name_place(m, s->b, s->c, true, &x, &y) != 0;
         case O_SET_TOP: if (!name_place(m, s->b, s->c, false, &x, &y)) return false; *writes |= 0xFFFFFFFFull | 1ull << M_ANY; return true;
-        case O_GET: return (site->key == m->q[Q_LENGTH] && b == SEEN_OBJECT && n->kind == KIND_ARRAY) || (site->key == m->q[Q_LENGTH] && b == SEEN_STRING) || (b == SEEN_OBJECT && ways_of(m, site, false, w) > 0);
+        case O_GET: return (site->key == m->q[Q_LENGTH] && b == SEEN_OBJECT && n->kind == KIND_ARRAY) || (site->key == m->q[Q_LENGTH] && b == SEEN_STRING) || (b == SEEN_OBJECT && typed_getter(m, n, site)) || (b == SEEN_OBJECT && ways_of(m, site, false, w) > 0);
         case O_PUT:
             if (b != SEEN_OBJECT) return false;
             if (grows_at(m, site)) { *writes |= 1ull << part_of(2 + ((const Shape *)m->q[Q_SHAPES])[site->inherited].count) | 1ull << M_SHAPE | 1ull << M_ANY; return true; }
@@ -417,7 +423,10 @@ static bool back(Made *m, int b) {
     Block *x = m->blocks + b; int h = x->fall, l = m->blocks[h].loop, k = 0; if (m->loops[l].calls) flush(m, x->pc);
     m->pc = x->pc; m->state = state_of(m, m->r, x->pc, true); plain(m, (Node){.op = N_TURN, .kind = !m->loops[l].calls, .a = -1, .b = -1, .c = -1}); N(m->n - 1)->state = state_of(m, m->r, x->pc, false);
     while (m->blocks[h].from[k] != b) k++;
-    for (int p = m->blocks[h].phis; p >= 0; p = N(p)->next) { int v = as(m, read(m, N(p)->x), N(p)->t); if (v < 0) { leave(m, x->pc, true); return false; } m->phi[N(p)->b + k] = v; }
+    for (int p = m->blocks[h].phis; p >= 0; p = N(p)->next) { int v = read(m, N(p)->x);
+        /* A check of this has to say which register it was. */
+        if (N(v)->t != N(p)->t && N(p)->t != BOXV && !is_const(m, v)) { m->state = state_of(m, m->r, x->pc, true); m->exits[m->state].what = N(p)->x; }
+        v = as(m, v, N(p)->t); if (v < 0) { leave(m, x->pc, true); return false; } m->phi[N(p)->b + k] = v; }
     return true;
 }
 
@@ -488,6 +497,8 @@ static int as_noted(Made *m, int v, uint8_t noted, bool hole) {
 static int epoch_check(Made *m) { return check(m, N_EPOCH, NONE, -1, (u32)m->q[Q_EPOCH], 0, -1, M_KINDS); }
 static int cell(Made *m, u32 at) { return constant(m, CELL, at); }
 static int cell_behind(Made *m, int o, int dep) { return load(m, N_HIGH, CELL, o, 1, dep, M_LISTS); }
+/* Where the elements of the typed array `o` are. */
+static int view(Made *m, int o, u32 kind, int dep) { return pure(m, (Node){.op = N_VIEW, .t = WORD, .a = o, .b = -1, .c = -1, .x = kind, .dep = dep}, M_LISTS, true); }
 static bool element_of(Made *m, const Note *n, const Step *s, bool store) {
     int o = object(m, read(m, s->b)), i, v = -1; if (o < 0) return false;
     i = read(m, s->c); if (!numbers(likely(m, i, n->c))) return false; i = whole_number(m, as_number(m, i, n->c)); if (i < 0) return false;
@@ -498,7 +509,7 @@ static bool element_of(Made *m, const Note *n, const Step *s, bool store) {
         if (store) { v = boxed(m, read(m, s->a)); plain(m, (Node){.op = STORE, .kind = BOXED, .a = at, .b = i, .c = v, .dep = ok}); N(m->n - 1)->state = state_now(m); written(m, M_ELEMENT); (void)c; return true; }
         v = pure(m, (Node){.op = LOAD, .t = BOXV, .kind = BOXED, .a = at, .b = i, .c = -1, .dep = ok}, M_ELEMENT, false); assign(m, s->a, as_noted(m, v, n->r, true)); return true;
     }
-    u32 kind = n->kind - KIND_TYPED; int c = check(m, N_CLASS, NONE, o, C_TYPED, 0, -1, M_KINDS), at = pure(m, (Node){.op = N_VIEW, .t = WORD, .a = o, .b = -1, .c = -1, .x = kind | (store ? 16 : 0), .dep = c}, M_LISTS, true), len = load(m, N_COUNT, INTS, o, kind, at, M_LISTS);
+    u32 kind = n->kind - KIND_TYPED; int c = check(m, N_CLASS, NONE, o, C_TYPED, 0, -1, M_KINDS), at = view(m, o, kind | (store ? 16 : 0), c), len = load(m, N_COUNT, INTS, o, kind, at, M_LISTS);
     int ok = pure(m, (Node){.op = N_BOUND, .a = i, .b = len, .c = -1}, M_NEVER, true);
     if (store) {
         v = read(m, s->a); if (!numbers(likely(m, v, n->a))) return false; v = as_number(m, v, n->a); if (v < 0) return false;
@@ -520,11 +531,21 @@ static u32 ways_at(Made *m, const Way *w, int n) {
     for (int k = 0; k < n; k++) *PUSH(m->ways, m->wn, m->wcap) = w[k];
     return (u32)(m->wn - n);
 }
+/* `v` is still the built-in function `fn`. Its cell may have been freed, and then have become another function. */
+static void native_check(Made *m, int v, u32 fn, int dep) {
+    check(m, N_EXACT, NONE, v, 0, BITS(T_OBJECT) | fn, dep, M_NEVER); int f = shape_check(m, cell(m, fn), (u32)m->H[fn]);
+    check(m, N_EXACT, NONE, load(m, N_LOAD, BOXV, cell(m, fn), 2, f, M_KINDS), 0, m->H[fn + 2], f, M_NEVER);
+}
 static bool property(Made *m, const Note *n, const Step *s) {
     const Site *site = m->sites + s->c; int o = read(m, s->b), v; uint8_t is = likely(m, o, n->b); Way w[5];
     if (is == SEEN_STRING && site->key == m->q[Q_LENGTH]) { if (N(o)->op != N_TEXT) o = better(m, o, check(m, N_TEXT, CELL, o, 0, 0, -1, M_NEVER)); assign(m, s->a, load(m, N_LOW, INTS, o, 0, o, M_NEVER)); return true; }
     if (is != SEEN_OBJECT || (o = object(m, o)) < 0) return false;
     if (site->key == m->q[Q_LENGTH] && n->kind == KIND_ARRAY) { int c = check(m, N_CLASS, NONE, o, C_ARRAY, 0, -1, M_KINDS); assign(m, s->a, as_noted(m, load(m, N_LOAD, BOXV, o, 2, c, M_LISTS), n->r, false)); return true; }
+    { u32 fn = typed_getter(m, n, site); if (fn) {
+        int p = epoch_check(m), c = check(m, N_CLASS, NONE, o, C_TYPED, 0, shape_check(m, o, site->inherited), M_KINDS); u32 kind = n->kind - KIND_TYPED, pair = (u32)m->H[site->holder];
+        p = check(m, N_EXACT, NONE, load(m, N_LOAD, BOXV, cell(m, site->holder), 0, p, M_ANY), 0, m->H[site->holder], p, M_NEVER); native_check(m, load(m, N_LOAD, BOXV, cell(m, pair), 1, p, M_ANY), fn, p);
+        assign(m, s->a, load(m, N_COUNT, INTS, o, kind, view(m, o, kind, c), M_LISTS)); return true;
+    } }
     int k = ways_of(m, site, false, w), c = -1; if (!k) return false;
     if (k == 1) v = way_value(m, o, w);
     else {
@@ -560,9 +581,7 @@ static bool compute(Made *m, const Note *n, const Step *s) {
         else { if ((o = object(m, o)) < 0 || ways_of(m, site, false, w) != 1) return false; v = way_value(m, o, w); }
     }
     v = boxed(m, v); if (is_const(m, v)) return false;
-    check(m, N_EXACT, NONE, v, 0, BITS(T_OBJECT) | n->target, -1, M_NEVER);
-    /* Its cell may have been freed, and then have become another function. */
-    { int f = shape_check(m, cell(m, n->target), (u32)m->H[n->target]); check(m, N_EXACT, NONE, load(m, N_LOAD, BOXV, cell(m, n->target), 2, f, M_KINDS), 0, m->H[n->target + 2], f, M_NEVER); } x = as_number(m, read(m, argument(m, s, 0)), n->a); if (x < 0) return false;
+    native_check(m, v, n->target, -1); x = as_number(m, read(m, argument(m, s, 0)), n->a); if (x < 0) return false;
     if (k == IMUL || k == LEAST || k == MOST_OF) { y = as_number(m, read(m, argument(m, s, 1)), n->c); if (y < 0) return false; }
     bool ints = N(x)->t == INTS && (y < 0 || N(y)->t == INTS), whole_ = n->r == SEEN_INT; uint8_t op = 0;
     switch (k) {
@@ -827,7 +846,7 @@ u32 opt_after(const Made *m, u32 pc) { Step s = step_at(m, pc); return s.ends ||
 
 /* Watching. */
 u32 opt_heat = 60, opt_fail = 0;
-enum { TRIES = 12, HEADS = 60 };
+enum { TRIES = 12, HEADS = 60, OF_LOOPS = 15 };
 /* Instructions that are watched, and how often code may leave. */
 static int32_t watched = 1000, leaves = 40;
 #ifdef OPT_SAY
@@ -869,13 +888,22 @@ static bool unit_drop(u64 *q, u32 n, Opt *o, Unit *u) { if (!u->code) return tru
 static void watch(u64 *q, u32 n, Opt *o, u32 at) { if (!prepare(q, n, o)) return; Entry *e = (Entry *)q[Q_ENTRIES] + n; e->code = 0; o->at = at; o->left = (u32)watched + (opt_heat ? o->words : 0); o->last = NIL; o->starts = 0; o->ticks = 0; }
 static u32 loop_around(const Made *m, u32 pc);
 /* A check of instruction `pc` failed too often. What is noted next may help, but not twice, and not if it has to do with more shapes than it can know. */
-static void harder(const u64 *q, u32 n, Opt *o, u32 pc) {
+static void harder(const u64 *q, u32 n, Opt *o, u32 pc, u32 what) {
     const Func *f = (const Func *)(q[Q_FUNCS] + n * q[Q_FUNC_BYTES]); Made m = {.q = q, .code = (const u32 *)q[Q_CODE]}; Step s = step_at(&m, pc); Note *x = o->notes + (pc - o->from); if (!(x->seen & 1)) return;
+    if (what != NIL) { if (x->head && what < o->regs) { uint8_t *is = o->heads + (x->head - 1u) * o->regs + what; *is |= *is == SEEN_INT ? SEEN_DOUBLE : 0xFF; } return; }
+    /* A whole number that got too large, or was none. */
+    switch (s.op) {
+        case 2: case 3: case 4: case 5: case 6: case O_UPDATE: case O_STEP_LOCAL: case O_LOOP_LT: case O_LOOP_GT: {
+            bool a = s.op == O_STEP_LOCAL || s.op == O_LOOP_LT || s.op == O_LOOP_GT, c = s.op != O_STEP_LOCAL && s.op != O_UPDATE; uint8_t *y = a ? &x->a : &x->b; if (!numbers(*y) || (c && x->c && !numbers(x->c))) break;
+            if (!(x->r & SEEN_DOUBLE)) { x->r |= SEEN_DOUBLE; return; }
+            if (!(*y & SEEN_DOUBLE) || (c && x->c && !(x->c & SEEN_DOUBLE))) { *y |= SEEN_DOUBLE; if (c && x->c) x->c |= SEEN_DOUBLE; return; }
+        }
+    }
     bool many = (s.op == O_GET || s.op == O_PUT) && ((const Site *)q[Q_SITES] + f->first_site + s.c)->shapes[3];
     switch (s.op) { case O_GET: case O_PUT: case O_INDEX: case O_SETINDEX: case O_CALL: case O_INVOKE: case 2: case 14: case 15: case 16: case 17: case 18: case 19: case 20: case 21: case O_UN: case O_TO_KEY: case O_TOP: case O_SET_TOP: x->seen |= x->seen & HARD ? OUTSIDE : many || x->seen & FAILED ? HARD : FAILED; }
 }
-/* Ticks for function `n` at its start, or in the innermost loop around IN. */
-static void tick(u64 *q, u32 n, u32 in) {
+/* TIMES ticks for function `n` at its start, or in the innermost loop around IN. */
+static void tick(u64 *q, u32 n, u32 in, u32 times) {
     Entry *e = (Entry *)q[Q_ENTRIES] + n; if (n >= q[Q_ENTRIES_N] || !e->code) return;
     Opt *o = opt_of(q, n); if (!o || o->off) return;
     u32 polls = *machine_polls(q);
@@ -885,13 +913,13 @@ static void tick(u64 *q, u32 n, u32 in) {
 #ifdef OPT_SAY
         say_why(q, n, o, at, why);
 #endif
-        harder(q, n, o, why); if (!unit_drop(q, n, o, o->units + i)) return;
+        harder(q, n, o, why, o->units[i].what); if (!unit_drop(q, n, o, o->units + i)) return;
         if (why == at || o->tries > 4) o->near = 1;
         if (++o->tries > TRIES) { o->off = 1; return; }
         watch(q, n, o, at); if (!(o->notes[why - o->from].seen & 1)) { o->want = why; o->more = 20; } return;
     }
     /* Finding the loop takes a look at all of the function, so that's done less and less often where there is nothing to do. */
-    if (++o->ticks < (o->every ? o->every : opt_heat)) return;
+    if ((o->ticks += times) < (o->every ? o->every : opt_heat)) return;
     o->ticks = 0; Made m = {.q = q, .code = (const u32 *)q[Q_CODE], .from = o->from, .end = o->from + o->words, .regs = o->regs}; u32 pc = in == NIL ? NIL : loop_around(&m, in); if (pc == NIL) pc = o->begin;
     for (int i = 0; i < UNITS; i++) if (o->units[i].code && o->units[i].at == pc) { o->every = o->every ? o->every < 4096 ? o->every * 2 : o->every : 2 * opt_heat; return; }
     watch(q, n, o, pc);
@@ -908,12 +936,13 @@ void opt_tick(u64 *q, const Frame *f, const u32 *ip, const u64 *S) {
     Made m = {.q = q, .code = code, .from = g->start, .end = g->scalar ? g->scalar : g->end, .regs = g->regs}; Step s = step_at(&m, pc); u64 fn = EMPTY;
     ++*machine_polls(q);
     if (s.op == O_CALL || s.op == O_BARE_CALL || s.op == O_NEW || s.op == O_INVOKE) fn = callee(q, f, &s, S);
-    if (IS_OBJ(fn) && CLASS(H[(u32)fn]) == C_FUNCTION) tick(q, (u32)H[(u32)fn + 2], NIL);
-    tick(q, f->func, pc);
+    if (IS_OBJ(fn) && CLASS(H[(u32)fn]) == C_FUNCTION) tick(q, (u32)H[(u32)fn + 2], NIL, 1);
+    /* Loops that call nothing run longest by themselves, and there is most to gain. */
+    tick(q, f->func, pc, s.to <= pc && s.to >= m.from ? OF_LOOPS : 1);
 }
 /* For tests: as if each function had used up its fuel at once. */
 void opt_now(u64 *q, const Frame *f, const u32 *ip) {
-    Opt *o = opt_of(q, f->func); u32 pc = (u32)(ip - (const u32 *)q[Q_CODE]); if (o && prepare(q, f->func, o)) tick(q, f->func, o->notes[pc - o->from].head ? pc : NIL);
+    Opt *o = opt_of(q, f->func); u32 pc = (u32)(ip - (const u32 *)q[Q_CODE]); if (o && prepare(q, f->func, o)) tick(q, f->func, o->notes[pc - o->from].head ? pc : NIL, 1);
 }
 /* Puts the code of a unit where it can run. False: there's no machine code any more, and no Opt. */
 static bool install(u64 *q, u32 n, Opt *o, Unit *u, Made_code *c) {

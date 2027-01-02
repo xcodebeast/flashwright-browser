@@ -9,9 +9,9 @@
 typedef struct { uint8_t a, b, c, r, kind, seen; uint16_t head; uint32_t target; } Note;
 enum { SEEN_INT = 1, SEEN_DOUBLE = 2, SEEN_NUMBER = 3, SEEN_BOOL = 4, SEEN_OBJECT = 8, SEEN_STRING = 16, SEEN_NULL = 32, SEEN_OTHER = 64, SEEN_EMPTY = 128 };
 enum { FAILED = 2, HARD = 4, OUTSIDE = 8, UNITS = 6, KIND_ARRAY = 1, KIND_TYPED = 2, KIND_SEVERAL = 255 };
-/* LEFT: how often its code may still leave before it's made anew. WHY: the instruction where it did so last. AT: the one where it's entered, whose template code starts with a jump here and was BYTES. PLACES: pairs of an
+/* LEFT: how often its code may still leave before it's made anew. WHY: the instruction where it did so last, and WHAT: the register that was something else than at the start of the loop, or NIL. AT: the one where it's entered, whose template code starts with a jump here and was BYTES. PLACES: pairs of an
  * instruction and the offset from CODE where it goes on there. */
-typedef struct { int32_t left; u32 why, at, places_n, since; u64 code; u32 *places; uint8_t bytes[8], size; } Unit;
+typedef struct { int32_t left; u32 why, what, at, places_n, since; u64 code; u32 *places; uint8_t bytes[8], size; } Unit;
 /* CODE and POS: the template code. LEFT: instructions that are still watched, for code from AT on. STARTS: how often the function began meanwhile. NEAR: checks stay in loops. WANT: an instruction that code left for because it was never seen: it's watched up to MORE times as long until it is. */
 typedef struct Opt {
     u64 code; u32 *pos; Note *notes; uint8_t *heads; u32 words, regs, from, begin, ticks, tries, left, at, starts, heads_n, last; u64 last_frame; Unit units[UNITS]; Unit *unit; u32 n, want, every; uint8_t off, near, more;

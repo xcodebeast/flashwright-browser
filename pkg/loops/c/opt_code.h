@@ -98,13 +98,13 @@ Made_code opt_emit(Made *m) {
     /* Where it leaves. */
     x.stub = calloc((size_t)m->en + 1, sizeof *x.stub); if (!x.stub) abort();
     for (int k = 0; k < j->nf; k++) if (j->fix[k].to < 0) x.stub[-1 - j->fix[k].to] = 1;
-    struct { u32 pc; size_t at; } way[2] = {{0, 0}, {0, 0}};
+    struct { u32 pc, what; size_t at; } way[2] = {{0, 0, 0}, {0, 0, 0}};
     for (int e = 0; e < m->en; e++) if (x.stub[e]) {
         const Exit *at = m->exits + e; x.stub[e] = b->n; for (u32 k = 0; k < at->n; k++) put(b, (P){MEM, m->kept[at->at + k].r, 0, 0}, boxed_in(&x, m->kept[at->at + k].node));
         /* The rest is the same for all checks of an instruction. */
-        if (way[at->counts].at && way[at->counts].pc == at->pc) { leap(b); size_t to = b->n; word(b, LEAP); patch(b, to, way[at->counts].at); continue; }
-        way[at->counts].pc = at->pc; way[at->counts].at = b->n;
-        if (at->counts) count_exit(&x, at->pc);
+        if (way[at->counts].at && way[at->counts].pc == at->pc && way[at->counts].what == at->what) { leap(b); size_t to = b->n; word(b, LEAP); patch(b, to, way[at->counts].at); continue; }
+        way[at->counts].pc = at->pc; way[at->counts].what = at->what; way[at->counts].at = b->n;
+        if (at->counts) count_exit(&x, at->pc, at->what);
         go_out(&x); to_template(&x, at->pc);
     }
     j->at[m->bn] = b->n; { u32 after = opt_after(m, m->entry); piece_here(&x, m->entry, false, after, -1); }

@@ -144,4 +144,4 @@ static void more_fuel(X *x, int k) {
     Buf *b = &x->j.b; patch(b, x->fuel[k].from, b->n); imm64(b, S0, (u64)(uintptr_t)machine_rounds(x->m->q)); mem(x, LDR_W, S1, S0, 0); op2(b, 0x71000400, S1, S1); mem(x, STR_W, S1, S0, 0); to_exit(x, C_MI, x->fuel[k].exit);
     imm64(b, FUEL, 256); word(b, LEAP); patch(b, b->n - 4, x->fuel[k].back);
 }
-static void count_exit(X *x, u32 pc) { Buf *b = &x->j.b; imm64(b, S0, (u64)(uintptr_t)x->m->o->unit); mem(x, LDR_W, S1, S0, 0); op2(b, 0x51000400, S1, S1); mem(x, STR_W, S1, S0, 0); imm64(b, S1, pc); mem(x, STR_W, S1, S0, 4); }
+static void count_exit(X *x, u32 pc, u32 what) { Buf *b = &x->j.b; imm64(b, S0, (u64)(uintptr_t)x->m->o->unit); mem(x, LDR_W, S1, S0, 0); op2(b, 0x51000400, S1, S1); mem(x, STR_W, S1, S0, 0); imm64(b, S1, pc); mem(x, STR_W, S1, S0, 4); imm64(b, S1, what); mem(x, STR_W, S1, S0, 8); }

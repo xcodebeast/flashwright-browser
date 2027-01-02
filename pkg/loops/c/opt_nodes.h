@@ -19,7 +19,7 @@ typedef struct {
     int32_t a, b, c, dep, block, state; uint32_t x, gen, ver; u64 k; int32_t from, to, next, hint; int32_t reg, spill;
 } Node;
 typedef struct { int32_t r, node; } Kept;
-typedef struct { u32 pc, at, n; bool counts; } Exit;
+typedef struct { u32 pc, at, n, what; bool counts; } Exit; /* WHAT: as in Unit. */
 /* What is known of a register: its value, or -1 for the frame's, whether that is up to date, and what it can be. */
 typedef struct { int32_t v; uint8_t clean, known; } Reg;
 typedef struct {

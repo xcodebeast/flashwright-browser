@@ -156,4 +156,4 @@ static void more_fuel(X *x, int k) {
     Buf *b = &x->j.b; patch(b, x->fuel[k].from, b->n); imm64(b, RAX, (u64)(uintptr_t)machine_rounds(x->m->q)); head(b, 0, 0, 0, 0x83, 5, 0, RAX); byte(b, 5 << 3 | RAX); byte(b, 1); to_exit(x, C_S, x->fuel[k].exit);
     get(b, RSI, (P){IMM, 0, 256, 0}); byte(b, 0xe9); word(b, 0); patch(b, b->n - 4, x->fuel[k].back);
 }
-static void count_exit(X *x, u32 pc) { Buf *b = &x->j.b; imm64(b, RAX, (u64)(uintptr_t)x->m->o->unit); head(b, 0, 0, 0, 0x83, 5, 0, RAX); byte(b, 5 << 3 | RAX); byte(b, 1); head(b, 0, 0, 0, 0xc7, 0, 0, RAX); byte(b, 0x40 | RAX); byte(b, 4); word(b, pc); }
+static void count_exit(X *x, u32 pc, u32 what) { Buf *b = &x->j.b; imm64(b, RAX, (u64)(uintptr_t)x->m->o->unit); head(b, 0, 0, 0, 0x83, 5, 0, RAX); byte(b, 5 << 3 | RAX); byte(b, 1); head(b, 0, 0, 0, 0xc7, 0, 0, RAX); byte(b, 0x40 | RAX); byte(b, 4); word(b, pc); head(b, 0, 0, 0, 0xc7, 0, 0, RAX); byte(b, 0x40 | RAX); byte(b, 8); word(b, what); }
