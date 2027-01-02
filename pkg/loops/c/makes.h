@@ -49,21 +49,24 @@ INLINE u32 root_shape(const u64 *q, u32 proto, u32 cls, u32 hidden, u32 slots) {
     u32 words = (2 + hidden + (slots < 120 ? slots : 120) + 1) & 0xFFFE, id = words << 16 | hidden << 8 | cls, from = proto | 0x80000000u; const Transition *t = (const Transition *)q[Q_TRANSITIONS]; u64 mask = q[Q_TRANSITIONS_N] - 1;
     for (u64 i = TRANSITION(from, 0ull, id) >> 29 & mask;; i = (i + 1) & mask) { if (!t[i].to) return 0; if (t[i].from == from && !t[i].key && t[i].flags == id) return t[i].to; }
 }
-/* `n` words, or 0. */
-/* As `alloc_slow` without the rare cases: what was given back with just this size, or else the newest run that is free, when it's enough. 0: not here. */
+enum { OPENED_AT_ONCE = 131072 }; /* As in heap.blood. */
+/* As `alloc_slow` without the rare cases: what was given back with just this size, or else the newest run that is free, when it's enough. 0: not here,
+ * also after each megabyte, so that heap.blood looks whether a collection is due. */
 SLOW u32 more_room(u64 *q, u32 n) {
     u64 *H = HEAP, *young = (u64 *)q[Q_YOUNG], i = q[Q_RUNS_N], from = q[Q_BUMP], left = q[Q_BUMP_END] - from, run; u32 *lists = (u32 *)q[Q_FREE], at, len;
-    if (n >= 1024 || (young && q[Q_YOUNG_N] >= q[Q_YOUNG_MAX])) return 0;
+    if (n >= 1024 || q[Q_OPENED] >= OPENED_AT_ONCE || (young && q[Q_YOUNG_N] >= q[Q_YOUNG_MAX])) return 0;
     if (n / 2 < SMALL_LISTS && (at = lists[n / 2])) { lists[n / 2] = (u32)H[at + 1]; q[Q_HANDED] += len = n; q[Q_OPENED] += n; }
     else {
         if (!i || left / 2 >= SMALL_LISTS || (len = (u32)((run = ((const u64 *)q[Q_RUNS])[i - 1]) >> 32)) < n) return 0;
         if (left) { H[from] = left; H[from + 1] = lists[left / 2]; lists[left / 2] = (u32)from; }
-        at = (u32)run; q[Q_RUNS_N] = i - 1; q[Q_OPENED] += len; q[Q_HANDED] += from - q[Q_FROM]; q[Q_FROM] = at; q[Q_BUMP] = at + n; q[Q_BUMP_END] = at + len;
+        at = (u32)run;
+        if (len >= OPENED_AT_ONCE * 2) { u32 rest = at + OPENED_AT_ONCE; H[rest] = len -= OPENED_AT_ONCE; H[rest + 1] = 0; ((u64 *)q[Q_RUNS])[i - 1] = rest | (u64)len << 32; len = OPENED_AT_ONCE; } else q[Q_RUNS_N] = i - 1;
+        q[Q_OPENED] += len; q[Q_HANDED] += from - q[Q_FROM]; q[Q_FROM] = at; q[Q_BUMP] = at + n; q[Q_BUMP_END] = at + len;
     }
     if (young) young[q[Q_YOUNG_N]++] = (u64)at << 32 | (at + len);
     return at;
 }
-/* What is made and then not used is garbage like any other: the room may be from somewhere else than before, so it can't be given back. */
+/* `n` words, or 0. What is made and then not used is garbage like any other: the room may be from somewhere else than before, so it can't be given back. */
 INLINE u32 room(u64 *q, u32 n) { u64 at = q[Q_BUMP]; if (UNLIKELY(q[Q_BUMP_END] - at < n)) return more_room(q, n); q[Q_BUMP] = at + n; return (u32)at; }
 INLINE u32 new_cell(u64 *q, u32 shape) {
     const Shape *s = SHAPES + shape; u32 n = s->words, o = room(q, n); u64 *c = HEAP + o; if (UNLIKELY(!o)) return 0;
