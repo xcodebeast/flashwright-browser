@@ -21,8 +21,8 @@ pub struct Request {
     pub id: u64 = 0
     pub streaming: bool = false
     pub blob_upload: bool = false
-    /// See `net.Request.disk_parts`.
-    pub disk_parts: Vec<(u64, u64)> = []
+    /// Flashwright: a body that is on disk, from when it's taken from its stream until it's sent.
+    pub pieces: Vec<net.Piece> = []
     pub uploading: bool = false
     pub listener: js.Value = js.UNDEFINED
     pub quota: u64 = 0
@@ -76,21 +76,28 @@ priv fn body_unusable(rt: js.Runtime, body: js.Value) -> bool {
     let h = value_handle(rt,body)
     ReadableStream_locked(rt,h) || rt.host.slots.readable_stream.at[h.ix].disturbed
 }
-priv fn extract_bytes(mut rt: js.Runtime, body: BodyInit) -> (Vec<u8>,str) fails { js.Throw } {
-    rt.host.network.body_files = .None
-    match body {
-        .Blob(h) => (rt.host.slots.blob.at[h.ix].data.clone(),Blob_type(rt,h))
+/// Flashwright: a blob as a body, as it is now.
+priv fn blob_body(mut rt: js.Runtime, h: Handle) -> RawBody {
+    fresh_slot(mut rt,h)
+    let b: view Blob = rt.host.slots.blob.at[h.ix]
+    RawBody { data:b.data.clone(),pieces:b.parts.clone(),mime:b.mime.clone() }
+}
+priv fn extract_bytes(mut rt: js.Runtime, body: BodyInit) -> RawBody fails { js.Throw } {
+    rt.host.network.body_files = false
+    let (data,mime) = match body {
+        .Blob(h) => return blob_body(mut rt,h)
         .BufferSource(v) => {
             // BodyInit does not opt in to [AllowShared]. Check the backing
             // store even for views, before taking the byte snapshot.
             let .Some(s) = js.platform_span(rt,v) else { fail rt.type_error("Invalid or shared BufferSource") }
             (rt.buffers[s.0].slice(s.1,s.1+s.2),"")
         }
-        .FormData(h) => multipart(mut rt,h)?
+        .FormData(h) => return multipart(mut rt,h)?
         .URLSearchParams(h) => (std.bytes.of_str(URLSearchParams_to_string(rt,h)),"application/x-www-form-urlencoded;charset=UTF-8")
         .Usv(s) => (std.bytes.of_str(s),"text/plain;charset=UTF-8")
         .ReadableStream(_) => fail rt.type_error("Unexpected ReadableStream")
     }
+    RawBody { data:move data,mime:move mime }
 }
 priv fn extract_body(mut rt: js.Runtime, body: BodyInit, headers: js.Value) -> js.Value fails { js.Throw } {
     if body is .ReadableStream(h) {
@@ -98,10 +105,10 @@ priv fn extract_body(mut rt: js.Runtime, body: BodyInit, headers: js.Value) -> j
         if body_unusable(rt,v) { fail rt.type_error("Stream is locked or disturbed") }
         return v
     }
-    let (b,mime) = extract_bytes(mut rt,body)?
+    let b = extract_bytes(mut rt,body)?
     let h = value_handle(rt,headers)
-    if !mime.is_empty() && !Headers_has(mut rt,h,"content-type")? { Headers_set(mut rt,h,"content-type",mime)? }
-    let s = bytes_stream(mut rt,move b)?
+    if !b.mime.is_empty() && !Headers_has(mut rt,h,"content-type")? { Headers_set(mut rt,h,"content-type",b.mime)? }
+    let s = body_stream(mut rt,move b)?
     wrap_readable_stream(mut rt,s)
 }
 
@@ -142,7 +149,7 @@ pub fn Request_new(mut rt: js.Runtime, input: RequestInfo, init: RequestInit) ->
         r.blob_upload = b is .Blob(_)
         if r.streaming && (r.keepalive || init.duplex.is_none() || r.mode is .NoCors) { fail rt.type_error("Stream requires duplex: half, CORS or same-origin and no keepalive") }
         r.body = extract_body(mut rt,b,r.headers)?
-        if std.mem.take(mut rt.host.network.body_files) is .Some(parts) { r.blob_upload = true; r.disk_parts = move parts }
+        if rt.host.network.body_files { r.blob_upload = true; rt.host.network.body_files = false }
     } else if r.body.is_object() {
         if body_unusable(rt,r.body) { fail rt.type_error("Body already used") }
         let source = value_handle(rt,r.body)

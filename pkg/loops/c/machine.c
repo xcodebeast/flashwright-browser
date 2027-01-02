@@ -34,7 +34,7 @@ typedef struct { uint8_t *p; size_t n, room; Jump *jumps; u32 jn, jroom; u32 fro
 
 HELPER static u64 read_help(u64 *q, u64 s, u64 o, u64 c) {
     (void)c; const Site *site = (const Site *)s; const u64 *H = (const u64 *)q[Q_HEAP]; u32 p = read_more(H, site, o, (u32)q[Q_EPOCH], q[Q_LENGTH]);
-    return p ? H[p] : read_named(q, site, o);
+    u64 v = p ? H[p] : read_named(q, site, o); return v == EMPTY && !p ? typed_length(q, site, o) : v;
 }
 HELPER static u64 write_help(u64 *q, u64 s, u64 o, u64 c) { (void)c; u32 p = write_more((u64 *)q[Q_HEAP], (const Site *)s, o, (u32)q[Q_EPOCH], (const Shape *)q[Q_SHAPES]); return p || (p = write_new(q, (const Site *)s, o)) ? p : write_named(q, (const Site *)s, o); }
 HELPER static u64 top_help(u64 *q, u64 S, u64 at, u64 c) { return top_place((const u64 *)q[Q_HEAP], (const u64 *)S, q, (u32)(at / sizeof(NameIC)), (u32)c & 0x7FFFFFFF, c >> 31 & 1); }

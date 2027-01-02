@@ -1,0 +1,286 @@
+/// Flashwright: markup that is pasted, dropped or put in by `insertHTML`. As in Chromium its paragraphs join the one they go into,
+/// and styles that change nothing go.
+namespace web
+
+/// A part of what goes in: a block, or what stands in a line between blocks.
+priv struct Piece { nodes: Vec<base.NodeId> = [], block: bool = false }
+
+/// Puts `text` at `at`. `foreign`: it comes from elsewhere, so nothing in it may run. Returns the place behind it.
+priv fn put_markup(mut rt: js.Runtime, top: base.NodeId, at: Bound, text: str, foreign: bool) -> Bound fails { js.Throw } {
+    let r = new_range(mut rt, at, at)
+    let part = Range_create_contextual_fragment(mut rt, r, text)?
+    drop_unwanted(mut rt, part, foreign)
+    if rt.host.doc.at(part).first.is_none() { return at }
+    let owner = rt.host.doc.nodes[top.ix].owner
+    let mark = new_text(mut rt, "", owner)
+    let end = last_line(rt.host.doc, part)
+    insert_node(mut rt, end, mark, base.NO_NODE)
+    let styled: Vec<base.NodeId> = []
+    let n = rt.host.doc.at(part).first
+    while n.is_some() {
+        if rt.host.doc.at(n).kind is .Element && rt.host.doc.has_attr(n, base.atom.STYLE) { styled.push(n) }
+        n = rt.host.doc.next_in(n, part)
+    }
+    let block = block_of(rt.host.doc, at.node, top)
+    let place = lift_out(mut rt, at, block)?
+    let pieces = pieces_of(mut rt, part)
+    let blocks = false
+    for p in pieces { if p.block { blocks = true } }
+    if !blocks { put_pieces(mut rt, block, place, pieces) }
+    else if html_tag(rt.host.doc, block) == "li" && only_lists(rt.host.doc, pieces) { put_items(mut rt, block, place, pieces)? }
+    else if splits_for(rt.host.doc, block, top) { put_blocks(mut rt, block, place, pieces)? }
+    else { put_lines(mut rt, block, place, pieces) }
+    drop_idle_styles(mut rt, styled)
+    let parent = rt.host.doc.nodes[mark.ix].parent
+    if parent.is_none() { return at }
+    let back = Bound { node: parent, at: rt.host.doc.index_of(mark) }
+    remove_node(mut rt, mark)
+    back
+}
+
+/// What never shows, and around blocks the white space that the source was laid out with.
+priv fn drop_unwanted(mut rt: js.Runtime, part: base.NodeId, foreign: bool) {
+    let gone: Vec<base.NodeId> = []
+    let names: Vec<(base.NodeId, str)> = []
+    let n = rt.host.doc.at(part).first
+    while n.is_some() {
+        let tag = html_tag(rt.host.doc, n)
+        if tag is "style" | "meta" | "title" | "link" | "base" || foreign && (tag == "script" || rt.host.doc.at(n).kind is .Comment)
+            || tag == "br" && ha(rt.host.doc, n, "class") == "Apple-interchange-newline" { gone.push(n) }
+        else if foreign && rt.host.doc.at(n).kind is .Element {
+            for name in Element_get_attribute_names(rt.host.doc, n) {
+                let key = lower(name)
+                let address = key is "href" | "xlink:href" | "src" | "action" | "formaction"
+                let runs = key.starts_with("on") || key == "srcdoc" || address && is_script_address(Element_get_attribute(rt.host.doc, n, name) ?? "")
+                if runs { names.push((n, name.clone())) }
+            }
+        }
+        n = rt.host.doc.next_in(n, part)
+    }
+    for (n, name) in names { Element_remove_attribute(mut rt, n, name) }
+    for n in gone { if rt.host.doc.nodes[n.ix].parent.is_some() { remove_node(mut rt, n) } }
+    for first in [true, false] {
+        loop {
+            let n = if first { rt.host.doc.at(part).first } else { rt.host.doc.at(part).last }
+            if !text_node(rt.host.doc, n) || !only_space(rt.host.doc.at(n).text) { break }
+            let beside = if first { rt.host.doc.at(n).next } else { rt.host.doc.at(n).prev }
+            if beside.is_none() || !edit_block(rt.host.doc, beside) { break }
+            remove_node(mut rt, n)
+        }
+    }
+}
+
+/// The element that the last line of `part` is in.
+priv fn last_line(d: dom.Document, part: base.NodeId) -> base.NodeId {
+    let at = part
+    loop {
+        let n = d.at(at).last
+        if n.is_none() || !(d.at(n).kind is .Element) || edit_atomic(d, n) || html_tag(d, n) is "br" | "hr" | "wbr" { return at }
+        at = n
+    }
+}
+
+priv fn is_format(d: dom.Document, n: base.NodeId) -> bool {
+    html_tag(d, n) is "b" | "strong" | "i" | "em" | "u" | "s" | "strike" | "del" | "ins" | "sub" | "sup" | "small" | "big" | "code" | "font" | "mark" | "span" | "tt" | "kbd" | "samp" | "var" | "cite"
+}
+
+/// `at` outside of the formatting around it in `block`, which is split there.
+priv fn lift_out(mut rt: js.Runtime, at: Bound, block: base.NodeId) -> Bound fails { js.Throw } {
+    let out = at
+    if text_node(rt.host.doc, out.node) {
+        let n = out.node
+        let parent = rt.host.doc.nodes[n.ix].parent
+        if out.at > 0 && out.at < html_units(rt.host.doc.at(n).text) { let _ = split_text(mut rt, n, out.at)? }
+        out = Bound { node: parent, at: rt.host.doc.index_of(n) + (if out.at > 0 { 1u32 } else { 0u32 }) }
+    }
+    while out.node != block && is_format(rt.host.doc, out.node) {
+        let n = out.node
+        let parent = rt.host.doc.nodes[n.ix].parent
+        let index = rt.host.doc.index_of(n)
+        if out.at == 0 { out = Bound { node: parent, at: index }; continue }
+        let _ = split_element(mut rt, n, out.at)?
+        out = Bound { node: parent, at: index + 1 }
+    }
+    out
+}
+
+/// The children of `n` from `at` on move into an element like it behind it. Nothing when there are none.
+priv fn split_element(mut rt: js.Runtime, n: base.NodeId, at: u32) -> base.NodeId fails { js.Throw } {
+    if rt.host.doc.child_at(n, at).is_none() { return base.NO_NODE }
+    let more = Node_clone_node(mut rt, n, false)?
+    html_attr(mut rt, more, "id", .None)
+    while rt.host.doc.child_at(n, at).is_some() { let c = rt.host.doc.child_at(n, at); insert_node(mut rt, more, c, base.NO_NODE) }
+    insert_node(mut rt, rt.host.doc.nodes[n.ix].parent, more, rt.host.doc.nodes[n.ix].next)
+    more
+}
+
+/// The top level of `part`, and instead of an element that only groups paragraphs these.
+priv fn pieces_of(mut rt: js.Runtime, part: base.NodeId) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let todo: Vec<base.NodeId> = children(rt.host.doc, part)
+    todo.reverse()
+    while !todo.is_empty() {
+        let n = todo.pop() catch { NotFound {} => break }
+        if rt.host.doc.at(n).kind is .Element && edit_block(rt.host.doc, n) {
+            if is_group(rt.host.doc, n) && !is_paragraph(rt.host.doc, n, "") {
+                let inside = children(rt.host.doc, n)
+                inside.reverse()
+                for c in inside { todo.push(c) }
+            } else { out.push(Piece { nodes: [n], block: true }) }
+            continue
+        }
+        let last = out.len()
+        if last > 0 && !out[last - 1].block { out[last - 1].nodes.push(n); continue }
+        // White space between two blocks belongs to neither.
+        if text_node(rt.host.doc, n) && only_space(rt.host.doc.at(n).text) && !rt.host.doc.at(n).text.is_empty() && last > 0 { continue }
+        out.push(Piece { nodes: [n] })
+    }
+    out
+}
+priv fn children(d: dom.Document, n: base.NodeId) -> Vec<base.NodeId> {
+    let out: Vec<base.NodeId> = []
+    let c = d.at(n).first
+    while c.is_some() { out.push(c); c = d.at(c).next }
+    out
+}
+priv fn is_group(d: dom.Document, n: base.NodeId) -> bool {
+    html_tag(d, n) is "div" | "section" | "article" | "main" | "header" | "footer" | "aside" | "nav" | "address" | "center"
+}
+/// Whether the text of block `n` can go on in the line before or after it. `tag`: what that line is in.
+priv fn is_paragraph(d: dom.Document, n: base.NodeId, tag: str) -> bool {
+    if !(is_group(d, n) || html_tag(d, n) is "p" | "pre" || html_tag(d, n) == tag && tag is "h1" | "h2" | "h3" | "h4" | "h5" | "h6") { return false }
+    let c = d.at(n).first
+    while c.is_some() {
+        if d.at(c).kind is .Element && edit_block(d, c) { return false }
+        c = d.at(c).next
+    }
+    true
+}
+
+priv fn only_lists(d: dom.Document, pieces: [Piece]) -> bool {
+    for p in pieces { if !p.block || !(html_tag(d, p.nodes[0]) is "ul" | "ol") { return false } }
+    true
+}
+
+/// A paragraph that blocks can part in two.
+priv fn splits_for(d: dom.Document, block: base.NodeId, top: base.NodeId) -> bool {
+    block != top && is_paragraph(d, block, html_tag(d, block))
+}
+
+/// Whether `block` shows something before or behind `at`.
+priv fn shows_more(d: dom.Document, at: Bound, behind: bool) -> bool {
+    let n = if behind { d.child_at(at.node, at.at) } else { d.at(at.node).first }
+    let stop = if behind { base.NO_NODE } else { d.child_at(at.node, at.at) }
+    while n.is_some() && n != stop {
+        if text_node(d, n) { if !only_space(d.at(n).text) { return true } }
+        else if d.at(n).kind is .Element {
+            // The last break only holds the line open.
+            let holds = html_tag(d, n) == "br" && d.at(n).next.is_none()
+            if edit_atomic(d, n) || html_tag(d, n) == "br" && !holds { return true }
+            if shows_more(d, Bound { node: n }, true) { return true }
+        }
+        n = d.at(n).next
+    }
+    false
+}
+
+priv fn put_all(mut rt: js.Runtime, parent: base.NodeId, list: [base.NodeId], before: base.NodeId) {
+    for n in list { insert_node(mut rt, parent, n, before) }
+}
+
+/// Everything in one line.
+priv fn put_pieces(mut rt: js.Runtime, block: base.NodeId, at: Bound, pieces: [Piece]) {
+    let next = rt.host.doc.child_at(at.node, at.at)
+    let was_empty = at.node == block && !shows_more(rt.host.doc, at, false) && !shows_more(rt.host.doc, at, true)
+    for p in pieces { put_all(mut rt, at.node, p.nodes, next) }
+    // What held an empty line open isn't needed any more.
+    while was_empty && next.is_some() && !edit_block(rt.host.doc, next) { let n = next; next = rt.host.doc.at(n).next; remove_node(mut rt, n) }
+}
+
+/// The items of pasted lists become items of the list that `item` is in.
+priv fn put_items(mut rt: js.Runtime, item: base.NodeId, at: Bound, pieces: [Piece]) fails { js.Throw } {
+    let (before, behind) = (shows_more(rt.host.doc, at, false), shows_more(rt.host.doc, at, true))
+    if at.node != item { put_lines(mut rt, item, at, pieces); return }
+    let list = rt.host.doc.nodes[item.ix].parent
+    let next = if before && behind { split_element(mut rt, item, at.at)? } else if before { rt.host.doc.nodes[item.ix].next } else { item }
+    for p in pieces { let items = children(rt.host.doc, p.nodes[0]); put_all(mut rt, list, items, next) }
+    if !before && !behind { remove_node(mut rt, item) }
+}
+
+/// Between the two halves of the paragraph `block`. Its first and last line go on in them.
+priv fn put_blocks(mut rt: js.Runtime, block: base.NodeId, at: Bound, pieces: [Piece]) fails { js.Throw } {
+    let (before, behind) = (shows_more(rt.host.doc, at, false), shows_more(rt.host.doc, at, true))
+    let tag = base.own(html_tag(rt.host.doc, block))
+    let last = pieces.len() - 1
+    let joins_first = before && (!pieces[0].block || is_paragraph(rt.host.doc, pieces[0].nodes[0], tag))
+    let joins_last = behind && (!pieces[last].block || is_paragraph(rt.host.doc, pieces[last].nodes[0], tag))
+    if last == 0 && (joins_first || joins_last) {
+        put_all(mut rt, at.node, content_of(rt.host.doc, pieces[0]), rt.host.doc.child_at(at.node, at.at))
+        return
+    }
+    let parent = rt.host.doc.nodes[block.ix].parent
+    // In a link the halves can't come apart.
+    if at.node != block { put_lines(mut rt, block, at, pieces); return }
+    let second = if before && behind { split_element(mut rt, block, at.at)? } else if behind { block } else { base.NO_NODE }
+    let next = if second.is_some() { second } else { rt.host.doc.nodes[block.ix].next }
+    for i in 0..pieces.len() {
+        if i == 0 && joins_first { put_all(mut rt, block, content_of(rt.host.doc, pieces[0]), base.NO_NODE); continue }
+        if i == last && joins_last { let first = rt.host.doc.nodes[second.ix].first; put_all(mut rt, second, content_of(rt.host.doc, pieces[i]), first); continue }
+        if pieces[i].block { put_all(mut rt, parent, pieces[i].nodes, next); continue }
+        let line = Node_clone_node(mut rt, block, false)?
+        html_attr(mut rt, line, "id", .None)
+        put_all(mut rt, line, pieces[i].nodes, base.NO_NODE)
+        insert_node(mut rt, parent, line, next)
+    }
+    if !before && !behind { remove_node(mut rt, block) }
+}
+priv fn content_of(d: dom.Document, p: Piece) -> Vec<base.NodeId> { if p.block { children(d, p.nodes[0]) } else { p.nodes.clone() } }
+
+/// Straight into an item, a cell or the editor itself, which can't be parted: lines end in breaks.
+priv fn put_lines(mut rt: js.Runtime, block: base.NodeId, at: Bound, pieces: [Piece]) {
+    let (before, behind) = (shows_more(rt.host.doc, at, false), shows_more(rt.host.doc, at, true))
+    let next = rt.host.doc.child_at(at.node, at.at)
+    let last = pieces.len() - 1
+    let in_line = false
+    for i in 0..pieces.len() {
+        let opened = pieces[i].block && (i == 0 && before || i == last && behind) && is_paragraph(rt.host.doc, pieces[i].nodes[0], "")
+        let line = opened || !pieces[i].block
+        if line && in_line { let br = new_break(mut rt, block); insert_node(mut rt, at.node, br, next) }
+        put_all(mut rt, at.node, if opened { content_of(rt.host.doc, pieces[i]) } else { pieces[i].nodes.clone() }, next)
+        in_line = line
+    }
+    if !behind && next.is_some() && html_tag(rt.host.doc, next) == "br" { remove_node(mut rt, next) }
+}
+
+/// Of the styles that came along only those stay that make a difference here.
+priv fn drop_idle_styles(mut rt: js.Runtime, list: [base.NodeId]) {
+    let given: Vec<(base.NodeId, css.Decls)> = []
+    for n in list {
+        if !connected(rt.host.doc, n) { continue }
+        given.push((n, css.Decls.parse(ha(rt.host.doc, n, "style"))))
+        html_attr(mut rt, n, "style", .None)
+    }
+    if given.is_empty() { return }
+    rt.host.ensure_style()
+    let kept: Vec<css.Decls> = []
+    for i in 0..given.len() {
+        let keep = css.Decls {}
+        for x in given[i].1.items { if !is_idle(rt.host, given[i].0, x) { keep.items.push(x.clone()) } }
+        kept.push(keep)
+    }
+    for i in 0..given.len() {
+        let n = given[i].0
+        if !kept[i].items.is_empty() { html_attr(mut rt, n, "style", .Some(kept[i].serialize())); continue }
+        if html_tag(rt.host.doc, n) != "span" || !Element_get_attribute_names(rt.host.doc, n).is_empty() { continue }
+        let (parent, inside) = (rt.host.doc.nodes[n.ix].parent, children(rt.host.doc, n))
+        put_all(mut rt, parent, inside, n)
+        remove_node(mut rt, n)
+    }
+}
+priv fn is_idle(h: Host, n: base.NodeId, x: css.Decl) -> bool {
+    if x.id == 0 { return false }
+    let name = css.prop_name(x.id)
+    let value = css.val_text(x.v)
+    let now = css.computed_text(h.view.styles, n, .None, name)
+    value == now || value == "initial" && name.starts_with("text-decoration") || value == "medium" && now == "16px"
+}
