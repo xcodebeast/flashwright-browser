@@ -32,6 +32,14 @@ priv fn from_device(p: Painter, l: f32, t: f32, r: f32, b: f32) -> base.Rect {
     ltrb((l-p.m.e)/p.m.a,(t-p.m.f)/p.m.d,(r-p.m.e)/p.m.a,(b-p.m.f)/p.m.d)
 }
 
+/// `r` and the rest of every device pixel it touches, unless it's turned.
+priv fn whole_dots(p: Painter, r: base.Rect) -> base.Rect {
+    if p.m.b != 0.0 || p.m.c != 0.0 || p.m.a <= 0.0 || p.m.d <= 0.0 { return r }
+    let from = p.m.apply(r.x,r.y)
+    let to = p.m.apply(r.right(),r.bottom())
+    from_device(p,std.f32.floor(from.x+0.01),std.f32.floor(from.y+0.01),std.f32.ceil(to.x-0.01),std.f32.ceil(to.y-0.01))
+}
+
 /// `clip_chain` from the outermost box, as each layer is placed in the one around it.
 priv fn clip_chain_outside_in(mut p: Painter, v: View, at: u32, base_box: u32, depth: u32) {
     if at == NONE || depth >= MAX_DEPTH { return }
@@ -41,22 +49,52 @@ priv fn clip_chain_outside_in(mut p: Painter, v: View, at: u32, base_box: u32, d
 
 /// The background of such a box scrolls along, so it covers those device pixels too where there's more to scroll to.
 priv fn paint_scrolled_ground(mut p: Painter, v: View, b: u32) {
-    if v.dots.fract() == 0.0 || p.text_mask || !layers_show(p,v) || !clips(v,b) || !scrolls(v,b) || !port_of(v,b,p.dense) { return }
-    fill_scrolled(mut p,v,b,v.tree.boxes[b].scroll_w,v.tree.boxes[b].scroll_h)
+    if ground_in_layer(p,v,b) { fill_scrolled(mut p,v,b,v.tree.boxes[b].scroll_w,v.tree.boxes[b].scroll_h) }
+}
+
+priv fn ground_in_layer(p: Painter, v: View, b: u32) -> bool {
+    v.dots.fract() != 0.0 && !p.text_mask && layers_show(p,v) && clips(v,b) && scrolls(v,b) && port_of(v,b,p.dense)
+}
+
+/// Whether that is all there is of the background, so that no part of a pixel shows it beside the layer.
+priv fn ground_only_in_layer(p: Painter, v: View, b: u32) -> bool {
+    if !ground_in_layer(p,v,b) || !ground_scrolls(v,b) || !fills_layer(v,b) { return false }
+    for side in style(v,b).border { if side.width > 0.0 && (side.color.a != 255 || !(side.style is .Solid)) { return false } }
+    true
+}
+
+priv fn fills_layer(v: View, b: u32) -> bool {
+    let s = style(v,b)
+    s.background.a == 255 && one_color(s) && !is_round(overflow_box(v,b))
+}
+
+/// The `background` shorthand leaves a layer without a picture.
+priv fn one_color(s: css.ComputedStyle) -> bool { !s.bg_layers.any({ l => !(l.image is .None) || !(l.clip is .BorderBox) }) }
+
+/// Where the background of a scrolled box is: under all there is to scroll to, and its borders around that
+/// (BoxFragmentPainter::PaintBoxDecorationBackground).
+priv fn scrolled_ground(v: View, b: u32) -> base.Rect {
+    let box = v.tree.boxes[b]
+    let r = border_box(v,b)
+    let w = max2(r.w,box.scroll_w+box.border.l+box.border.r)
+    let h = max2(r.h,box.scroll_h+box.border.t+box.border.b)
+    let x = if text_style(v,b).direction is .Rtl { r.right()-w } else { r.x }
+    rect(x-box.scroll_x,r.y-box.scroll_y,w,h)
 }
 
 /// `w` and `h` are how much there is to scroll.
 priv fn fill_scrolled(mut p: Painter, v: View, b: u32, w: f32, h: f32) {
     let s = style(v,b)
     let shown = overflow_box(v,b)
-    if s.background.a != 255 || s.bg_layers.any({ l => !(l.image is .None) || !(l.clip is .BorderBox) }) || is_round(shown) { return }
+    if !fills_layer(v,b) { return }
     let box = v.tree.boxes[b]
     save(mut p)
     enter_layer(mut p,v,b,shown)
-    let x = shown.r.x-box.scroll_x
+    let x = (if text_style(v,b).direction is .Rtl { shown.r.right()-max2(w,shown.r.w) } else { shown.r.x })-box.scroll_x
     let y = shown.r.y-box.scroll_y
     let from = p.m.apply(x,y)
     let to = p.m.apply(x+max2(w,shown.r.w),y+max2(h,shown.r.h))
-    p.c.fill_rect(from_device(p,std.f32.ceil(from.x-0.5),std.f32.ceil(from.y-0.5),std.f32.ceil(to.x-0.5),std.f32.ceil(to.y-0.5)),s.background)
+    // An opaque layer is filled up to the end of its last pixel, however little of that it covers (RasterSource::ClearForOpaqueRaster).
+    p.c.fill_rect(from_device(p,std.f32.ceil(from.x-0.5),std.f32.ceil(from.y-0.5),std.f32.ceil(to.x-0.01),std.f32.ceil(to.y-0.01)),s.background)
     restore(mut p)
 }

@@ -21,13 +21,60 @@ pub fn FontDb.set_device_scale(mut db: FontDb, scale: f32) {
 
 pub fn FontDb.hinting(db: FontDb, f: FaceId) -> Hinting {
     if f.ix.to_u64() < db.faces.len() {
+        if db.faces[f.ix.to_u64()].unfitted { return .None }
         let file = db.faces[f.ix.to_u64()].file
         // The built-in last resort stands in for a system font.
         let spare = db.last_resort is .Some(e) && db.entries[e.to_u64()].file == file
         if db.faces[f.ix.to_u64()].stand_in || db.files[file.to_u64()].web && !spare { return .Full }
+        // fontconfig says that a font of nothing but pictures isn't smoothed, and what isn't smoothed is hinted.
+        if pictures_only(db.faces[f.ix.to_u64()].font.tabs) { return .Full }
+        if db.faces[f.ix.to_u64()].unhinted { return .None }
     }
-    if db.fine_screen { .None } else { .Slight }
+    if db.fine_screen && !(f.ix.to_u64() < db.faces.len() && db.faces[f.ix.to_u64()].coarse) { .None } else { .Slight }
 }
+
+priv fn pictures_only(t: Tables) -> bool { has(t.cblc) && !has(t.glyf) && !has(t.cff) }
+
+/// Whether letters stand between pixels, on a dense screen or where the page asks for it.
+fn FontDb.fine_places(db: FontDb, f: FaceId) -> bool {
+    if !(db.hinting(f) is .None) { return false }
+    if f.ix.to_u64() >= db.faces.len() { return db.fine_screen }
+    let face = db.faces[f.ix.to_u64()]
+    face.unfitted || db.fine_screen && !face.coarse
+}
+
+/// The same face with its letters as designed, at any place and as wide as they are: `text-rendering: geometricPrecision`.
+pub fn FontDb.unfitted(mut db: FontDb, f: FaceId) -> FaceId {
+    if f.ix.to_u64() >= db.faces.len() || db.faces[f.ix.to_u64()].unfitted { return f }
+    let face = db.faces[f.ix.to_u64()]
+    let (entry, bold, italic, coords, rule, stand_in) = (face.entry, face.synth_bold, face.synth_italic, face.coords.clone(), face.rule, face.stand_in)
+    db_instance(mut db, entry, bold, italic, coords, rule, stand_in, true)
+}
+
+/// A font that was made for a style's own sake, as `1ex` needs it, when Chromium took the screen for a plain one: see
+/// `note_early_fonts`. All texts in that font share it, fitted to the pixel rows as on such a screen. `kind` is all that tells
+/// fonts apart besides their first face.
+@derive(Copy, Eq)
+pub struct EarlyFont { pub face: FaceId, pub kind: u64 }
+
+pub fn FontDb.note_early(mut db: FontDb, font: EarlyFont) { if !db.early.contains(font) { db.early.push(font) } }
+
+pub fn FontDb.has_early(db: FontDb) -> bool { !db.early.is_empty() }
+
+/// The next page's fonts, or those made anew once a web font arrives, know the screen.
+pub fn FontDb.forget_early(mut db: FontDb) { db.early.clear() }
+
+/// The face to use for `font`.
+pub fn FontDb.early_face(mut db: FontDb, font: EarlyFont) -> FaceId {
+    let i = font.face.ix.to_u64()
+    if !db.early.contains(font) || i >= db.faces.len() || !(db.hinting(font.face) is .None) || db.faces[i].unfitted { return font.face }
+    let face = db.faces[i]
+    let (entry, bold, italic, coords, rule, stand_in) = (face.entry, face.synth_bold, face.synth_italic, face.coords.clone(), face.rule, face.stand_in)
+    db_instance(mut db, entry, bold, italic, coords, rule, stand_in, false, true)
+}
+
+/// Whether the machine has this font drawn in grey where others get coloured edges.
+pub fn FontDb.grey(db: FontDb, f: FaceId) -> bool { f.ix.to_u64() < db.faces.len() && db.faces[f.ix.to_u64()].grey }
 
 /// The nearest whole pixel.
 pub fn whole(v: f32) -> f32 { (v + 0.5).floor() }
@@ -41,6 +88,8 @@ priv struct Widths {
     k: f32
     /// The advances are whole pixels.
     whole: bool = false
+    /// They're rounded once. FreeType rounds those of letters that it hints to 64ths first.
+    once: bool = false
 }
 
 fn FontDb.widths(db: FontDb, f: FaceId, size: f32) -> Widths {
@@ -48,16 +97,18 @@ fn FontDb.widths(db: FontDb, f: FaceId, size: f32) -> Widths {
     let px = unit_size(size) * face.size_adjust
     let k = advance_scale(px, face.font.upem)
     if !(db.hinting(f) is .Full) { return Widths { k } }
-    if has(face.font.tabs.glyf) && !has(face.font.tabs.colr) {
+    // FreeType only keeps to whole sizes for letters that it hints, and letters we slant aren't.
+    if has(face.font.tabs.glyf) && !has(face.font.tabs.colr) && !face.synth_italic {
         let d: [u8] = db.files[face.file.to_u64()].data
         if has_programs(d, face.font.tabs) { k = advance_scale(tt_pixels(d, face.font, px).to_f32() / 64.0, face.font.upem) }
     }
-    Widths { k, whole: true }
+    Widths { k, whole: true, once: face.synth_italic }
 }
 
 @inline
 fn nominal_advance(adv: f32, w: Widths) -> f32 {
     if !w.whole { return scale_advance(adv, w.k) }
+    if w.once { return whole(adv * w.k) }
     let fine = (adv * w.k * 64.0 + 0.5).floor()
     ((fine + 32.0) / 64.0).floor()
 }
@@ -92,6 +143,8 @@ fn FontDb.hinted_widths(mut db: FontDb, f: FaceId, size: f32, w: Widths, mut out
     if !w.whole { return }
     let i = f.ix.to_u64()
     let file = db.faces[i].file.to_u64()
+    // Text that's slanted isn't hinted (SkScalerContext_FreeType::onFilterRec).
+    if db.faces[i].synth_italic { return }
     let d: [u8] = db.files[file].data
     let tabs = db.faces[i].font.tabs
     if !has(tabs.glyf) || has(tabs.colr) { return }

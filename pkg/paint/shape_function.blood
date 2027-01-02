@@ -1,0 +1,92 @@
+namespace paint
+
+/// The outline of `shape()` in a box of this size, by way of the SVG path that does the same.
+priv fn command_path(a: [u8], ux: Units, uy: Units) -> Option<raster.Path> {
+    let i: u64 = 0
+    let _ = read_rule(a, mut i)
+    if !eat_name(a, mut i, "from") { return .None }
+    let at = read_position(a, mut i, ux, uy)
+    let start = at
+    let out: Vec<str> = ["M${at.x} ${at.y}"]
+    loop {
+        skip_sep(a, mut i)
+        if i >= a.len() { break }
+        let word = read_name(a, mut i)
+        let w = a[word.0..word.1]
+        if is_word(w, "close") { out.push("Z"); at = start; continue }
+        let to = eat_name(a, mut i, "to")
+        if !to && !eat_name(a, mut i, "by") { return .None }
+        let from = at
+        if is_word(w, "hline") { at.x = read_side(a, mut i, ux, to, from.x)? }
+        else if is_word(w, "vline") { at.y = read_side(a, mut i, uy, to, from.y)? }
+        else { at = read_place(a, mut i, ux, uy, to, from)? }
+        let end = "${at.x} ${at.y}"
+        if is_word(w, "move") { start = at; out.push("M$end") }
+        else if is_word(w, "line") || is_word(w, "hline") || is_word(w, "vline") { out.push("L$end") }
+        else if is_word(w, "curve") {
+            if !eat_name(a, mut i, "with") { return .None }
+            let c = read_control(a, mut i, ux, uy, to, from, at)?
+            skip_ws(a, mut i)
+            if i < a.len() && a[i] == '/' {
+                i += 1
+                let e = read_control(a, mut i, ux, uy, to, from, at)?
+                out.push("C${c.x} ${c.y} ${e.x} ${e.y} $end")
+            } else { out.push("Q${c.x} ${c.y} $end") }
+        } else if is_word(w, "smooth") {
+            if eat_name(a, mut i, "with") {
+                let c = read_control(a, mut i, ux, uy, to, from, at)?
+                out.push("S${c.x} ${c.y} $end")
+            } else { out.push("T$end") }
+        } else if is_word(w, "arc") {
+            if !eat_name(a, mut i, "of") { return .None }
+            let j = i
+            let rx = read_length(a, mut i, ux)?
+            let ry: f32 = 0.0
+            if read_length(a, mut i, uy) is .Some(r) { ry = r } else {
+                // One radius is a share of the diagonal over root two, as for a circle.
+                let whole = std.f32.sqrt((ux.whole * ux.whole + uy.whole * uy.whole) / 2.0)
+                rx = read_length(a, mut j, Units { whole, ..ux })?
+                ry = rx
+            }
+            let sweep: u32 = if eat_name(a, mut i, "cw") { 1 } else { 0 }
+            let large: u32 = if eat_name(a, mut i, "large") { 1 } else { 0 }
+            let turn: f32 = 0.0
+            if eat_name(a, mut i, "rotate") { skip_ws(a, mut i); turn = read_degrees(a, mut i)? }
+            out.push("A$rx $ry $turn $large $sweep $end")
+        } else { return .None }
+    }
+    .Some(read_path(std.text.join(out, " ")))
+}
+
+priv fn eat_name(a: [u8], mut i: u64, word: str) -> bool {
+    let at = i
+    skip_ws(a, mut at)
+    if !name_at(a, at, word) { return false }
+    i = at + word.len()
+    true
+}
+
+priv fn read_side(a: [u8], mut i: u64, u: Units, to: bool, from: f32) -> Option<f32> {
+    if !to { return .Some(from + read_length(a, mut i, u)?) }
+    for (word, part) in [("left", 0.0f32), ("x-start", 0.0), ("top", 0.0), ("y-start", 0.0), ("center", 0.5), ("right", 1.0), ("x-end", 1.0), ("bottom", 1.0), ("y-end", 1.0)] {
+        if eat_name(a, mut i, word) { return .Some(u.whole * part) }
+    }
+    read_length(a, mut i, u)
+}
+
+priv fn read_place(a: [u8], mut i: u64, ux: Units, uy: Units, to: bool, from: base.Point) -> Option<base.Point> {
+    if to { return .Some(read_position(a, mut i, ux, uy)) }
+    let x = read_length(a, mut i, ux)?
+    let y = read_length(a, mut i, uy)?
+    .Some(base.Point { x: from.x + x, y: from.y + y })
+}
+
+/// A control point counts from the box for `to` and from the start for `by`, unless it says otherwise.
+priv fn read_control(a: [u8], mut i: u64, ux: Units, uy: Units, to: bool, start: base.Point, end: base.Point) -> Option<base.Point> {
+    let p = read_place(a, mut i, ux, uy, to, base.Point { x: 0.0, y: 0.0 })?
+    let from = if to { base.Point { x: 0.0, y: 0.0 } } else { start }
+    if eat_name(a, mut i, "from") {
+        from = if eat_name(a, mut i, "start") { start } else if eat_name(a, mut i, "end") { end } else { let _ = eat_name(a, mut i, "origin"); base.Point { x: 0.0, y: 0.0 } }
+    }
+    .Some(base.Point { x: p.x + from.x, y: p.y + from.y })
+}

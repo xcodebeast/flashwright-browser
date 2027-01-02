@@ -35,8 +35,9 @@ priv fn font_px(v: Val, size: f32) -> f32 {
         kw.X_LARGE => 24.0
         kw.XX_LARGE => 32.0
         kw.XXX_LARGE | kw.WEBKIT_XXX_LARGE => 48.0
-        kw.LARGER => size * 1.2
-        kw.SMALLER => size / 1.2
+        kw.LARGER => (size.to_f64() * 1.2).to_f32()
+        // Flashwright: in single precision 18px made 14.999999px, which has other widths than 15px.
+        kw.SMALLER => (size.to_f64() / 1.2).to_f32()
         _ => std.num.clamp(scalar(v), 0.0, 100000.0)
     }
 }
@@ -104,7 +105,10 @@ priv fn apply_text(mut st: Styles, mut t: TextStyle, p: u16, v: Val, dark: bool)
         prop.TEXT_DECORATION_SKIP_INK => t.skip_ink = if k == kw.NONE { .None } else if k == kw.ALL { .All } else { .Auto }
         prop.TEXT_SHADOW => t.shadows = shadows(v, ColorCtx { dark, cur: Paint { c: t.color } })
         prop.LIST_STYLE_IMAGE => t.list_image = image_value(mut st, v, ColorCtx { dark, cur: Paint { c: t.color } })
-        prop.COLOR => t.color = resolve_color(v, ColorCtx { dark, cur: Paint { c: t.color } }).c
+        prop.COLOR => if k != kw.CURRENTCOLOR {
+            t.color = resolve_color(v, ColorCtx { dark, cur: Paint { c: t.color } }).c
+            t.told = .None
+        }
         prop.FONT_SIZE => t.size = font_px(v, t.size)
         prop.FONT_SIZE_ADJUST => {
             t.adjust_metric = if k is kw.CAP_HEIGHT | kw.CH_WIDTH | kw.IC_WIDTH | kw.IC_HEIGHT { k } else { kw.EX_HEIGHT }
@@ -138,6 +142,7 @@ priv fn apply_text(mut st: Styles, mut t: TextStyle, p: u16, v: Val, dark: bool)
         prop.TEXT_INDENT => t.indent = length(mut st, pick(v, 0))
         prop.TEXT_TRANSFORM => t.transform = as_texttransform(k)
         prop.WORD_BREAK => t.word_break = as_wordbreak(k)
+        prop.LINE_BREAK => t.break_anywhere = k == kw.ANYWHERE
         prop.OVERFLOW_WRAP => t.overflow_wrap = as_overflowwrap(k)
         prop.HYPHENS => t.hyphens_auto = k == kw.AUTO
         prop.RUBY_OVERHANG => t.ruby_apart = k != kw.AUTO
@@ -170,6 +175,12 @@ priv fn apply_text(mut st: Styles, mut t: TextStyle, p: u16, v: Val, dark: bool)
         prop.FONT_FEATURE_SETTINGS => t.features = font_features(v)
         prop.WEBKIT_LOCALE => if v is .Str(s) { t.lang = s.clone() }
         prop.FONT_KERNING => t.kerning = k != kw.NONE
+        prop.TEXT_RENDERING => t.rendering = match k {
+            kw.OPTIMIZESPEED => .Speed
+            kw.OPTIMIZELEGIBILITY => .Legibility
+            kw.GEOMETRICPRECISION => .Precision
+            _ => .Auto
+        }
         prop.FONT_VARIANT_LIGATURES => {
             t.ligatures = k != kw.NONE
             font_variant(mut t.variants, p, v)
@@ -270,6 +281,10 @@ priv fn apply_box_value(mut st: Styles, mut b: ComputedStyle, p: u16, v: Val, cc
         prop.BOX_SHADOW => b.box_shadows = shadows(v, cc)
         prop.MIX_BLEND_MODE => b.blend = blend_id(k)
         prop.CONTAIN => b.contain = containment(v)
+        prop.MARGIN_TRIM => b.margin_trim = margin_trim(v)
+        prop.BREAK_INSIDE => if k is kw.AVOID | kw.AVOID_COLUMN { b.breaks |= 1 } else { b.breaks &= ~1u8 }
+        prop.BREAK_BEFORE => if k == kw.COLUMN { b.breaks |= 2 } else { b.breaks &= ~2u8 }
+        prop.BREAK_AFTER => if k == kw.COLUMN { b.breaks |= 4 } else { b.breaks &= ~4u8 }
         prop.FILTER => style_filters(mut st,mut b.filters, v, cc)
         prop.BACKDROP_FILTER => style_filters(mut st,mut b.backdrop_filters, v, cc)
         prop.OPACITY => b.opacity = std.num.clamp(x, 0.0, 1.0)
@@ -331,6 +346,10 @@ priv fn apply_box_value(mut st: Styles, mut b: ComputedStyle, p: u16, v: Val, cc
         prop.BOX_DECORATION_BREAK | prop.WEBKIT_BOX_DECORATION_BREAK => b.decoration_clone = k == kw.CLONE
         prop.COLUMN_SPAN => b.column_span_all = k == kw.ALL
         prop.APPEARANCE => b.appearance_none = k == kw.NONE
+        prop.FIELD_SIZING => {
+            b.field_content = k == kw.CONTENT
+            if b.field_content { st.grows = true }
+        }
         prop.CONTENT_VISIBILITY => {
             b.content_visibility_hidden = k == kw.HIDDEN
             b.content_visibility_auto = k == kw.AUTO
@@ -338,6 +357,12 @@ priv fn apply_box_value(mut st: Styles, mut b: ComputedStyle, p: u16, v: Val, cc
         prop.CONTAINER_TYPE => b.container_type = if k == kw.SIZE { 2 } else if k == kw.INLINE_SIZE { 1 } else { 0 }
         _ => {}
     }
+}
+/// What the box around a child of `parent` is: an element with `display: contents` has none.
+priv fn box_parent(st: Styles, parent: u32) -> Display {
+    let at = parent
+    while st.pool[at].display is .Contents && at.to_u64() < st.resolved.len() && st.resolved[at].parent != NO_STYLE { at = st.resolved[at].parent }
+    st.pool[at].display
 }
 priv fn finish_box(mut b: ComputedStyle, parent: Display, root: bool) {
     // Border widths participate in intrinsic layout at the same precision
@@ -465,6 +490,7 @@ priv fn compute(mut st: Styles, mut atoms: base.Atoms, move data: Resolved, engi
                 basis = measured_units(mut st, engine, basis, own, false)
             }
             let v = computed_range(p, normalized(raw, basis))
+            if p == prop.COLOR && link_color(st,v) is .Some(c) { v = .Color(c) }
             if p == prop.COLOR && v is .Fn { .. } {
                 v = settle_paint(v,ColorCtx { dark:dark,cur:Paint { c:t.color } })
             }
@@ -490,6 +516,10 @@ priv fn compute(mut st: Styles, mut atoms: base.Atoms, move data: Resolved, engi
             if p == prop.FONT_WEIGHT { v = Val.Num(t.weight.to_f64()) }
             if p == prop.COLOR && !(v is .Wide(_)) { v = Val.Color(t.color) }
             write_field(mut data.props, p, move v)
+        }
+        if data.visited is .Some(v) {
+            let seen = link_color(st,v) ?? resolve_color(normalized(v,units), ColorCtx { dark, cur: Paint { c: t.color } }).c
+            if seen != t.color { t.told = .Some(t.color); t.color = seen }
         }
         if t.relative_spacing is .Some(l) { t.letter_spacing = st.resolve(l, t.size) }
         tx = keep_text(mut st,move t)
@@ -565,7 +595,7 @@ priv fn compute(mut st: Styles, mut atoms: base.Atoms, move data: Resolved, engi
         let stacked = read_field(data.props,prop.WEBKIT_BOX_ORIENT) is .Some(.Kw(o)) && o is kw.VERTICAL | kw.BLOCK_AXIS
         if !boxed || !stacked { b.line_clamp = 0 }
     }
-    finish_box(mut b, if root { Display.Block } else { st.pool[parent].display }, root)
+    finish_box(mut b, if root { Display.Block } else { box_parent(st,parent) }, root)
     data.no_box_tree = b.display is .None || (!root && st.resolved[parent].no_box_tree)
     data.cw = context.container_width
     data.ch = context.container_height
@@ -592,6 +622,16 @@ pub fn contained_image_size(s:Styles,id:u32) -> Option<base.Size> {
         w:intrinsic_fallback(s,id,prop.CONTAIN_INTRINSIC_WIDTH)*zoom,
         h:intrinsic_fallback(s,id,prop.CONTAIN_INTRINSIC_HEIGHT)*zoom
     })
+}
+
+priv fn margin_trim(v: Val) -> u8 {
+    match v {
+        .Kw(kw.BLOCK) => 3
+        .Kw(kw.BLOCK_START) => 1
+        .Kw(kw.BLOCK_END) => 2
+        .Seq(_) => 3
+        _ => 0
+    }
 }
 
 /// The size `contain-intrinsic-size` gives a box whose contents don't count.
