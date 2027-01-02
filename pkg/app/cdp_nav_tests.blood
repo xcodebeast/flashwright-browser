@@ -264,3 +264,39 @@ test "a page that a form's POST brought is asked for with that again, unless it 
         assert again.method == method && again.body.is_empty() == (method == "GET") && again.cache is .NoCache
     }
 }
+
+priv fn answer_nav(mut c: Cdp, mut p: web.Page) -> net.Request {
+    let .Some(nav) = c.nav.clone() else { assert false }
+    let .Some(req) = held_request(p, nav.req) else { assert false }
+    c.net.reqs.insert(nav.req, ReqRec { id: nav.loader.clone(), frame: 0, loader: nav.loader.clone(), url: req.url.clone(), kind: "Document", req: req.clone(), body: std.bytes.Bytes.new() })
+    nav_head(mut c, mut p, net.Head { url: req.url.clone(), status: 200, status_text: "OK", protocol: "http/1.1", redirected: false, headers: [] })
+    c.frames[0].url = p.host.doc.url.clone()
+    req
+}
+
+test "going back to what a form's POST had brought asks for the kept answer to exactly that" {
+    let c = Cdp {
+        id: "target", config: CdpPageConfig {}, objects: Map.new(), functions: Map.new()
+        net: NetLog { reqs: Map.new() }, streams: Map.new(), cover: Coverage { used: Set.new() }
+        trace: Trace { events: std.bytes.Bytes.new(), before: Map.new() }, tx: std.bytes.Bytes.new(), rng: 0
+    }
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    p.host.tools.on = true
+    let _ = p.set_content("", "http://localhost:9/form")
+    c.started = true
+    c.frames.push(FrameRec { doc: 0, id: "target", loader: "a", url: "http://localhost:9/form", seen: Steps { commit: true } })
+    p.host.io.tap.mode = .Hold
+    c.form = .Some(net.Request { url: "http://localhost:9/sent", method: "POST", body: std.bytes.of_str("a=1"), sending: 7 })
+    let _ = navigate(mut c, mut p, 0, "http://localhost:9/sent", "", 0, 0)?
+    c.form = .None
+    let sent = answer_nav(mut c, mut p)
+    assert sent.sending == 7 && !sent.back
+    let _ = navigate(mut c, mut p, 0, "http://localhost:9/next", "", 0, 0)?
+    assert answer_nav(mut c, mut p).sending == 0
+    let (_, at) = p.host.page_history(c.window)
+    history_to(mut c, mut p, at - 1)?
+    let again = answer_nav(mut c, mut p)
+    assert again.method == "POST" && again.body == sent.body && again.sending == 7 && again.back && again.cache is .Default
+    assert c.form.is_none()
+}

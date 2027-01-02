@@ -42,6 +42,8 @@ pub struct Showing {
     form: Vec<FormState> = []
     /// Flashwright: the document's referrer. Loading it again by a step through the history sends this one.
     from: str = ""
+    /// Flashwright: none or one: the form's POST that it came by.
+    sent: Vec<net.Request> = []
 }
 
 priv struct FormState {
@@ -272,6 +274,7 @@ priv fn journal_begin(mut h: Host, doc: u32, url: str, text: Option<str>) {
 /// address that one had, and `blank` whether it was the frame's first, empty one.
 priv fn journal_arrive(mut h: Host, doc: u32, how: Arrival, from: str, blank: bool, url: str, text: Option<str>) {
     let context = context_of(h, doc)
+    h.view_at(doc) { v => v.back = how is .Traverse }
     let j = take_journal(mut h, doc)
     let old: Option<Showing> = if j.entry(context, j.at) is .Some(e) { .Some(e.to_owned()) } else { .None }
     if how is .Traverse | .Reload && old is .Some(e) && e.url == url {
@@ -296,6 +299,18 @@ priv fn journal_arrive(mut h: Host, doc: u32, how: Arrival, from: str, blank: bo
         let before: Option<Showing> = if !blank && old is .Some(x) && same_origin_url(x.url, url) { .Some(x.clone()) } else { .None }
         h.came.insert(context, Came { how: if instead { .Replace } else { .Push }, from: move before })
         if old.is_none() || blank || how is .Replace | .Reload | .Traverse || (how is .Auto && from == url) { j.set_entry(move e) } else { j.push_entry(move e) }
+    }
+    put_journal(mut h, doc, move j)
+}
+
+/// Flashwright: the document `doc` came by a form's POST.
+priv fn journal_sent(mut h: Host, doc: u32, by: net.Request) {
+    let context = context_of(h, doc)
+    let j = take_journal(mut h, doc)
+    if j.entry(context, j.at) is .Some(e) && e.doc == doc {
+        let now = e.to_owned()
+        now.sent = [by.clone()]
+        j.set_entry(move now)
     }
     put_journal(mut h, doc, move j)
 }
@@ -504,6 +519,14 @@ priv fn arrive_at(mut p: Page, doc: u32, e: Showing) {
         replace_frame(mut p, 0, e.url)
         p.host.doc.base_url = move from
         p.host.set_content(text, e.url)
+    } else if !e.sent.is_empty() {
+        let req = e.sent[0].clone()
+        req.url = e.url.clone()
+        req.referrer = e.from.clone()
+        req.referer_policy = "unsafe-url"
+        p.host.html_api.nav_doc = p.host.at
+        p.host.html_api.navigation = .Some(move req)
+        p.host.view.arrival = .Traverse
     } else {
         // Its policy has been applied to `from` already.
         p.host.view.refresh = .Some((0.0, e.url.clone(), NavigationSource { doc: p.host.at, url: e.from.clone(), policy: "unsafe-url" }))

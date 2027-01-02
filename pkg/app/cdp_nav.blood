@@ -45,6 +45,8 @@ priv fn navigate(mut c: Cdp, mut p: web.Page, frame: u32, url: str, referrer: st
             req.headers = f.headers.clone()
             take_body(mut req, f)
         }
+        req.keep = true
+        req.back = p.host.is_traversing(c.frames[frame].doc)
         if p.host.is_reloading(c.frames[frame].doc) { req.cache = .NoCache }
         // Flashwright: an `about:srcdoc` frame has no address that tells of the HTTPS page around it.
         if p.host.within_https(c.frames[frame].doc) { req.chain.secure_context = true }
@@ -61,7 +63,7 @@ priv fn navigate(mut c: Cdp, mut p: web.Page, frame: u32, url: str, referrer: st
     let form_navigation = c.form.is_some()
     let said = force_load || form_navigation || !same_but_fragment(c.frames[0].url, target)
     if said {
-        if cmd == 0 && c.net.reload is .Default && c.form is .Some(req) {
+        if cmd == 0 && c.net.reload is .Default && c.form is .Some(req) && !p.host.is_traversing(p.top) {
             let reason = if p.host.view.arrival is .Reload { "reload" } else if req.method == "POST" { "formSubmissionPost" } else { "anchorClick" }
             c.emit(.Page, "Page.frameRequestedNavigation", "{\"frameId\":\"$fid\",\"reason\":\"$reason\",\"url\":${q(target)},\"disposition\":\"currentTab\"}")
         }
@@ -125,6 +127,8 @@ priv fn navigate(mut c: Cdp, mut p: web.Page, frame: u32, url: str, referrer: st
         take_body(mut req, f)
     }
     req.cache = if c.net.reload is .Default && p.host.is_reloading(p.top) { .NoCache } else { c.net.reload }
+    req.keep = true
+    req.back = p.host.is_traversing(p.top)
     let start_ns = std.perf.now_ns()
     let id = p.host.start_control_navigation(move req)
     c.nav = .Some(Nav { req: id.raw, frame, url: target, referrer: base.own(referrer), loader, session, cmd, start_ns })
@@ -558,6 +562,12 @@ priv fn history_to(mut c: Cdp, mut p: web.Page, n: u64) fails { CdpError } {
     p.host.travel(c.window, n.to_i64() - at.to_i64())
     p.make_journeys()
     if p.take_refresh(p.top) is .Some(r) { let _ = navigate(mut c, mut p, 0, r.1, r.2.url, 0, 0, false, r.2.policy)? }
+    // Flashwright: a page that a form's POST had brought.
+    else if p.take_navigation(p.top) is .Some(sent) {
+        c.form = .Some(sent.clone())
+        defer { c.form = .None }
+        let _ = navigate(mut c, mut p, 0, sent.url, sent.referrer, 0, 0)?
+    }
 }
 
 priv fn redirect_status(code: u16) -> bool { code is 301 | 302 | 303 | 307 | 308 }
@@ -572,6 +582,7 @@ priv fn take_body(mut to: net.Request, from: net.Request) {
     to.body = from.body.clone()
     to.blob_upload = from.blob_upload
     to.pieces = from.pieces.clone()
+    to.sending = from.sending
 }
 
 /// Intercepted responses need not have crossed the transport. Use the
@@ -602,6 +613,8 @@ priv fn redirect_referrer(mut next: net.Request, old: net.Request, head: net.Hea
 
 priv fn redirect_upload(mut next: net.Request, old: net.Request, status: u16) {
     next.cache = old.cache
+    next.keep = old.keep
+    next.back = old.back
     // A redirect may drop the body without changing who submitted it.
     next.chain.secure_context = old.chain.secure_context
     next.chain.form_submission = old.chain.form_submission

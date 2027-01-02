@@ -17,7 +17,11 @@ priv struct Metadata {
     disk: bool
     /// Flashwright: where it came from.
     space: net.Space = .Unknown
+    /// Flashwright: nothing about it says how long it's good for. Only who goes back sees it again, and only in this page.
+    bare: bool = false
 }
+/// Flashwright: larger ones are only kept if the server said for how long.
+priv const BARE_MOST: u64 = 8_388_608
 priv struct CacheKeep { meta: Metadata, bytes: Vec<u8> = [], file: Option<FileMark> = .None }
 priv struct CacheSlot {
     keep: Option<CacheKeep> = .None
@@ -93,14 +97,17 @@ priv fn lifetime(headers: Vec<Header>, status: u16, now: i64) -> i64 {
 priv fn cache_reusable(m: Metadata, req: Request, mode: CacheMode, now: i64) -> bool {
     let response = net.lower(header_all(m.headers,"cache-control"))
     let request = net.lower(header_all(req.headers,"cache-control"))
-    if mode == .NoCache || header_has(request,"no-cache") || header_has(response,"no-cache") { return false }
+    if mode == .NoCache || header_has(request,"no-cache") { return false }
+    // Flashwright: as in Chromium, whoever asks for what is kept gets it, whatever the server said.
+    if mode is .ForceCache | .OnlyIfCached { return true }
+    if header_has(response,"no-cache") { return false }
     let age = m.age.saturating_add(std.num.max(now.saturating_sub(m.stored),0))
     if cache_seconds(request,"max-age") is .Some(n) && (n == 0 || age > n) { return false }
     let fresh = cache_seconds(request,"min-fresh") ?? 0
     if m.until > now.saturating_add(fresh) { return true }
     if header_has(response,"must-revalidate") || fresh != 0 { return false }
     if cache_seconds(request,"max-stale") is .Some(n) { return now.saturating_sub(m.until) <= n }
-    mode == .OnlyIfCached || mode == .ForceCache || header_has(request,"max-stale")
+    header_has(request,"max-stale")
 }
 
 priv fn cache_partition(io: Io, j: u64) -> str {
@@ -154,6 +161,18 @@ priv fn cache_load(dir: str, url: str, limit: u64) -> Option<CacheKeep> needs { 
     .Some(CacheKeep { meta: move meta, bytes: raw.slice(n + 1, raw.len()) })
 }
 
+/// Flashwright: where the answer to a form's POST is kept. No other request finds it there, and none removes it.
+priv fn form_key(r: Request, url: str) -> str { "form ${r.sending} $url" }
+
+/// Flashwright: who goes back to what a form got sees that again, and the form isn't sent twice.
+priv fn Io.form_try(mut io: Io, j: u32) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let ji = j.to_u64()
+    let key = form_key(io.jobs[ji].req, io.jobs[ji].url.text)
+    let slot = if io.cache.by_url.get_view(key) is .Some(list) && !list.is_empty() { list[0] } else { NONE }
+    let found: Option<CacheKeep> = if slot == NONE { .None } else { io.cache.unlink_slot(slot) }
+    if move found is .Some(k) { io.cache_answer(j, move k, false) } else { io.job_fail(j, .Aborted, "net::ERR_CACHE_MISS") }
+}
+
 priv fn charge(k: CacheKeep) -> u64 {
     let n = k.meta.partition.len() + k.bytes.len() + k.meta.url.len() + k.meta.reason.len() + 256
     for h in k.meta.headers { n += h.name.len() + h.value.len() + 48 }
@@ -199,7 +218,7 @@ priv fn Cache.evict_oldest(mut cache: Cache) {
 }
 
 priv fn Cache.save(mut cache: Cache, move kept: CacheKeep, write: bool) needs { std.sys.Fs } {
-    let k = if write && !cache.shared.is_empty() && charge(kept) <= cache.limit { shared_write(cache.shared,move kept) } else { move kept }
+    let k = if write && !kept.meta.bare && !cache.shared.is_empty() && charge(kept) <= cache.limit { shared_write(cache.shared,move kept) } else { move kept }
     let n = charge(k)
     if n > cache.limit { return }
     if write && k.meta.disk && !cache.dir.is_empty() {
@@ -278,6 +297,7 @@ pub fn Io.cache_try(mut io: Io, j: u32) -> bool needs { std.sys.Fs, std.sys.Net,
         io.jobs[ji].extra.push(Header { name: "cache-control", value: "max-age=0" })
     }
     if io.jobs[ji].preflight { return false }
+    if io.jobs[ji].req.sending != 0 && io.jobs[ji].method == "POST" && mode == .ForceCache && io.cache.limit > 0 { io.form_try(j); return true }
     if mode == .NoStore || mode == .Reload || !(io.jobs[ji].method is "GET" | "HEAD") ||
         has_header(io.jobs[ji].req.headers, "if-none-match") || has_header(io.jobs[ji].req.headers, "if-modified-since") {
         if mode == .OnlyIfCached { cache_miss(mut io,j); return true }
@@ -367,7 +387,7 @@ pub fn Io.cache_try(mut io: Io, j: u32) -> bool needs { std.sys.Fs, std.sys.Net,
                 if !validators.is_empty() {
                     io.jobs[ji].extra.append_move(move validators)
                     io.jobs[ji].keep.push(move k)
-                }
+                } else { io.cache.save(move k,false) }
             }
         }
     }
@@ -409,7 +429,7 @@ priv fn Io.cache_answer(mut io: Io, j: u32, move k: CacheKeep, write: bool) need
     let mut_headers = k.meta.headers.clone()
     let age = k.meta.age.saturating_add(std.num.max(io.unix.saturating_sub(k.meta.stored),0))
     mut_headers.retain { h => h.name != "age" }
-    mut_headers.push(Header { name:"age",value:"$age" })
+    if !k.meta.bare { mut_headers.push(Header { name:"age",value:"$age" }) }
     let range = header_all(io.jobs[ji].req.headers,"range")
     let bytes = if k.meta.status == 200 && cache_range(range,k.bytes.len()) is .Some(pair) {
         mut_headers.retain { h => h.name != "content-length" && h.name != "content-range" }
@@ -470,6 +490,12 @@ priv fn Cache.invalidate(mut cache: Cache, url: str) needs { std.sys.Fs } {
 
 pub fn Io.cache_begin(mut io: Io, ji: u64, status: u16, reason: str, headers: Vec<Header>) needs { std.sys.Fs } {
     if io.cache.limit == 0 || status < 200 || status == 304 || status >= 600 { return }
+    if io.jobs[ji].req.sending != 0 && io.jobs[ji].method == "POST" && !header_has(header_all(headers,"cache-control"),"no-store") && !cache_redirect(status,headers) {
+        let fields = headers.clone()
+        fields.retain({ field => field.name != "set-cookie" })
+        let key = form_key(io.jobs[ji].req, io.jobs[ji].url.text)
+        io.jobs[ji].keep.push(CacheKeep { meta: Metadata { url: move key, reason: net.own(reason), status, stored: io.unix, headers: move fields, vary: [], until: 0, disk: false, bare: true, space: io.jobs[ji].space } })
+    }
     let method: view str = io.jobs[ji].method
     if method == "GET" {
         if io.jobs[ji].req.cache == .NoStore || cache_redirect(status,headers) && io.jobs[ji].req.redirect == .Manual { return }
@@ -484,7 +510,7 @@ pub fn Io.cache_begin(mut io: Io, ji: u64, status: u16, reason: str, headers: Ve
                 if key == "content-location" && target.text == url { representation = true }
             }
         }
-        if !representation || status != 200 || !(method is "POST" | "PATCH") { return }
+        if !representation || status != 200 || !(method is "POST" | "PATCH") || !io.jobs[ji].keep.is_empty() { return }
         if io.jobs[ji].req.cache == .NoStore || cache_redirect(status,headers) && io.jobs[ji].req.redirect == .Manual { return }
     }
     if status == 206 && (!has_header(io.jobs[ji].sent,"range") || !has_header(headers,"content-range")) { return }
@@ -496,9 +522,10 @@ pub fn Io.cache_begin(mut io: Io, ji: u64, status: u16, reason: str, headers: Ve
         if header_has(cc, "no-store") || header_has(names, "*") { return }
     }
     let until = lifetime(headers,status,io.unix)
-    if until <= io.unix && cache_seconds(net.lower(cc),"max-age").is_none() && !has_header(headers, "expires") && !has_header(headers, "etag") && !has_header(headers, "last-modified") { return }
+    let bare = until <= io.unix && cache_seconds(net.lower(cc),"max-age").is_none() && !has_header(headers, "expires") && !has_header(headers, "etag") && !has_header(headers, "last-modified")
+    if bare && (!(io.jobs[ji].req.keep || io.jobs[ji].req.cache == .ForceCache) || (std.num.parse_u64(header_all(headers,"content-length")) ?? 0) > BARE_MOST) { return }
     let sent = std.mem.take(mut io.jobs[ji].sent)
-    let disk = disk_ok(io, sent) && !header_has(cc, "private") && !has_header(headers, "set-cookie")
+    let disk = !bare && disk_ok(io, sent) && !header_has(cc, "private") && !has_header(headers, "set-cookie")
     let vary: Vec<Header> = []
     let absent: Vec<str> = []
     let range_key = if status == 206 { ",range" } else { "" }
@@ -515,12 +542,12 @@ pub fn Io.cache_begin(mut io: Io, ji: u64, status: u16, reason: str, headers: Ve
     h.retain({ field => field.name != "set-cookie" })
     let partition = cache_partition(io,ji)
     let age = response_age(headers,io.unix)
-    io.jobs[ji].keep.push(CacheKeep { meta: Metadata { partition:move partition,stored:io.unix,age,absent:move absent,status,url: move url, reason: net.own(reason), headers: move h, vary: move vary, until, disk, space: io.jobs[ji].space } })
+    io.jobs[ji].keep.push(CacheKeep { meta: Metadata { partition:move partition,stored:io.unix,age,absent:move absent,status,url: move url, reason: net.own(reason), headers: move h, vary: move vary, until, disk, bare, space: io.jobs[ji].space } })
 }
 
 pub fn Io.cache_body(mut io: Io, j: u64, bytes: [u8]) {
     if io.jobs[j].keep.is_empty() { return }
-    if io.jobs[j].total > io.cache.limit { io.jobs[j].keep = []; return }
+    if io.jobs[j].total > (if io.jobs[j].keep[0].meta.bare && io.jobs[j].req.sending == 0 { BARE_MOST } else { io.cache.limit }) { io.jobs[j].keep = []; return }
     io.jobs[j].keep[0].bytes.push_bytes(bytes)
 }
 
@@ -543,6 +570,7 @@ priv fn fetch_cache_mode(r: Request) -> CacheMode {
         for h in r.headers {
             if net.lower(h.name) is "if-modified-since" | "if-none-match" | "if-unmodified-since" | "if-match" | "if-range" { return .NoStore }
         }
+        if r.back { return .ForceCache }
     }
     r.cache
 }
