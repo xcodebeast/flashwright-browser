@@ -1,0 +1,75 @@
+/// Flashwright: uses the numbers of nodes again that are neither in the page nor held by anybody, so that a page that
+/// renders its lists anew for hours levels off. `.add` of a node doesn't ask; what is asked is everybody who can hold one
+/// (node_holders.blood), between two tasks and once per as many new nodes as there are.
+namespace web
+
+/// Fewer new nodes than this aren't worth a round.
+priv const ROUND: u64 = 2000
+
+/// A document that made enough nodes since its last round, or `NO_SLOT`. Asked before each task, so this is only a look.
+pub fn Page.nodes_due(mut p: Page) -> u32 {
+    let often = p.host.platform.switches.stress_nodes
+    for i in 0..p.host.documents() {
+        if frame_tree(p.host, i).spare.made < (if often { 1 } else { ROUND }) { continue }
+        let v: view View = frame_view(p.host, i)
+        if !(v.phase is .Complete) || !v.parser.is_empty() || v.retired || v.gone || v.scripts.realm == NO_SLOT || heap_away(p, v.scripts.realm) { continue }
+        let spare: view dom.Spare = frame_tree(p.host, i).spare
+        if often || spare.due != 0 && spare.made >= spare.due { return i }
+        // What the parser made doesn't count.
+        if spare.due == 0 { first_due(mut p, i) }
+    }
+    NO_SLOT
+}
+
+priv fn first_due(mut p: Page, doc: u32) {
+    let back = p.host.at
+    p.host.enter(doc)
+    p.host.doc.spare.due = p.host.doc.spare.made + std.num.max(ROUND, p.host.doc.nodes.len())
+    p.host.enter(back)
+}
+
+/// Take back the nodes of document `doc` that nobody holds. `held`: what the client's side holds, by document, or `NO_SLOT` for any.
+pub fn Page.reuse_nodes(mut p: Page, doc: u32, held: [(u32, base.NodeId)]) {
+    let back = p.host.at
+    let realm = frame_view(p.host, doc).scripts.realm
+    // Only a whole collection tells which nodes no script can reach. Most often there was one in all this time.
+    if p.runtimes[realm].full_count == frame_tree(p.host, doc).spare.collected { p.collect_garbage(doc) }
+    if frame_view(p.host, doc).scripts.realm != realm || frame_view(p.host, doc).gone { return }
+    p.host.enter(doc)
+    enter_heap(mut p, realm)
+    let s = base.NodeSet.new(p.runtimes[realm].host.doc.nodes.len())
+    name_nodes(p.runtimes[realm].host, mut s)
+    for x in held { if x.0 == doc || x.0 == NO_SLOT { s.add(x.1) } }
+    for i in 0..p.runtimes.len_linear() {
+        // Observers of other documents can have their root here.
+        for o in p.runtimes[i].host.slots.intersection_observer.at { if o.far is .Some(r) { add_of(mut s, doc, r.0, r.1) } }
+    }
+    let known = std.u64.MAX
+    while known != s.count {
+        p.runtimes[realm].host.doc.reach(mut s)
+        known = s.count
+        name_linked(p.runtimes[realm].host, mut s)
+    }
+    forget_nodes(mut p.runtimes[realm], s)
+    p.runtimes[realm].host.doc.keep_nodes(s)
+    p.runtimes[realm].host.doc.spare.due = std.num.max(ROUND, s.count)
+    p.runtimes[realm].host.doc.spare.collected = p.runtimes[realm].full_count
+    leave_heap(mut p, realm)
+    p.host.enter(back)
+}
+
+/// What clients know a node by: its document, its number, and how many nodes had that before.
+pub fn node_id(d: dom.Document, doc: u32, n: base.NodeId) -> u64 { (d.turn_of(n).to_u64() << 44) + doc.to_u64() * 0x1000_0000 + n.ix.to_u64() + 1 }
+
+/// The document and node of an id, if it still is one.
+pub fn Page.node_of_id(p: Page, id: u64) -> Option<(u32, base.NodeId)> {
+    if id == 0 { return .None }
+    let place = (id - 1) & 0xfff_ffff_ffff
+    let doc = (place / 0x1000_0000).to_u32()
+    let n = base.NodeId { ix: (place % 0x1000_0000).to_u32() }
+    if doc >= p.host.documents() { return .None }
+    let d: view dom.Document = frame_tree(p.host, doc)
+    // One that never was fails where it's used, as it always did.
+    if n.ix < d.nodes.len() && (d.unused(n) || d.turn_of(n).to_u64() != (id - 1) >> 44) { return .None }
+    .Some((doc, n))
+}

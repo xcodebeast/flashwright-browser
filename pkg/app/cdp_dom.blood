@@ -2,14 +2,11 @@
 namespace app
 
 /// A node's number for clients: its document and its place there.
-priv fn node_number(doc: u32, n: base.NodeId) -> u64 { doc.to_u64() * 0x1000_0000 + n.ix.to_u64() + 1 }
+priv fn node_number(h: web.Host, doc: u32, n: base.NodeId) -> u64 { web.node_id(h.tree_of(doc), doc, n) }
 
 priv fn node_at(p: web.Page, number: u64) -> NodeAt fails { CdpError } {
-    if number == 0 { fail cdp_fail("Could not find node with given id") }
-    let doc = ((number - 1) / 0x1000_0000).to_u32()
-    let ix = ((number - 1) % 0x1000_0000).to_u32()
-    if doc >= p.host.documents() { fail cdp_fail("Could not find node with given id") }
-    NodeAt { doc, node: base.NodeId { ix } }
+    let .Some(at) = p.node_of_id(number) else { fail cdp_fail("Could not find node with given id") }
+    NodeAt { doc: at.0, node: at.1 }
 }
 
 /// The node a command names by `objectId`, `backendNodeId` or `nodeId`.
@@ -55,7 +52,7 @@ priv fn include_whitespace(c: Cdp, session: u32) -> bool {
 priv fn remember_children(mut s: PageSess, h: web.Host, n: base.NodeId, depth: i64) {
     let x: view dom.Node = h.doc.at(n)
     if !(x.kind is .Element | .Document | .Fragment) { return }
-    let id = node_number(h.at, n)
+    let id = node_number(h, h.at, n)
     let opened = depth != 0 || (x.kids == 1 && h.doc.at(x.first).kind is .Text && tree_child(h, x.first, s.dom_whitespace))
     if opened || s.dom_sent.lookup(id).is_none() { s.dom_sent.insert(id, opened) }
     if depth == 0 { return }
@@ -71,7 +68,7 @@ priv fn remember_children(mut s: PageSess, h: web.Host, n: base.NodeId, depth: i
 /// A `DOM.Node` of the document the host is in, with children down to `depth`, -1 for all.
 priv fn node_json(c: Cdp, h: web.Host, n: base.NodeId, depth: i64, whitespace: bool) -> str {
     let x: view dom.Node = h.doc.at(n)
-    let number = node_number(h.at, n)
+    let number = node_number(h, h.at, n)
     let kind: u32 = match x.kind { .Element => 1, .Text => 3, .CData => 4, .ProcessingInstruction => 7, .Comment => 8, .Document => 9, .Doctype => 10, .Fragment => 11, .Attribute => 2 }
     let local = if x.kind is .Element { base.own(h.doc.atoms.text(x.name)) } else { "" }
     let name: str = match x.kind {
@@ -108,7 +105,7 @@ priv fn node_json(c: Cdp, h: web.Host, n: base.NodeId, depth: i64, whitespace: b
             if f != 0 && d < h.documents() {
                 // In-process frames have a document node even in a shallow
                 // tree. Selectors can use that ID as the root of a query.
-                let root = node_number(d, dom.PAGE)
+                let root = node_number(h, d, dom.PAGE)
                 t.push(",\"frameId\":\"${c.frames[f].id}\",\"contentDocument\":{\"nodeId\":$root,\"backendNodeId\":$root,\"nodeType\":9,\"nodeName\":\"#document\",\"localName\":\"\",\"nodeValue\":\"\",\"documentURL\":${q(c.frames[f].url)}}")
             }
         }
@@ -160,7 +157,7 @@ priv fn reveal(mut c: Cdp, h: web.Host, session: u32, matches: [base.NodeId]) {
             }
             path.clear()
             let parent = h.doc.at(n).parent
-            while parent.is_some() && c.sess[i].expanded.insert(node_number(h.at, parent)) {
+            while parent.is_some() && c.sess[i].expanded.insert(node_number(h, h.at, parent)) {
                 path.push(parent)
                 parent = h.doc.at(parent).parent
             }
@@ -191,7 +188,7 @@ priv fn send_children(mut c: Cdp, h: web.Host, session: u32, up: base.NodeId, de
         if tree_child(h, k, whitespace) { nodes.push(node_json(c, h, k, depth - 1, whitespace)) }
         k = h.doc.at(k).next
     }
-    let data = "{\"parentId\":${node_number(h.at, up)},\"nodes\":[${std.text.join(nodes, ",")}]}"
+    let data = "{\"parentId\":${node_number(h, h.at, up)},\"nodes\":[${std.text.join(nodes, ",")}]}"
     c.emit_to(session, "DOM.setChildNodes", data)
 }
 
@@ -262,7 +259,7 @@ priv fn search_command(mut c: Cdp, mut p: web.Page, session: u32, method: str, v
         let ids: Vec<str> = []
         for n in nodes {
             if n.ix >= p.host.doc.nodes.len() { fail cdp_fail("Search result no longer exists") }
-            ids.push("${node_number(p.top, n)}")
+            ids.push("${node_number(p.host, p.top, n)}")
         }
         reveal(mut c, p.host, session, nodes)
         return "{\"nodeIds\":[${std.text.join(ids, ",")}]}"
@@ -275,7 +272,7 @@ priv fn search_command(mut c: Cdp, mut p: web.Page, session: u32, method: str, v
 priv fn edit_attributes(mut c: Cdp, mut rt: js.Runtime, a: NodeAt, method: str, v: std.json.Value) fails { CdpError } {
     let n = a.node
     if n.ix >= rt.host.doc.nodes.len() || !(rt.host.doc.at(n).kind is .Element) { fail cdp_fail("Node is not an element") }
-    let id = node_number(a.doc, n)
+    let id = node_number(rt.host, a.doc, n)
     let name = j_str(v, "name")
     let remove = method == "DOM.removeAttribute"
     let changes: Vec<(str, str)> = []
@@ -309,10 +306,10 @@ priv fn edit_attributes(mut c: Cdp, mut rt: js.Runtime, a: NodeAt, method: str, 
 /// remaining a plain character-data change for another.
 priv fn text_edited(mut c: Cdp, h: web.Host, n: base.NodeId, was_visible: bool) {
     let visible = tree_child(h, n, false)
-    let id = node_number(h.at, n)
+    let id = node_number(h, h.at, n)
     let parent = h.doc.at(n).parent
     let home = c.home_of(c.frame_of_doc(h.at))
-    let up = if parent.is_some() { node_number(h.at, parent) } else { 0 }
+    let up = if parent.is_some() { node_number(h, h.at, parent) } else { 0 }
     let count: u64 = 0
     if visible != was_visible && parent.is_some() {
         let k = h.doc.at(parent).first
@@ -334,7 +331,7 @@ priv fn text_edited(mut c: Cdp, h: web.Host, n: base.NodeId, was_visible: bool) 
             } else if visible {
                 let prev = h.doc.at(n).prev
                 while prev.is_some() && !tree_child(h, prev, false) { prev = h.doc.at(prev).prev }
-                let before = if prev.is_some() { node_number(h.at, prev) } else { 0 }
+                let before = if prev.is_some() { node_number(h, h.at, prev) } else { 0 }
                 let node = node_json(c, h, n, 0, false)
                 c.emit_to(session, "DOM.childNodeInserted", "{\"parentNodeId\":$up,\"previousNodeId\":$before,\"node\":$node}")
             } else {
@@ -414,7 +411,7 @@ priv fn dom_command(mut c: Cdp, mut p: web.Page, session: u32, method: str, v: s
             let a = node_param(c, mut p, v)?
             p.host.enter(a.doc)
             reveal(mut c, p.host, session, [a.node])
-            return .Some("{\"nodeId\":${node_number(a.doc, a.node)}}")
+            return .Some("{\"nodeId\":${node_number(p.host, a.doc, a.node)}}")
         }
         "DOM.pushNodesByBackendIdsToFrontend" => {
             let ids: Vec<str> = []
@@ -473,14 +470,14 @@ priv fn dom_command(mut c: Cdp, mut p: web.Page, session: u32, method: str, v: s
             let found = css.query(p.host.doc, a.node, list, one)
             reveal(mut c, p.host, session, found)
             let ids: Vec<str> = []
-            for n in found { ids.push("${node_number(a.doc, n)}") }
+            for n in found { ids.push("${node_number(p.host, a.doc, n)}") }
             return .Some(if one { "{\"nodeId\":${if ids.is_empty() { "0" } else { ids[0].clone() }}}" } else { "{\"nodeIds\":[${std.text.join(ids, ",")}]}" })
         }
         "DOM.getFrameOwner" => {
             let f = c.frame_of(j_str(v, "frameId")) ?? fail cdp_fail("Frame with the given id was not found.")
             if f == 0 { fail cdp_fail("Frame with the given id does not belong to the target.") }
             let up = c.frames[c.frames[f].parent].doc
-            let n = node_number(up, c.frames[f].owner)
+            let n = node_number(p.host, up, c.frames[f].owner)
             return .Some("{\"backendNodeId\":$n,\"nodeId\":$n}")
         }
         "DOM.getContentQuads" => {
@@ -516,7 +513,7 @@ priv fn dom_command(mut c: Cdp, mut p: web.Page, session: u32, method: str, v: s
             let y = j_num(v, "y", 0.0).to_f32()
             let a = hit(mut p, x, y)
             if a.node.is_none() { fail cdp_fail("No node found at given location") }
-            return .Some("{\"backendNodeId\":${node_number(a.doc, a.node)},\"frameId\":\"${c.frames[c.frame_of_doc(a.doc)].id}\",\"nodeId\":${node_number(a.doc, a.node)}}")
+            return .Some("{\"backendNodeId\":${node_number(p.host, a.doc, a.node)},\"frameId\":\"${c.frames[c.frame_of_doc(a.doc)].id}\",\"nodeId\":${node_number(p.host, a.doc, a.node)}}")
         }
         "DOM.setFileInputFiles" => {
             let a = node_param(c, mut p, v)?

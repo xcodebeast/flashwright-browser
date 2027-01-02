@@ -1,0 +1,181 @@
+/// Flashwright: nodes that nobody knows any more get used again, so that a page that renders for hours levels off.
+///
+/// The document itself never decides that: engine/web/node_reuse.blood asks everybody who can hold a node, between two tasks.
+namespace dom
+
+pub struct Spare {
+    /// Numbers to use again, the next one last.
+    priv free: Vec<u32> = []
+    /// Those that were used again since the last round, in order.
+    priv given: Vec<u32> = []
+    /// Nodes made since the last round.
+    pub made: u64 = 0
+    /// By number: how many nodes had it before, and how many there had been ever when it was given again. Empty until the first round.
+    priv turns: Vec<u16> = []
+    priv born: Vec<u64> = []
+    priv ever: u64 = 0
+    /// As many make the next round worth it, and the count of collections at the last one.
+    pub due: u64 = 0
+    pub collected: u64 = 0
+    /// How often numbers were given back, for what compares `nodes.len()` to see whether there are new nodes.
+    pub rounds: u64 = 0
+}
+
+/// A moment, for `made_since`.
+@derive(Copy)
+pub struct Made { priv nodes: u64, priv given: u64 }
+pub fn Document.made_now(d: Document) -> Made { Made { nodes: d.nodes.len(), given: d.spare.given.len() } }
+
+/// The nodes that were made since then, in the order they were made. Only within one task.
+pub fn Document.made_since(d: Document, m: Made) -> Vec<base.NodeId> {
+    let out: Vec<base.NodeId> = []
+    for i in m.given..d.spare.given.len() { out.push(base.NodeId { ix: d.spare.given[i] }) }
+    for i in m.nodes..d.nodes.len() { out.push(base.NodeId { ix: i.to_u32() }) }
+    out
+}
+
+/// How many nodes had this number before.
+pub fn Document.turn_of(d: Document, n: base.NodeId) -> u16 { if n.ix < d.spare.turns.len() { d.spare.turns[n.ix] } else { 0 } }
+
+/// Nobody has this number now.
+pub fn Document.unused(d: Document, n: base.NodeId) -> bool { d.nodes[n.ix].flags & F_UNUSED != 0 && d.nodes[n.ix].kind is .Comment }
+
+/// A moment in the life of the document, and whether a node was made after it.
+@derive(Copy)
+pub struct Age { priv nodes: u64 = 0, priv ever: u64 = 0 }
+pub fn Document.age(d: Document) -> Age { Age { nodes: d.nodes.len(), ever: d.spare.ever } }
+pub fn Document.younger(d: Document, n: base.NodeId, than: Age) -> bool {
+    n.ix >= than.nodes || n.ix < d.spare.born.len() && d.spare.born[n.ix] > than.ever
+}
+
+priv fn add(mut d: Document, move n: Node) -> base.NodeId {
+    d.spare.made += 1
+    if (try d.spare.free.pop()).ok() is .Some(ix) {
+        d.nodes[ix] = move n
+        d.spare.ever += 1
+        d.spare.born[ix] = d.spare.ever
+        d.spare.given.push(ix)
+        return base.NodeId { ix }
+    }
+    let id = base.NodeId { ix: d.nodes.len().to_u32() }
+    d.nodes.push(move n)
+    id
+}
+
+/// New nodes get new numbers from here on: a parser finds its nodes by them.
+pub fn Document.stop_reuse(mut d: Document) { d.spare.free = [] }
+
+/// What the document itself holds beside the links of its trees.
+pub fn Document.name_nodes(d: Document, mut s: base.NodeSet) {
+    s.add(PAGE)
+    s.add(d.root)
+    s.add(d.script_node)
+    s.add(d.inline_target)
+    for p in d.places { s.add(p.node) }
+    for c in d.changes { name_changed(c, mut s) }
+}
+
+/// The nodes that a note of a change names.
+pub fn name_changed(c: Change, mut s: base.NodeSet) {
+    match c {
+        .Children { target, added, removed, prev, next } => { s.add(target); s.add_all(added); s.add_all(removed); s.add(prev); s.add(next) }
+        .Attr { target, .. } => s.add(target)
+        .Text { target, .. } => s.add(target)
+        .State { target, .. } => s.add(target)
+    }
+}
+
+/// The root of every node's tree, out of shadow trees, templates and attributes into what has them.
+pub fn Document.tree_tops(d: Document) -> Vec<u32> {
+    let none = base.NO_NODE.ix
+    let tops: Vec<u32> = Vec.filled(d.nodes.len(), none)
+    let way: Vec<u32> = []
+    for i in 0..d.nodes.len().to_u32() {
+        let at = i
+        while tops[at] == none {
+            way.push(at)
+            let up = d.nodes[at].parent
+            if up.is_none() { up = d.nodes[at].host }
+            // A loop of hosts can't be, but would never end.
+            if up.is_none() || way.len() > d.nodes.len() { tops[at] = at; break }
+            at = up.ix
+        }
+        let top = tops[at]
+        for w in way { tops[w] = top }
+        way.clear()
+    }
+    tops
+}
+
+/// Makes of the known nodes all that can be reached from them: the whole trees they are in, and the documents those belong to.
+pub fn Document.reach(d: Document, mut s: base.NodeSet) {
+    let tops = d.tree_tops()
+    let live: Vec<bool> = Vec.filled(d.nodes.len(), false)
+    let owners: Vec<bool> = Vec.filled(d.nodes.len(), false)
+    for i in 0..d.nodes.len().to_u32() { if s.has(i) { live[tops[i]] = true } }
+    let again = true
+    while again {
+        again = false
+        for i in 0..d.nodes.len().to_u32() {
+            if !live[tops[i]] { continue }
+            let owner = d.nodes[i].owner
+            if owner.is_none() || owners[owner.ix] { continue }
+            owners[owner.ix] = true
+            if !live[tops[owner.ix]] { live[tops[owner.ix]] = true; again = true }
+        }
+    }
+    for i in 0..d.nodes.len().to_u32() { if live[tops[i]] { s.add_ix(i) } }
+}
+
+/// Empties all nodes but the known ones and takes their numbers back. Everybody else has forgotten them by now.
+pub fn Document.keep_nodes(mut d: Document, s: base.NodeSet) {
+    d.spare.rounds += 1
+    d.spare.made = 0
+    d.spare.given.clear()
+    d.spare.free.clear()
+    drop_ids(mut d, s)
+    while d.spare.turns.len() < d.nodes.len() { d.spare.turns.push(0); d.spare.born.push(0) }
+    // The lowest number is the next one.
+    for at in 0..d.nodes.len().to_u32() {
+        let ix = d.nodes.len().to_u32() - 1 - at
+        if s.has(ix) { continue }
+        // One that was empty before is no other node now.
+        if !d.unused(base.NodeId { ix }) {
+            d.nodes[ix] = Node { kind: .Comment, flags: F_UNUSED }
+            // Clients tell the nodes of a number apart by nine bits.
+            d.spare.turns[ix] = (d.spare.turns[ix] + 1) % 512
+        }
+        d.spare.free.push(ix)
+    }
+    d.joined = Connection {}
+    d.top_layer.retain { n, _ => s.has(n) }
+    d.controls.retain { n, _ => s.has(n) }
+    d.more.retain { n, _ => s.has(n) }
+    d.parser_forms.retain { n, form => s.has(n) && s.has(form.ix) }
+    d.registries.retain { n, _ => s.has(n) }
+    d.is_names.retain { n, _ => s.has(n) }
+    d.selected_sources.retain { n, from => s.has(n) && s.has(from.ix) }
+    d.unstyled.retain { n => s.has(n) }
+    d.style_sources.retain { n, _ => s.has(n) }
+}
+
+/// Takes what goes out of the lists of elements with the same id, each list once.
+priv fn drop_ids(mut d: Document, s: base.NodeSet) {
+    let seen: Set<u32> = Set.new()
+    for i in 0..d.nodes.len().to_u32() {
+        let id = d.nodes[i].id
+        if s.has(i) || id == base.NO_ATOM || !seen.insert(id.ix) { continue }
+        let kept = base.NO_NODE
+        let at = d.id_heads[id.ix]
+        d.id_heads[id.ix] = base.NO_NODE
+        while at.is_some() {
+            let next = d.nodes[at.ix].id_next
+            if s.has(at.ix) {
+                if kept.is_none() { d.id_heads[id.ix] = at } else { d.nodes[kept.ix].id_next = at }
+                d.nodes[at.ix].id_next = base.NO_NODE
+                kept = at
+            }
+            at = next
+        }
+    }
+}
