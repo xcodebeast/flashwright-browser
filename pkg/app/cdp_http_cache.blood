@@ -16,13 +16,25 @@ priv struct HttpShare {
 
 priv fn share_folder(f: Front) -> str { "${f.cfg.user_data_dir}/Shared HTTP Cache" }
 
-priv fn cache_frame(dir: str, fresh: bool) -> str { "{\"op\":\"cache\",\"dir\":${q(dir)},\"fresh\":$fresh}" }
+priv fn cache_frame(dir: str, fresh: bool, brings: bool) -> str { "{\"op\":\"cache\",\"dir\":${q(dir)},\"fresh\":$fresh,\"brings\":$brings}" }
 
 priv fn http_tell(mut f: Front, ctx: u64, fresh: bool) needs { std.sys.Poll, Sys } {
-    let msg = cache_frame(f.contexts[ctx].http.dir, fresh)
     for i in 0..f.targets.len() {
-        if f.targets[i].live && f.targets[i].host.is_none() && f.targets[i].ctx == f.contexts[ctx].id { control(mut f, i, msg) }
+        if !f.targets[i].live || f.targets[i].host.is_some() || f.targets[i].ctx != f.contexts[ctx].id { continue }
+        let brings = !fresh && f.targets[i].id == f.contexts[ctx].http.first
+        let msg = cache_frame(f.contexts[ctx].http.dir, fresh, brings)
+        control(mut f, i, msg)
     }
+}
+
+/// From now on the pages share. The first one may already have what the next one is about to ask for, so that one waits for it.
+priv fn http_share(mut f: Front, ctx: u64) needs { std.sys.Host, std.sys.Poll, Sys } {
+    http_folder(mut f, ctx)
+    let dir = f.contexts[ctx].http.dir.clone()
+    if dir == "" { return }
+    let first = f.contexts[ctx].http.first.clone()
+    if f.targets.any({ t => t.live && t.id == first }) { let _ = try std.sys.Fs.write_atomic("$dir/${net.ARRIVING}", std.bytes.of_str("")) }
+    http_tell(mut f, ctx, false)
 }
 
 /// The folder with one for each context.
@@ -50,9 +62,7 @@ priv fn http_goes(mut f: Front, ctx: u64, t: u64) needs { std.sys.Host, std.sys.
     if f.contexts[ctx].http.dir != "" { return }
     let id = f.targets[host_of(f, t)].id.clone()
     if f.contexts[ctx].http.first == "" { f.contexts[ctx].http.first = move id; return }
-    if f.contexts[ctx].http.first == id { return }
-    http_folder(mut f, ctx)
-    if f.contexts[ctx].http.dir != "" { http_tell(mut f, ctx, false) }
+    if f.contexts[ctx].http.first != id { http_share(mut f, ctx) }
 }
 
 /// A page clears the cache, which is the context's.
@@ -67,8 +77,7 @@ priv fn http_cleared(mut f: Front, ctx: u64) needs { std.sys.Host, std.sys.Poll,
 priv fn http_always(mut f: Front, ctx: u64, on: bool) needs { std.sys.Host, std.sys.Poll, Sys } {
     f.contexts[ctx].http.always = on
     if !on || f.contexts[ctx].http.dir != "" { return }
-    http_folder(mut f, ctx)
-    if f.contexts[ctx].http.dir != "" { http_tell(mut f, ctx, false) }
+    http_share(mut f, ctx)
 }
 
 priv fn http_dropped(mut f: Front, ctx: u64) needs { std.sys.Host } {
