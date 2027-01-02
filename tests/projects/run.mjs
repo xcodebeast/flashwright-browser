@@ -11,7 +11,7 @@ const [name, shard, dirArgument, program, outArgument] = process.argv.slice(2);
 const project = JSON.parse(fs.readFileSync(new URL('projects.json', import.meta.url))).find(p => p.name === name);
 const dir = path.resolve(dirArgument), cwd = path.join(dir, project.cwd ?? ''), out = path.resolve(outArgument), temp = process.env.RUNNER_TEMP ?? '/tmp';
 const REPEATS = 5, MOST_REPEATED = 60, LONGEST_RUN_MS = (project.minutes ?? 50) * 60_000;
-const browsers = { chromium: path.join(temp, 'browsers-chromium'), ours: path.join(temp, 'browsers-ours') };
+const browsers = { chromium: path.join(temp, 'browsers-chromium'), ours: path.join(temp, 'browsers-ours'), old: path.join(temp, 'browsers-old') };
 const env = { ...process.env, CI: 'true', FORCE_COLOR: '0', ...project.env };
 fs.mkdirSync(out, { recursive: true });
 
@@ -36,6 +36,7 @@ function playwrightCli() {
 function installBrowsers({ cli }) {
   env.PLAYWRIGHT_BROWSERS_PATH = browsers.chromium;
   shell(`node "${cli}" install --with-deps chromium`, cwd);
+  useNewShell();
   fs.cpSync(browsers.chromium, browsers.ours, { recursive: true });
   // Older Node versions have no `fs.globSync`.
   const files = fs.readdirSync(browsers.ours, { recursive: true });
@@ -45,6 +46,14 @@ function installBrowsers({ cli }) {
   fs.chmodSync(path.join(browsers.ours, shells[0]), 0o755);
   // Without the full Chromium no test can run in it unnoticed.
   for (const folder of files.filter(file => /^chromium-[^/]*$/.test(file))) fs.rmSync(path.join(browsers.ours, folder), { recursive: true });
+}
+
+/** The headless shell that this browser is compared with takes the place of the project's own, which draws scrollbars in an older style. The old one stays for `old`. */
+function useNewShell() {
+  const folder = fs.readdirSync(browsers.chromium).find(file => file.startsWith('chromium_headless_shell-')), at = path.join(browsers.chromium, folder, 'chrome-linux');
+  fs.cpSync(browsers.chromium, browsers.old, { recursive: true });
+  fs.rmSync(at, { recursive: true });
+  shell(`curl -sSfo new.zip https://cdn.playwright.dev/chrome-for-testing-public/159.0.8154.6/linux64/chrome-headless-shell-linux64.zip && unzip -q new.zip && mv chrome-headless-shell-linux64 "${at}" && mv "${at}/chrome-headless-shell" "${at}/headless_shell" && "${at}/headless_shell" --version`, temp);
 }
 
 /** Playwright takes a browser whose user agent doesn't say "Headless" for one with a window, where page.pause() waits for a person.
@@ -178,6 +187,9 @@ if (process.env.TRACE) {
 }
 const share = shard.endsWith('/1') ? [] : [`--shard=${shard}`];
 const runs = [];
+// How many of the project's pictures the new Chromium doesn't draw as the old one did; then its own take their place.
+runSuite(playwright, 'chromium', 'before', share);
+runSuite(playwright, 'chromium', 'update', [...share, '--update-snapshots=changed']);
 for (let round = 1; round <= (project.rounds ?? 1); round++) {
   // Each goes first as often as the other, so that caches the first run fills don't decide the times.
   const order = round % 2 ? ['chromium', 'ours'] : ['ours', 'chromium'];
