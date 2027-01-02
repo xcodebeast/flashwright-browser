@@ -1,0 +1,204 @@
+/// Flashwright: a copy has the text and its markup, or what the page put into it, and a paste gives all of it back.
+namespace web
+
+/// The page's clipboard: the text, and what else there is by its type.
+priv fn clip_contents(mut rt: js.Runtime) -> (str, Vec<(str, str)>) {
+    let text = rt.host.platform.realm.clipboard.clone()
+    let rest = rt.host.platform.realm.clipboard_rest.clone()
+    for i in 0..rt.host.events.clip_items.len() {
+        let item = unwrap(rt, rt.rooted(rt.host.events.clip_items[i])).ix
+        let data = rt.host.slots.clipboard_item.at[item].data.clone()
+        for pair in data {
+            if pair.0.starts_with("image/") { continue }
+            let of = unwrap(rt, pair.1)
+            let value = if pair.1.is_string() { rt.to_utf8(pair.1) }
+                else if of.cls == CLS_BLOB || of.cls == CLS_FILE { html.decode(rt.host.slots.blob.at[of.ix].data, "utf-8") }
+                else { continue }
+            if pair.0 == "text/plain" { text = value } else { rest.push((pair.0.clone(), value)) }
+        }
+    }
+    (text, rest)
+}
+
+priv fn of_type(list: [(str, str)], mime: str) -> str {
+    for x in list { if x.0 == mime { return x.1.clone() } }
+    ""
+}
+
+/// Every text that `store` carries, except the plain one.
+priv fn other_types(rt: js.Runtime, store: Handle) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let list = DataTransfer_items(rt, store)
+    for v in rt.host.slots.data_transfer_item_list.at[list.ix].entries {
+        let item: view DataTransferItem = rt.host.slots.data_transfer_item.at[unwrap(rt, v).ix]
+        if item.file.is_null() && item.mime != "text/plain" { out.push((item.mime.clone(), item.text.clone())) }
+    }
+    out
+}
+
+/// Ctrl+V, or with `plain` Ctrl+Shift+V. False when it changed nothing.
+priv fn clip_paste(mut rt: js.Runtime, plain: bool) -> bool {
+    let (text, rest) = clip_contents(mut rt)
+    if plain { rest.clear() }
+    let (store, go) = clip_event(mut rt, "paste", text, rest)
+    if !go { return true }
+    if text == "" && rest.is_empty() { return false }
+    let n = key_node(rt.host)
+    put_carried(mut rt, n, "insertFromPaste", store, text, if of_type(rest, "text/html") != "" { .Some(of_type(rest, "text/html")) } else { .None }, !plain)
+}
+
+/// Put what `store` carries where the caret is: into an editor as markup if there is some. `told`: `input` has it too.
+priv fn put_carried(mut rt: js.Runtime, n: base.NodeId, kind: str, store: Handle, text: str, markup: Option<str>, told: bool) -> bool {
+    let only_text = is_field(rt.host.doc, n) || takes_text_only(rt.host.doc, n)
+    if only_text && text == "" { return false }
+    let v = wrap_data_transfer(mut rt, store)
+    let keep = rt.root(v)
+    defer { rt.unroot(keep) }
+    if !only_text { rt.host.events.input.carried = Carried { store, told } }
+    defer { rt.host.events.input.carried = Carried {} }
+    if !edit_notify(mut rt, n, kind, if only_text { .Some(text.clone()) } else { Option<str>.None }, true) { return false }
+    if !only_text && markup is .Some(m) {
+        rt.host.events.input.carried.markup = true
+        return edit_apply(mut rt, n, kind, .Some(m.clone()))
+    }
+    text != "" && edit_apply(mut rt, n, kind, .Some(text.clone()))
+}
+/// What goes into an editor at once.
+priv struct Carried { store: Handle = NO_HANDLE, told: bool = false, markup: bool = false }
+
+priv fn takes_text_only(d: dom.Document, n: base.NodeId) -> bool {
+    let top = editing_host(d, n)
+    top.is_some() && ElementContentEditable_content_editable(d, top) == "plaintext-only"
+}
+
+/// What is selected, as it's copied: text, and markup with the styles it takes from the page.
+priv fn copied_text(mut rt: js.Runtime) -> str {
+    let n = input_focused(rt.host)
+    if n.is_some() && is_field(rt.host.doc, n) { return chosen_text(mut rt) }
+    let .Some(r) = selected_part(rt) else { return "" }
+    selection_text(mut rt, r).replace("\u{a0}", " ")
+}
+
+priv const MOST_COPIED_DEPTH: u32 = 400
+/// The styles that Chromium writes out.
+priv const COPIED_STYLES: [str; 16] = ["color", "font-family", "font-size", "font-style", "font-variant-ligatures", "font-variant-caps", "font-weight", "letter-spacing", "orphans", "text-align", "text-indent", "text-transform", "widows", "word-spacing", "-webkit-text-stroke-width", "white-space"]
+
+priv fn copied_markup(mut rt: js.Runtime) -> str {
+    let n = input_focused(rt.host)
+    if n.is_some() && is_field(rt.host.doc, n) { return "" }
+    let .Some(r) = selected_part(rt) else { return "" }
+    if r.start == r.end { return "" }
+    rt.host.ensure_style()
+    let h: view Host = rt.host
+    let all = common(h.doc, r)
+    if !(h.doc.at(all).kind is .Element) { all = h.doc.at(all).parent }
+    let out = ""
+    let whole = copied_around(h.doc, all)
+    if whole.is_some() { copy_node(mut out, h, r, whole, true, 0); return out }
+    let c = h.doc.at(all).first
+    while c.is_some() { copy_node(mut out, h, r, c, true, 0); c = h.doc.at(c).next }
+    out
+}
+
+/// The outermost element around all of a selection in `n` that is copied with it: formatting, a heading, a list, a table.
+priv fn copied_around(d: dom.Document, n: base.NodeId) -> base.NodeId {
+    let whole = base.NO_NODE
+    let at = n
+    while at.is_some() && d.at(at).kind is .Element {
+        match html_tag(d, at) {
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "pre" | "ul" | "ol" | "table" | "dl" => return at
+            "li" | "td" | "th" | "tr" | "tbody" | "thead" | "tfoot" | "caption" | "dd" | "dt" | "a" => whole = at
+            "span" => {}
+            _ => if is_format(d, at) { whole = at } else { return whole }
+        }
+        at = d.at(at).parent
+    }
+    whole
+}
+
+/// Writes what of `n` is between the ends of `r`.
+priv fn copy_node(mut out: str, h: Host, r: AbstractRange, n: base.NodeId, outermost: bool, depth: u32) {
+    let d: view dom.Document = h.doc
+    let size = node_length(d, n)
+    if compare_bounds(d, Bound { node: n, at: size }, r.start) < 0 || compare_bounds(d, Bound { node: n }, r.end) > 0 { return }
+    if text_node(d, n) {
+        let (from, to) = (if r.start.node == n { r.start.at } else { 0u32 }, if r.end.node == n { r.end.at } else { size })
+        if from >= to { return }
+        let text = units_slice(d.at(n).text, from, to).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        if !outermost || only_space(text) { out.push(text); return }
+        out.push("<span style=\"${escape_attr(copied_style(h, d.at(n).parent, ""))} display: inline !important; float: none;\">$text</span>")
+        return
+    }
+    let tag = html_tag(d, n)
+    if !(d.at(n).kind is .Element) || tag is "script" | "style" | "template" | "noscript" || depth > MOST_COPIED_DEPTH { return }
+    if css.computed_text(h.view.styles, n, .None, "display") == "none" { return }
+    let inside = ""
+    let c = d.at(n).first
+    while c.is_some() { copy_node(mut inside, h, r, c, false, depth + 1); c = d.at(c).next }
+    let (ahead, behind) = (Bound { node: d.at(n).parent, at: d.index_of(n) }, Bound { node: d.at(n).parent, at: d.index_of(n) + 1 })
+    if inside.is_empty() && !outermost && (compare_bounds(d, ahead, r.start) < 0 || compare_bounds(d, behind, r.end) > 0) { return }
+    let name = d.atoms.text(d.at(n).name)
+    out.push("<$name")
+    let own = ""
+    for a in Element_get_attribute_names(d, n) {
+        let value = Element_get_attribute(d, n, a) ?? ""
+        if outermost && a == "style" { own = value; continue }
+        out.push(" $a=\"${escape_attr(copied_address(d, a, value))}\"")
+    }
+    if outermost {
+        let style = copied_style(h, n, tag)
+        if own != "" { style.push(" "); style.push(own) }
+        out.push(" style=\"${escape_attr(style)}\"")
+    }
+    out.push(">")
+    if d.at(n).ns is .Html && is_void(name) { return }
+    out.push("$inside</$name>")
+}
+priv fn is_void(name: str) -> bool {
+    name is "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "param" | "source" | "track" | "wbr"
+}
+priv fn copied_address(d: dom.Document, name: str, value: str) -> str {
+    if name is "href" | "src" | "action" | "poster" | "cite" && value != "" && !value.starts_with("data:") { web.bind.resolve_url(d, value) } else { base.own(value) }
+}
+
+/// The text's style in `n`. What the element `tag` brings with it stays out.
+priv fn copied_style(h: Host, n: base.NodeId, tag: str) -> str {
+    let out = ""
+    for name in COPIED_STYLES {
+        let brings = match name {
+            "font-weight" => tag is "b" | "strong" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "th"
+            "font-style" => tag is "i" | "em" | "cite" | "var" | "address"
+            "font-size" => tag is "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "small" | "big" | "pre" | "code" | "sub" | "sup"
+            "font-family" => tag is "pre" | "code" | "kbd" | "samp" | "tt"
+            "white-space" => tag == "pre"
+            "color" => tag is "a" | "mark"
+            _ => false
+        }
+        if brings { continue }
+        let value = css.computed_text(h.view.styles, n, .None, name)
+        if value == "" { continue }
+        if !out.is_empty() { out.push(" ") }
+        out.push("$name: $value;")
+    }
+    if tag != "" {
+        let ground = css.computed_text(h.view.styles, n, .None, "background-color")
+        if ground != "" && ground != "rgba(0, 0, 0, 0)" { out.push(" background-color: $ground;") }
+    }
+    out
+}
+
+/// An element as a drag of it carries it.
+priv fn lone_markup(h: Host, n: base.NodeId) -> str {
+    let d: view dom.Document = h.doc
+    let out = ""
+    let c = d.at(n).first
+    let r = AbstractRange { start: Bound { node: n }, end: Bound { node: n, at: node_length(d, n) } }
+    let name = d.atoms.text(d.at(n).name)
+    out.push("<$name")
+    for a in Element_get_attribute_names(d, n) { out.push(" $a=\"${escape_attr(copied_address(d, a, Element_get_attribute(d, n, a) ?? ""))}\"") }
+    out.push(">")
+    if is_void(name) { return out }
+    while c.is_some() { copy_node(mut out, h, r, c, false, 0); c = d.at(c).next }
+    out.push("</$name>")
+    out
+}

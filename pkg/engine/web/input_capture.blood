@@ -1,0 +1,63 @@
+/// Flashwright: the element that has all events of a pointer. `setPointerCapture` only asks for it: as in Chromium it begins
+/// and ends right before the pointer's next event, and at the end of a press at the latest.
+namespace web
+
+@derive(Copy)
+priv struct PointerCapture { id: i32, pending: base.NodeId = base.NO_NODE, now: base.NodeId = base.NO_NODE }
+
+priv const MOUSE_ID: i32 = 1
+
+pub fn Element_set_pointer_capture(mut rt: js.Runtime, this: base.NodeId, id: i32) fails { js.Throw } {
+    active_pointer(mut rt, id)?
+    if !connected(rt.host.doc, this) { fail dom_error(mut rt, "InvalidStateError", "InvalidStateError") }
+    // A mouse without a button held captures nothing.
+    if id != MOUSE_ID || rt.host.events.input.down { ask_capture(mut rt.host, id, this) }
+}
+pub fn Element_has_pointer_capture(rt: js.Runtime, this: base.NodeId, id: i32) -> bool { capture_asked(rt.host, id) == this }
+pub fn Element_release_pointer_capture(mut rt: js.Runtime, this: base.NodeId, id: i32) fails { js.Throw } {
+    active_pointer(mut rt, id)?
+    if capture_asked(rt.host, id) == this { ask_capture(mut rt.host, id, base.NO_NODE) }
+}
+priv fn active_pointer(mut rt: js.Runtime, id: i32) fails { js.Throw } {
+    if id != MOUSE_ID && !rt.host.events.input.captures.any({ c => c.id == id }) { fail dom_error(mut rt, "NotFoundError", "No active pointer with the given id is found.") }
+}
+
+/// A finger is down: what it is on gets its events unless the page wants it otherwise.
+pub fn ask_capture(mut h: Host, id: i32, n: base.NodeId) {
+    for c in mut h.events.input.captures { if c.id == id { c.pending = n; return } }
+    h.events.input.captures.push(PointerCapture { id, pending: n })
+}
+pub fn forget_pointer(mut h: Host, id: i32) { h.events.input.captures.retain { c => c.id != id } }
+
+priv fn capture_asked(h: Host, id: i32) -> base.NodeId {
+    for c in h.events.input.captures { if c.id == id { return c.pending } }
+    base.NO_NODE
+}
+pub fn captured_by(h: Host, id: i32) -> base.NodeId {
+    for c in h.events.input.captures { if c.id == id { return c.now } }
+    base.NO_NODE
+}
+/// Whether the mouse's events come here, whatever is under it.
+pub fn holds_mouse(h: Host) -> bool { capture_asked(h, MOUSE_ID).is_some() || captured_by(h, MOUSE_ID).is_some() }
+
+/// Before an event of the pointer: who loses it and who gets it now, for the events that tell so.
+pub fn change_capture(mut h: Host, id: i32) -> (base.NodeId, base.NodeId) {
+    let .Some(i) = h.events.input.captures.find_index({ c => c.id == id }) else { return (base.NO_NODE, base.NO_NODE) }
+    let c = h.events.input.captures[i]
+    if c.pending.is_some() && !connected(h.doc, c.pending) { c.pending = base.NO_NODE }
+    h.events.input.captures[i] = PointerCapture { id, pending: c.pending, now: c.pending }
+    if c.pending == c.now { return (base.NO_NODE, base.NO_NODE) }
+    // One that left the page can't be told.
+    (if c.now.is_some() && !connected(h.doc, c.now) { h.doc.root } else { c.now }, c.pending)
+}
+
+priv fn settle_mouse_capture(mut rt: js.Runtime) {
+    let (lost, got) = change_capture(mut rt.host, MOUSE_ID)
+    let _ = mouse_notify(mut rt, lost, "lostpointercapture", 0, base.NO_NODE)
+    let _ = mouse_notify(mut rt, got, "gotpointercapture", 0, base.NO_NODE)
+}
+priv fn end_mouse_capture(mut rt: js.Runtime) {
+    ask_capture(mut rt.host, MOUSE_ID, base.NO_NODE)
+    settle_mouse_capture(mut rt)
+    forget_pointer(mut rt.host, MOUSE_ID)
+}

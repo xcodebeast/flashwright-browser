@@ -118,7 +118,11 @@ pub fn Journal.at_slot(j: Journal, context: u32, slot: u64) -> Option<view Showi
     .None
 }
 /// `about:` and `blob:` documents have the origin of who made them.
-priv fn nav_kin(a: str, b: str) -> bool { a.starts_with("about:") || b.starts_with("about:") || a.starts_with("blob:") || b.starts_with("blob:") || same_origin_url(a, b) }
+priv fn nav_kin(a: str, b: str, inside: bool) -> bool {
+    // Flashwright: a window of its own starts empty before its first site, and that isn't the site's.
+    if !inside && a.starts_with("about:") != b.starts_with("about:") { return false }
+    a.starts_with("about:") || b.starts_with("about:") || a.starts_with("blob:") || b.starts_with("blob:") || same_origin_url(a, b)
+}
 /// The slots `entries()` shows and which of them is the current one.
 priv fn nav_slots(h: Host) -> (Vec<u64>, u64) {
     let context = context_of(h, h.at)
@@ -131,8 +135,9 @@ priv fn nav_slots(h: Host) -> (Vec<u64>, u64) {
     let from = here
     let to = here + 1
     let url = h.doc.url
-    while from > 0 { if j.at_slot(context, own[from - 1]) is .Some(e) && nav_kin(e.url, url) { from -= 1 } else { break } }
-    while to < own.len() { if j.at_slot(context, own[to]) is .Some(e) && nav_kin(e.url, url) { to += 1 } else { break } }
+    let inside = frame_view(h, h.at).parent != NO_SLOT
+    while from > 0 { if j.at_slot(context, own[from - 1]) is .Some(e) && nav_kin(e.url, url, inside) { from -= 1 } else { break } }
+    while to < own.len() { if j.at_slot(context, own[to]) is .Some(e) && nav_kin(e.url, url, inside) { to += 1 } else { break } }
     let out: Vec<u64> = []
     for i in from..to { out.push(own[i]) }
     (out, here - from)
@@ -522,7 +527,7 @@ priv fn navigate_turn(mut rt: js.Runtime, ask: NavAsk) -> bool fails { js.Throw 
 /// `history.go`, `navigation.traverseTo` or the person is about to take this document to another entry. `Host.stay` is
 /// the answer.
 priv fn ask_travel(mut rt: js.Runtime, url: str, slot: u64, same: bool) {
-    if nav_object(rt).is_none() || nav_off(rt) || !nav_kin(url, rt.host.doc.url) { return }
+    if nav_object(rt).is_none() || nav_off(rt) || !nav_kin(url, rt.host.doc.url, true) { return }
     let t = NavTravel {}
     if nav_showing(mut rt, slot) is .Some(e) { t = taken_travel(mut rt, e.id) }
     let hash = url != rt.host.doc.url && strip_fragment(url) == strip_fragment(rt.host.doc.url)
@@ -702,11 +707,14 @@ priv fn commit_ask(mut rt: js.Runtime, ask: NavAsk, taken: bool) fails { js.Thro
     // For a step the journal has moved already: where from is what the transition was made with.
     let from = if !heard { js.UNDEFINED } else if ask.kind is .Traverse { nav_origin(rt) } else { Navigation_current_entry(mut rt) }
     if !(ask.kind is .Traverse) { journal_scroll(mut rt.host) }
+    // Flashwright: as in Chrome, a page that gives itself another address isn't the form's any more.
+    if ask.kind is .Push | .Replace && !ask.hash { rt.host.view.sent.clear() }
     match ask.kind {
         .Push => history_write(mut rt, ask.url.clone(), ask.classic, false)?
         .Replace => history_write(mut rt, ask.url.clone(), ask.classic, true)?
         .Traverse => {
             rt.host.doc.url = ask.url.clone()
+            mark_target(mut rt.host)
             drop_state(mut rt)
             rt.host.view.scripts.moves = rt.host.view.scripts.moves.wrapping_add(1)
         }
@@ -825,33 +833,11 @@ priv fn navigation_scroll(mut rt: js.Runtime) {
     if fragment_scroll(mut rt) || at_scroll_origin(rt.host) { return }
     let _ = Window_scroll_to_2(mut rt, 0.0, 0.0)
 }
-/// To the element or the top that the fragment of the address names. False if it names nothing here.
-priv fn fragment_scroll(mut rt: js.Runtime) -> bool {
-    let url = rt.host.doc.url.clone()
-    let at = url.find("#") ?? return false
-    let name = base.own(url[at + 1..])
-    let on = if name.is_empty() { base.NO_NODE } else { html_by_id(rt.host.doc, rt.host.doc.root, name) }
-    if on.is_none() && !name.is_empty() {
-        let plain = ""
-        std.url.decode_segment(name, mut plain) catch { std.Malformed { .. } => return false }
-        on = html_by_id(rt.host.doc, rt.host.doc.root, plain)
-        name = move plain
-    }
-    if on.is_some() {
-        let _ = try Element_scroll_into_view(mut rt, on, js.UNDEFINED)
-        // The focus goes along, or away if nothing there can take it.
-        if focus_target(mut rt.host, on).is_some() { focus_request(mut rt, on, FocusOptions { prevent_scroll: true }) } else if input_focused(rt.host).is_some() { input_focus(mut rt, base.NO_NODE) }
-        return true
-    }
-    if !name.is_empty() && lower(name) != "top" { return false }
-    if !at_scroll_origin(rt.host) { let _ = Window_scroll_to_2(mut rt, 0.0, 0.0) }
-    true
-}
 /// Back to where the page was scrolled when it left this entry.
 priv fn entry_scroll(mut rt: js.Runtime) {
     if rt.host.view.manual_scroll { return }
     let to = rt.host.view.scroll
-    if rt.host.journals.get_view(rt.host.window_of(rt.host.at)) is .Some(j) && j.entry(context_of(rt.host, rt.host.at), j.at) is .Some(e) { to = e.scroll }
+    if rt.host.journals.get_view(rt.host.window_of(rt.host.at)) is .Some(j) && j.entry(context_of(rt.host, rt.host.at), j.at) is .Some(e) { to = e.scroll.at }
     if to != rt.host.view.scroll { let _ = Window_scroll_to_2(mut rt, to.x.to_f64(), to.y.to_f64()) }
 }
 /// What an intercepted navigation does by itself in the end, unless the page said it does so.
