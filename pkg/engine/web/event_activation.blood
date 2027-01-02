@@ -120,6 +120,8 @@ priv fn post_activate(mut rt: js.Runtime, a: Activation, allowed: bool, trusted:
             html_activate_button(mut rt, n)
         }
         "a" | "area" => {
+            // Flashwright: links in editable text are text, as in Chromium.
+            if ElementContentEditable_is_content_editable(rt.host.doc, n) { return }
             if rt.host.doc.has_attr(n, base.atom.HREF) && rt.host.resolve(ha(rt.host.doc, n, "href")) is .Some(url) {
                 if rt.host.doc.has_attr(n, base.atom.DOWNLOAD) && nav_object(rt).is_some() {
                     let name = base.own(ha(rt.host.doc, n, "download"))
@@ -127,15 +129,15 @@ priv fn post_activate(mut rt: js.Runtime, a: Activation, allowed: bool, trusted:
                 }
                 if rt.host.tools.on && rt.host.doc.has_attr(n, base.atom.DOWNLOAD) {
                     if rt.host.tools.downloads.len() >= 128 { return }
-                    let snapshot: Option<Vec<u8>> = .None
+                    let snapshot: Option<Vec<net.Piece>> = .None
                     if url.starts_with("blob:") {
                         if fetch_origin(url) != fetch_origin(rt.host.doc.url) { return }
                         let key = strip_fragment(url)
                         let .Some(blob) = rt.host.network.objects.get_view(key) else { return }
                         let size = blob.data.len()
-                        for link in rt.host.tools.downloads { if link.2 is .Some(bytes) { size += bytes.len() } }
+                        for link in rt.host.tools.downloads { if link.2 is .Some(parts) { for p in parts { size += p.bytes.len() } } }
                         if size > 1_073_741_824 { return }
-                        snapshot = .Some(blob.data.clone())
+                        snapshot = .Some(if blob.parts.is_empty() { [net.Piece.of(blob.data.clone())] } else { blob.parts.clone() })
                     }
                     rt.host.tools.downloads.push((url.clone(), base.own(ha(rt.host.doc, n, "download")), move snapshot))
                     return
@@ -159,7 +161,7 @@ priv fn tab_address(url: str) -> bool { url.starts_with("http") || url.starts_wi
 priv fn middle_click(mut rt: js.Runtime, on: base.NodeId) {
     let n = on
     while n.is_some() && !(html_tag(rt.host.doc, n) is "a" | "area" && rt.host.doc.has_attr(n, base.atom.HREF)) { n = rt.host.doc.at(n).parent }
-    if n.is_none() || !rt.host.tools.on { return }
+    if n.is_none() || !rt.host.tools.on || ElementContentEditable_is_content_editable(rt.host.doc, n) { return }
     if rt.host.resolve(ha(rt.host.doc, n, "href")) is .Some(url) {
         if tab_address(url) {
             let policy = navigation_referrer_policy(rt.host.doc, n, rt.host.view.referer_policy.clone())
@@ -168,9 +170,9 @@ priv fn middle_click(mut rt: js.Runtime, on: base.NodeId) {
     }
 }
 
-pub fn synthetic_click(mut rt: js.Runtime, n: base.NodeId, trusted: bool) {
+pub fn synthetic_click(mut rt: js.Runtime, n: base.NodeId, trusted: bool, keys: u32 = 0) {
     let ui = UIEventInit { base: EventInit { bubbles: true, cancelable: true, composed: true } }
-    let mouse = MouseEventInit { base: EventModifierInit { base: move ui } }
+    let mouse = MouseEventInit { base: EventModifierInit { base: move ui, shift_key: keys & 1 != 0, ctrl_key: keys & 2 != 0, alt_key: keys & 4 != 0, meta_key: keys & 8 != 0 } }
     let h = PointerEvent_new(mut rt, "click", PointerEventInit { base: move mouse, pointer_id: -1 })
     let target = node_target(rt.host.doc, n)
     let _ = dispatch_event(mut rt, target, h, trusted)

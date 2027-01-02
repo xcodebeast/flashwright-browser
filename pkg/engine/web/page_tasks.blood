@@ -25,6 +25,8 @@ pub enum Task {
     Print
     /// Another entry of the same document's history.
     Traverse { url: str, state: Option<WireGraph> }
+    /// The page has been parsed, and its address has a fragment: nav_arrival.blood.
+    Fragment
     /// Before that: whether the page wants to stay. `slot` is the place of the entry in its journal.
     AskTravel { url: str, slot: u64, same: bool }
     /// The document goes, or is asked whether it may: win_unload.blood.
@@ -437,16 +439,7 @@ priv fn next_task(mut p: Page, until: u64) -> u64 {
     let stamp_ms = stamp.saturating_sub(p.host.scheduler.epoch).to_f64() / 1_000_000.0
     if kind is .Animation {
         let handles = frame_handles(mut p.host, a_doc, stamp, handle)
-        let saved_doc = p.host.scheduler.frame_doc
-        let saved_due = p.host.scheduler.frame_due
-        p.host.scheduler.frame_doc = a_doc
-        p.host.scheduler.frame_due = next_refresh
-        let began = now()
-        let _ = dispatch(mut p, .Frame { handles, stamp_ms })
-        let ended = now()
-        rest_worker(mut p.host, a_doc, ended, ended.saturating_sub(began))
-        p.host.scheduler.frame_doc = saved_doc
-        p.host.scheduler.frame_due = saved_due
+        draw_turn(mut p, move handles, stamp_ms, next_refresh)
         p.host.enter(back)
         return 0
     }
@@ -456,6 +449,49 @@ priv fn next_task(mut p: Page, until: u64) -> u64 {
     p.host.enter(back)
     0
 }
+
+/// A frame of the document the page is in.
+priv fn draw_turn(mut p: Page, move handles: Vec<u32>, stamp_ms: f64, next_refresh: u64) {
+    let doc = p.host.at
+    let saved_doc = p.host.scheduler.frame_doc
+    let saved_due = p.host.scheduler.frame_due
+    p.host.scheduler.frame_doc = doc
+    p.host.scheduler.frame_due = next_refresh
+    let began = now()
+    let _ = dispatch(mut p, .Frame { handles, stamp_ms })
+    let ended = now()
+    rest_worker(mut p.host, doc, ended, ended.saturating_sub(began))
+    p.host.scheduler.frame_doc = saved_doc
+    p.host.scheduler.frame_due = saved_due
+}
+
+/// Flashwright: a browser with a screen tells a page of moves at the start of a frame. What the page asked that frame for has run when
+/// whoever moved the mouse goes on, and each move has a frame of its own, which libraries for dragging count on. `scrolls`: a scroll
+/// is told of in a frame too, so that one comes first.
+pub fn Page.frame_for_move(mut p: Page, scrolls: bool) {
+    if p.host.scheduler.virtual_ns != 0 || p.host.hurry || p.host.unsettled || !p.host.o.scripts { return }
+    checkpoint(mut p)
+    let turns: u32 = if scrolls { 2 } else { 1 }
+    for turn in 0..turns {
+        let t = now()
+        let docs: Vec<u32> = []
+        for a in p.host.scheduler.alarms {
+            if a.kind is .Animation && (a.handle != FRAME_ONLY || scrolls && turn == 0) && !docs.contains(a.doc) && !worker_rests(p.host, a.doc, t) { docs.push(a.doc) }
+        }
+        for doc in docs {
+            if doc >= p.host.documents() || p.host.unsettled { return }
+            let back = p.host.at
+            p.host.enter(doc)
+            let epoch = p.host.scheduler.epoch
+            let tick = t - t.saturating_sub(epoch) % p.host.o.frame_ns
+            p.host.scheduler.ticks.insert(doc, tick)
+            let handles = frame_handles(mut p.host, doc, std.u64.MAX, FRAME_ONLY)
+            draw_turn(mut p, move handles, t.saturating_sub(epoch).to_f64() / 1_000_000.0, tick + p.host.o.frame_ns)
+            p.host.enter(back)
+        }
+    }
+}
+priv fn worker_rests(h: Host, doc: u32, t: u64) -> bool { h.platform.workers.any({ w => w.doc == doc && !w.stopped && w.frame_after > t }) }
 
 /// Requests from a message or timer must not pass callbacks already waiting for this worker.
 priv fn worker_frame_after(h: Host, at: u64) -> u64 {

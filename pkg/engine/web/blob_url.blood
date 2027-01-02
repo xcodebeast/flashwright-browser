@@ -15,9 +15,10 @@ pub struct NetworkState {
     priv encodings: Vec<LegacyIndex> = []
     pub stream_roots: Map<u64,u32> = Map.new()
     pub keepalive: u64 = 0
-    /// Of the body made last: whether files or blobs are part of a form in it, and where the contents of
-    /// those from disk are (start, length). Clients of the DevTools aren't sent these.
-    pub body_files: Option<Vec<(u64, u64)>> = .None
+    /// Of the body made last: whether files or blobs are part of a form in it.
+    pub body_files: bool = false
+    /// Flashwright: by request, the bytes of objects that are on disk. Whoever gets the answer reads them as it needs them.
+    pub lazy: Map<u64,Vec<net.Piece>> = Map.new()
     pub persistent: Set<u64> = Set.new()
 }
 
@@ -26,7 +27,7 @@ pub struct LocalRules { csp: Vec<CspPolicy> = [], referer: str = "" }
 
 /// Flashwright: an object that a window is about to show. Its address may be revoked before the request is made, the page
 /// that made it goes when the answer is here, and a window that nobody can reach is in another process.
-pub struct BlobParcel { pub mime: str = "", pub data: Vec<u8> = [], rules: LocalRules = LocalRules {} }
+pub struct BlobParcel { pub mime: str = "", pub data: Vec<u8> = [], pub parts: Vec<net.Piece> = [], rules: LocalRules = LocalRules {} }
 
 /// `navigation`: also what was revoked after the window was sent there.
 priv fn blob_parcel(h: Host, url: str, navigation: bool) -> Option<BlobParcel> {
@@ -35,7 +36,13 @@ priv fn blob_parcel(h: Host, url: str, navigation: bool) -> Option<BlobParcel> {
     if navigation && h.network.leaving.contains(key) { return h.network.leaving.get_cloned(key) }
     let b = h.network.objects.get_view(key)?
     let rules = h.network.rules.get_cloned(key) ?? LocalRules {}
-    .Some(BlobParcel { mime: b.mime.clone(), data: b.data.clone(), rules: move rules })
+    .Some(BlobParcel { mime: b.mime.clone(), data: b.data.clone(), parts: b.parts.clone(), rules: move rules })
+}
+/// Flashwright: with its bytes in memory, for another process. Nothing if they can't be read.
+pub fn Host.whole_parcel(mut h: Host, p: BlobParcel) -> BlobParcel {
+    let out = p.clone()
+    if !out.parts.is_empty() { out.data = read_pieces(mut h, out.parts) ?? []; out.parts = [] }
+    out
 }
 
 /// The rules for the document at `url`, when it's an object's. Ask before the page that made it goes.
@@ -134,7 +141,7 @@ pub fn URL_create_object_url(mut rt: js.Runtime, obj: Handle) -> str {
     let origin = WindowOrWorkerGlobalScope_origin(rt)
     let key = "blob:$origin/${fetch_nonce(mut rt.host)}"
     let b = rt.host.slots.blob.at[obj.ix].clone()
-    rt.charge(b.data.len())
+    if b.parts.is_empty() { rt.charge(b.data.len()) }
     if origin == "null" {
         let creator = blob_principal(rt.host)
         rt.host.network.opaque_creators.insert(key.clone(),creator)
@@ -180,8 +187,10 @@ priv fn blob_request(mut h: Host, req: net.Request, navigation: bool) -> net.Req
     let url = strip_fragment(req.url)
     let going = req.dest is .Frame | .Document && navigation
     if going && req.method == "GET" && blob_parcel(h,url,going) is .Some(p) {
+        if !p.parts.is_empty() { blob_answer(mut h,id,req,Blob { parts:p.parts.clone(),mime:p.mime.clone() },move url,false); return id }
         if blob_head(mut h,id,req,p.data.len(),p.mime,move url) is .Some(r) { h.service_emit(.Done { id,bytes:p.data.slice(r.0,r.1) }) }
     } else if !going && req.method == "GET" && blob_access(h,url) && h.network.objects.get_view(url) is .Some(b) {
+        if !b.parts.is_empty() || b.gone { let blob = b.to_owned(); blob_answer(mut h,id,req,move blob,url.clone(),false); return id }
         // Flashwright: a player asks for many parts of a large object, so only the part is copied.
         let (len,mime) = (b.data.len(),b.mime.clone())
         if blob_head(mut h,id,req,len,mime,url.clone()) is .Some(r) {
@@ -193,6 +202,23 @@ priv fn blob_request(mut h: Host, req: net.Request, navigation: bool) -> net.Req
         h.service_emit(.Failed { id, kind: .NotFound, message: "Invalid blob URL" })
     }
     id
+}
+
+/// Flashwright: the answer of an object that is on disk. `later`: whoever asks reads it there.
+priv fn blob_answer(mut h: Host, id: net.ReqId, req: net.Request, move b: Blob, move url: str, later: bool) {
+    let blob = fresh_blob(mut h,move b)
+    if blob_trouble(mut h,blob) is .Some(t) {
+        blob_asked(mut h,id,req)
+        h.service_emit(.Failed { id,kind:if t == .Gone { .NotFound } else { .Changed },message:"The file of the object can't be read" })
+        return
+    }
+    let .Some(r) = blob_head(mut h,id,req,blob_len(blob),blob.mime.clone(),move url) else { return }
+    let parts = net.cut_pieces(blob.parts,r.0,r.1)
+    if later && !parts.is_empty() { h.network.lazy.insert(id.raw,move parts); h.service_emit(.Done { id,bytes:[] }); return }
+    match move (try read_pieces(mut h,parts)) {
+        .Ok(bytes) => h.service_emit(.Done { id,bytes:move bytes })
+        .Err(_) => h.service_emit(.Failed { id,kind:.Denied,message:"The file of the object can't be read" })
+    }
 }
 
 /// Clients that watch the network see a request for an object like any other.
@@ -233,7 +259,7 @@ priv fn blob_snapshot(mut rt: js.Runtime, url: str) -> js.Value {
     let key = strip_fragment(url)
     if !blob_access(rt.host,key) { return js.NULL }
     let .Some(blob) = rt.host.network.objects.lookup(key) else { return js.NULL }
-    rt.charge(blob.data.len())
+    if blob.parts.is_empty() { rt.charge(blob.data.len()) }
     let b = add_blob(mut rt,move blob)
     wrap_blob(mut rt,b)
 }
@@ -255,7 +281,10 @@ priv fn submit_raw(mut rt: js.Runtime, move req: net.Request, api: u32, token: u
     let b = value_handle(rt,snapshot)
     let id = rt.host.io.fresh_id()
     let (len,mime) = (rt.host.slots.blob.at[b.ix].data.len(),rt.host.slots.blob.at[b.ix].mime.clone())
-    if blob_head(mut rt.host,id,req,len,mime,strip_fragment(req.url)) is .Some(r) {
+    if !rt.host.slots.blob.at[b.ix].parts.is_empty() || rt.host.slots.blob.at[b.ix].gone {
+        let blob = rt.host.slots.blob.at[b.ix].clone()
+        blob_answer(mut rt.host,id,req,move blob,strip_fragment(req.url),api == API_FETCH)
+    } else if blob_head(mut rt.host,id,req,len,mime,strip_fragment(req.url)) is .Some(r) {
         let bytes = rt.host.slots.blob.at[b.ix].data.slice(r.0,r.1)
         rt.host.service_emit(.Done { id,bytes:move bytes })
     }

@@ -1,0 +1,242 @@
+/// Flashwright: files for blobs and bodies (`net.Piece`). A body from disk goes out as the connection takes it, so it's never in memory
+/// whole. Large blobs are in files that have no name from the start: the system frees them when this process ends, however it ends.
+namespace net
+
+/// How much of a body is read at once, and how many times in a row before others get their turn.
+priv const BODY_STEP: u64 = 262_144
+priv const BODY_TURNS: u32 = 8
+
+/// With this much in a file, more goes to a new one. Before each the front looks whether the disk has twice as much free
+/// (`fwb_own_file`), so pages can't fill it.
+priv const OWN_MOST: u64 = 1_073_741_824
+
+priv struct OwnFile { fd: Vec<std.os.Fd>, size: u64, over: bool = false }
+/// Part `piece` of the body of request `id`, open.
+priv struct OpenPiece { fd: Vec<std.os.Fd>, id: u64, piece: u64 }
+
+priv fn close_all(move fds: Vec<std.os.Fd>) needs { std.sys.Fs } { Vec.drain_with(move fds, { move fd => std.sys.Fs.close_quiet(move fd) }) }
+
+priv fn open_chosen(p: Piece) -> std.os.Fd needs { std.sys.Fs, Door } fails { std.sys.IoError } {
+    let fd = open_local(p.path)?
+    let now = match try std.sys.Fs.stat_fd(fd) { .Ok(st) => st.modified.ns / 1000, .Err(_) => std.i64.MIN }
+    if p.modified is .Some(then) && then != now { std.sys.Fs.close_quiet(move fd); fail std.sys.io(.Invalid, p.path) }
+    move fd
+}
+
+priv fn look(path: str) -> (u64, i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat(path)?
+    if st.kind is .Symlink { st = std.sys.Fs.stat(std.sys.Fs.resolve(path)?)? }
+    if !(st.kind is .File) { fail std.sys.io(.NotFound, path) }
+    (st.len, st.modified.ns / 1000)
+}
+
+priv fn piece_error(e: std.sys.IoError) -> (ErrorKind, str) {
+    match e.kind {
+        .NotFound => (.NotFound, "a chosen file isn't there any more"), .Invalid | .UnexpectedEof => (.Changed, "a chosen file was changed")
+        _ => (.Denied, "a file could not be read: $e")
+    }
+}
+
+/// Exactly `len` bytes from `at` on.
+priv fn read_piece(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let before = into.len()
+    while into.len() - before < len {
+        let n = into.len() - before
+        let got = std.sys.Fs.read_at(fd, at + n, std.num.min(len - n, 16_777_216), mut into)?
+        if got == 0 { fail std.sys.io(.UnexpectedEof, "") }
+    }
+}
+
+pub fn Io.read_pieces(io: Io, pieces: [Piece]) -> std.bytes.Bytes needs { std.sys.Fs, Door } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.with_capacity(pieces_len(pieces))
+    for p in pieces {
+        if p.path != "" {
+            let fd = open_chosen(p)?
+            let r = try read_piece(fd, p.from, p.len, mut data)
+            std.sys.Fs.close_quiet(move fd)
+            r?
+        } else if p.own != 0 {
+            if p.own > io.own_files.len_linear() || io.own_files[p.own - 1].fd.is_empty_linear() { fail std.sys.io(.NotFound, "") }
+            read_from(io.own_files[p.own - 1].fd, p.from, p.len, mut data)?
+        } else { data.push_bytes(p.bytes) }
+    }
+    move data
+}
+
+/// A new file: from the door if there's one. Elsewhere it loses its name at once, or on Windows with the last that has it open.
+priv fn Io.own_file(mut io: Io) -> std.os.Fd needs { std.sys.Fs, std.sys.Random, Door } fails { std.sys.IoError } {
+    let given = Door.own()
+    if given >= 0 { return std.os.from_raw(given) }
+    if given != NO_DOOR || io.config.temp_dir == "" { fail std.sys.io(.Denied, "") }
+    let path = std.path.join(io.config.temp_dir, "blood-${std.enc.hex_str(io.random32())}")
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+    if (try std.sys.Fs.remove(path)) is .Err(e) { std.sys.Fs.close_quiet(move fd); fail e }
+    move fd
+}
+
+/// Adds `bytes` to file `file`, or to a new one if that's large. The number of the one they are in, or 0 if that failed.
+pub fn Io.store(mut io: Io, file: u64, bytes: [u8]) -> u64 needs { std.sys.Fs, std.sys.Random, Door } {
+    let number = if io.is_long(file) { 0 } else { file }
+    let fresh = number == 0
+    if fresh {
+        if !io.new_file() { return 0 }
+        number = io.own_files.len_linear()
+    }
+    let i = number - 1
+    if i >= io.own_files.len_linear() || io.own_files[i].fd.is_empty_linear() { return 0 }
+    let size = io.own_files[i].size
+    if write_piece(io.own_files[i].fd, size, bytes) { io.own_files[i].size = size + bytes.len() }
+    else {
+        // The disk is full.
+        cut_back(io.own_files[i].fd, size)
+        number = 0
+        if fresh { io.own_files[i].over = true; io.tidy_files() }
+    }
+    number
+}
+
+priv fn Io.is_long(io: Io, file: u64) -> bool {
+    if file == 0 || file > io.own_files.len_linear() { return false }
+    let f: view OwnFile = io.own_files[file - 1]
+    f.size >= OWN_MOST
+}
+priv fn Io.new_file(mut io: Io) -> bool needs { std.sys.Fs, std.sys.Random, Door } {
+    match move (try io.own_file()) { .Ok(fd) => { io.keep_file(move fd); true }, .Err(_) => false }
+}
+priv fn Io.keep_file(mut io: Io, move fd: std.os.Fd) {
+    let one = Vec.new_linear<std.os.Fd>()
+    one.push_linear(move fd)
+    io.own_files.push_linear(OwnFile { fd: move one, size: 0 })
+}
+
+/// These take the list, not its descriptor: see `read_packet`.
+priv fn write_piece(fd: Vec<std.os.Fd>, from: u64, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let n = std.sys.Fs.write_at(fd[0], from + at, bytes[at..std.num.min(bytes.len(), at + 16_777_216)]) ?? 0
+        if n == 0 { return false }
+        at += n
+    }
+    true
+}
+priv fn cut_back(fd: Vec<std.os.Fd>, size: u64) needs { std.sys.Fs } { let _ = try std.sys.Fs.truncate(fd[0], size) }
+priv fn read_from(fd: Vec<std.os.Fd>, at: u64, len: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } { read_piece(fd[0], at, len, mut into)? }
+
+pub fn Io.forget(mut io: Io, files: [u64]) needs { std.sys.Fs } {
+    for f in files { if f != 0 && f <= io.own_files.len_linear() { io.own_files[f - 1].over = true } }
+    io.tidy_files()
+}
+
+/// Closes what no request needs any more.
+pub fn Io.tidy_files(mut io: Io) needs { std.sys.Fs } {
+    for i in 0..io.open_pieces.len_linear() {
+        if io.open_pieces[i].fd.is_empty_linear() || io.ids.contains(io.open_pieces[i].id) { continue }
+        close_all(std.mem.replace(mut io.open_pieces[i].fd, Vec.new_linear<std.os.Fd>()))
+    }
+    let left = false
+    for i in 0..io.own_files.len_linear() {
+        if !io.own_files[i].over || io.own_files[i].fd.is_empty_linear() { continue }
+        let used = io.jobs.any({ j => !(j.phase is .Free) && j.req.pieces.any({ p => p.own == i + 1 }) })
+        if used { left = true; continue }
+        close_all(std.mem.replace(mut io.own_files[i].fd, Vec.new_linear<std.os.Fd>()))
+    }
+    io.untidy = left
+}
+
+/// Before a request starts: whether its files are as they were, and how long those are that may be as they like.
+priv fn check_body(mut req: net.Request) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for i in 0..req.pieces.len() {
+        if req.pieces[i].path == "" { continue }
+        let (len, modified) = look(req.pieces[i].path)?
+        if req.pieces[i].modified is .Some(then) { if then != modified { fail std.sys.io(.Invalid, "") } }
+        else { req.pieces[i].len = len.saturating_sub(req.pieces[i].from) }
+    }
+}
+
+/// From now on the body of job `ji` goes out from disk, from its start.
+pub fn Io.body_begins(mut io: Io, ji: u64) {
+    io.jobs[ji].piece = 0
+    io.jobs[ji].piece_at = 0
+    io.jobs[ji].from_disk = true
+    let _ = io.sending.push((ji, io.jobs[ji].id.raw))
+}
+
+/// Gives connections more of the bodies that they have room for.
+pub fn Io.send_bodies(mut io: Io) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, Door } {
+    let work = std.mem.take(mut io.sending)
+    for (ji, id) in work {
+        let going = true
+        for _ in 0..BODY_TURNS {
+            going = io.jobs[ji].id.raw == id && io.jobs[ji].from_disk
+            if !going || !io.body_step(ji) { break }
+        }
+        if going && io.jobs[ji].id.raw == id && io.jobs[ji].from_disk && !io.sending.any({ x => x.1 == id }) {
+            io.sending.push((ji, id))
+            if io.body_room(ji) { io.soon(io.now) }
+        }
+    }
+    io.tidy_files()
+    // A failed one may have made room for others.
+    if !io.dirty.is_empty() { io.soon(io.now) }
+}
+
+priv fn Io.body_room(io: Io, ji: u64) -> bool {
+    let c = io.jobs[ji].conn
+    if c == NONE || !(io.jobs[ji].phase is .Sent | .Body) { return false }
+    if io.conns[c].tx.len() - io.conns[c].tx_at >= BODY_STEP { return false }
+    if io.conns[c].h2.is_empty() { io.conns[c].tx.is_empty() } else { io.conns[c].h2[0].unsent(io.jobs[ji].stream) == 0 }
+}
+
+/// One part more. False if there's no room for it or nothing left.
+priv fn Io.body_step(mut io: Io, ji: u64) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, Door } {
+    if !io.body_room(ji) { return false }
+    let part = match move (try io.body_part(ji)) {
+        .Ok(b) => b
+        .Err(e) => { let (kind, why) = piece_error(e); io.job_fail(ji.to_u32(), kind, why); return false }
+    }
+    let last = io.jobs[ji].piece == io.jobs[ji].req.pieces.len()
+    if last { io.jobs[ji].from_disk = false }
+    let ci = io.jobs[ji].conn
+    let c = ci.to_u64()
+    if io.conns[c].h2.is_empty() { io.conn_put(c, part) } else {
+        let out = std.bytes.Bytes.new()
+        if !io.conns[c].h2[0].send(io.jobs[ji].stream, part, last, mut out) { io.jobs[ji].from_disk = false; return false }
+        io.conn_put(c, out)
+    }
+    io.job_alive(ji)
+    io.conn_flush(ci) && !last
+}
+
+/// What follows in the body, with `piece` and `piece_at` behind it.
+priv fn Io.body_part(mut io: Io, ji: u64) -> std.bytes.Bytes needs { std.sys.Fs, Door } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.with_capacity(BODY_STEP)
+    while io.jobs[ji].piece < io.jobs[ji].req.pieces.len() && data.len() < BODY_STEP {
+        let k = io.jobs[ji].piece
+        let at = io.jobs[ji].piece_at
+        let p: net.Piece = { let x: view net.Piece = io.jobs[ji].req.pieces[k]; Piece { own: x.own, path: x.path.clone(), modified: x.modified, from: x.from, len: x.len } }
+        let n = std.num.min(BODY_STEP - data.len(), p.len - at)
+        if p.own != 0 { let some = io.read_pieces([Piece { own: p.own, from: p.from + at, len: n }])?; data.push_bytes(some) }
+        else if p.path != "" {
+            let id = io.jobs[ji].id.raw
+            let slot = io.open_pieces.len_linear()
+            for i in 0..io.open_pieces.len_linear() { if io.open_pieces[i].id == id && !io.open_pieces[i].fd.is_empty_linear() { slot = i } }
+            if slot == io.open_pieces.len_linear() || io.open_pieces[slot].piece != k || at == 0 {
+                let fd = open_chosen(p)?
+                let one = Vec.new_linear<std.os.Fd>()
+                one.push_linear(move fd)
+                if slot == io.open_pieces.len_linear() {
+                    for i in 0..io.open_pieces.len_linear() { if io.open_pieces[i].fd.is_empty_linear() { slot = i } }
+                }
+                if slot == io.open_pieces.len_linear() { io.open_pieces.push_linear(OpenPiece { fd: move one, id, piece: k }) }
+                else {
+                    close_all(std.mem.replace(mut io.open_pieces[slot].fd, move one))
+                    io.open_pieces[slot].id = id
+                    io.open_pieces[slot].piece = k
+                }
+            }
+            read_from(io.open_pieces[slot].fd, p.from + at, n, mut data)?
+        } else { data.push_bytes(io.jobs[ji].req.pieces[k].bytes[at..at + n]) }
+        if at + n == p.len { io.jobs[ji].piece = k + 1; io.jobs[ji].piece_at = 0 } else { io.jobs[ji].piece_at = at + n }
+    }
+    move data
+}

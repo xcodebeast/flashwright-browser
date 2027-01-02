@@ -14,30 +14,50 @@ priv fn svg_top(d: dom.Document, n: base.NodeId) -> base.NodeId {
     best
 }
 
-/// The shapes of `<svg>` element `top`, and how to get from their coordinates to the viewport's.
-priv fn svg_shapes(mut h: Host, top: base.NodeId, want: base.NodeId = base.NO_NODE) -> (Vec<paint.SvgPlace>, base.Affine) {
-    let b = fresh_box(mut h, top)
-    if b == layout.NONE { return ([], base.IDENTITY) }
-    let area = svg_area(h, b)
-    (paint.svg_places(h.doc, h.view.styles, mut h.db, top, area, want), box_matrix(h, b, layout.NONE))
+/// Flashwright: the shapes of the last drawing that was asked about, good for as long as nothing changes. A page asks for
+/// one element of it after the other.
+priv struct SvgReads {
+    of: base.NodeId = base.NO_NODE
+    version: u64 = 0
+    pass: u64 = 0
+    fonts: u64 = 0
+    area: base.Rect = base.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    /// See svg_places.
+    want: base.NodeId = base.NO_NODE
+    list: Vec<paint.SvgPlace> = []
 }
 
-/// Where the `<svg>` of box `b` draws, from the corner of its border.
+/// Where box `b` of an `<svg>` shows its drawing, from its corner.
 priv fn svg_area(h: Host, b: u32) -> base.Rect {
     let x: view layout.LBox = h.view.tree.boxes[b]
     base.Rect { x: x.border.l + x.padding.l, y: x.border.t + x.padding.t, w: x.w - x.border.l - x.border.r - x.padding.l - x.padding.r, h: x.h - x.border.t - x.border.b - x.padding.t - x.padding.b }
 }
 
+/// Have the shapes of `<svg>` element `top` in `svg_reads`. Gives how to get from their coordinates to the viewport's. For who
+/// asks about element `want` its letters are measured too, and the rest is left out. Until somebody asks about another one: then
+/// all are there for the next.
+priv fn svg_shapes(mut h: Host, top: base.NodeId, want: base.NodeId = base.NO_NODE) -> Option<base.Affine> {
+    let b = fresh_box(mut h, top)
+    if b == layout.NONE { return .None }
+    let area = svg_area(h, b)
+    if h.view.svg_reads.want.is_some() != want.is_some() {
+        let other = std.mem.replace(mut h.view.svg_other, SvgReads {})
+        h.view.svg_other = std.mem.replace(mut h.view.svg_reads, move other)
+    }
+    let old: view SvgReads = h.view.svg_reads
+    let same = old.of == top && old.version == h.doc.version && old.pass == h.view.style_pass && old.fonts == h.db.version && old.area == area && h.cssom.anims.is_empty() && h.view.svg_clocks.is_empty()
+    if !same || old.want != want && old.want != top {
+        let all = if same { top } else { want }
+        let list = paint.svg_places(h.doc, h.view.styles, mut h.db, top, area, all)
+        h.view.svg_reads = SvgReads { of: top, version: h.doc.version, pass: h.view.style_pass, fonts: h.db.version, area, want: all, list: move list }
+    }
+    .Some(box_matrix(h, b, layout.NONE))
+}
+
 /// Flashwright: an SVG element that takes part in the drawing but has nothing to draw is a point there.
 priv fn svg_point(mut h: Host, top: base.NodeId, n: base.NodeId, m: base.Affine) -> Option<base.Rect> {
-    if !(svg_name(h.doc, n) is "g" | "a" | "use" | "svg" | "switch" | "rect" | "circle" | "ellipse" | "line" | "path" | "polygon" | "polyline" | "text" | "tspan" | "textPath" | "image") { return .None }
-    let at = n
-    while at != top {
-        if svg_apart(svg_name(h.doc, at)) { return .None }
-        let id = style_of(h, at)
-        if id != css.NO_STYLE && h.view.styles.pool[id].display is .None { return .None }
-        at = h.doc.at(at).parent
-    }
+    if !(svg_name(h.doc, n) is "g" | "a" | "use" | "svg" | "switch" | "rect" | "circle" | "ellipse" | "line" | "path" | "polygon" | "polyline" | "text" | "tspan" | "textPath" | "image" | "foreignObject") { return .None }
+    if !svg_drawn_in(h, n, top) { return .None }
     let b = fresh_box(mut h, top)
     if b == layout.NONE { return .None }
     // Text without a letter has no lines, so it's nowhere.
@@ -60,7 +80,7 @@ priv fn svg_kept(mut h: Host, n: base.NodeId) -> bool {
     let apart = false
     while at != top {
         let tag = svg_name(h.doc, at)
-        if svg_apart(tag) { apart = true } else if at == n && !(tag is "g" | "a" | "use" | "svg" | "switch" | "rect" | "circle" | "ellipse" | "line" | "path" | "polygon" | "polyline" | "text" | "image") { return false }
+        if svg_apart(tag) { apart = true } else if at == n && !(tag is "g" | "a" | "use" | "svg" | "switch" | "rect" | "circle" | "ellipse" | "line" | "path" | "polygon" | "polyline" | "text" | "tspan" | "textPath" | "image" | "foreignObject") { return false }
         at = h.doc.at(at).parent
     }
     apart
@@ -70,12 +90,11 @@ priv fn svg_kept(mut h: Host, n: base.NodeId) -> bool {
 priv fn inside_rect(mut h: Host, n: base.NodeId) -> Option<base.Rect> {
     let top = svg_top(h.doc, n)
     if top.is_some() {
-        let (list, m) = svg_shapes(mut h, top, n)
+        let m = svg_shapes(mut h, top, n)?
         let rects: Vec<base.Rect> = []
-        for s in list { if h.doc.is_inclusive_ancestor(n, s.node) { rects.push(s.path.transformed(m).bounds()) } }
+        for s in h.view.svg_reads.list { if h.doc.is_inclusive_ancestor(n, s.node) { rects.push(s.path.transformed(m).bounds()) } }
         return if rects.is_empty() { svg_point(mut h, top, n, m) } else { .Some(bounds_of(rects)) }
     }
-    if foreign_rects(mut h, n) is .Some(rects) { return .Some(bounds_of(rects)) }
     if !(html_tag(h.doc, n) is "option" | "optgroup") { return .None }
     let list = h.doc.at(n).parent
     while list.is_some() && html_tag(h.doc, list) is "optgroup" | "option" | "div" { list = h.doc.at(list).parent }
@@ -117,11 +136,11 @@ priv fn row_hidden(h: Host, n: base.NodeId) -> bool {
 /// The shape of `<svg>` element `n` at a point of the viewport, or the element itself.
 priv fn svg_hit(mut h: Host, n: base.NodeId, x: f32, y: f32) -> base.NodeId {
     if !(h.doc.at(n).ns is .Svg) { return n }
-    let (list, m) = svg_shapes(mut h, n)
-    let i = list.len()
+    let .Some(m) = svg_shapes(mut h, n) else { return n }
+    let i = h.view.svg_reads.list.len()
     while i > 0 {
         i -= 1
-        let s: view paint.SvgPlace = list[i]
+        let s: view paint.SvgPlace = h.view.svg_reads.list[i]
         // Flashwright: PointerEventsHitRules. By default only what is drawn takes the pointer.
         let rule = css.computed_text(h.view.styles, s.node, .None, "pointer-events")
         if rule == "none" || !s.shown && !(rule is "painted" | "fill" | "stroke" | "all" | "bounding-box") { continue }
@@ -131,12 +150,11 @@ priv fn svg_hit(mut h: Host, n: base.NodeId, x: f32, y: f32) -> base.NodeId {
         let width = if s.whole { 0.0 } else if drawn { s.stroke } else if rule is "visiblefill" | "fill" { 0.0 } else { s.width }
         let q = s.path.transformed(m)
         let b = q.bounds()
-        let near = width * std.f32.sqrt((m.a * m.d - m.b * m.c).abs()) * 0.5
+        // The outline grows and shrinks with the drawing.
+        let near = width * (m.a * m.d - m.b * m.c).abs().sqrt() * 0.5
         if x < b.x - near || y < b.y - near || x > b.right() + near || y > b.bottom() + near { continue }
         if rule == "bounding-box" { return s.node }
-        if inside && (s.whole || q.contains(x, y, s.rule)) || near > 0.0 && on_outline(q, x, y, near) {
-            return if h.doc.at(s.node).name == base.atom.FOREIGN_OBJECT { foreign_hit(mut h, s.node, x, y) } else { s.node }
-        }
+        if inside && (s.whole || q.contains(x, y, s.rule)) || near > 0.0 && on_outline(q, x, y, near) { return s.node }
     }
     n
 }
@@ -168,7 +186,9 @@ priv fn on_outline(q: raster.Path, x: f32, y: f32, near: f32) -> bool {
 
 /// Whether a node shows anything, itself or by what is in it.
 pub fn shows(mut h: Host, n: base.NodeId) -> bool {
-    if fresh_box(mut h, n) != layout.NONE || inside_rect(mut h, n).is_some() { return true }
+    if fresh_box(mut h, n) != layout.NONE { return true }
+    if enter_foreign(mut h, n) { let out = shows(mut h, n); leave_foreign(mut h); return out }
+    if inside_rect(mut h, n).is_some() { return true }
     let id = style_of(h, n)
     if id == css.NO_STYLE || !(h.view.styles.pool[id].display is .Contents) { return false }
     let c = h.doc.at(n).first
@@ -181,7 +201,7 @@ pub fn shows(mut h: Host, n: base.NodeId) -> bool {
 
 // -- Through transforms and frames ------------------------------------------------------------------
 
-priv fn turned_back(m: base.Affine) -> Option<base.Affine> {
+pub fn turned_back(m: base.Affine) -> Option<base.Affine> {
     let det = m.a * m.d - m.b * m.c
     if !(det.abs() > 1.0e-12) { return .None }
     let k = 1.0 / det
@@ -194,6 +214,8 @@ pub fn node_quads(mut h: Host, n: base.NodeId) -> Vec<[base.Point; 4]> {
     let out: Vec<[base.Point; 4]> = []
     let b = fresh_box(mut h, n)
     if b == layout.NONE {
+        if enter_foreign(mut h, n) { let quads = node_quads(mut h, n); leave_foreign(mut h); return quads }
+        if drawn_quad(mut h, n) is .Some(q) { return [q] }
         if inside_rect(mut h, n) is .Some(r) { out.push(corners(base.IDENTITY, r)); return out }
         // `display: contents`: what is in it.
         if n.ix < h.doc.nodes.len() && shows(mut h, n) {
@@ -211,6 +233,30 @@ pub fn node_quads(mut h: Host, n: base.NodeId) -> Vec<[base.Point; 4]> {
     }
     out.push(corners(box_matrix(h, b, layout.NONE), base.Rect { x: 0.0, y: 0.0, w: h.view.tree.boxes[b].w, h: h.view.tree.boxes[b].h }))
     out
+}
+
+/// Flashwright: a shape or a group with room for its outlines, which Chromium leaves out of `getBoundingClientRect` only.
+priv fn drawn_quad(mut h: Host, n: base.NodeId) -> Option<[base.Point; 4]> {
+    let top = svg_top(h.doc, n)
+    if top.is_none() { return .None }
+    let m = svg_shapes(mut h, top, n)?
+    let rects: Vec<base.Rect> = []
+    let one = corners(base.IDENTITY, base.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
+    for s in h.view.svg_reads.list {
+        if !h.doc.is_inclusive_ancestor(n, s.node) { continue }
+        one = corners(m.mul(s.at), s.room)
+        rects.push(map_bounds(m.mul(s.at), s.room))
+    }
+    if rects.is_empty() { .None } else if rects.len() == 1 { .Some(one) } else { .Some(corners(base.IDENTITY, bounds_of(rects))) }
+}
+/// What an observer says of an element's place.
+priv fn drawn_rect(mut h: Host, n: base.NodeId) -> base.Rect {
+    if h.doc.at(n).ns is .Svg && drawn_quad(mut h, n) is .Some(q) {
+        let x = std.f32.min(std.f32.min(q[0].x, q[1].x), std.f32.min(q[2].x, q[3].x))
+        let y = std.f32.min(std.f32.min(q[0].y, q[1].y), std.f32.min(q[2].y, q[3].y))
+        return base.Rect { x, y, w: std.f32.max(std.f32.max(q[0].x, q[1].x), std.f32.max(q[2].x, q[3].x)) - x, h: std.f32.max(std.f32.max(q[0].y, q[1].y), std.f32.max(q[2].y, q[3].y)) - y }
+    }
+    bounding_rect(mut h, n)
 }
 
 priv fn corners(m: base.Affine, r: base.Rect) -> [base.Point; 4] {
